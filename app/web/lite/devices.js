@@ -138,12 +138,16 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
   let lateLanes = new Set(); // the lanes whose Plug-ins card is shown
   let lateShown = null; // the late plug-ins rendered (their keys), so a new one renders the panel
+  // The late plug-ins the last render drew from (keys), read when it ran: a status that comes
+  // between the render and the next frame differs from it, and so renders the panel again.
+  let lateRendered = new Set();
 
   // The plug-ins a track holds, one row per slot; the open one shows its parameters as knobs.
   function pluginsDevice(t) {
     const native = !!engine.native;
     lateLanes.add(t.lane);
     const late = native ? lateRows(new Set([t.lane])) : new Map();
+    for (const key of late.keys()) lateRendered.add(key);
     // The browser build with no plug-ins in the song: folded to one line, as Live folds a device.
     if (!native && !t.plugins.length && !pluginsUnfolded) {
       const f = h('button', 'device plugins folded');
@@ -2564,7 +2568,8 @@ export function createDevices({ root, song, engine, change, ui }) {
   function render() {
     cards = null; // the CPU readings' places (cpumeter.js), found again on the next frame
     lateLanes = new Set();
-    lateShown = null; // what the late cards show is read on the next frame
+    lateShown = null; // set on the next frame from what this render drew (lateRendered)
+    lateRendered = new Set();
     root.replaceChildren();
     root.classList.remove('frozen');
     padEls = null;
@@ -2619,7 +2624,9 @@ export function createDevices({ root, song, engine, change, ui }) {
   function lateCards() {
     const rows = lateRows(lateLanes);
     const now = [...rows.keys()].sort().join(',');
-    if (lateShown == null) lateShown = now;
+    // What the render drew, not the status now: a plug-in reported late after the render (its
+    // status came between) would otherwise be taken as shown, and its card never drawn.
+    if (lateShown == null) lateShown = [...lateRendered].sort().join(',');
     if (now !== lateShown) { if (ui.drag?.kind !== 'move') render(); return; }
     if (!now) return;
     for (const card of root.querySelectorAll('.plug-late[data-key]')) {

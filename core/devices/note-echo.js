@@ -5,22 +5,11 @@
 //
 // Sources: the "Note Echo" section of Ableton's public Live 12 manual (no code).
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice } from './registry.js';
+import generated, { settingsOf } from './generated/noteEcho.js';
 import { cardOf, timeKnob, pct, st } from './kit6.js';
 
-export function noteEchoOf(x) {
-  return {
-    on: x?.on !== false,
-    sync: x?.sync !== false,
-    beats: clamp(num(x?.beats, 0.5), 1 / 32, 8),
-    ms: clamp(num(x?.ms, 250), 1, 4000),
-    feedback: clamp(num(x?.feedback, 0.6), 0, 1),
-    pitch: Math.round(clamp(num(x?.pitch, 0), -24, 24)),
-    repeats: Math.round(clamp(num(x?.repeats, 4), 1, 16)),
-    thru: x?.thru !== false,
-    floor: clamp(num(x?.floor, 0.05), 0, 1),
-  };
-}
+export const noteEchoOf = settingsOf;
 
 // The echoes of one note (note_echo.rs echo_count): each { k, beats after, velocity, pitch }.
 export function echoesOf(s, pitch, velocity) {
@@ -47,20 +36,6 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'noteEcho',
-  about: 'Repeats each note as MIDI, a set time apart (a note value when synced). Each repeat is quieter by Feedback and can move in pitch, until it falls below the floor or the repeats run out. Thru lets the note you played sound as well.',
-  kind: {
-    code: 42, name: 'Note Echo', role: 'midi', settings: (x) => noteEchoOf(x),
-    // EchoSettings::from_floats order.
-    layout: ['on', 'sync', 'beats', 'ms', 'feedback', 'pitch', 'repeats', 'thru', 'floor'],
-    params: [kp('feedback', 'Note Echo feedback', 0, 1), kp('floor', 'Note Echo floor', 0, 1)],
-  },
+  ...generated,
   card,
-  check: { card: 'note-echo' },
-  presets: [
-    ['Eighth Echoes', { beats: 0.5, feedback: 0.7, repeats: 6 }],
-    ['Dotted Bounce', { beats: 0.75, feedback: 0.6 }],
-    ['Rising Octaves', { beats: 0.25, pitch: 12, repeats: 3, feedback: 0.8 }],
-    ['Fifths Down', { beats: 0.5, pitch: -7, repeats: 4 }],
-  ],
 });

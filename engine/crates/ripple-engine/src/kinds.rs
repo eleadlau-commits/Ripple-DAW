@@ -14,6 +14,10 @@
 use crate::chain::KindInfo;
 use crate::instrument::InstrumentInfo;
 
+/// What the devices' rate tests share (tests only).
+#[cfg(test)]
+pub(crate) mod rate_check;
+
 macro_rules! registry {
     (
         kinds: [$($k:ident),* $(,)?],
@@ -34,11 +38,50 @@ macro_rules! registry {
 
 registry! {
     // Kinds in the shared files they were first written in (each has `pub const KINDS`).
-    kinds: [chain, units, fx2, fx3, fx4, modulators, instparams, analog, electric],
+    kinds: [analog, electric],
     // Instruments in files of their own at the crate root (each has `pub const INSTRUMENTS`).
     instruments: [analog, electric],
     // Devices in files of their own under src/kinds/: one line each.
     devices: [
+        // The round-one devices, codes 1..15 (M28: each in a file of its own).
+        eq,
+        comp,
+        saturator,
+        gate,
+        utility,
+        reverb,
+        delay,
+        auto_filter,
+        chorus,
+        phaser,
+        multiband,
+        glue,
+        limiter,
+        eq8,
+        redux,
+        // The MIDI effects, codes 32..37 (M28).
+        midi_arp,
+        midi_chord,
+        midi_scale,
+        midi_length,
+        midi_random,
+        midi_velocity,
+        // The racks, codes 64..67 (M28).
+        audio_rack,
+        instrument_rack,
+        drum_rack,
+        midi_rack,
+        // The modulators, codes 84..86 (M28).
+        lfo,
+        env_follower,
+        shaper,
+        // The built-in instruments' parameters' holders, codes 96..101 (M28).
+        synth_params,
+        sampler_params,
+        wavetable_params,
+        drift_params,
+        fm_params,
+        drum_sampler_params,
         auto_pan,
         granulator,
         clipper,
@@ -96,6 +139,26 @@ registry! {
         cv_instrument,
         cv_triggers,
         midi_monitor,
+        // Effects rounds two to four (M28): first written in shared files, now one each.
+        echo,
+        drum_buss,
+        roar,
+        shifter,
+        vocoder,
+        hybrid,
+        beat_repeat,
+        grain_delay,
+        amp,
+        cabinet,
+        corpus,
+        spectral_resonator,
+        spectral_time,
+        pedal,
+        erosion,
+        vinyl,
+        resonators,
+        spectrum,
+        tuner,
     ],
 }
 

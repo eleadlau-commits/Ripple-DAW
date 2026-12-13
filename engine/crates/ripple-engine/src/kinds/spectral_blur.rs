@@ -18,6 +18,7 @@
 //!
 //! Its frames are made with the device; nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::db_to_gain;
 use crate::instrument::InstrumentInfo;
@@ -28,9 +29,48 @@ use crate::spectral::{bin_hz_at, Spectra, Stft, BINS, HOP, N};
 pub const CODE: u16 = 71;
 pub const FLOATS: usize = BLUR_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/spectralBlur.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 71,
+    key: "spectralBlur",
+    name: "Spectral Blur",
+    role: crate::chain::Role::Audio,
+    about: "Smears a band of the spectrum, from Freq 1 to Freq 2, over time into a reverb-like cloud at the sound’s own pitches. Halo sets how long it holds, from 50 ms to 20 s. Residual keeps some of the band’s own sound, and Freeze holds the cloud.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::log("low", "Freq 1", 20.0, 20000.0, 200.0, "Hz")
+            .param("Spectral Blur freq 1"),
+        Field::log("high", "Freq 2", 200.0, 20000.0, 8000.0, "Hz")
+            .param("Spectral Blur freq 2")
+            .param_range(20.0, 20000.0),
+        Field::linear("halo", "Halo", 0.0, 1.0, 0.5, "%")
+            .param("Spectral Blur halo"),
+        Field::linear("residual", "Residual", 0.0, 1.0, 0.0, "%")
+            .param("Spectral Blur residual"),
+        Field::linear("wet", "Wet", -24.0, 12.0, 0.0, ""),
+        Field::flag("freeze", "Freeze", false),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 0.5, "%")
+            .param("Spectral Blur dry/wet"),
+    ],
+    presets: &[
+        ("Shimmer Wash", &[("low", Value::Num(1500.0)), ("high", Value::Num(16000.0)), ("halo", Value::Num(0.7)), ("mix", Value::Num(0.4))]),
+        ("Endless Pad", &[("halo", Value::Num(0.95)), ("mix", Value::Num(0.6))]),
+        ("Low Smear", &[("low", Value::Num(40.0)), ("high", Value::Num(400.0)), ("halo", Value::Num(0.6)), ("residual", Value::Num(0.5))]),
+        ("Vocal Halo", &[("low", Value::Num(300.0)), ("high", Value::Num(6000.0)), ("halo", Value::Num(0.45)), ("mix", Value::Num(0.3))]),
+    ],
+    check: Check {
+        card: "spectral-blur",
+        heard: &[("mix", Value::Num(1.0)), ("wet", Value::Num(-24.0))],
+    },
+    round_trip: Some(|v| BlurSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "spectralBlur", FLOATS, Role::Audio, |m| {
     Box::new(SpectralBlurUnit(SpectralBlur::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Spectral Blur (200 Hz to 8 kHz, long halo)", || {
     BlurSettings {
         halo: 0.8,

@@ -13,6 +13,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::{Crossover, CHUNK};
 use crate::fx::db_to_gain;
@@ -25,9 +26,56 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 72;
 pub const FLOATS: usize = RE_ENV_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/reEnveloper.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 72,
+    key: "reEnveloper",
+    name: "Re-Enveloper",
+    role: crate::chain::Role::Audio,
+    about: "Reshapes the envelopes of three frequency bands on their own. Turn a band’s E/C above 0 to sharpen its attacks and shorten its tails; below 0 softens them and lets them ring longer. Attack, Release and Sensitivity set how it follows the sound.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("low", "Low", 30.0, 2000.0, 250.0, ""),
+        Field::linear("high", "High", 375.0, 16000.0, 2500.0, ""),
+        Field::linear("attack", "Attack", 0.1, 200.0, 2.0, ""),
+        Field::linear("release", "Release", 5.0, 2000.0, 60.0, ""),
+        Field::linear("sensitivity", "Sensitivity", 20.0, 2000.0, 300.0, ""),
+        Field::linear("lowAmount", "Low E/C", -1.0, 1.0, 0.0, "")
+            .param("Re-Enveloper low E/C"),
+        Field::linear("midAmount", "Mid E/C", -1.0, 1.0, 0.0, "")
+            .param("Re-Enveloper mid E/C"),
+        Field::linear("highAmount", "High E/C", -1.0, 1.0, 0.0, "")
+            .param("Re-Enveloper high E/C"),
+        Field::linear("lowGain", "Low gain", -24.0, 24.0, 0.0, "dB")
+            .param("Re-Enveloper low gain"),
+        Field::linear("midGain", "Mid gain", -24.0, 24.0, 0.0, "dB")
+            .param("Re-Enveloper mid gain"),
+        Field::linear("highGain", "High gain", -24.0, 24.0, 0.0, "dB")
+            .param("Re-Enveloper high gain"),
+        Field::linear("output", "Output", -24.0, 24.0, 0.0, "dB")
+            .param("Re-Enveloper output"),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Re-Enveloper dry/wet"),
+    ],
+    presets: &[
+        ("Punchy Drums", &[("lowAmount", Value::Num(0.6)), ("midAmount", Value::Num(0.4)), ("highAmount", Value::Num(0.2))]),
+        ("Tame Room", &[("lowAmount", Value::Num(0.3)), ("midAmount", Value::Num(0.5)), ("highAmount", Value::Num(0.6)), ("release", Value::Num(40.0))]),
+        ("Long Sustain", &[("lowAmount", Value::Num(-0.5)), ("midAmount", Value::Num(-0.6)), ("highAmount", Value::Num(-0.4))]),
+        ("Click Kill", &[("highAmount", Value::Num(-0.8)), ("highGain", Value::Num(-2.0))]),
+    ],
+    check: Check {
+        card: "re-enveloper",
+        heard: &[("output", Value::Num(-24.0))],
+    },
+    round_trip: Some(|v| ReEnvSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "reEnveloper", FLOATS, Role::Audio, |m| {
     Box::new(ReEnveloperUnit(ReEnveloper::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Re-Enveloper (punchy lows, smooth highs)", || {
     ReEnvSettings {
         amount: [0.8, 0.2, -0.6],

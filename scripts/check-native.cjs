@@ -626,7 +626,9 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.selectOption('#export-loudness', 'none');
       await page.fill('#export-name', '{range} {track}');
       await page.click('#export-go');
-      await page.waitForFunction(() => window.ripple.lastExport?.matrix && window.ripple.lastExport.paths?.length === 4, null, { timeout: 20000 });
+      // Four files of the whole song encoded in the page, and the stand-in's renders made in Node:
+      // CPU work that takes 10 s and more on a busy machine (not a wait on an event), so a long timeout.
+      await page.waitForFunction(() => window.ripple.lastExport?.matrix && window.ripple.lastExport.paths?.length === 4, null, { timeout: 60000 });
       const mr = await page.evaluate(() => window.__render);
       assert.equal(mr.renders, before + 2, 'one render a range');
       assert.deepEqual(mr.stems, [want[0]], 'the track tapped while the master renders');

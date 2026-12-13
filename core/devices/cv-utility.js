@@ -7,26 +7,16 @@
 //
 //   cvUtility { inA, inB (input 1.., 0 none), gainA, gainB (-2..2), offsetA, offsetB (V),
 //     mode, mix (0..1), rise, fall (ms), outA, outB (output 1.., 0 none), quantize, maps }
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
-import { channelOf, channelPick, volts, ms, pct, desktopNote, reading, boardSlot, lay, VOLTS_FULL_SCALE } from './cv-card.js';
+import { registerDevice, num } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/cvUtility.js';
+import { channelPick, volts, ms, pct, desktopNote, reading, boardSlot, lay, VOLTS_FULL_SCALE } from './cv-card.js';
 import { modMapsOf } from '../sound4.js';
 
-export const CV_MODES = ['mix', 'add', 'multiply', 'min', 'max', 'difference'];
+export const CV_MODES = LISTS.mode;
 const MODE_NAMES = { mix: 'Mix', add: 'A + B', multiply: 'A × B', min: 'Min', max: 'Max', difference: 'A − B' };
 
-export function cvUtilityOf(x) {
-  return {
-    on: x?.on !== false,
-    inA: channelOf(x?.inA), inB: channelOf(x?.inB),
-    gainA: clamp(num(x?.gainA, 1), -2, 2), offsetA: clamp(num(x?.offsetA, 0), -10, 10),
-    gainB: clamp(num(x?.gainB, 1), -2, 2), offsetB: clamp(num(x?.offsetB, 0), -10, 10),
-    mode: pick(CV_MODES, x?.mode, 'mix'), mix: clamp(num(x?.mix, 0), 0, 1),
-    rise: clamp(num(x?.rise, 0), 0, 5000), fall: clamp(num(x?.fall, 0), 0, 5000),
-    outA: channelOf(x?.outA), outB: channelOf(x?.outB),
-    quantize: !!x?.quantize,
-    maps: modMapsOf(x?.maps),
-  };
-}
+// The manifest's fields, and the modulator's mappings (the page's own list).
+export const cvUtilityOf = (x) => ({ ...settingsOf(x), maps: modMapsOf(x?.maps) });
 
 // A and B (volts) combined (cv_utility.rs combine), and quantised (quantize_volts).
 export function cvCombine(mode, mix, a, b) {
@@ -65,26 +55,11 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'cvUtility',
-  about: 'Takes two control voltages from interface inputs (or just their offsets), scales and offsets them, and combines them: mix, add, multiply, min, max or A minus B. It can slew and quantise the result to semitones. The result goes to interface outputs and can move mapped controls. Desktop app only.',
+  ...generated,
   kind: {
-    code: 113, name: 'CV Utility', role: 'audio', modulator: true, settings: (x) => cvUtilityOf(x),
-    // CvUtilitySettings::from_floats order; its board slot goes last.
-    layout: ['on', 'inA', 'inB', 'gainA', 'offsetA', 'gainB', 'offsetB', ['mode', CV_MODES], 'mix', 'rise', 'fall', 'outA', 'outB', 'quantize'],
-    params: [
-      kp('gainA', 'CV Utility gain A', -2, 2), kp('offsetA', 'CV Utility offset A', -10, 10, 'V'),
-      kp('gainB', 'CV Utility gain B', -2, 2), kp('offsetB', 'CV Utility offset B', -10, 10, 'V'),
-      kp('mix', 'CV Utility mix', 0, 1), kp('rise', 'CV Utility rise', 0, 5000, 'ms'), kp('fall', 'CV Utility fall', 0, 5000, 'ms'),
-    ],
+    ...generated.kind,
+    settings: (x) => cvUtilityOf(x),
     floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
-  check: { card: 'cv-utility' },
-  presets: [
-    ['Automation to CV', { offsetA: 0, outA: 3 }],
-    ['VCA (A × B)', { mode: 'multiply', inA: 1, inB: 2, outA: 3 }],
-    ['Slew Limiter', { inA: 1, rise: 200, fall: 200, outA: 3 }],
-    ['Pitch Quantizer', { inA: 1, quantize: true, outA: 3 }],
-    ['Crossfade A to B', { mode: 'mix', inA: 1, inB: 2, mix: 0.5, outA: 3 }],
-  ],
 });

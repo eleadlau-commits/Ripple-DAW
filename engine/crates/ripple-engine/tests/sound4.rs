@@ -7,7 +7,8 @@ use ripple_engine::instrument::SYNTH3_FLOATS;
 use ripple_engine::modulators::{LfoSettings, LFO};
 use ripple_engine::sampler::Kind;
 use ripple_engine::{
-    fx2, new, Clip, Command, Config, Controller, Engine, MidiClip, Note, Notes, Sample, RETURNS,
+    kinds::hybrid, new, Clip, Command, Config, Controller, Engine, MidiClip, Note, Notes, Sample,
+    RETURNS,
 };
 use std::sync::Arc;
 
@@ -114,14 +115,14 @@ fn a_hybrid_reverb_plays_its_own_impulse_response() {
         clip: Clip::whole(1, 0, Arc::new(Sample::new(click.clone(), click))),
     })
     .unwrap();
-    let v = fx2::hybrid_floats(&HybridSettings {
+    let v = hybrid::hybrid_floats(&HybridSettings {
         on: true,
         kind: IrKind::User,
         predelay_ms: 0.0,
         mix: 1.0,
         ..Default::default()
     });
-    let device = ctl.device(fx2::HYBRID, true, &v);
+    let device = ctl.device(hybrid::CODE, true, &v);
     ctl.send(Command::SetDevice {
         track: 0,
         slot: 0,
@@ -148,7 +149,7 @@ fn a_hybrid_reverb_plays_its_own_impulse_response() {
     // 50 ms is block 18 (and a hop late, with no pre-delay to take it from).
     assert!((18..=20).contains(&at), "the tap lands in block {at}");
     // New settings that don't leave User keep the response.
-    let v2 = fx2::hybrid_floats(&HybridSettings {
+    let v2 = hybrid::hybrid_floats(&HybridSettings {
         on: true,
         kind: IrKind::User,
         decay: 4.0,

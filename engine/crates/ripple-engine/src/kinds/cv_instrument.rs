@@ -16,6 +16,7 @@
 //!
 //! Nothing allocates while it plays: the held notes are a fixed array.
 
+use ripple_device_sdk::{Field, Manifest, Saved, Value};
 use super::cv_io::{self, board_slot, board_write, in_channel, out_channel, slew_step_at};
 use crate::chain::KindInfo;
 use crate::instrument::{Instrument, InstrumentInfo};
@@ -32,9 +33,94 @@ pub const FLOATS: usize = 23 + CAL_POINTS;
 #[cfg(test)]
 const FS: f32 = crate::SAMPLE_RATE as f32;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvInstrument.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 127,
+    key: "cvInstrument",
+    name: "CV Instrument",
+    role: crate::chain::Role::Params,
+    about: "Plays a modular voice from the track’s notes: a pitch CV, a gate and a modulation CV, each to an interface output. It plays one note at a time, with glide, bend range and tuning. Calibrate measures your oscillator and corrects its tuning. Desktop app only.",
+    tags: &["instrument", "cv", "modular", "eurorack", "control", "voltage", "pitch", "gate", "calibrate", "tools"],
+    fields: &[
+        Field::int("pitchOut", "Pitch Out", 0.0, 32.0, 0.0),
+        Field::int("gateOut", "Gate Out", 0.0, 32.0, 0.0),
+        Field::int("modOut", "Mod Out", 0.0, 32.0, 0.0),
+        Field::choice("modSource", "Mod Source", &["velocity", "modWheel", "pressure", "envelope", "bend"], 0),
+        Field::linear("transpose", "Transpose", -48.0, 48.0, 0.0, "st")
+            .param("CV Instrument transpose"),
+        Field::linear("fine", "Fine", -100.0, 100.0, 0.0, "ct")
+            .param("CV Instrument fine"),
+        Field::linear("glide", "Glide", 0.0, 2000.0, 0.0, "ms")
+            .param("CV Instrument glide"),
+        Field::linear("bendRange", "Bend range", 0.0, 24.0, 2.0, "st")
+            .param("CV Instrument bend range"),
+        Field::linear("gateLevel", "Gate level", 0.0, 10.0, 5.0, "V")
+            .param("CV Instrument gate level"),
+        Field::linear("modLevel", "Mod level", 0.0, 10.0, 5.0, "V")
+            .param("CV Instrument mod level"),
+        Field::linear("voltsPerOctave", "Volts Per Octave", 0.5, 1.5, 1.0, ""),
+        Field::linear("zeroNote", "Zero Note", 0.0, 127.0, 36.0, ""),
+        Field::flag("legato", "Legato", false),
+        Field::linear("attack", "Attack", 0.0, 5000.0, 5.0, "ms")
+            .param("CV Instrument attack"),
+        Field::linear("decay", "Decay", 1.0, 5000.0, 200.0, "ms")
+            .param("CV Instrument decay"),
+        Field::linear("sustain", "Sustain", 0.0, 1.0, 0.7, "%")
+            .param("CV Instrument sustain"),
+        Field::linear("release", "Release", 1.0, 10000.0, 300.0, "ms")
+            .param("CV Instrument release"),
+        Field::int("calIn", "Cal In", 0.0, 32.0, 0.0),
+        Field::int("calRun", "Cal Run", 0.0, 16777216.0, 0.0).saved(Saved::Counter),
+        Field::int("slot", "Slot", 0.0, 32.0, 0.0),
+        Field::flag("calibrated", "Calibrated", false),
+        Field::linear("calA", "Cal A", -4.0, 4.0, 0.0, ""),
+        Field::linear("calB", "Cal B", -10.0, 20.0, 0.0, ""),
+        Field::linear("cal0", "Cal 0", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal1", "Cal 1", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal2", "Cal 2", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal3", "Cal 3", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal4", "Cal 4", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal5", "Cal 5", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal6", "Cal 6", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal7", "Cal 7", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal8", "Cal 8", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal9", "Cal 9", -1200.0, 1200.0, 0.0, ""),
+        Field::linear("cal10", "Cal 10", -1200.0, 1200.0, 0.0, ""),
+    ],
+    presets: &[
+        ("Mono Voice", &[("pitchOut", Value::Num(3.0)), ("gateOut", Value::Num(4.0))]),
+        ("Voice with Envelope", &[("pitchOut", Value::Num(3.0)), ("gateOut", Value::Num(4.0)), ("modOut", Value::Num(5.0)), ("modSource", Value::Name("envelope"))]),
+        ("Gliding Lead", &[("pitchOut", Value::Num(3.0)), ("gateOut", Value::Num(4.0)), ("glide", Value::Num(80.0)), ("legato", Value::Flag(true))]),
+        ("Velocity to Mod", &[("pitchOut", Value::Num(3.0)), ("gateOut", Value::Num(4.0)), ("modOut", Value::Num(5.0)), ("modSource", Value::Name("velocity"))]),
+    ],
+    // The order the page writes its settings in.
+    saved_order: &["pitchOut", "gateOut", "modOut", "modSource", "legato", "calIn", "calRun", "slot", "calibrated", "calA", "calB", "transpose", "fine", "glide", "bendRange", "gateLevel", "modLevel", "voltsPerOctave", "zeroNote", "attack", "decay", "sustain", "release", "cal0", "cal1", "cal2", "cal3", "cal4", "cal5", "cal6", "cal7", "cal8", "cal9", "cal10"],
+    // The calibration's numbers are read only while it is calibrated (calibrated on, a slope):
+    // the check reads them as if it were, and gives those two back as they went.
+    round_trip: Some(|v| {
+        let mut c = v.to_vec();
+        let (on, a) = (c[20], c[21]);
+        c[20] = 1.0;
+        if a.abs() <= 1e-3 {
+            c[21] = 1.0;
+        }
+        let mut out = CvInstrumentSettings::from_floats(&c).to_floats().to_vec();
+        if on == 0.0 {
+            out[20] = 0.0;
+        }
+        if a.abs() <= 1e-3 {
+            out[21] = a;
+        }
+        out
+    }),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] =
     &[
-        KindInfo::instrument_params(PARAMS, "cvInstrumentParams", CODE, FLOATS).bench(
+        KindInfo::instrument_params(PARAMS, "cvInstrumentParams", CODE, FLOATS)
+.manifest(&MANIFEST).bench(
             "CV Instrument (pitch, gate, envelope, glide)",
             || {
                 CvInstrumentSettings {
@@ -51,6 +137,7 @@ pub const KINDS: &[KindInfo] =
         ),
     ];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "cvInstrument",
     floats: FLOATS,
@@ -264,7 +351,7 @@ impl CvInstrumentSettings {
             release_ms: f[16].clamp(1.0, 10_000.0),
             cal_in: in_channel(f[17]),
             cal_run: f[18],
-            slot: f[19],
+            slot: f[19].clamp(0.0, 32.0),
             calibration: (f[20] != 0.0 && f[21].abs() > 1e-3).then_some(Calibration {
                 a: f[21].clamp(-4.0, 4.0),
                 b: f[22].clamp(-10.0, 20.0),

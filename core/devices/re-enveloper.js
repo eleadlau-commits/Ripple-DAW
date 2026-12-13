@@ -7,26 +7,17 @@
 // Sources (published; no code copied): Ableton's public Live 12 manual ("Re-Enveloper",
 // Creative Extensions); Zölzer (ed.), *DAFX*, ch. 4. See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/reEnveloper.js';
 import { cardOf, db, ms, hz, signed, pct } from './kit6.js';
 
 const BANDS = ['low', 'mid', 'high'];
 
+// The manifest's fields, with the high band held above the low one (the page's own rule).
 export function reEnveloperOf(x) {
-  const low = clamp(num(x?.low, 250), 30, 2000);
-  const out = {
-    on: x?.on !== false,
-    low,
-    high: clamp(num(x?.high, 2500), low * 1.5, 16000),
-    attack: clamp(num(x?.attack, 2), 0.1, 200),
-    release: clamp(num(x?.release, 60), 5, 2000),
-    sensitivity: clamp(num(x?.sensitivity, 300), 20, 2000),
-  };
-  for (const b of BANDS) out[`${b}Amount`] = clamp(num(x?.[`${b}Amount`], 0), -1, 1);
-  for (const b of BANDS) out[`${b}Gain`] = clamp(num(x?.[`${b}Gain`], 0), -24, 24);
-  out.output = clamp(num(x?.output, 0), -24, 24);
-  out.mix = clamp(num(x?.mix, 1), 0, 1);
-  return out;
+  const s = settingsOf(x);
+  s.high = clamp(num(x?.high, 2500), s.low * 1.5, 16000);
+  return s;
 }
 
 // A band's gain for its quick and slow levels (re_enveloper.rs reshape_gain).
@@ -65,24 +56,10 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'reEnveloper',
-  about: 'Reshapes the envelopes of three frequency bands on their own. Turn a band’s E/C above 0 to sharpen its attacks and shorten its tails; below 0 softens them and lets them ring longer. Attack, Release and Sensitivity set how it follows the sound.',
+  ...generated,
   kind: {
-    code: 72, name: 'Re-Enveloper', role: 'audio', settings: (x) => reEnveloperOf(x),
-    // ReEnvSettings::from_floats order.
-    layout: ['on', 'low', 'high', 'attack', 'release', 'sensitivity', 'lowAmount', 'midAmount', 'highAmount', 'lowGain', 'midGain', 'highGain', 'output', 'mix'],
-    params: [
-      kp('lowAmount', 'Re-Enveloper low E/C', -1, 1), kp('midAmount', 'Re-Enveloper mid E/C', -1, 1), kp('highAmount', 'Re-Enveloper high E/C', -1, 1),
-      kp('lowGain', 'Re-Enveloper low gain', -24, 24, 'dB'), kp('midGain', 'Re-Enveloper mid gain', -24, 24, 'dB'), kp('highGain', 'Re-Enveloper high gain', -24, 24, 'dB'),
-      kp('output', 'Re-Enveloper output', -24, 24, 'dB'), kp('mix', 'Re-Enveloper dry/wet', 0, 1),
-    ],
+    ...generated.kind,
+    settings: (x) => reEnveloperOf(x),
   },
   card,
-  check: { card: 're-enveloper', heard: { output: -24 } },
-  presets: [
-    ['Punchy Drums', { lowAmount: 0.6, midAmount: 0.4, highAmount: 0.2 }],
-    ['Tame Room', { lowAmount: 0.3, midAmount: 0.5, highAmount: 0.6, release: 40 }],
-    ['Long Sustain', { lowAmount: -0.5, midAmount: -0.6, highAmount: -0.4 }],
-    ['Click Kill', { highAmount: -0.8, highGain: -2 }],
-  ],
 });

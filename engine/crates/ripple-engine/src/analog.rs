@@ -16,6 +16,7 @@ use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
 use crate::fx2::{note_hz, Noise};
 use crate::synth::{Adsr, Controls, Env, Rates, Stage};
 use crate::SAMPLE_RATE;
+use ripple_device_sdk::{Field, Manifest};
 use ripple_dsp::smooth::one_pole_at;
 use ripple_dsp::svf::svf_g_at;
 
@@ -644,17 +645,111 @@ impl Analog {
 /// move: its settings' numbers; [`crate::chain::KindInfo::instrument_params`]). The page's
 /// `analog` kind code.
 pub const PARAMS: u16 = 102;
-pub const KINDS: &[crate::chain::KindInfo] = &[crate::chain::KindInfo::instrument_params(
-    PARAMS,
-    "analogParams",
-    6,
-    ANALOG_FLOATS,
-)];
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/analog.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 102,
+    key: "analog",
+    name: "Analog",
+    role: crate::chain::Role::Params,
+    about: "A subtractive synth: two oscillators and noise into two multimode filters, with two envelopes and two LFOs. The filters run in series, in parallel or split between the oscillators, and each can be driven. It plays polyphonic or mono with glide.",
+    tags: &["instrument", "synth", "analog", "subtractive"],
+    fields: &[
+        Field::choice("osc.0.wave", "Wave", &["sine", "saw", "pulse", "noise"], 1),
+        Field::int("osc.0.oct", "Oct", -3.0, 3.0, 0.0),
+        Field::int("osc.0.semi", "Semi", -12.0, 12.0, 0.0),
+        Field::linear("osc.0.detune", "Osc 1 detune", -100.0, 100.0, 0.0, "ct")
+            .param("Analog osc 1 detune"),
+        Field::linear("osc.0.width", "Osc 1 width", 0.05, 0.95, 0.5, "")
+            .param("Analog osc 1 width"),
+        Field::linear("osc.0.level", "Osc 1 level", 0.0, 1.0, 0.7, "%")
+            .param("Analog osc 1 level"),
+        Field::choice("osc.1.wave", "Wave", &["sine", "saw", "pulse", "noise"], 2),
+        Field::int("osc.1.oct", "Oct", -3.0, 3.0, 0.0),
+        Field::int("osc.1.semi", "Semi", -12.0, 12.0, 0.0),
+        Field::linear("osc.1.detune", "Osc 2 detune", -100.0, 100.0, 7.0, "ct")
+            .param("Analog osc 2 detune"),
+        Field::linear("osc.1.width", "Osc 2 width", 0.05, 0.95, 0.5, "")
+            .param("Analog osc 2 width"),
+        Field::linear("osc.1.level", "Osc 2 level", 0.0, 1.0, 0.5, "%")
+            .param("Analog osc 2 level"),
+        Field::linear("noise", "Noise", 0.0, 1.0, 0.0, "%")
+            .param("Analog noise"),
+        Field::linear("noiseColor", "Noise color", 0.0, 1.0, 0.5, "%")
+            .param("Analog noise color"),
+        Field::choice("filter.0.type", "Type", &["lp12", "lp24", "bp", "hp12", "hp24", "notch"], 1),
+        Field::log("filter.0.cutoff", "Filter 1 cutoff", 20.0, 20000.0, 1800.0, "Hz")
+            .param("Analog filter 1 cutoff"),
+        Field::linear("filter.0.res", "Filter 1 resonance", 0.0, 1.0, 0.25, "%")
+            .param("Analog filter 1 resonance"),
+        Field::linear("filter.0.drive", "Filter 1 drive", 0.0, 1.0, 0.0, "%")
+            .param("Analog filter 1 drive"),
+        Field::linear("filter.0.key", "Key", 0.0, 1.0, 0.5, ""),
+        Field::linear("filter.0.env", "Filter 1 envelope", -8.0, 8.0, 2.0, "oct")
+            .param("Analog filter 1 envelope"),
+        Field::choice("filter.1.type", "Type", &["lp12", "lp24", "bp", "hp12", "hp24", "notch"], 3),
+        Field::log("filter.1.cutoff", "Filter 2 cutoff", 20.0, 20000.0, 120.0, "Hz")
+            .param("Analog filter 2 cutoff"),
+        Field::linear("filter.1.res", "Filter 2 resonance", 0.0, 1.0, 0.25, "%")
+            .param("Analog filter 2 resonance"),
+        Field::linear("filter.1.drive", "Filter 2 drive", 0.0, 1.0, 0.0, "%")
+            .param("Analog filter 2 drive"),
+        Field::linear("filter.1.key", "Key", 0.0, 1.0, 0.0, ""),
+        Field::linear("filter.1.env", "Filter 2 envelope", -8.0, 8.0, 0.0, "oct")
+            .param("Analog filter 2 envelope"),
+        Field::choice("routing", "Routing", &["serial", "parallel", "split"], 0),
+        Field::flag("filter2", "Filter 2", false),
+        Field::log("filterEnv.attack", "Filter env attack", 0.1, 20000.0, 2.0, "ms")
+            .param("Analog filter env attack"),
+        Field::log("filterEnv.decay", "Filter env decay", 1.0, 20000.0, 600.0, "ms")
+            .param("Analog filter env decay"),
+        Field::linear("filterEnv.sustain", "Filter env sustain", 0.0, 1.0, 0.3, "%")
+            .param("Analog filter env sustain"),
+        Field::log("filterEnv.release", "Filter env release", 1.0, 20000.0, 400.0, "ms")
+            .param("Analog filter env release"),
+        Field::log("amp.attack", "Amp attack", 0.1, 20000.0, 2.0, "ms")
+            .param("Analog amp attack"),
+        Field::log("amp.decay", "Amp decay", 1.0, 20000.0, 800.0, "ms")
+            .param("Analog amp decay"),
+        Field::linear("amp.sustain", "Amp sustain", 0.0, 1.0, 0.8, "%")
+            .param("Analog amp sustain"),
+        Field::log("amp.release", "Amp release", 1.0, 20000.0, 300.0, "ms")
+            .param("Analog amp release"),
+        Field::choice("lfo.0.wave", "Wave", &["sine", "triangle", "saw", "square", "random"], 0),
+        Field::log("lfo.0.rate", "LFO 1 rate", 0.01, 40.0, 5.0, "Hz")
+            .param("Analog LFO 1 rate"),
+        Field::choice("lfo.0.dest", "Dest", &["pitch", "filter1", "filter2", "filters", "width", "amp"], 0),
+        Field::linear("lfo.0.amount", "LFO 1 amount", 0.0, 1.0, 0.0, "%")
+            .param("Analog LFO 1 amount"),
+        Field::choice("lfo.1.wave", "Wave", &["sine", "triangle", "saw", "square", "random"], 1),
+        Field::log("lfo.1.rate", "LFO 2 rate", 0.01, 40.0, 0.5, "Hz")
+            .param("Analog LFO 2 rate"),
+        Field::choice("lfo.1.dest", "Dest", &["pitch", "filter1", "filter2", "filters", "width", "amp"], 1),
+        Field::linear("lfo.1.amount", "LFO 2 amount", 0.0, 1.0, 0.0, "%")
+            .param("Analog LFO 2 amount"),
+        Field::flag("mono", "Mono", false),
+        Field::linear("glide", "Glide", 0.0, 5000.0, 0.0, "ms")
+            .param("Analog glide"),
+        Field::linear("velAmp", "Vel Amp", 0.0, 1.0, 0.6, ""),
+        Field::linear("velFilter", "Vel Filter", 0.0, 1.0, 0.2, ""),
+        Field::linear("gain", "Volume", -60.0, 12.0, -12.0, "dB")
+            .param("Analog volume"),
+    ],
+    round_trip: Some(|v| AnalogSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
+pub const KINDS: &[crate::chain::KindInfo] =
+    &[
+        crate::chain::KindInfo::instrument_params(PARAMS, "analogParams", 6, ANALOG_FLOATS)
+            .manifest(&MANIFEST),
+    ];
 
 /// The Analog as a registered instrument ([`crate::kinds`]): code 6 (the page's
 /// `rl_instrument_kind` and `rl_synth3` kind), named "analog".
 pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
     &[crate::instrument::InstrumentInfo {
+        manifest: Some(&MANIFEST),
         code: 6,
         name: "analog",
         floats: ANALOG_FLOATS,

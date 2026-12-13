@@ -68,78 +68,96 @@ golden tests confirm.
 
 **Still at the standard rate** (M28, or retired with the legacy kinds):
 
-- the 53 legacy kinds and the shared modules they and the built-in synths use: `fx.rs`
-  (Eq, Comp, Delay, Reverb), `effects.rs`, `units.rs`, `fx2`/`fx3`/`fx4`, `shifter`, `vocoder`,
+- the shared modules the legacy kinds and the built-in synths use: `shifter`, `vocoder`,
   `spectral` (Stft), and the built-in instruments (`synth.rs`, `sampler.rs`, `wavetable.rs`,
-  `fm.rs`, `corpus.rs`);
+  `fm.rs`, `corpus.rs`). All 53 legacy kinds are files of their own in `src/kinds/` on the
+  context's rate since M28: the 34 that lived in `units.rs`, `fx.rs`, `effects.rs`,
+  `devices.rs`, `inserts.rs`, `midifx.rs`, `modulators.rs`, `chain.rs` and `instparams.rs` (EQ
+  to Redux, the MIDI effects, the racks, the modulators and the instruments' parameters'
+  holders; legacy-a) and the 19 of `fx2`/`fx3`/`fx4` (legacy-b, below); the old modules
+  re-export them under their old names, and the track's built-in chain (`devices::Chain`,
+  `effects::Effects`) makes them at the engine's rate;
+- the Limiter's 64-frame look-ahead (the master's: 1.33 ms at 48 kHz, 0.67 ms at 96 kHz);
 - Pd devices run at Pd's own rate (libpd is opened at 48 kHz);
 - frame counts fixed in a few devices: Transient Shaper's 96-frame lookahead, External FX's
   line and ping lengths, the 2048-frame string lines of Meld, Poli's chorus and Tension (the
   lowest notes clamp above 48 kHz);
 - per-sample constants inside Drum Synth's models (one-pole coefficients such as 0.1, 0.002) and
   Tension's hammer and pick in frames: their explicit times are converted, these are not.
+- effects rounds two to four (M28, legacy-b: Echo, Drum Buss, Roar, Shifter, Vocoder, Hybrid
+  Reverb, Beat Repeat, Grain Delay, Amp, Cabinet, Corpus, Spectral Resonator, Spectral Time,
+  Pedal, Erosion, Vinyl Distortion, Resonators, Spectrum, Tuner) are each a file in `src/kinds/`
+  on the context's rate (`tests/legacy_rates.rs` plays each at 44.1 and 96 kHz against 48 kHz).
+  What stays in frames: the spectral devices' 2048-frame transform and hop (`spectral.rs`;
+  their frequencies, times and decays follow the rate), Shifter's 48-frame match window and the
+  Hilbert transformer's coefficients (its band is a share of the rate), Roar's oversampler and
+  96-frame shortest feedback, Beat Repeat's and Shifter's 32/56-frame minimums. Hybrid
+  Reverb's buffers are made by `Memory::make`, which takes no rate, so the engine makes them at
+  its own (`HybridMemory::new_at` makes them at any other); its algorithmic part is still
+  `fx::Reverb` at the standard rate, and a user response is expected at the engine's rate. The
+  Tuner's `pitch_of_at` looks down to 30 Hz up to 48 kHz (57 Hz at 96 kHz).
 
 The engine itself still runs at `SAMPLE_RATE` and passes it everywhere; nothing is heard at
 another rate until a host (the plug-in shell first) passes its own.
 
-## Proposal: one manifest per device (M28)
+## One manifest per device (M28)
 
-Today a device's parameters are written three times: its settings struct in Rust
-(`from_floats` order), its page module (`core/devices/<name>.js`: `layout`, `params`,
-`settingsOf` ranges and defaults) and, for plug-ins, `ripple-plugin/src/spec.rs` (`Field`s).
-Three tests keep them in step. The manifest makes the Rust one the only one.
+A device's parameters used to be written three times: its settings struct in Rust
+(`from_floats` order), its page module (`layout`, `params`, the settings maker's ranges and
+defaults) and, for plug-ins, `ripple-plugin`'s `Field`s. Now the Rust manifest is the only one.
 
-**Where.** Beside the device, in its engine file, as a `const`:
+**In the SDK** (additions only):
 
-```rust
-pub const MANIFEST: Manifest = Manifest {
-    code: 22,                       // saved in songs: never change
-    key: "autoPan",                 // the page's saved `kind`
-    name: "Auto Pan",
-    role: Role::Audio,
-    tags: &["modulation", "stereo"],   // for builds and the browser (era, genre, role)
-    about: "Moves the sound between left and right with two LFOs, ...",
-    fields: &[
-        Field::toggle("on", "On", false).hidden(),
-        Field::linear("amount", "Amount", 0.0, 1.0, 0.5).unit("%").automate(),
-        Field::choice("shape", "Shape", LFO_SHAPES, "sine"),
-        Field::toggle("sync", "Sync", true),
-        Field::log("rate", "Rate", 0.01, 40.0, 1.0).unit("Hz").automate(),
-        Field::log("beats", "Beats", 1.0 / 32.0, 16.0, 1.0).beats(),
-        Field::linear("phase", "Phase", 0.0, 360.0, 180.0).unit("°").automate(),
-        // ... in from_floats order; only ever added at the end
-    ],
-    presets: &[("Eighth Note Pan", &[("beats", 0.5), ("amount", 0.8)]), /* ... */],
-    card: Card::Custom("autopan"),  // or Card::Grid(&[..]) for a generated one
-    check: Check { heard: &[("amount", 1.0), ("sync", 0.0)] },
-};
-```
+- `field::Field` (moved from `ripple-plugin`, which re-exports it): key (the saved JSON key),
+  host name, min, max, default, unit, `Shape` (`Linear`, `Log`, `Int`, `Bool`, `Choice`), and for
+  the page `param` (`.param("Auto Pan amount")`, with `.param_range`, `.param_unit`,
+  `.param_log` where the page's `kp(..)` differs from the field) and `saved` (`Saved`: how the
+  page reads the saved value, or `Computed` for a number its `floats` works out). The old
+  constructors (`linear`, `log`, `int`, `flag`, `choice`) are unchanged; `.with_unit(u)` gives a
+  whole number its unit.
+- `manifest::Manifest { code, key, name, role, about, tags, fields, extra, saved_order,
+  param_order, presets, check: Check { card, heard }, round_trip }`, written
+  `Manifest { .., ..Manifest::NONE }` so later fields need no edits; `Value` (`Num`, `Flag`,
+  `Name`) for presets and checks. `Manifest::problems()` checks it as data.
+- `KindInfo::manifest(&M)` (a `const fn` option) and `InstrumentInfo::manifest` (a field, with
+  `InstrumentInfo::new(..)` and `.manifest(&M)` for new code). Both default to none.
 
-`Field` is `ripple-plugin`'s `Field` moved into the SDK (key, host name, min, max, default, unit,
-shape: linear, log, int, bool, choice), with builder flags for what the page needs: `automate()`
-(it becomes a `kp(..)` parameter), `hidden()`, `beats()`. The order of `fields` *is* the
-`from_floats` order, so `layout` and the plug-in's field list are the same list.
+**In the engine.** `ripple_engine::manifests` walks the registry's manifests and makes the
+page's modules; `cargo run -p ripple-engine --example manifests` writes them to
+`core/devices/generated/<key>.js` (`--check` only compares), and `scripts/build-web.sh` runs it.
+`tests/manifests.rs` is the one generated check: each manifest agrees with its kind (code, key,
+role, no more fields than numbers; an instrument's with its holder's), its settings struct reads
+the fields as they are (`round_trip`: the defaults come back as they went, a number past a
+field's range comes back held to it) and every generated module on disk is up to date (CI fails
+on a stale one, like `cargo fmt --check`).
 
-**What it generates.** A small binary (`cargo run -p ripple-engine --example manifests`, run by
-`scripts/build-web.sh`) walks the registry's manifests and writes:
+**On the page.** A generated module exports `LISTS` (choices), `RANGES`, `settingsOf`, `layout`,
+`params`, `presets`, `check`, an instrument's `floatsOf`, and a default entry for
+`registerDevice` / `registerInstrument`. The hand-written module spreads it and keeps its card,
+picture arithmetic and whatever rule isn't data (docs/devices.md). `core/tests/device-pages.json`
+is a snapshot of every one of these devices as the hand-written modules had them (kinds,
+layouts, parameters, presets, about, defaults, and the settings made of 50+ probe inputs per
+device, key order included), and `core/tests/device-manifests.test.js` checks the generated ones
+give exactly the same.
 
-1. `core/devices/generated/<key>.js`: the kind's `code`, `name`, `role`, `layout`, `params`,
-   the settings maker (`autoPanOf`: each field held to its range, with its default) and the
-   presets. The hand-written `core/devices/<key>.js` keeps only what is not data (its card, any
-   picture arithmetic) and spreads the generated kind into `registerDevice`. A device with
-   `Card::Grid` needs no hand-written module at all.
-2. `ripple-plugin`'s field lists: `Device { kind, title, fields: MANIFEST.fields }` directly, no
-   generation needed, because the plug-in is Rust.
-3. One generated check replacing the three-way tests: every manifest's fields round-trip through
-   its settings struct (`from_floats(to_floats(defaults)) == defaults`, ranges clamp), and the
-   generated JS files are up to date (CI fails on a diff, like `cargo fmt --check`).
+**In plug-ins.** `ripple_plugin::spec::Device::of(&MANIFEST)` makes a plug-in device from a
+manifest (its kind, name and fields); its state writes saved settings only, numeric choices as
+numbers (`ripple-plugin/tests/manifests.rs` makes one of every registry device). Ripple Spectral's
+two kinds are legacy kinds without manifests and keep their lists until they get one.
+
+**Which devices.** Every device in `src/kinds/` (42 kinds) and every registered instrument (the
+13 in `src/kinds/`, Analog and Electric). The 53 legacy kinds (`chain`, `units`, `fx2`..`fx4`,
+`modulators`, `instparams`) have none yet: each gets one by adding a `const MANIFEST` and
+`.manifest(&MANIFEST)` on its kind, then switching its page module to the generated one.
+
+**By hand on purpose**, with the reason in a comment: a range that follows another field
+(Auto Shift's, Re-Enveloper's and Spectral Blur's high band; Drum Synth's defaults that follow
+its voice), settings that aren't numbers (modulators' `maps`, Pd patches, drawn points,
+interface channels and their names, a sample's media), Bass's `legato` (missing reads on, `null`
+off), and the instruments whose numbers the page works out (Patch Instrument, External
+Instrument). MIDI Shaper and CV Shaper have no `round_trip`: the page's `floats` puts the drawn
+points between their fields, so their layout is not their struct's order.
 
 **Rules carried over.** Codes and keys are saved: never change them. Fields are only appended.
 A field's key is the saved JSON key: never rename it. The manifest is `const` data: reading it
 costs nothing on the audio thread.
-
-**Order of work in M28.** Move `Field` into the SDK and add `Manifest` and the optional
-`KindInfo::manifest` / `InstrumentInfo::manifest`; write the generator and the check; give
-Auto Pan a manifest and prove the generated module matches today's by hand; then one device
-family at a time, porting each legacy kind into its own file (and onto the context's rate) as it
-gets its manifest.

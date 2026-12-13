@@ -7,7 +7,8 @@
 //
 //   pdEffect { patch: { name, text }, p1..p16 (0..1) }  (core/devices/pd-patch.js)
 import { registerDevice } from './registry.js';
-import { HASH_FIELDS, PARAM_FIELDS, PATCH_PARAMS, patchSettingsOf, hashFloats, factory, patchParamName, withPatch } from './pd-patch.js';
+import generated from './generated/pdEffect.js';
+import { patchSettingsOf, hashFloats, factory, patchParamName, withPatch } from './pd-patch.js';
 import { libraryFor } from './pd-library.js';
 
 // The bundled library's patches of this kind, as presets (app/web/patches).
@@ -18,17 +19,12 @@ const DEFAULT = factory('gain');
 export const pdEffectOf = (x) => ({ on: x?.on !== false, ...patchSettingsOf(x, DEFAULT.patch) });
 
 export default registerDevice({
-  key: 'pdEffect',
-  about: 'A Pure Data patch as an audio effect. The patch hears the track and plays back what it makes, and its param receivers become the device’s knobs. Pick one from the bundled library or load your own .pd file. Its Patch tab shows the patch, and Edit patch changes its boxes and wires in the app; in the desktop app, Edit in Pd opens it in Pure Data.',
+  ...generated,
   kind: {
-    code: 95, name: 'Patch Effect', role: 'audio', settings: (x) => pdEffectOf(x),
-    // On, the patch's number (filled in by floats), each parameter's position.
-    layout: ['on', ...HASH_FIELDS, ...PARAM_FIELDS],
-    params: PATCH_PARAMS,
+    ...generated.kind,
+    settings: (x) => pdEffectOf(x),
     paramName: patchParamName,
     floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch)); return v; },
   },
-  // check-lite adds it, shows its card and takes it away here; its own block hears the patch.
-  check: { card: 'pdpatch' },
   presets: [['Tremolo', factory('tremolo')], ['Low Pass', factory('lowpass')], ['Gain', DEFAULT], ...libraryPresets('pdEffect')],
 });

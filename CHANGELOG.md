@@ -5,6 +5,10 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 
 ## M28 · December 2026
 
+- The mixer as Live 13: Unsolo on the master clears every solo, sends can be sliders, and Configure Mixer hides sections.
+- Nineteen effects (Echo to Tuner) follow the sample rate they run at, and sound exactly as before at 48 kHz.
+- Under the hood: the round-one effects, MIDI effects, racks and modulators each live in a file of their own and follow their sample rate; they sound as before.
+- Every device's settings, ranges, parameters and presets are now written once, in the engine, and the page's device data is made from them (nothing changes in your songs).
 - Plug-ins with a sidechain input can be keyed by any track, as the Compressor can, in the app or in a sandbox.
 - Instruments with more outputs play each pair on its own track: Audio From picks the track, then "Kit 3-4".
 

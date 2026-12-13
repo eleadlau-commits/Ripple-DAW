@@ -8,8 +8,8 @@ use ripple_engine::drumbuss::DrumBussSettings;
 use ripple_engine::echo::EchoSettings;
 use ripple_engine::effects::{DelayFxSettings, Effect, ReverbFxSettings};
 use ripple_engine::fx::{CompSettings, EqSettings};
-use ripple_engine::fx2;
 use ripple_engine::hybrid::{HybridSettings, IrKind};
+use ripple_engine::kinds::{drum_buss, echo, hybrid, roar, shifter, vocoder};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::roar::{RoarSettings, Routing};
 use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings, ZoneSettings};
@@ -1969,8 +1969,8 @@ fn check(workers: usize) {
             let x = (round % 10) as f32 / 10.0;
             let settings: [(u16, Vec<f32>); 7] = [
                 (
-                    fx2::ECHO,
-                    fx2::echo_floats(&EchoSettings {
+                    echo::CODE,
+                    echo::echo_floats(&EchoSettings {
                         on,
                         sync: round % 2 == 0,
                         mode: round % 3,
@@ -1984,8 +1984,8 @@ fn check(workers: usize) {
                     .to_vec(),
                 ),
                 (
-                    fx2::DRUM_BUSS,
-                    fx2::drum_buss_floats(&DrumBussSettings {
+                    drum_buss::CODE,
+                    drum_buss::drum_buss_floats(&DrumBussSettings {
                         on,
                         drive: x,
                         drive_type: round % 3,
@@ -1998,8 +1998,8 @@ fn check(workers: usize) {
                     .to_vec(),
                 ),
                 (
-                    fx2::ROAR,
-                    fx2::roar_floats(&RoarSettings {
+                    roar::CODE,
+                    roar::roar_floats(&RoarSettings {
                         on: on && round % 7 != 3,
                         routing: Routing::from_index(round % 5),
                         oversample: [1, 2, 4][(round % 3) as usize],
@@ -2011,8 +2011,8 @@ fn check(workers: usize) {
                     .to_vec(),
                 ),
                 (
-                    fx2::SHIFTER,
-                    fx2::shifter_floats(&ShifterSettings {
+                    shifter::CODE,
+                    shifter::shifter_floats(&ShifterSettings {
                         on,
                         mode: [ShiftMode::Pitch, ShiftMode::Frequency, ShiftMode::Ring]
                             [(round % 3) as usize],
@@ -2026,8 +2026,8 @@ fn check(workers: usize) {
                     .to_vec(),
                 ),
                 (
-                    fx2::VOCODER,
-                    fx2::vocoder_floats(
+                    vocoder::CODE,
+                    vocoder::vocoder_floats(
                         &VocoderSettings {
                             on,
                             carrier: [
@@ -2047,8 +2047,8 @@ fn check(workers: usize) {
                     .to_vec(),
                 ),
                 (
-                    fx2::VOCODER,
-                    fx2::vocoder_floats(
+                    vocoder::CODE,
+                    vocoder::vocoder_floats(
                         &VocoderSettings {
                             on: true,
                             carrier: Carrier::External,
@@ -2059,8 +2059,8 @@ fn check(workers: usize) {
                     .to_vec(),
                 ),
                 (
-                    fx2::HYBRID,
-                    fx2::hybrid_floats(&HybridSettings {
+                    hybrid::CODE,
+                    hybrid::hybrid_floats(&HybridSettings {
                         on,
                         kind: IrKind::from_index(round / 40),
                         decay: 0.3 + (round / 50) as f32 * 0.4,
@@ -2610,20 +2610,21 @@ fn racks_check(workers: usize) {
     assert!(ctl.status().refused() > 0);
 }
 
-/// Effects round three (`ripple_engine::fx3`, codes 22..29) in free chains: made fresh, moved
+/// Effects round three (codes 22..29) in free chains: made fresh, moved
 /// by new settings and automation every few blocks, Beat Repeat's Repeat and Spectral Time's
 /// freeze held and let go, the transport starting and stopping, blocks of odd sizes: never an
 /// allocation or a free inside `process`.
 #[test]
 fn effects_round_three_never_allocate() {
-    use ripple_engine::amp::{AmpModel, AmpSettings, CabinetSettings, MicPosition, Speaker};
+    use ripple_engine::amp::{AmpModel, AmpSettings};
     use ripple_engine::autopan::AutoPanSettings;
     use ripple_engine::beatrepeat::{BeatRepeatSettings, RepeatMix};
     use ripple_engine::chain::{DeviceParams, Order};
     use ripple_engine::corpus::{Body, CorpusSettings};
     use ripple_engine::effects::Shape;
-    use ripple_engine::fx3;
     use ripple_engine::graindelay::GrainDelaySettings;
+    use ripple_engine::kinds;
+    use ripple_engine::kinds::cabinet::{CabinetSettings, MicPosition, Speaker};
     use ripple_engine::spectral::{SpectralResonatorSettings, SpectralTimeSettings};
 
     let (mut engine, mut ctl) = new(Config {
@@ -2658,7 +2659,7 @@ fn effects_round_three_never_allocate() {
         let x = (round % 10) as f32 / 10.0;
         [
             (
-                fx3::AUTO_PAN,
+                kinds::auto_pan::CODE,
                 AutoPanSettings {
                     on,
                     amount: x,
@@ -2674,7 +2675,7 @@ fn effects_round_three_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx3::BEAT_REPEAT,
+                kinds::beat_repeat::CODE,
                 BeatRepeatSettings {
                     on,
                     interval: [0.25, 1.0, 4.0][(round % 3) as usize],
@@ -2696,7 +2697,7 @@ fn effects_round_three_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx3::GRAIN_DELAY,
+                kinds::grain_delay::CODE,
                 GrainDelaySettings {
                     on,
                     sync: round.is_multiple_of(2),
@@ -2713,7 +2714,7 @@ fn effects_round_three_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx3::AMP,
+                kinds::amp::CODE,
                 AmpSettings {
                     on,
                     model: AmpModel::from_index(round % 7),
@@ -2728,7 +2729,7 @@ fn effects_round_three_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx3::CABINET,
+                kinds::cabinet::CODE,
                 CabinetSettings {
                     on,
                     speaker: Speaker::ALL[(round % 5) as usize],
@@ -2744,7 +2745,7 @@ fn effects_round_three_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx3::CORPUS,
+                kinds::corpus::CODE,
                 CorpusSettings {
                     on,
                     body: Body::from_index(round % 7),
@@ -2759,7 +2760,7 @@ fn effects_round_three_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx3::SPECTRAL_RESONATOR,
+                kinds::spectral_resonator::CODE,
                 SpectralResonatorSettings {
                     on,
                     pitch: 24.0 + 84.0 * x,
@@ -2773,7 +2774,7 @@ fn effects_round_three_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx3::SPECTRAL_TIME,
+                kinds::spectral_time::CODE,
                 SpectralTimeSettings {
                     on,
                     freeze: round % 7 < 3,
@@ -2875,8 +2876,13 @@ fn sound_round_four_never_allocates() {
     use ripple_engine::analog::AnalogSettings;
     use ripple_engine::chain::{DeviceParams, MacroMap, Order, RackLayout};
     use ripple_engine::electric::ElectricSettings;
-    use ripple_engine::fx4::*;
     use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::erosion::{ErosionMode, ErosionSettings, CODE as EROSION};
+    use ripple_engine::kinds::pedal::{PedalKind, PedalSettings, CODE as PEDAL};
+    use ripple_engine::kinds::resonators::{ResonatorsSettings, CODE as RESONATORS};
+    use ripple_engine::kinds::spectrum::CODE as SPECTRUM;
+    use ripple_engine::kinds::tuner::CODE as TUNER;
+    use ripple_engine::kinds::vinyl::{VinylSettings, CODE as VINYL};
     use ripple_engine::modulators::*;
     use ripple_engine::sampler::{Kind, SimplerMode, SimplerSettings};
 
@@ -3048,7 +3054,7 @@ fn sound_round_four_never_allocates() {
             (SHAPER, shaper.to_floats().to_vec()),
             (
                 21,
-                fx2::hybrid_floats(&HybridSettings {
+                hybrid::hybrid_floats(&HybridSettings {
                     on: true,
                     kind: if round % 40 < 30 {
                         IrKind::User
@@ -4246,8 +4252,8 @@ fn effects_round_five_never_allocate() {
                 .to_vec(),
             ),
             (
-                fx2::VOCODER,
-                fx2::vocoder_floats(
+                vocoder::CODE,
+                vocoder::vocoder_floats(
                     &VocoderSettings {
                         on,
                         carrier: [Carrier::Tracking, Carrier::Noise, Carrier::Saw]
