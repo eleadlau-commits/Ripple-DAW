@@ -9,6 +9,9 @@ import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { createSurfaces } from './surfaces/index.js';
 import { createSurfaceHost } from './surface-app.js';
+import { Song } from './song.js';
+
+const quiet = () => new Proxy({ native: false, timing: undefined, pluginAutomation: undefined }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
 import { nextHit, bendToMod, FIXED_BARS } from './surface-depth.js';
 import { REPEAT_RATES, pushStripConfig, STRIP_CONFIG, push3Colours, PUSHES } from './surface-push.js';
 import { displayModel, to565, pack, unpack, base64, createPushDisplay } from './push-display.js';
@@ -17,17 +20,14 @@ const OUT = 'MIDIOUT2 (Ableton Push 2)';
 const RATE = 48000;
 
 function app({ armed = [0], push = OUT } = {}) {
-  const world = M.emptyWorld();
-  const room = M.makeRoom(world, { title: 'Depth' }, 1000);
-  L.setTrack(world, room.id, 0, { instrument: L.synthOf(null) });
-  L.setTrack(world, room.id, 1, { instrument: L.synthOf(null) });
-  const song = {
-    world, roomId: room.id,
-    get room() { return M.roomOf(world, room.id); },
-    tempo: () => L.tempoOf(M.roomOf(world, room.id)),
-    labels: [],
-    change: async (label, fn) => { song.labels.push(label); return fn(world, room.id); },
-  };
+  // The page's song (song.js on ripple-song): the surface's edits are its commands.
+  const song = new Song(quiet());
+  song.newSong('Depth');
+  const room = { id: song.roomId };
+  L.setTrack(song.world, room.id, 0, { instrument: L.synthOf(null) });
+  L.setTrack(song.world, room.id, 1, { instrument: L.synthOf(null) });
+  Object.defineProperty(song, 'labels', { get: () => song.undos.map((u) => u.label) });
+  const world = song.world;
   const ui = { tracks: L.tracksOf(world, room.id), armed: new Set(armed), lane: 0, playing: false, recording: null, metronome: false };
   let pos = 0, wall = 0;
   const controls = [], fastSets = [], launched = [], frames = [];
@@ -55,7 +55,7 @@ function app({ armed = [0], push = OUT } = {}) {
     },
   };
   const toasts = [];
-  const host = createSurfaceHost({ song, ui, change: song.change, engine, session, toast: (t) => toasts.push(t), clock: () => wall, quantizeSettings: () => ({ grid: 0.25, amount: 100 }) });
+  const host = createSurfaceHost({ song, ui, engine, session, toast: (t) => toasts.push(t), clock: () => wall, quantizeSettings: () => ({ grid: 0.25, amount: 100 }) });
   const played = [], sent = [];
   let fastOn = false;
   const fast = { active: () => fastOn, tracks: () => [0], set: (d, pairs, tracks) => fastSets.push([d, pairs.length, tracks]) };
@@ -79,7 +79,7 @@ function app({ armed = [0], push = OUT } = {}) {
   const cc = (n) => { msg('cc', n, 1); msg('cc', n, 0); };
   hub.refresh();
   const tick = () => { for (const f of ticks) f?.(); };
-  return { world, room, song, ui, hub, host, session, sesState, msg, cc, played, sent, toasts, controls, fastSets, launched, frames, values, tick, ticks,
+  return { get world() { return song.world; }, room, song, ui, hub, host, session, sesState, msg, cc, played, sent, toasts, controls, fastSets, launched, frames, values, tick, ticks,
     setPos: (p) => { pos = p; }, setWall: (w) => { wall = w; }, setFast: (on) => { fastOn = on; }, recBars: () => recBars };
 }
 
@@ -253,6 +253,7 @@ test('Duplicate in the arrangement puts the copy right after the clip; Quantize 
   assert.deepEqual(q.notes.map((x) => x.t), [0.25, 1]);
   assert.equal(a.song.labels.at(-1), 'Quantize (controller)');
   a.cc(116);
+  await new Promise((r) => setTimeout(r, 0));
   assert.match(a.toasts.at(-1), /already on the grid/);
 });
 

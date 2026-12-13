@@ -1,6 +1,8 @@
 // Separating a part of a clip, as Live 12.4 does: only the audible part of a clip (what its
-// start and end play), or only the part inside a time selection. The rules here are pure (the
-// tests drive them without a page); convert.js runs the separation and makes the clips.
+// start and end play), or only the part inside a time selection. Since M30 the page asks
+// ripple-song (src/cmd/place.rs: the stemParts query, the separateStems command); the rules
+// here (stemPart, stemFields, placeStem, silencePart...) are kept as the oracle of its
+// differential test (core/tests/song-place.test.js). convert.js runs the separation.
 //
 // The separator gets just that part of the recording (with a second of context each side,
 // demucs.js contextRange), so a stem's recording is the part alone, not the whole take. The

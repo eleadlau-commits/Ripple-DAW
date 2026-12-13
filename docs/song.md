@@ -218,6 +218,49 @@ From `core/lite.js` (M29: the song's time, Session View and automation; `ripple-
   fields as saved (the same track to tracksOf; tested). A return's (`RETURN_LANE + r`) and the
   master's (`MASTER_LANE`) are written as setReturn and setMaster write them (M30, below).
 
+Placing what the page made elsewhere (M30 songimport, `src/cmd/place.rs` and `src/cmd/steps.rs`;
+the page renders, separates, transcribes and parses, Rust decides where it all lands; differential
+test `core/tests/song-place.test.js`, the JS kept there as its oracle):
+
+- `separateStems {rows, range?, parts: [{id, stems: [{media, mime?, seconds}]}]}` (Separate to
+  Stems, convert.js): from the bottom track up, `rows.length` new tracks below each clip's track
+  ("<track> <row>"), a stem's clip on each playing the part the original plays (stemrange.js's
+  rules: its place, trim, fades, warp markers and envelopes moved onto the part's recording); the
+  original track muted, or with `range` ({start, end}) only its part split off and silenced.
+  Returns `{ value: [stem ids], relanes }`.
+- `bounceToNewTrack {sources: [{lane, media, mime?, seconds, rendered?, start, segments: [{at,
+  end, name}]}]}` (bounce.js): a new track below each source (below a group's tracks) with its
+  name "(Bounce)", colour, fader, pan, sends, routing and their automation, the bounce's clips
+  warped to the tempo map (`spanWarp`), the source switched off. `{ value: [lanes], relanes }`.
+- `placeBounce {lane, media, mime?, seconds, rendered?, start, segments, shift?}` (Paste Bounced
+  Audio onto a track) · `addBounceTake {group, media, mime?, seconds}` (onto a take lane: a take on
+  each of its segments) · `layoutBounce {id, from, seconds, segments}` (Bounce in Place: the clip
+  the flatten made cut to the layout; the freeze and flatten themselves are still the page's).
+- `importMidi {lane, tempo?, parts: [{name, first, last, notes, cc}]}` (a MIDI file, smf.js read
+  it): its tempo map and meters (`setTempo`), each part on the next free track from `lane` (no
+  clips, not a group) named after it, a clip over its bars (smf.js partClip) with its controllers.
+  `{ value: {placed, lanes}, relanes: [] }`; the page gives each lane the synth if it has no
+  instrument (a track's own instrument isn't a command yet), in the same step (`commandAnd`).
+- `convertToMidi {id, kind, notes}` (Convert Harmony / Melody / Drums): notes heard at seconds of
+  the clip's recording, put on the song's beats through its warp and the tempo map (noteInClip),
+  in a MIDI clip over the same span on a new track below ("<clip> <kind>"). `{ value: clip,
+  relanes }`; the page loads the kind's instrument preset in the same step.
+- `stepPress {lane, open?, t, pitch, step, v}` (Push's step sequencer: the clip open in the piano
+  roll if it is that track's, else the one under the playhead `t`, else a new one-bar "Steps"
+  clip; surface-steps.js pressStep, steps.js applySeq) · `quantizeNotes {id | lane + scene, grid?,
+  amount?, start?, end?}` (Push's Quantize with the piano roll's settings; null when already on
+  the grid). Push's Duplicate is `copyClip`, `copySlot` and `duplicateScene`.
+
+Queries (`Song::read({ ask, ... })`, `song.ask(q)` on the page; no undo step, nothing changed):
+`stemParts {ids, range?: {start, end, lanes?}}` (the parts a separation takes: {id, lane, media,
+name, at, end, from, to}, frames of the recording) · `warpDrag {id, s? | i?}` (a warp-marker drag
+starting: the item with a new marker on the recording's second `s` or marker `i`, its index, beat
+and the beats it may move between) · `warpMove {item, i, b}` (the item as letting go at beat `b`
+makes it: the drag's preview, without running lite.js on a scratch copy).
+
+Where it differs from the JS: insertTracks writes the saved tracks only where an entry is on a
+new lane (it rewrote the whole list for each new track).
+
 The groove pool (M29, `src/cmd/groove.rs`; the arithmetic in `src/groove.rs`; the page reads it
 through `core/groove.js`):
 
@@ -531,27 +574,11 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
 
 ### Phase 2: what is left
 
-1. Port lite.js's edits to commands, most used first (tracks: done in M29 for the mixer,
-   routing, insert/move/delete/group; M30 did returns and the master's fields and freeze and
-   flatten; still in JS: sidechain choices (they live on the devices), a track's devices; then devices,
-   automation, tempo, session), each with its differential test in `song-rs.test.js`. Until then they go over as
-1. Port lite.js's edits to commands, most used first (tracks, devices; M29 did tempo, sections,
-   the loop, session and track automation), each with its differential test in
-   `song-rs.test.js`. Of M29's family these still edit the page's copy: the automation of
-   return tracks and the master (recording automation during a controller's glide, clip-envelope
-   writes from a clip editor, Capture MIDI and Capture into slots, Copy clip to slot, Record
-   Session into Arrangement, Comp to Arrangement and a tempo followed from MIDI clock or Link
-   are commands since M30: see "Recording and capture"), a MIDI file's tempo on import, and the
-   control surface's scene and slot edits. Until then they go over as
-   generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
-   fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
-   drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.
-   The arrangement's clip edits are done (M29): move, nudge, copy, paste, duplicate, split,
-   trim, fade, crossfade, delete, warp and warp markers, clip envelopes, crop, reverse,
-   consolidate, comping and the time edits call the commands above, and (M30) MIDI recording
-   and capture. Still in JS: stem placement (stemrange.js),
-   bounce placement, MIDI file import, Convert to MIDI, the control surface's step and quantise
-   edits, and Commit groove.
+1. Port lite.js's edits to commands (M29: tracks, devices, clips, tempo, sections, the loop,
+   session, track automation, groove; M30: returns and the master, freeze and flatten, a track's
+   own instrument, recording and capture, stems, bounces, MIDI import, Convert to MIDI, the
+   control surface's step, quantise and duplicate edits). What is left is rewritten after the
+   M30 integration (see below).
 2. The engine sync reads the primitive edits for everything (tracks, devices, automation, MIDI
    clips), not only audio clips; the page's redraw likewise.
 3. Flowstate loads the same `ripple_song.wasm` (one module per pinned version) in place of its

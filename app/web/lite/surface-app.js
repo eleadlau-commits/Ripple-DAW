@@ -4,19 +4,19 @@
 //
 // Steps go into the target track's MIDI clip: the one open in the piano roll if it is that
 // track's, else the one under the playhead, else a new one-bar clip at the playhead's bar (made
-// in the same undo step as the first step). Each press is one undo step.
+// in the same undo step as the first step). Each press is one undo step. The song's edits are
+// ripple-song commands (stepPress, quantizeNotes, copyClip, copySlot, duplicateScene: M30).
 
 import * as L from '../../../core/lite.js';
-import { laneView, pressStep } from './surface-steps.js';
-import { quantize as quantizeNotes } from './notes.js';
+import { laneView } from './surface-steps.js';
 
 const RATE = 48000;
 
-// song (song.js), ui, change(label, fn), engine, roll (pianoroll.js), session, commands,
+// song (song.js: its commands), ui, engine, roll (pianoroll.js), session, commands,
 // selectLane(lane), toast(text).
 // clock() in seconds (note repeat runs on it while the song is stopped); quantizeSettings() the
 // piano roll's Quantise settings ({ grid (0: a 16th), amount 0..100, start, end }).
-export function createSurfaceHost({ song, ui, change, engine, roll = null, session = null, commands = null, selectLane = () => {}, toast = () => {}, clock = () => performance.now() / 1000, quantizeSettings = readQuantize }) {
+export function createSurfaceHost({ song, ui, engine, roll = null, session = null, commands = null, selectLane = () => {}, toast = () => {}, clock = () => performance.now() / 1000, quantizeSettings = readQuantize }) {
   const instrument = (lane) => !!ui.tracks[lane]?.instrument;
   // The track the pads play and the steps write: the first armed instrument track, else the
   // selected one if it is an instrument.
@@ -54,24 +54,12 @@ export function createSurfaceHost({ song, ui, change, engine, roll = null, sessi
       memo.views.set(pitch, v);
       return v;
     },
+    // A step pressed: Rust's stepPress (the clip found or made, the pattern and its notes) as
+    // one undo step.
     async press(pitch, s, v) {
       const lane = target();
       if (lane == null) { toast('Steps: arm or select an instrument track'); return null; }
-      const label = 'Step (controller)';
-      return change(label, (w, r) => {
-        let c = stepClip(lane, w, r);
-        if (!c) {
-          const map = tmap();
-          const bar = L.barAt(map, L.beatAt(map, Math.max(0, now())));
-          const at = L.timeAt(map, bar.b0);
-          c = L.addMidiClip(w, r, { lane, at, len: L.timeAt(map, bar.b0 + bar.beats) - at, name: 'Steps' });
-          if (!c) return null;
-        }
-        const seq = pressStep(c.seq || null, pitch, s, v);
-        if (!seq) return null;
-        const span = { from: c.offset || 0, len: clipBeats(c) };
-        return L.updateMidi(w, c.id, { seq, notes: L.applySeq(c.notes, c.seq || null, seq, span) });
-      });
+      return song.command('Step (controller)', { cmd: 'stepPress', lane, open: roll?.id || null, t: now(), pitch, step: s, v });
     },
   };
 
@@ -131,25 +119,20 @@ export function createSurfaceHost({ song, ui, change, engine, roll = null, sessi
     return ses.scenes.slice(i + 1).find((s) => !ses.slots[lane]?.[s.id])?.id || null;
   }
 
-  function quantized(notes) {
-    const q = quantizeSettings() || {};
-    return quantizeNotes(notes, new Set(), { grid: q.grid > 0 ? q.grid : 0.25, amount: (q.amount ?? 100) / 100, start: q.start ?? true, end: !!q.end });
-  }
-  const same = (a, b) => a.length === b.length && a.every((n, i) => Math.abs(n.t - b[i].t) < 1e-9 && Math.abs(n.d - b[i].d) < 1e-9);
-
+  // Quantize (Rust's quantizeNotes, with the piano roll's Quantise settings) as one undo step.
   async function quantizeClip(c) {
     if (!c) { toast('Quantize: no clip on the track'); return null; }
     const notes = c.kind === 'slot' ? c.slot.notes : c.clip.notes;
     if ((c.kind === 'slot' && c.slot.kind !== 'midi') || !notes) { toast('Quantize: MIDI clips only'); return null; }
-    const next = quantized(notes);
-    if (same(notes, next)) { toast('Quantize: already on the grid'); return null; }
-    const made = await change('Quantize (controller)', (w, r) => (c.kind === 'slot' ? L.updateSlot(w, r, c.lane, c.scene, { notes: next }) : L.updateMidi(w, c.clip.id, { notes: next })));
-    if (made) toast(`Quantized ${notes.length} note${notes.length === 1 ? '' : 's'}`);
+    const q = quantizeSettings() || {};
+    const where = c.kind === 'slot' ? { lane: c.lane, scene: c.scene } : { id: c.clip.id };
+    const made = await song.command('Quantize (controller)', { cmd: 'quantizeNotes', ...where, grid: q.grid, amount: q.amount, start: q.start, end: q.end });
+    toast(made ? `Quantized ${notes.length} note${notes.length === 1 ? '' : 's'}` : 'Quantize: already on the grid');
     return made;
   }
 
   async function copySlot(from, to) {
-    const made = await change('Duplicate clip (controller)', (w, r) => L.copySlot(w, r, from, to));
+    const made = await song.command('Duplicate clip (controller)', { cmd: 'copySlot', from, to });
     toast(made ? 'Duplicated the clip' : "Duplicate: that clip can't go there");
     return made;
   }
@@ -175,7 +158,7 @@ export function createSurfaceHost({ song, ui, change, engine, roll = null, sessi
       const c = clipOf();
       if (!c) { toast('Duplicate: no clip on the track'); return null; }
       if (c.kind === 'arr') {
-        const made = await change('Duplicate clip (controller)', (w) => L.copyClip(w, c.clip.id, { at: c.clip.at + c.clip.len }));
+        const made = await song.command('Duplicate clip (controller)', { cmd: 'copyClip', id: c.clip.id, at: c.clip.at + c.clip.len });
         if (made) toast('Duplicated the clip after itself');
         return made;
       }
@@ -187,7 +170,7 @@ export function createSurfaceHost({ song, ui, change, engine, roll = null, sessi
     },
     copySlot,
     async duplicateScene(id) {
-      const made = await change('Duplicate scene', (w, r) => L.duplicateScene(w, r, id));
+      const made = await song.command('Duplicate scene', { cmd: 'duplicateScene', id });
       toast(made ? 'Duplicated the scene' : 'Duplicate: no room for another scene');
       return made;
     },
