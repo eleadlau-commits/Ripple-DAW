@@ -1375,15 +1375,23 @@ export class Song {
         if (this.pluginErrors.has(`${t.lane}:${p.slot}`)) continue;
         if (this.pluginCrashed.has(`${t.lane}:${p.slot}`)) continue; // the song keeps what it had
         const bytes = await this.engine.pluginState(t.lane, p.slot);
-        if (bytes?.length) L.setPluginState(this.world, this.roomId, t.lane, p.slot, toBase64(bytes));
+        if (bytes?.length) this.keepQuietly({ cmd: 'setPluginState', lane: t.lane, slot: p.slot, state: toBase64(bytes) });
       }
       for (const c of L.chainPlugins(t)) {
         const key = `${c.lane}:-1`;
         if (this.pluginErrors.has(key) || this.pluginCrashed.has(key)) continue;
         const bytes = await this.engine.pluginState(c.lane, -1);
-        if (bytes?.length) L.setChainPluginState(this.world, this.roomId, t.lane, c.rack, c.chain, toBase64(bytes));
+        if (bytes?.length) this.keepQuietly({ cmd: 'setChainPluginState', lane: t.lane, rack: c.rack, index: c.chain, state: toBase64(bytes) });
       }
     }
+  }
+
+  // A device command (docs/song.md "Devices") as no undo step; without the Rust song (tests in
+  // node), lite.js's own edit.
+  keepQuietly(cmd) {
+    if (this.store) { this.keepQuiet(); return this.store.applyQuiet(cmd); }
+    const { cmd: name, lane, slot, rack, index, state } = cmd;
+    return name === 'setPluginState' ? L.setPluginState(this.world, this.roomId, lane, slot, state) : L.setChainPluginState(this.world, this.roomId, lane, rack, index, state);
   }
 
   snapshot() {

@@ -6,10 +6,10 @@
 
 import * as L from '../../../core/lite.js';
 
-// kit: { h, param, change }; ck: the device kit (withAuto, live); mapping: { get(), set(v) } with
+// kit: { h, param, command } (command: song.command, the device commands of docs/song.md); ck: the device kit (withAuto, live); mapping: { get(), set(v) } with
 // { lane, rack, macro, chained }; chained: a rack of chains (racks-ui.js) or an Audio Effect Rack.
 export function macroPanel(kit, ck, mapping, t, r, { chained = false, render } = {}) {
-  const { h, param, change } = kit;
+  const { h, param, command } = kit;
   const box = h('div', 'macro-panel');
   const count = L.macroCountOf(r);
   const now = mapping.get();
@@ -22,12 +22,12 @@ export function macroPanel(kit, ck, mapping, t, r, { chained = false, render } =
   less.title = 'Show one macro fewer (a hidden macro keeps its mappings)';
   less.dataset.macroCount = '-1';
   less.disabled = count <= 1;
-  less.onclick = (e) => { e.stopPropagation(); change('Fewer macros', (w, rr) => L.setMacroCount(w, rr, t.lane, r.id, count - 1)); };
+  less.onclick = (e) => { e.stopPropagation(); command('Fewer macros', { cmd: 'setMacroCount', lane: t.lane, rack: r.id, count: count - 1 }); };
   const more = h('button', 'dev-btn macro-more', '+');
   more.title = `Show one macro more (up to ${L.MACROS})`;
   more.dataset.macroCount = '1';
   more.disabled = count >= L.MACROS;
-  more.onclick = (e) => { e.stopPropagation(); change('More macros', (w, rr) => L.setMacroCount(w, rr, t.lane, r.id, count + 1)); };
+  more.onclick = (e) => { e.stopPropagation(); command('More macros', { cmd: 'setMacroCount', lane: t.lane, rack: r.id, count: count + 1 }); };
   const n = h('small', 'dev-note macro-count', `${count} macro${count === 1 ? '' : 's'}`);
   head.append(less, n, more);
   box.append(head);
@@ -41,7 +41,7 @@ export function macroPanel(kit, ck, mapping, t, r, { chained = false, render } =
     const cell = h('div', 'rack-macro');
     cell.dataset.macroCell = i;
     const k = ck.withAuto(r, () => param(m.name, {
-      get: () => m.value, set: (v) => ck.live(r.id, 'macros', set(v)), commit: (v) => change(m.name, (w, rr) => L.setMacro(w, rr, t.lane, r.id, i, { value: v })),
+      get: () => m.value, set: (v) => ck.live(r.id, 'macros', set(v)), commit: (v) => command(m.name, { cmd: 'setMacro', lane: t.lane, rack: r.id, macro: i, changes: { value: v } }),
       min: 0, max: 1, step: 0.005, reset: 0, show: (v) => `${Math.round(v * 100)}%`, field: `macro${i}`,
     }));
     const knobEl = k.querySelector('.knob');
@@ -71,7 +71,7 @@ export function macroPanel(kit, ck, mapping, t, r, { chained = false, render } =
       if (!Number.isInteger(from) || from === i) return;
       // Its Map follows it.
       if (on === from) mapping.set({ ...now, macro: i });
-      change('Move macro', (w, rr) => L.moveMacro(w, rr, t.lane, r.id, from, i));
+      command('Move macro', { cmd: 'moveMacro', lane: t.lane, rack: r.id, from, to: i });
     };
     const map = h('button', `toggle macro-map${on === i ? ' on' : ''}${m.maps.length ? ' mapped' : ''}`, m.maps.length ? `Map ${m.maps.length}` : 'Map');
     map.dataset.macroMap = i;
@@ -94,7 +94,7 @@ export function macroPanel(kit, ck, mapping, t, r, { chained = false, render } =
       e.stopPropagation();
       const has = r.macros[on].maps.some((p) => p.device === r.id && L.macroIndexOf(p.field) === k);
       const field = `macro${k}`;
-      change(has ? 'Unmap macro' : 'Modulate macro', (w, rr) => (has ? L.unmapMacro(w, rr, t.lane, r.id, on, r.id, field) : L.mapMacro(w, rr, t.lane, r.id, on, r.id, field, { min: 0, max: 0.5 })));
+      command(has ? 'Unmap macro' : 'Modulate macro', { cmd: has ? 'unmapMacro' : 'mapMacro', lane: t.lane, rack: r.id, macro: on, device: r.id, field, ...(has ? {} : { range: { min: 0, max: 0.5 } }) });
     }, true);
   }
   box.append(row);
@@ -132,7 +132,7 @@ function curveSvg(p) {
 
 // Macro `mi`'s mappings: Min, Max, Curve, its shape, and ×.
 function mapList(kit, t, r, mi) {
-  const { h, param, change } = kit;
+  const { h, param, command } = kit;
   const m = r.macros[mi];
   const box = h('div', 'macro-maps');
   box.dataset.macroMaps = mi;
@@ -145,7 +145,7 @@ function mapList(kit, t, r, mi) {
     const line = h('div', 'params macro-map-row');
     line.dataset.mapDevice = p.device;
     line.dataset.mapField = p.field;
-    const set = (label, changes) => change(label, (w, rr) => L.setMacroMap(w, rr, t.lane, r.id, mi, p.device, p.field, changes));
+    const set = (label, changes) => command(label, { cmd: 'setMacroMap', lane: t.lane, rack: r.id, macro: mi, device: p.device, field: p.field, changes });
     const g = rangeOf(r, p);
     const span = g.max - g.min || 1;
     const name = h('span', 'macro-map-name', mapName(t, r, p));
@@ -165,7 +165,7 @@ function mapList(kit, t, r, mi) {
     shape.onclick = (e) => { e.stopPropagation(); set('Map shape', { shape: p.shape === 's' ? null : 's' }); };
     const x = h('button', 'dev-btn macro-unmap', '×');
     x.title = `Stop ${m.name} moving ${mapName(t, r, p)}`;
-    x.onclick = (e) => { e.stopPropagation(); change('Unmap macro', (w, rr) => L.unmapMacro(w, rr, t.lane, r.id, mi, p.device, p.field)); };
+    x.onclick = (e) => { e.stopPropagation(); command('Unmap macro', { cmd: 'unmapMacro', lane: t.lane, rack: r.id, macro: mi, device: p.device, field: p.field }); };
     line.append(name, end('Min', 'min'), end('Max', 'max'), curve, curveSvg(p), shape, x);
     box.append(line);
   }

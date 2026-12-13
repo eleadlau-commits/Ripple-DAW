@@ -2771,8 +2771,8 @@ const pickedDevice = () => {
   const owner = ownerOfLane(p.lane);
   return owner && L.findDevice(owner.devices, p.id) ? p : null;
 };
-add({ id: 'device-duplicate', name: 'Duplicate the picked device', keys: ['Ctrl+D'], when: () => !!pickedDevice(), run: async () => { const p = pickedDevice(); const made = await change('Duplicate device', (w, r) => L.duplicateDevice(w, r, p.lane, p.id)?.track); if (made) ui.device = null; } });
-add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'Backspace'], when: () => !!pickedDevice(), run: () => { const p = pickedDevice(); ui.device = null; change('Remove device', (w, r) => L.deleteDevice(w, r, p.lane, p.id)); } });
+add({ id: 'device-duplicate', name: 'Duplicate the picked device', keys: ['Ctrl+D'], when: () => !!pickedDevice(), run: async () => { const p = pickedDevice(); const made = await song.command('Duplicate device', { cmd: 'duplicateDevice', lane: p.lane, id: p.id }); if (made) ui.device = null; } });
+add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'Backspace'], when: () => !!pickedDevice(), run: () => { const p = pickedDevice(); ui.device = null; song.command('Remove device', { cmd: 'deleteDevice', lane: p.lane, id: p.id }); } });
 const selectedSlotId = () => { const id = session.open && session.sel.col === 'track' ? L.sessionOf(song.room).scenes[session.sel.scene]?.id : null; return id && L.sessionSlot(song.room, session.sel.lane, id) ? `slot:${session.sel.lane}:${id}` : null; };
 add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip or slot', keys: ['Alt+E'], when: () => hasSel() || !!selectedSlotId(), run: () => openClipEnv(selectedSlotId() || undefined) });
 

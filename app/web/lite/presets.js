@@ -127,13 +127,13 @@ export function applyPreset(world, roomId, lane, p) {
   return L.insertDevice(world, roomId, lane, p.kind, { settings: structuredClone(p.settings) })?.track ?? null;
 }
 
-// Loads a preset into a rack's chain (`into`: { rack, chain }): a device preset as a new device
-// at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
-// track, or null when it can't go there.
-export function applyPresetInto(world, roomId, lane, p, into) {
+// Loading a preset into a rack's chain (`into`: { rack, chain }): a device preset as a new device
+// at the chain's end, an instrument preset (not a kit) as the chain's instrument. The device
+// command that does it (docs/song.md "Devices"), or null when it can't go there.
+export function presetInto(lane, p, into) {
   const kind = L.INSTRUMENT_DEVICES.includes(p.kind) ? p.kind : INSTRUMENTS.includes(p.kind) ? null : p.kind;
   if (!kind) return null;
-  return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
+  return { cmd: 'insertDevice', lane, kind, into, settings: structuredClone(p.settings) };
 }
 
 // ---- Factory presets ----

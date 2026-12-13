@@ -22,7 +22,7 @@ export const splitX = (f) => Math.log(Math.min(20000, Math.max(20, f)) / 20) / M
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 
-export function splitStrip({ h, param, change, kit }, t, r) {
+export function splitStrip({ h, param, command, kit }, t, r) {
   const wrap = h('div', 'params rack-split');
   wrap.dataset.split = layoutOf(r.split);
   wrap.append(h('small', 'dev-group', 'Split'));
@@ -35,7 +35,7 @@ export function splitStrip({ h, param, change, kit }, t, r) {
     b.onpointerdown = (e) => e.stopPropagation();
     b.onclick = (e) => {
       e.stopPropagation();
-      if (key !== now) change(split ? `${text} Rack` : 'Parallel Rack', (w, rr) => L.setRackSplit(w, rr, t.lane, r.id, split));
+      if (key !== now) command(split ? `${text} Rack` : 'Parallel Rack', { cmd: 'setRackSplit', lane: t.lane, rack: r.id, split });
     };
     row.append(b);
   }
@@ -61,7 +61,7 @@ export function splitStrip({ h, param, change, kit }, t, r) {
     const knob = param(`Crossover ${k + 1}`, {
       get: () => s.crossovers[k],
       set: (v) => { const x = with_(v); kit.live(r.id, 'split', x); drawStrip(x); },
-      commit: (v) => change('Crossover', (w, rr) => L.setRackSplit(w, rr, t.lane, r.id, { crossovers: with_(v).crossovers })),
+      commit: (v) => command('Crossover', { cmd: 'setRackSplit', lane: t.lane, rack: r.id, split: { crossovers: with_(v).crossovers } }),
       min: 20, max: 20000, step: 0.02, log: true, reset: L.SPLIT_DEFAULTS[k], show: hz,
     });
     knob.dataset.crossover = k;
@@ -76,7 +76,7 @@ export function splitStrip({ h, param, change, kit }, t, r) {
   lin.onpointerdown = (e) => e.stopPropagation();
   lin.onclick = (e) => {
     e.stopPropagation();
-    change(s.linear ? 'Minimum-Phase Crossovers' : 'Linear-Phase Crossovers', (w, rr) => L.setRackSplit(w, rr, t.lane, r.id, { linear: !s.linear }));
+    command(s.linear ? 'Minimum-Phase Crossovers' : 'Linear-Phase Crossovers', { cmd: 'setRackSplit', lane: t.lane, rack: r.id, split: { linear: !s.linear } });
   };
   const opts = h('div', 'dev-buttons rack-split-options');
   opts.append(lin);
