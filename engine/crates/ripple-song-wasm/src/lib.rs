@@ -578,9 +578,6 @@ impl ripple_song::devices::Registry for PageRegistry {
 }
 
 /// Hands in the device registry's data (deviceSchema's JSON at ptr). 1, or 0 with why.
-
-/// The groove pool's questions (no song needed: ripple_song::cmd::groove::query, JSON at ptr).
-/// 1 with the answer (JSON) in the out buffer, or 0 with why.
 ///
 /// # Safety
 /// See `take_text`.
@@ -593,7 +590,21 @@ pub unsafe extern "C" fn song_devices(ptr: *mut u8, len: usize) -> u32 {
     match schema {
         Ok(s) => {
             ripple_song::devices::set_registry(std::rc::Rc::new(PageRegistry(s)));
+            1
+        }
+        Err(e) => {
+            answer(&e.to_string());
+            0
+        }
+    }
+}
 
+/// The groove pool's questions (no song needed: ripple_song::cmd::groove::query, JSON at ptr).
+/// 1 with the answer (JSON) in the out buffer, or 0 with why.
+///
+/// # Safety
+/// See `take_text`.
+#[no_mangle]
 pub unsafe extern "C" fn song_groove(ptr: *mut u8, len: usize) -> u32 {
     let text = take_text(ptr, len);
     let q = match json::parse(&text) {
