@@ -131,8 +131,20 @@ impl Chord {
         if self.shift {
             s.push_str("Shift+");
         }
-        s.push_str(self.key.symbol_or_name());
+        s.push_str(key_name(self.key));
         s
+    }
+}
+
+/// A key's name as shown (in characters every font has: arrows by name).
+pub fn key_name(k: Key) -> &'static str {
+    match k {
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        k if k.symbol_or_name().is_ascii() => k.symbol_or_name(),
+        k => k.name(),
     }
 }
 

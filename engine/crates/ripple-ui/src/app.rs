@@ -683,7 +683,10 @@ impl Workspace {
                 run = Some(h.0.clone());
             }
         }
-        let modal = egui::Modal::new(Id::unique("palette"))
+        // Anchored at the top and always the same height, so it never moves while typing.
+        let id = Id::unique("palette");
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, [0.0, 72.0]))
             .frame(
                 egui::Frame::new()
                     .fill(t::PANEL)
@@ -711,7 +714,8 @@ impl Workspace {
                 egui::ScrollArea::vertical()
                     .id_salt("palette-list")
                     .max_height(360.0)
-                    .auto_shrink([false, true])
+                    .min_scrolled_height(360.0)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         for (i, (id, name, keys, usable)) in hits.iter().enumerate() {
@@ -726,9 +730,8 @@ impl Workspace {
                                 egui::Button::selectable(here, text)
                                     .right_text(egui::RichText::new(keys).color(t::MUTED)),
                             );
-                            b.widget_info(|| {
-                                WidgetInfo::selected(Role::Button, *usable, here, name)
-                            });
+                            b.widget_info(|| WidgetInfo::labeled(Role::Button, *usable, name));
+                            mark_selected(&b, here);
                             if here && (down || up) {
                                 b.scroll_to_me(None);
                             }
@@ -808,6 +811,12 @@ impl Workspace {
             None => {}
         }
     }
+}
+
+/// Tells AccessKit whether a row (a track, a palette hit) is the selected one.
+fn mark_selected(resp: &Response, selected: bool) {
+    resp.ctx
+        .accesskit_node_builder(resp.id, |b| b.set_selected(selected));
 }
 
 /// `{k: v, ...}`.
@@ -930,7 +939,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
             ));
         }
         Icon::Undo | Icon::Redo => {
-            let dir = if matches!(icon, Icon::Undo) { -1.0 } else { 1.0 };
+            let dir = if matches!(icon, Icon::Undo) { 1.0 } else { -1.0 };
             // An arc over the top, its arrowhead at the start.
             let pts: Vec<egui::Pos2> = (0..=12)
                 .map(|i| {
@@ -957,7 +966,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
 fn readout(ui: &mut Ui, name: &str, value: &str, width: f32) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
     resp.widget_info(|| {
-        let mut info = WidgetInfo::labeled(Role::Label, true, name);
+        let mut info = WidgetInfo::labeled(Role::Status, true, name);
         info.current_text_value = Some(value.to_string());
         info
     });
@@ -993,7 +1002,8 @@ fn track_row(ui: &mut Ui, r: &TrackRow, h: f32, selected: bool, i: usize) -> Res
     if r.solo {
         label.push_str(", soloed");
     }
-    resp.widget_info(|| WidgetInfo::selected(Role::ListItem, true, selected, &label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &label));
+    mark_selected(&resp, selected);
     if !ui.is_rect_visible(rect) {
         return resp;
     }

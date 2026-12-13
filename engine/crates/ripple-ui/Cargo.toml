@@ -35,7 +35,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement", "Location", "UrlSearchParams"] }
 
 [dev-dependencies]
-egui_kittest = "0.38"
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
 
 [profile.release]
 opt-level = 3

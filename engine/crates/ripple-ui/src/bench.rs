@@ -216,6 +216,8 @@ impl Stats {
 pub struct Report {
     pub mode: &'static str,
     pub frames: usize,
+    /// Vertices drawn per frame, on average (headless): what the frames hold.
+    pub vertices: usize,
     /// egui's pass over the Workspace and tessellation (CPU).
     pub work: Stats,
     /// The render until the GPU finished (headless), or none.
@@ -231,10 +233,11 @@ pub struct Report {
 impl Report {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"mode\":\"{}\",\"tracks\":{},\"frames\":{},\"work\":{},\"render\":{},\"frame\":{},\"adapter\":{},\"buildMs\":{:.1},\"peakMB\":{:.1},\"window\":[{},{}]}}",
+            "{{\"mode\":\"{}\",\"tracks\":{},\"frames\":{},\"vertices\":{},\"work\":{},\"render\":{},\"frame\":{},\"adapter\":{},\"buildMs\":{:.1},\"peakMB\":{:.1},\"window\":[{},{}]}}",
             self.mode,
             self.tracks,
             self.frames,
+            self.vertices,
             self.work.json(),
             self.render.map_or("null".into(), |r| r.json()),
             self.frame.json(),
@@ -395,6 +398,7 @@ pub fn run_headless_frames(render: bool, frames: usize) -> Result<Report, String
     let mut work = Vec::with_capacity(frames);
     let mut rend = Vec::with_capacity(frames);
     let mut total = Vec::with_capacity(frames);
+    let mut vertices = 0usize;
     for i in 0..WARMUP + frames {
         let step = i.saturating_sub(WARMUP);
         let v = view_at(step, rows, list_height());
@@ -412,6 +416,15 @@ pub fn run_headless_frames(render: bool, frames: usize) -> Result<Report, String
         let out = ctx.run_ui(input, |ui| ws.ui(ui));
         let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
         let w = a.elapsed().as_secs_f64() * 1e3;
+        if i >= WARMUP {
+            vertices += prims
+                .iter()
+                .map(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                    _ => 0,
+                })
+                .sum::<usize>();
+        }
         let b = Instant::now();
         if let Some(g) = gpu.as_mut() {
             g.render(&prims, &out.textures_delta)?;
@@ -426,6 +439,7 @@ pub fn run_headless_frames(render: bool, frames: usize) -> Result<Report, String
     Ok(Report {
         mode: "headless",
         frames,
+        vertices: vertices / frames.max(1),
         work: Stats::of(&work),
         render: gpu.as_ref().map(|_| Stats::of(&rend)),
         frame: Stats::of(&total),
@@ -497,6 +511,7 @@ impl eframe::App for Windowed {
                 let report = Report {
                     mode: "windowed",
                     frames: self.intervals.len(),
+                    vertices: 0,
                     work: Stats::of(&self.work),
                     render: None,
                     frame: Stats::of(&self.intervals),
