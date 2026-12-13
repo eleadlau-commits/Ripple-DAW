@@ -403,7 +403,7 @@ fn p_at(p: &Value, i: usize) -> f64 {
 }
 
 /// lite.js valueAt (points [[t, v, curve?]]).
-fn value_at(points: &[Value], t: f64) -> f64 {
+pub(crate) fn value_at(points: &[Value], t: f64) -> f64 {
     if t <= p_at(&points[0], 0) {
         return p_at(&points[0], 1);
     }

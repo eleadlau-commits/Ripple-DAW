@@ -1587,6 +1587,15 @@ export class Song {
     return this.trackAnswer(this.store.apply(cmd));
   }
 
+  // A question about the song that Rust answers (Song::read's `ask`: ripple-song cmd/place.rs,
+  // docs/song.md): the copy's edits made outside a step go over first (`fresh`), so it answers
+  // about what the page shows. Null without the Rust song.
+  ask(q, { fresh = true } = {}) {
+    if (!this.store) return null;
+    if (fresh) this.keepQuiet();
+    return this.store.rs.read(q);
+  }
+
   // A track command's answer ({ value, relanes }: ripple-song tracks.rs) as the page takes it:
   // its renumberings noted (relaneNow moves the engine's tracks with them), its value returned.
   trackAnswer(r) {
@@ -1656,14 +1665,15 @@ export class Song {
     });
   }
 
-  // Rust commands and then an edit in JS (`fn(world, roomId)`, of a family not yet in Rust:
-  // the automation that moves with clips) as one undoable step. Returns what the commands return
-  // (a track command's unwrapped: trackAnswer).
-  async commandAnd(label, cmd, fn) {
-    return this.step1(label, true, () => {
-      const result = this.trackAnswer(this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label }));
-      fn(this.world, this.roomId, result);
-      this.store.push();
+  // A Rust command and then the commands `next(result, tracks)` makes from its answer (and the
+  // tracks as it left them; none: nothing more), as one undoable step: e.g. the synth for the
+  // tracks an import made that have no instrument. Returns the first command's answer (a track
+  // command's unwrapped: trackAnswer).
+  async commandThen(label, cmd, next) {
+    return this.step1(label, false, () => {
+      const result = this.trackAnswer(this.store.apply({ ...cmd, label }));
+      const more = next(result, L.tracksOf(this.world, this.roomId)) || [];
+      if (more.length) this.trackAnswer(this.store.apply(more.map((c) => ({ ...c, label }))));
       return { result, changed: true };
     });
   }
@@ -1677,16 +1687,6 @@ export class Song {
       if (fn) this.store.push();
       const result = this.store.apply(cmds.map((c) => ({ ...c, label })));
       return { result: fn ? out : cmds.length === 1 ? result[0] : result, changed: true };
-    });
-  }
-
-  // An edit in JS (`fn`, of a family not yet in Rust) and then a Rust command `cmd`, as one
-  // undoable step. Returns what the command returns.
-  async editThen(label, fn, cmd) {
-    return this.step1(label, true, () => {
-      fn(this.world, this.roomId);
-      this.store.push();
-      return { result: this.trackAnswer(this.store.apply({ ...cmd, label })), changed: true };
     });
   }
 

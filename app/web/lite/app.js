@@ -45,6 +45,7 @@ import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced, lostSends } from './bounce.js';
 import { createConvert } from './convert.js';
+import { synthCommands } from './presets.js';
 import { createFirstRun } from './firstrun.js';
 import { createReporter, captureConsole, log as pageLog } from './report.js';
 import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
@@ -671,10 +672,7 @@ async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   const tempo = song.tempo();
   const at = snap(t, tempo, view.pps, ui.gridPx);
   const len = L.barLength(L.tempoMap(tempo), Math.max(0, at));
-  const made = await change('New MIDI clip', (w, r) => {
-    if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
-    return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
-  });
+  const made = (await command('New MIDI clip', [...synthCommands(ui.tracks, [lane]), { cmd: 'addMidiClip', lane, at: Math.max(0, at), len }]))?.at(-1);
   if (made) { selectOnly(made.id); openRoll(made.id); }
 }
 
@@ -1594,21 +1592,24 @@ function startWarp(g, x, y, e) {
   selectOnly(c.id);
   selectLane(c.lane);
   roll.blur();
-  const item = M.itemOf(song.world, c.id);
-  // Worked out on a copy: a marker on a transient (and the clip's first, with one on its start).
-  const scratch = { items: [structuredClone(item)], rooms: [structuredClone(song.room)], links: [], comments: [] };
+  // Worked out by Rust (warpDrag: a marker on a transient, and the clip's first with one on its
+  // start, without changing the song), and as the drag moves (warpMove: the clip as letting go
+  // there would make it), for the preview.
   const made = g.i == null;
-  const i = made ? L.addWarpMarker(scratch, c.id, g.s) : g.i;
-  const pre = scratch.items[0];
-  const w = L.warpOf(pre);
+  const drag = song.ask({ ask: 'warpDrag', id: c.id, ...(made ? { s: g.s } : { i: g.i }) });
+  if (!drag) return;
+  const { i, item: pre } = drag;
   const beat0 = L.clipOf(pre, song.room).beat0;
   const tm = L.tempoMapOf(song.room);
-  const ms = w.markers;
-  const lo = i > 0 ? ms[i - 1].b + 1 / 64 : -Infinity, hi = i + 1 < ms.length ? ms[i + 1].b - 1 / 64 : Infinity;
+  const lo = drag.lo ?? -Infinity, hi = drag.hi ?? Infinity;
   ui.warpSel = { clip: c.id, i };
-  const d = { kind: 'warp', x0: x, y0: y, moved: false, b: ms[i].b };
+  const d = { kind: 'warp', x0: x, y0: y, moved: false, b: drag.b };
   d.update = (x2, _y, ev) => { d.b = Math.min(hi, Math.max(lo, L.beatAt(tm, snapped(view.time(x2), ev)) - beat0)); };
-  d.preview = (clips) => clips.map((k) => (k.id === c.id ? L.clipOf({ ...pre, ...L.rewarp(pre, L.movedMarkers(w, i, d.b)) }, song.room) || k : k));
+  let shown = null;
+  d.preview = (clips) => {
+    if (shown?.b !== d.b) shown = { b: d.b, clip: L.clipOf(song.ask({ ask: 'warpMove', item: pre, i, b: d.b }, { fresh: false }), song.room) };
+    return clips.map((k) => (k.id === c.id ? shown.clip || k : k));
+  };
   d.finish = () => command(made ? 'Add warp marker' : 'Move warp marker', made ? { cmd: 'addWarpMarker', id: c.id, s: g.s, b: d.b } : { cmd: 'moveWarpMarker', id: c.id, i, b: d.b });
   d.click = () => { if (made) addWarpAt(c, x); };
   ui.drag = d;
@@ -2231,12 +2232,12 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
 // The record quantisation's grid in beats (0: as played).
 const recGrid = () => L.REC_QUANTS.find(([n]) => n === ui.recQuant)?.[1] || 0;
 
-// A step that gives the lanes without an instrument one (lite.js setTrack: a track's instrument
-// isn't a ripple-song command yet) and then runs Rust's `cmd`: one undo step.
+// A step that gives the lanes without an instrument the synth (ripple-song's setTrackInstrument)
+// and then runs Rust's `cmd`: one undo step. Resolves with what `cmd` returns.
 function withInstruments(label, lanes, cmd) {
   const bare = lanes.filter((l) => !ui.tracks[l]?.instrument);
   if (!bare.length) return command(label, cmd);
-  return song.editThen(label, (w, r) => { for (const lane of bare) L.setTrack(w, r, lane, { instrument: L.synthOf(null) }); }, cmd);
+  return command(label, [...synthCommands(ui.tracks, bare), cmd]).then((out) => out?.at(-1));
 }
 
 // Capture MIDI (Ctrl+Shift+C): what was just played on the armed tracks becomes a clip, without

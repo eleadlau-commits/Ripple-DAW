@@ -68,6 +68,8 @@ pub fn label_of(cmd: &str) -> &str {
             .or_else(|| crate::cmd::returns::label(c))
             .or_else(|| crate::cmd::freeze::label(c))
             .or_else(|| crate::cmd::rec::label(c))
+            .or_else(|| crate::cmd::place::label(c))
+            .or_else(|| crate::cmd::steps::label(c))
             .unwrap_or(c),
     }
 }
@@ -441,6 +443,13 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
             if let Some(r) = crate::cmd::time::exec(tx, other, c, now) {
                 return r;
             }
+            // M30 songimport: stems, bounces, MIDI files, Convert to MIDI, the surface's steps.
+            if let Some(r) = crate::cmd::place::exec(tx, other, c, now) {
+                return r;
+            }
+            if let Some(r) = crate::cmd::steps::exec(tx, other, c, now) {
+                return r;
+            }
             return err(format!("unknown command {other:?}"));
         }
     })
@@ -480,6 +489,13 @@ impl Song {
         let Value::Obj(q) = q else {
             return err("a query is an object");
         };
+        // A question a family answers (`ask`: cmd/place.rs).
+        if q.has("ask") {
+            return match crate::cmd::place::ask(self, q) {
+                Some(r) => r.map(Some),
+                None => err(format!("unknown question {:?}", q.get("ask"))),
+            };
+        }
         let p = if q.has("path") { path(q)? } else { Vec::new() };
         let t = q.get("target").cloned().unwrap_or(Value::from("room"));
         let mut v = match &t {

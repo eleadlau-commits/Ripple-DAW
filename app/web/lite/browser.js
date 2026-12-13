@@ -16,7 +16,7 @@
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
 import { eachDoc } from './docs.js';
-import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, presetCommand, presetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
+import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, presetCommand, synthCommands, presetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -790,11 +790,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const lane = target.lane;
     const at = target.at ?? actions.position();
     if (c.kind === 'midi') {
-      const made = await change('Add MIDI clip', (w, r) => {
-        if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
-        if (n.user) return L.addMidiClip(w, r, { lane, at, len: c.loop * beat, name: c.name, notes: c.notes });
-        return L.copyClip(w, c.songClip, { at, lane });
-      });
+      const clip = n.user ? { cmd: 'addMidiClip', lane, at, len: c.loop * beat, name: c.name, notes: c.notes } : { cmd: 'copyClip', id: c.songClip, at, lane };
+      const made = (await song.command('Add MIDI clip', [...synthCommands(ui.tracks, [lane]), clip]))?.at(-1);
       if (made?.id) actions.selectOnly(made.id);
       return !!made;
     }

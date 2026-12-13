@@ -929,13 +929,18 @@ pub fn insert_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let src = Lanes::of_song(tx.song()).t[lane].clone();
     let output = if src.group { Some(lane) } else { src.output };
     for l in at..at + count {
-        let list: Vec<Value> = saved_list(tx)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.get("lane") != Some(&Value::Num(l as f64)))
-            .collect();
-        tx.room_put("tracks", list)?;
+        // (Only when an entry is on that lane: rewriting the whole list for nothing cost a
+        // 500-track song a full copy per new track: M30 songimport.)
+        let here = Value::Num(l as f64);
+        if saved_list(tx).is_none_or(|a| a.iter().any(|t| t.get("lane") == Some(&here))) {
+            let list: Vec<Value> = saved_list(tx)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.get("lane") != Some(&here))
+                .collect();
+            tx.room_put("tracks", list)?;
+        }
         tx.touch(now)?;
         if let Some(o) = output {
             set_track(tx, l, &obj![("output", o as f64)], now)?;
@@ -1328,4 +1333,16 @@ pub fn stored_field(k: &str, saved: &Obj, lane: usize) -> Option<Value> {
     }
     let v = norm(k, saved, lane);
     (v != norm(k, &Obj::new(), lane)).then_some(v)
+}
+
+/// Track `lane`'s mixer or routing field `k` (one of [`MIXER_KEYS`]) as lite.js tracksOf reads
+/// it from the saved track (M30 songimport: what a bounce copies to its new track).
+pub fn mixer_field(tx: &Tx, lane: usize, k: &str) -> Value {
+    let here = Value::Num(lane as f64);
+    let saved = saved_list(tx)
+        .and_then(|l| l.iter().find(|t| t.get("lane") == Some(&here)))
+        .and_then(Value::as_obj)
+        .cloned()
+        .unwrap_or_default();
+    norm(k, &saved, lane)
 }

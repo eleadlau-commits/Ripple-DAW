@@ -3027,6 +3027,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     const imp = await page.evaluate(() => ripple.lastMidiImport);
     assert.ok(imp.tracks >= 1 && imp.notes > 0 && imp.tempo, JSON.stringify(imp));
     assert.equal(await page.evaluate(() => ripple.song.undos.length), midiBefore.undo + 1, 'one undo step');
+    // Each imported part's track plays an instrument (Rust's setTrackInstrument in the same step).
+    assert.ok(await page.evaluate((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).slice(n).every((c) => ripple.song.tracks()[c.lane]?.instrument), midiBefore.midi), 'imported tracks are instrument tracks');
     await page.keyboard.press('Control+z');
     await page.waitForFunction((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).length === n, midiBefore.midi);
     await page.evaluate(() => ripple.song.undo()); // the MIDI clip

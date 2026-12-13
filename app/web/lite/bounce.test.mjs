@@ -67,6 +67,7 @@ async function twoTracks() {
   L.insertDevice(song.world, song.roomId, 0, 'delay');
   L.setTrack(song.world, song.roomId, 0, { gain: 0.6, pan: 0.3, name: 'Bass' });
   L.setTrack(song.world, song.roomId, 1, { name: 'Pad' });
+  song.keepQuiet(); // the setup, made on the copy, in Rust too (commands look only at the room first)
   await song.syncNow();
   return song;
 }
@@ -224,6 +225,7 @@ test('Bounce Track in Place on an instrument track and on a frozen track', async
   L.setTrack(song.world, song.roomId, 0, { instrument: L.synthOf(null), name: 'Keys' });
   L.addMidiClip(song.world, song.roomId, { lane: 0, at: 0.5, len: 1, name: 'Chords', notes: [{ p: 60, t: 0, d: 0.5, v: 110 }, { p: 64, t: 0.5, d: 0.5, v: 90 }] });
   addAudio(song, 1, 0, 2, 9);
+  song.keepQuiet(); // the setup, made on the copy, in Rust too (commands look only at the room first)
   await song.syncNow();
   const live = await mix(song);
   assert.ok(loud(await mix(song, 0, 4, [0])), 'the synth sounds');
@@ -259,6 +261,7 @@ test('Bounce Group in Place: the group becomes an audio track playing its bus', 
   const song = await twoTracks();
   const g = L.groupTracks(song.world, song.roomId, [0, 1], 'Band');
   L.insertDevice(song.world, song.roomId, g, 'saturator');
+  song.keepQuiet(); // the setup, made on the copy, in Rust too (commands look only at the room first)
   await song.syncNow();
   const live = await mix(song);
   const made = await bounceInPlace(song, g);
@@ -294,6 +297,7 @@ test('Bounce Group to New Track over a time selection; one clip of the selection
   const song = await twoTracks();
   const g = L.groupTracks(song.world, song.roomId, [0, 1], 'Band');
   addAudio(song, 3, 0, 3, 11, 'Outside');
+  song.keepQuiet(); // the setup, made on the copy, in Rust too (commands look only at the room first)
   await song.syncNow();
   const live = await mix(song, 0.2, 2.6);
   const lanes = await bounceToNewTrack(song, newTrackSources(song.tracks(), { range: { start: 0.2, end: 2.6, lanes: new Set([g, g + 1]) } }));
@@ -316,6 +320,7 @@ test('Paste Bounced Audio: the copied clip as it sounds now, on an audio track o
   // Its sound live, alone, on its own track as the paste target will play it (same fader).
   L.setTrack(song.world, song.roomId, 5, { gain: 0.6, pan: 0.3 });
   L.setTrack(song.world, song.roomId, 6, { gain: 0.6, pan: 0.3, instrument: L.synthOf(null) });
+  song.keepQuiet(); // the setup, made on the copy, in Rust too (commands look only at the room first)
   await song.syncNow();
   const solo = onlyClips(song.world, song.roomId, new Set([0]), new Set([a.id]));
   const s = Object.assign(Object.create(Object.getPrototypeOf(song)), song, { world: solo });
@@ -347,6 +352,7 @@ test('Paste Bounced Audio onto a take lane: a new take, as long as the others, t
     takes.push({ media: id, mime: 'audio/wav', seconds: 4 });
   }
   const item = L.addTakeGroup(song.world, song.roomId, { lane: 4, at: 1, takes });
+  song.keepQuiet(); // the setup, made on the copy, in Rust too (commands look only at the room first)
   await song.syncNow();
   const a = song.audioClips().find((c) => c.name === 'Riff A');
   const take = await pasteBounced(song, { copied: { ids: [a.id] }, lane: 4, at: 2, takeGroup: item.id });

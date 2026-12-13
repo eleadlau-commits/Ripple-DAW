@@ -4,13 +4,14 @@
 // song as a type 1 file with the tempo map.
 
 import * as L from '../../../core/lite.js';
-import { roomOf } from '../../../core/model.js';
-import { parseSmf, smfToSong, partClip, writeSmf, midiExport } from './smf.js';
+import { parseSmf, smfToSong, writeSmf, midiExport } from './smf.js';
+import { synthCommands } from './presets.js';
 
 export const isMidiFile = (f) => /\.(mid|midi|smf|kar|rmi)$/i.test(f?.name || '') || /midi/.test(f?.type || '');
 
 // Lanes for `count` new parts from `lane` on: tracks with nothing on them (no clips, not a
-// group), as many as the song can still have. [lane].
+// group), as many as the song can still have. [lane]. (The oracle of ripple-song's importMidi,
+// core/tests/song-place.test.js; the page asks Rust.)
 export function freeLanes(tracks, clips, lane, count) {
   const used = new Set(clips.map((c) => c.lane));
   const out = [];
@@ -26,23 +27,12 @@ export async function importMidi(song, bytes, fileName, lane = 0) {
   const name = String(fileName || 'MIDI').replace(/\.[a-z0-9]+$/i, '').slice(0, 60) || 'MIDI';
   const file = smfToSong(parseSmf(bytes), name);
   if (!file.tracks.length) throw new Error(`${fileName} has no notes`);
-  let placed = 0;
-  await song.change('Import MIDI file', (w, r) => {
-    if (file.tempo) L.setTempo(w, r, file.tempo);
-    const map = L.tempoMapOf(roomOf(w, r));
-    const clips = [...L.clipsOf(w, r), ...L.midiClipsOf(w, r)];
-    const lanes = freeLanes(L.tracksOf(w, r), clips, lane, file.tracks.length);
-    file.tracks.forEach((part, i) => {
-      const l = lanes[i];
-      if (l == null) return;
-      const t = L.tracksOf(w, r)[l];
-      L.setTrack(w, r, l, { name: part.name, ...(t?.instrument ? {} : { instrument: L.synthOf(null) }) });
-      const c = partClip(part, map);
-      const clip = L.addMidiClip(w, r, { lane: l, at: c.at, len: c.len, name: part.name, notes: c.notes });
-      if (clip && Object.keys(c.cc).length) L.updateMidi(w, clip.id, { cc: c.cc });
-      if (clip) placed++;
-    });
-  });
+  // The tempo map, the free tracks, their names and the clips in Rust (importMidi: smf.js's
+  // partClip and freeLanes, there); each track then given the synth if it has no instrument
+  // (setTrackInstrument), in the same step.
+  const parts = file.tracks.map((p) => ({ name: p.name, notes: p.notes, cc: p.cc, first: p.first, last: p.last }));
+  const made = await song.commandThen('Import MIDI file', { cmd: 'importMidi', lane, tempo: file.tempo || null, parts }, (res, tracks) => synthCommands(tracks, res?.lanes || []));
+  const placed = made?.placed || 0;
   const warnings = [...file.warnings];
   if (placed < file.tracks.length) warnings.push(`${file.tracks.length - placed} parts left out: the song has ${L.MAX_TRACKS} tracks at most`);
   return { tracks: placed, notes: file.notes, tempo: !!file.tempo, warnings };
