@@ -1,7 +1,7 @@
 // The song in Rust (engine/crates/ripple-song), as WebAssembly: ripple_song.wasm, its own small
-// module apart from the audio engine's. Phase 1 (M27): built, tested against model.js and
-// lite.js (core/tests/song-rs.test.js), not yet what the page edits. docs/song.md says how the
-// page switches over (phase 2) and what each command takes.
+// module apart from the audio engine's. Tested against model.js and lite.js
+// (core/tests/song-rs.test.js); since phase 2 (M28) what the page's song is (app/web/lite/
+// songstore.js keeps the page's copy in step). docs/song.md says what each command takes.
 //
 //   const lib = await loadSong(bytesOrResponse);
 //   const s = lib.open(text, Date.now());     // or lib.create('Untitled song', Date.now())
@@ -25,11 +25,27 @@ export async function loadSong(source) {
   class RustSong {
     constructor(h) { this.h = h; }
     // Every command is stamped with `now` (Date.now() unless the command gives one).
-    apply(cmd) {
+    apply(cmd) { return this.applyText(JSON.stringify(cmd)); }
+    // A command already as JSON text.
+    applyText(text) {
       x.song_set_now(this.h, Date.now());
-      if (!x.song_apply(this.h, ...put(JSON.stringify(cmd)))) throw new Error(out());
+      if (!x.song_apply(this.h, ...put(text))) throw new Error(out());
       return json();
     }
+    // A command that makes no undo step (a tempo followed from outside).
+    applyQuiet(text) {
+      x.song_set_now(this.h, Date.now());
+      if (!x.song_apply_quiet(this.h, ...put(typeof text === 'string' ? text : JSON.stringify(text)))) throw new Error(out());
+      return json();
+    }
+    // The ops applied since last asked (when logging): [{ op, r, i, path, key, idx, pos, list, value }].
+    log(on) { x.song_log(this.h, on ? 1 : 0); }
+    changes() { x.song_changes(this.h); return JSON.parse(out()); }
+    // The song's files, taken out of it (the page keeps them; saveWith writes them back).
+    takeFiles() { x.song_take_files(this.h); return JSON.parse(out()); }
+    saveWith(filesJson, saved = Date.now()) { x.song_save_files(this.h, saved, ...put(filesJson || '{}')); return out(); }
+    abort() { return !!x.song_abort(this.h); }
+    clearHistory() { x.song_clear_history(this.h); }
     read(query = {}) {
       if (!x.song_read(this.h, ...put(JSON.stringify(query)))) throw new Error(out());
       return json();
@@ -37,7 +53,8 @@ export async function loadSong(source) {
     undo() { return x.song_undo(this.h) ? json() : null; }
     redo() { return x.song_redo(this.h) ? json() : null; }
     begin(label) { x.song_begin(this.h, ...put(label)); }
-    end() { x.song_end(this.h); }
+    // Whether the step became an undo step.
+    end() { return !!x.song_end(this.h); }
     history() { const n = x.song_history(this.h); return { undo: n >>> 16, redo: n & 0xffff }; }
     save(saved = Date.now()) { x.song_save(this.h, saved); return out(); }
     snapshot() { x.song_snapshot(this.h); return out(); }

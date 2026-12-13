@@ -1,10 +1,13 @@
 // The open song: the shared format (core/), the audio it uses, undo, and keeping the engine in
-// step with it. Every change goes through change(), which records undo and then re-syncs the
-// engine by comparing what it holds with what the song says.
+// step with it. The song itself is held in Rust (ripple-song, as ripple_song.wasm: opening,
+// saving, commands and exact undo); `world` is the page's copy of it (songstore.js, docs/song.md
+// phase 2). Every change goes through change() (an edit in JS, handed to Rust) or command() (a
+// Rust command), one undo step each, and then re-syncs the engine by comparing what it holds
+// with what the song says.
 
 import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
-import { pack, unpack, fromBase64, toBase64, fileName } from '../../../core/bundle.js';
+import { fromBase64, toBase64, fileName } from '../../../core/bundle.js';
 import { RATE, relaneLane } from './engine.js';
 import { MessageRecorder } from './native.js';
 import { wavFloat32, same } from './wav.js';
@@ -14,8 +17,15 @@ import { changedRegion, splice } from './warp.js';
 import * as A from '../../../core/arrange.js';
 import { araLanes, araTracks } from './ara.js';
 import { pdJobOf } from './pd-web.js';
-import { tidyBundle } from '../../../core/tidy.js';
 import { runsInApp } from './sandbox-mode.js';
+import { loadSong } from '../../../core/song-wasm.js';
+import { SongStore } from './songstore.js';
+
+// The song's Rust module (app/web/ripple_song.wasm), loaded once.
+const SONG_WASM = new URL('../ripple_song.wasm', import.meta.url);
+const songLib = await loadSong(globalThis.process?.versions?.node
+  ? (await import('node:fs')).readFileSync(SONG_WASM)
+  : await fetch(SONG_WASM).then((r) => { if (!r.ok) throw new Error('Build the song module first: scripts/build-web.sh'); return r; }));
 
 // A new track as the engine plays it (Song.goneLanes), made once.
 let plainTrack = null;
@@ -36,6 +46,12 @@ function readable(world, roomId) {
 const LIVE_EMIT_MS = 50;
 
 const UNDO_LIMIT = 200;
+
+// How long the page may spend redrawing in one turn before a burst's redraws wait (Song.emit).
+const EMIT_BUDGET_MS = 50;
+
+// A sync of everything (Song.sync with no scope).
+const SYNC_ALL = Object.freeze({ room: true, ids: new Set() });
 
 // A MIDI clip's controller steps (core/lite.js controlSteps, seconds) as the engine takes them.
 const controlFrames = (steps) => (steps || []).map(([t, kind, number, value]) => [Math.round(t * RATE), kind, number, value]);
@@ -238,14 +254,41 @@ export class Song {
     // Whether a lane's envelope is kept from the engine for now (overridden by hand, or being
     // written over: autorec.js sets it).
     this.autoMuted = () => false;
-    this.undos = [];
+    this.store = null; // the song in Rust and the page's copy (songstore.js)
+    this.undos = []; // { label, relane? } for each of Rust's undo steps, in step with them
     this.redos = [];
     this.listeners = new Set();
     this.dirty = false;
   }
 
+  // Takes a world's first room (made in JS: tests' random songs) as the song, as if opened.
+  adopt(w) {
+    const room = w.rooms[0];
+    const text = JSON.stringify({ format: 'ripple/2', room, items: M.itemsIn(w, room.id), links: M.linksIn(w, room.id), comments: M.commentsIn(w, room.id), files: {} });
+    this.useStore(new SongStore(songLib.open(text, Date.now())));
+  }
+
   onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
-  emit() { for (const fn of this.listeners) fn(this); }
+  // The page is redrawn from what the song is now (app.js), at once. In a burst of changes in
+  // one turn of the page (a script, a controller's macro: thousands of edits, each its own
+  // step), once the redraws have taken EMIT_BUDGET_MS of that turn the rest wait for one
+  // redraw when it ends, so the burst costs what its edits cost, not a redraw each.
+  emit() {
+    if (this.emitHeld) { this.emitLate = true; return; }
+    const t = performance.now();
+    for (const fn of this.listeners) fn(this);
+    if (!this.emitTurn) {
+      this.emitTurn = true;
+      this.emitSpent = 0;
+      setTimeout(() => {
+        this.emitTurn = false;
+        this.emitHeld = false;
+        if (this.emitLate) { this.emitLate = false; this.emit(); }
+      }, 0);
+    }
+    this.emitSpent += performance.now() - t;
+    if (this.emitSpent > EMIT_BUDGET_MS) this.emitHeld = true;
+  }
 
   get room() { return M.roomOf(this.world, this.roomId); }
   // Every clip on the time scale, audio and MIDI (a MIDI clip has midi: true and its notes).
@@ -363,30 +406,39 @@ export class Song {
   loop() { return L.loopOf(this.room); }
 
   newSong(title = 'Untitled song') {
-    this.world = M.emptyWorld();
-    const room = M.makeRoom(this.world, { title });
-    this.roomId = room.id;
+    this.useStore(new SongStore(songLib.create(title, Date.now())));
     this.files = {};
     this.reset();
+  }
+
+  // The song from now on: `store`'s (its copy is `world`).
+  useStore(store) {
+    this.store?.close();
+    this.store = store;
+    this.world = store.world;
+    this.roomId = store.room.id;
   }
 
   // Opens a .ripple file (or an older .briktion) (Flowstate's room file). Throws an Error with a message for people.
   // The song open before stays open when a file is refused. A file whose song can't be read
   // (damaged past what mending fixes) is refused with a message; `cause` says what went wrong.
+  // Read by Rust (bundle.js unpack, tidy.js, model.js mend and lite.js's MIDI clips, as they
+  // do, keeping every field none of them knows), then checked here by what the page reads.
   async open(text) {
-    const b = tidyBundle(unpack(text));
-    let world;
+    let store;
     try {
-      world = M.mend({ format: b.format === 'briktion/1' ? 1 : 2, rooms: [b.room], items: b.items, links: b.links, comments: b.comments });
-      const roomId = world.rooms[0]?.id;
-      if (roomId) readable(world, roomId);
+      store = new SongStore(songLib.open(String(text), Date.now()));
+    } catch (e) {
+      throw new Error(e.message); // "This isn't a Ripple room file."
+    }
+    try {
+      readable(store.world, store.room.id);
     } catch (cause) {
+      store.close();
       throw new Error('This song file is damaged, so it can\'t be opened.', { cause });
     }
-    if (!world.rooms[0]?.id) throw new Error('This file has no song in it.');
-    this.world = world;
-    this.roomId = world.rooms[0].id;
-    this.files = b.files;
+    this.useStore(store);
+    this.files = store.files;
     this.reset();
     await this.sync();
   }
@@ -402,6 +454,7 @@ export class Song {
     this.hitSeconds = new Map();
     this.numbers = new Map();
     this.placed = new Map();
+    this.fadedLanes = null;
     this.midiPlaced = new Map();
     for (const key of this.pluginPlaced.keys()) {
       const [lane, slot] = key.split(':').map(Number);
@@ -773,17 +826,36 @@ export class Song {
   }
 
   // Brings the engine in line with the song. Calls queue up, so two never interleave.
-  sync() {
+  // `scope`: what changed (songstore.js takeTouched: { room, ids }), when a step says; none:
+  // everything is compared. Syncs waiting their turn share one: each takes what has changed
+  // by the time it runs, so a burst of edits costs one sync, not one each.
+  sync(scope = null) {
     // The tempo goes at once, not after the clips (which may wait on stretched audio): a
     // keep-beat change has to move the playhead from where it is now, before anything seeks.
     if (this.world && this.roomId && this.room) this.sendTiming(this.tempo());
+    const s = this.syncScope;
+    this.syncScope = !scope || s === SYNC_ALL ? SYNC_ALL : s ? { room: s.room || scope.room, ids: new Set([...s.ids, ...scope.ids]) } : scope;
     this.syncsWaiting = (this.syncsWaiting || 0) + 1;
     const done = () => { this.syncsWaiting--; };
-    this.syncing = (this.syncing || Promise.resolve()).then(() => this.syncNow()).finally(done);
+    this.syncing = (this.syncing || Promise.resolve()).then(() => {
+      const scope = this.syncScope;
+      this.syncScope = null;
+      if (scope === SYNC_ALL) this.store?.takeTouched(); // compared whole
+      return scope && this.syncNow(scope);
+    }).finally(done);
     return this.syncing;
   }
 
-  async syncNow() {
+  // Brings the engine in line with the song now (`scope`: see sync).
+  async syncNow(scope = SYNC_ALL) {
+    // Only items changed (a clip added, moved, trimmed...): only their tracks' clips are
+    // compared, and nothing else of the song (a 12,000-clip song's edit costs what its
+    // tracks' clips do, not the whole song). Not while anything plays clips in place of
+    // others (a frozen track, an ARA plug-in), nor for an offline copy.
+    if (scope !== SYNC_ALL && !scope.room && !this.offline && this.freezing == null && !this.frozenLanes().size) {
+      if (!this.engine.ara || !this.pluginAra.size || !araLanes(this.tracks(), this.pluginAra).size) return this.syncClips(scope.ids);
+    }
+    this.fadedLanes = null; // (syncClips finds them again)
     // Tracks whose clips an ARA plug-in plays (ara.js): their clips go to it, not the engine.
     const araNow = this.engine.ara ? araLanes(this.tracks(), this.pluginAra) : new Map();
     const clips = araNow.size ? this.playedAudioClips().filter((c) => !araNow.has(c.lane)) : this.playedAudioClips();
@@ -791,7 +863,82 @@ export class Song {
     const seen = new Set();
     const renders = new Set();
     const rendering = new Set();
-    for (const e of engineClips(clips, tempo)) {
+    await this.placeClips(engineClips(clips, tempo), tempo, seen, renders, rendering);
+    const changed = rendering.size !== this.rendering.size || [...rendering].some((id) => !this.rendering.has(id));
+    this.rendering = rendering;
+    if (changed) this.emit();
+    for (const [id, was] of this.placed) {
+      if (!seen.has(id)) {
+        this.engine.removeClip(was.lane, this.number(id));
+        this.placed.delete(id);
+        this.rendered.delete(id);
+      }
+    }
+    if (!this.offline) await this.dropRenders(renders);
+    await this.syncRest(araNow);
+  }
+
+  // The audio clips of the tracks of the items `ids` (as they are now, and as the engine holds
+  // them) brought in line, alone (syncNow with only items changed).
+  async syncClips(ids) {
+    const room = this.room;
+    const laneOf = (it) => Math.max(0, Math.round(Number.isFinite(Number(it.lane)) ? Number(it.lane) : 0)); // lite.js clipOf's
+    const items = this.world.items;
+    // The tracks with a crossfade: found once after a whole sync, then kept up from the items
+    // that change (a track whose crossfade went stays listed: compared whole, which is only
+    // slower).
+    const fades = (it) => it.xfade && Number(it.xfade) > 0;
+    let faded = this.fadedLanes;
+    if (!faded) {
+      faded = this.fadedLanes = new Set();
+      for (const it of items) if (fades(it)) faded.add(laneOf(it));
+    }
+    // The items that changed, looked for from the end (where new clips go) until all are found.
+    const lanes = new Set(), edited = [];
+    let left = ids.size;
+    for (let i = items.length - 1; i >= 0 && left > 0; i--) {
+      const it = items[i];
+      if (!ids.has(it.id)) continue;
+      left--;
+      edited.push(it);
+      if (it.kind === 'memo' && it.at != null) lanes.add(laneOf(it));
+      if (fades(it)) faded.add(laneOf(it));
+    }
+    edited.reverse();
+    for (const id of ids) { const p = this.placed.get(id); if (p) lanes.add(p.lane); }
+    if (!lanes.size) return;
+    // A track with a crossfade has all its clips compared (a clip's neighbour changes how it
+    // plays); otherwise only the clips that changed.
+    const whole = new Set([...lanes].filter((l) => faded.has(l)));
+    const clips = [];
+    const add = (it) => {
+      if (it.binned || it.kind !== 'memo' || it.at == null) return;
+      const c = L.clipOf(it, room);
+      if (c) clips.push(c);
+    };
+    if (whole.size) { for (const it of this.world.items) if (ids.has(it.id) || whole.has(laneOf(it))) add(it); } else edited.forEach(add);
+    const tempo = this.tempo();
+    const seen = new Set();
+    const redo = (id) => ids.has(id) || whole.has(this.placed.get(id)?.lane);
+    const rendering = new Set([...this.rendering].filter((id) => !redo(id)));
+    await this.placeClips(engineClips(clips, tempo), tempo, seen, new Set(), rendering);
+    const changed = rendering.size !== this.rendering.size || [...rendering].some((id) => !this.rendering.has(id));
+    this.rendering = rendering;
+    if (changed) this.emit();
+    const gone = (id, was) => {
+      this.engine.removeClip(was.lane, this.number(id));
+      this.placed.delete(id);
+      this.rendered.delete(id);
+    };
+    for (const id of ids) { const was = this.placed.get(id); if (was && !seen.has(id)) gone(id, was); }
+    if (whole.size) for (const [id, was] of this.placed) if (!seen.has(id) && whole.has(was.lane)) gone(id, was);
+  }
+
+  // Each audio clip (engineClips entries) as the engine should play it: sent where it isn't
+  // already. `seen`, `renders`, `rendering` gather the clips placed, the renders in use and
+  // the clips whose render isn't ready.
+  async placeClips(entries, tempo, seen, renders, rendering) {
+    for (const e of entries) {
       const c = e.c;
       seen.add(c.id);
       // Beats and Complex play with the recording's hits: found once per recording, off the
@@ -847,17 +994,10 @@ export class Song {
       }
       this.placed.set(c.id, { lane: c.lane, key, at: e.start, render });
     }
-    const changed = rendering.size !== this.rendering.size || [...rendering].some((id) => !this.rendering.has(id));
-    this.rendering = rendering;
-    if (changed) this.emit();
-    for (const [id, was] of this.placed) {
-      if (!seen.has(id)) {
-        this.engine.removeClip(was.lane, this.number(id));
-        this.placed.delete(id);
-        this.rendered.delete(id);
-      }
-    }
-    if (!this.offline) await this.dropRenders(renders);
+  }
+
+  // Everything but the audio clips (syncNow's).
+  async syncRest(araNow) {
     // MIDI clips: notes as frames from the clip's start.
     const seenMidi = new Set();
     for (const c of this.playedMidiClips()) {
@@ -1246,7 +1386,7 @@ export class Song {
   // still gets every one through `push`): a controller's glide moves a value every frame, and
   // each redraw of everything costs milliseconds. The last step of a glide redraws at once.
   live(label, fn, push, throttle = false) {
-    if (!this.liveStep) this.liveStep = { label, state: this.snapshot() };
+    if (!this.liveStep) this.liveStep = { label };
     const sources = this.roomId ? L.frozenSources(this.world, this.roomId) : null;
     const was = sources?.size ? this.snapshot() : null;
     const result = fn(this.world, this.roomId);
@@ -1263,14 +1403,43 @@ export class Song {
     return result;
   }
 
+  // A live change's edits (made on the page's copy) handed to Rust as one undo step.
   settle() {
     const s = this.liveStep;
     this.liveStep = null;
-    if (!s || s.state === this.snapshot()) return;
-    this.undos.push(s);
+    if (!s || !this.store) return;
+    this.store.begin(s.label);
+    try {
+      this.store.push();
+    } finally {
+      if (this.store.end()) {
+        this.keepStep({ label: s.label });
+        this.sync();
+      }
+    }
+  }
+
+  // A new undo step (Rust made it): what the page keeps of it.
+  keepStep(step) {
+    this.undos.push(step);
     if (this.undos.length > UNDO_LIMIT) this.undos.shift();
     this.redos = [];
-    this.sync();
+  }
+
+  // Edits made on the page's copy outside any step (a plug-in's settings read back, a render
+  // setting) handed to Rust without making one.
+  // Only the room's fields when `lists` is false (a quick look before a Rust command). An edit
+  // that moved entries of a list makes the undo history no longer apply: it is dropped.
+  keepQuiet({ lists = true } = {}) {
+    if (!this.store) return false;
+    this.settle();
+    const done = this.store.push({ quiet: true, lists });
+    if (done === 'moved') {
+      this.store.clearHistory();
+      this.undos = [];
+      this.redos = [];
+    }
+    return !!done;
   }
 
   // A tempo from outside (MIDI clock in, Ableton Link), as Live follows one: applied live and
@@ -1288,6 +1457,7 @@ export class Song {
     this.settle();
     this.following ||= { label, bpm: was.bpm };
     L.setTempo(this.world, this.roomId, { bpm: Math.round(bpm * 1000) / 1000 });
+    this.store?.push({ quiet: true });
     this.dirty = true;
     this.liveEmit ||= setTimeout(() => { this.liveEmit = 0; this.emit(); }, LIVE_EMIT_MS);
     // The tempo now (the playhead keeps its beat); the clips that moved with their beats soon.
@@ -1313,60 +1483,92 @@ export class Song {
     if (!f || !this.roomId || Math.abs(this.tempo().bpm - f.bpm) < 0.005) return false;
     this.settle();
     const now = this.snapshot();
+    // Rust goes to the song at the old tempo without a step, then back to now as one.
     L.setTempo(this.world, this.roomId, { bpm: f.bpm });
-    const before = this.snapshot();
+    this.store.push({ quiet: true });
     this.restore(now);
-    this.undos.push({ label: f.label, state: before });
-    if (this.undos.length > UNDO_LIMIT) this.undos.shift();
-    this.redos = [];
+    this.store.begin(f.label);
+    this.store.push();
+    if (this.store.end()) this.keepStep({ label: f.label });
     this.emit();
     return true;
   }
 
   // A frozen track's clips, slots, instrument and devices can't be edited (Live greys them):
   // the frozen recording would not follow. If the change just made (from `before`, a
-  // snapshot; `sources`: frozenSources then) edited one, it is taken back and onFrozenEdit
-  // told (the page offers Unfreeze); true when refused. The one place every edit passes.
-  refuseFrozen(sources, before) {
+  // snapshot of the page's copy, for a live change; otherwise the step under way in Rust;
+  // `sources`: frozenSources then) edited one, it is taken back and onFrozenEdit told (the
+  // page offers Unfreeze); true when refused. The one place every edit passes.
+  refuseFrozen(sources, before = null) {
     if (!sources?.size) return false;
     const lane = L.frozenEdit(sources, L.frozenSources(this.world, this.roomId));
     if (lane == null) return false;
-    this.restore(before);
+    if (before != null) this.restore(before);
+    else this.store.abort();
     this.emit();
     this.onFrozenEdit?.(lane);
     return true;
   }
 
-  // Makes a change to the song as one undoable step.
+  // Makes a change to the song as one undoable step: `fn(world, roomId)` edits the page's
+  // copy, and what it changed goes to Rust (songstore.js push) as the step.
   async change(label, fn) {
+    if (!this.store) return fn(this.world, this.roomId);
+    return this.step1(label, true, () => {
+      const result = fn(this.world, this.roomId);
+      return { result, changed: this.store.push() };
+    });
+  }
+
+  // A Rust command (docs/song.md; or a list of them) as one undoable step, the page's copy
+  // following what it changed. Returns what the command returns.
+  async command(label, cmd) {
+    return this.step1(label, false, () => {
+      const result = this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label });
+      return { result, changed: true };
+    });
+  }
+
+  // One step: `run` makes it (in Rust, the copy in step) → { result, changed }. Refused (a
+  // frozen track's edit, the beats moved while recording), it is taken back.
+  // Edits made on the copy outside any step before it (`lists`: in the lists too) go to Rust
+  // first, without one, so they aren't part of it.
+  async step1(label, lists, run) {
     this.settle();
-    const before = this.snapshot();
+    this.keepQuiet({ lists });
     const tempo = this.roomId ? this.tempo() : null;
     const sources = this.roomId ? L.frozenSources(this.world, this.roomId) : null;
     L.takeRelanes(this.world); // only this change's renumberings count
-    const result = fn(this.world, this.roomId);
+    this.store.begin(label);
+    let out;
+    try {
+      out = run();
+    } catch (e) {
+      this.store.discard(); // what the edit did to the copy before it threw
+      this.store.abort();
+      throw e;
+    }
     const moves = L.takeRelanes(this.world);
-    if (this.snapshot() === before) return result;
-    if (this.refuseFrozen(sources, before)) return null;
+    if (!out.changed) { this.store.end(); return out.result; }
+    if (this.refuseFrozen(sources)) return null;
     // While recording, the beats stay where they are (as Live's warped clips do): a tempo
     // change would move the takes against what they were played to.
     if (tempo && this.tempoLocked?.() && L.movesBeats(tempo, this.tempo())) {
-      this.restore(before);
+      this.store.abort();
       this.onTempoLocked?.();
       return null;
     }
+    if (!this.store.end()) return out.result; // nothing changed after all
     // Recording MIDI only: the tempo may change, and what was played so far keeps its beats.
     if (tempo && this.onTempoMoved && L.movesBeats(tempo, this.tempo())) this.onTempoMoved(tempo, this.tempo());
     // Tracks renumbered: the engine moves them in one step (relaneNow), and so do undo and redo.
     const relane = moves.length && this.roomId ? L.relaneTable(moves, this.roomId, L.trackCount(this.world, this.roomId)) : null;
-    this.undos.push({ label, state: before, ...(relane ? { relane } : {}) });
-    if (this.undos.length > UNDO_LIMIT) this.undos.shift();
-    this.redos = [];
+    this.keepStep({ label, ...(relane ? { relane } : {}) });
     this.dirty = true;
     if (relane) this.relaneNow(relane);
     this.emit();
-    await this.sync();
-    return result;
+    await this.sync(this.store.takeTouched());
+    return out.result;
   }
 
   // The tracks were renumbered (`to`: old lane → new, core/lite.js relaneTable): the engine
@@ -1413,25 +1615,39 @@ export class Song {
     return true;
   }
 
-  async undo() { return this.step(this.undos, this.redos); }
-  async redo() { return this.step(this.redos, this.undos); }
-  async step(from, to) {
-    this.settle();
-    const s = from.pop();
-    if (!s) return null;
-    if (this.tempoLocked?.()) {
-      // An undo that would move the beats waits until recording stops.
-      if (L.movesBeats(this.tempo(), L.tempoOf(JSON.parse(s.state).room))) { from.push(s); this.onTempoLocked?.(); return null; }
+  async undo() { return this.step(true); }
+  async redo() { return this.step(false); }
+  // Rust's exact undo (or redo); the page's copy follows the ops it applied.
+  async step(undo) {
+    this.settle(); // (a live change becomes a step first, which clears what could be redone)
+    const from = undo ? this.undos : this.redos, to = undo ? this.redos : this.undos;
+    const s = from.at(-1);
+    if (!s || !this.store) return null;
+    const was = this.roomId ? this.tempo() : null;
+    if ((undo ? this.store.undo() : this.store.redo()) == null) {
+      // The history no longer applies to the song (Rust dropped it): none here either.
+      this.undos = [];
+      this.redos = [];
+      this.emit();
+      return null;
     }
-    const was = this.onTempoMoved && this.roomId ? this.tempo() : null;
-    to.push({ label: s.label, state: this.snapshot(), ...(s.relane ? { relane: s.relane } : {}) });
-    this.restore(s.state);
+    from.pop();
+    to.push(s);
+    // An undo that would move the beats waits until recording stops.
+    if (this.tempoLocked?.() && was && L.movesBeats(was, this.tempo())) {
+      if (undo) this.store.redo();
+      else this.store.undo();
+      to.pop();
+      from.push(s);
+      this.onTempoLocked?.();
+      return null;
+    }
     // A step that renumbered the tracks: undone, they go back; redone, they move again.
-    if (s.relane) this.relaneNow(from === this.undos ? L.relaneInverse(s.relane) : s.relane);
-    if (was && L.movesBeats(was, this.tempo())) this.onTempoMoved(was, this.tempo());
+    if (s.relane) this.relaneNow(undo ? L.relaneInverse(s.relane) : s.relane);
+    if (was && this.onTempoMoved && L.movesBeats(was, this.tempo())) this.onTempoMoved(was, this.tempo());
     this.dirty = true;
     this.emit();
-    await this.sync();
+    await this.sync(this.store.takeTouched());
     return s.label;
   }
 
@@ -1475,15 +1691,24 @@ export class Song {
     // bar, where its beats really are, so it keeps time with the song where the players drifted
     // (Ableton's auto-warp of long samples).
     const markers = bpm && a.seconds >= AUTO_WARP_SECONDS ? await this.autoWarp(id, bpm).catch(() => []) : [];
-    return this.change('Add audio', (w, roomId) => {
-      lane = L.clipLane(L.tracksOf(w, roomId), lane) ?? lane; // never onto a group track
-      const item = M.makeItem(w, roomId, {
-        kind: 'memo', media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
-        takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''), at, lane,
-      });
-      if (bpm) L.setWarp(w, item.id, { on: true, bpm, ...(markers.length ? { markers } : {}) });
-      return item;
+    return this.addClip({
+      lane, at, media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
+      takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''),
+      ...(bpm ? { warp: { on: true, bpm, ...(markers.length ? { markers } : {}) } } : {}),
     });
+  }
+
+  // An audio clip of a file the song keeps (`media`), as one undo step (Rust's addClip: never
+  // onto a group track; `warp`: its warp settings). { lane, at, media, mime, seconds, takeName,
+  // text, warp? } → the clip's item.
+  async addClip(clip, label = 'Add audio') {
+    return (await this.addClips([clip], label))?.[0] ?? null;
+  }
+  // Several, as one step; their items.
+  async addClips(clips, label = 'Add audio') {
+    const n = this.world.items.length;
+    const done = await this.command(label, clips.map((c) => ({ cmd: 'addClip', ...c })));
+    return done === null ? null : this.world.items.slice(n);
   }
 
   // Auto-warp markers for recording `media` at `bpm` ([{ s, b }]), from its beats and hits.
@@ -1530,6 +1755,12 @@ export class Song {
     // Recordings are played in time with the song, so they warp at its tempo from the start.
     const bpm = this.tempo().bpm;
     const many = placed.length + looped.length > 1;
+    // Plain takes: Rust's addClip each, warped at the song's tempo.
+    if (!looped.length) {
+      return this.addClips(placed.map((p, i) => ({
+        lane: p.lane, at: p.at, media: p.media, mime: p.mime, seconds: p.seconds, takeName: 'Take 1', text: `Recording ${count + i + 1}`, warp: { on: true, bpm },
+      })), many ? 'Record takes' : 'Record');
+    }
     return this.change(looped.length ? 'Loop record' : many ? 'Record takes' : 'Record', (w, roomId) => [
       ...placed.map((p, i) => {
         const item = M.makeItem(w, roomId, {
@@ -1690,11 +1921,13 @@ export class Song {
   }
 
   // The song as a .ripple file: what Flowstate opens.
+  // Written by Rust (every field kept, those no app here knows too); the files the song uses
+  // from the page.
   save() {
-    const items = M.itemsIn(this.world, this.roomId);
+    this.keepQuiet(); // edits made outside any step (plug-in settings read back)
     const used = this.usedMedia();
     const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)));
-    const text = pack({ room: this.room, items, links: M.linksIn(this.world, this.roomId), comments: M.commentsIn(this.world, this.roomId) }, files);
+    const text = this.store.save(files);
     this.dirty = false;
     this.emit();
     return { name: fileName(this.room.title), text };

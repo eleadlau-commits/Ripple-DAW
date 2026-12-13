@@ -222,9 +222,100 @@ pub unsafe extern "C" fn song_begin(h: u32, ptr: *mut u8, len: usize) {
     with_song(h, |s| s.begin_step(&label));
 }
 
+/// Ends the step song_begin started: 1 if it became an undo step (it changed something).
 #[no_mangle]
-pub extern "C" fn song_end(h: u32) {
-    with_song(h, |s| s.end_step());
+pub extern "C" fn song_end(h: u32) -> u32 {
+    with_song(h, |s| s.end_step()).unwrap_or(false) as u32
+}
+
+/// Takes back and drops the step song_begin started (a change the page refused).
+#[no_mangle]
+pub extern "C" fn song_abort(h: u32) -> u32 {
+    with_song(h, |s| s.abort_step()).unwrap_or(false) as u32
+}
+
+/// Runs a command (JSON at ptr) that makes no undo step (song_apply's answers).
+///
+/// # Safety
+/// See `take_text`.
+#[no_mangle]
+pub unsafe extern "C" fn song_apply_quiet(h: u32, ptr: *mut u8, len: usize) -> u32 {
+    let text = take_text(ptr, len);
+    let cmd = match json::parse(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            answer(&format!("not JSON: {}", e.0));
+            return 0;
+        }
+    };
+    match with_song(h, |s| s.apply_quiet(&cmd)) {
+        Some(Ok(v)) => {
+            answer(&v.to_json());
+            1
+        }
+        Some(Err(e)) => {
+            answer(&e.0);
+            0
+        }
+        None => {
+            answer("no such song");
+            0
+        }
+    }
+}
+
+/// Forgets the undo history.
+#[no_mangle]
+pub extern "C" fn song_clear_history(h: u32) {
+    with_song(h, |s| s.clear_history());
+}
+
+/// Whether the song notes the ops it applies (song_changes).
+#[no_mangle]
+pub extern "C" fn song_log(h: u32, on: u32) {
+    with_song(h, |s| s.set_logging(on != 0));
+}
+
+/// The ops applied since last asked (JSON list, Op::to_value), in the out buffer.
+#[no_mangle]
+pub extern "C" fn song_changes(h: u32) -> u32 {
+    match with_song(h, |s| s.take_log()) {
+        Some(ops) => {
+            answer(&Value::Arr(ops.iter().map(|o| o.to_value()).collect()).to_json());
+            1
+        }
+        None => 0,
+    }
+}
+
+/// The song's files (JSON, in the out buffer), taken out of it: the page keeps them.
+#[no_mangle]
+pub extern "C" fn song_take_files(h: u32) -> u32 {
+    match with_song(h, |s| s.take_files()) {
+        Some(f) => {
+            answer(&f.to_json());
+            1
+        }
+        None => 0,
+    }
+}
+
+/// The song as a .ripple file with the files given (JSON text at ptr), in the out buffer.
+///
+/// # Safety
+/// See `take_text`.
+#[no_mangle]
+pub unsafe extern "C" fn song_save_files(h: u32, saved: f64, ptr: *mut u8, len: usize) -> u32 {
+    let files = take_text(ptr, len);
+    match with_song(h, |s| {
+        s.save_with_files(saved, if files.is_empty() { "{}" } else { &files })
+    }) {
+        Some(t) => {
+            answer(&t);
+            1
+        }
+        None => 0,
+    }
 }
 
 /// How many steps undo and redo hold: undo × 65536 + redo.

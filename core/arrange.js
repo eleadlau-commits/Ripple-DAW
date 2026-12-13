@@ -222,17 +222,32 @@ export const duplicateTime = (world, roomId, a, b) => editTime(world, roomId, 'd
 
 // The clip each audio clip crossfades into at its start: the one on its track that ends at its
 // start or past it (and starts before it), the latest-ending if several. Map id → that clip.
+// (Each lane's clips in order of their starts, with the clip that ends last so far: n log n, not
+// n², so a 12,000-clip song's sync doesn't spend seconds here. Of clips ending together, the
+// first in `clips` wins, as a pass over them all would pick.)
 export function crossfadeNeighbours(clips) {
   const out = new Map();
-  const audio = clips.filter((c) => !c.midi);
-  for (const c of audio) {
-    let best = null;
-    for (const d of audio) {
-      if (d === c || d.lane !== c.lane || d.at >= c.at - 0.0005) continue;
-      if (d.at + d.len < c.at - 0.0005) continue;
-      if (!best || d.at + d.len > best.at + best.len) best = d;
+  const lanes = new Map();
+  clips.forEach((c, i) => {
+    if (c.midi) return;
+    let l = lanes.get(c.lane);
+    if (!l) lanes.set(c.lane, (l = []));
+    l.push([c, i]);
+  });
+  for (const list of lanes.values()) {
+    if (list.length < 2) continue;
+    list.sort((x, y) => x[0].at - y[0].at || x[1] - y[1]);
+    let best = null, bestI = -1; // of the clips starting before the one at j
+    let k = 0;
+    for (const [c] of list) {
+      // Every clip starting before c.at - 0.0005 joins the running best.
+      while (k < list.length && list[k][0].at < c.at - 0.0005) {
+        const [d, i] = list[k++];
+        const e = d.at + d.len, be = best ? best.at + best.len : -Infinity;
+        if (!best || e > be || (e === be && i < bestI)) { best = d; bestI = i; }
+      }
+      if (best && !(best.at + best.len < c.at - 0.0005)) out.set(c.id, best);
     }
-    if (best) out.set(c.id, best);
   }
   return out;
 }
