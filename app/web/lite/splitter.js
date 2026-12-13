@@ -5,6 +5,11 @@
 //
 // lite.css reads the heights: --dev-panel-h and --roll-panel-h on the root, and clamps them so
 // the timeline always keeps some room.
+//
+// Until the user drags it, the device panel's height follows the selected track's tallest device
+// (M26, panelfit.js): it grows to show the Drum Rack whole, and a device that appears in the chain
+// shown is scrolled into view.
+import { fitHeight, scrollToShow, added } from './panelfit.js';
 
 export const DEFAULTS = { devices: 190, roll: 354 };
 export const MIN = 120; // px: a row of knobs and their names
@@ -39,8 +44,10 @@ export function installSplitter(doc = document) {
   const root = doc.documentElement;
   let heights = {};
   try { heights = readHeights(win.localStorage.getItem(STORE)); } catch { /* private mode */ }
+  let fitted = null; // the devices' height fitted to the tallest device, while not dragged
   const apply = (k) => {
-    if (heights[k]) root.style.setProperty(VARS[k], `${heights[k]}px`);
+    const h = heights[k] || (k === 'devices' ? fitted : null);
+    if (h) root.style.setProperty(VARS[k], `${h}px`);
     else root.style.removeProperty(VARS[k]);
   };
   for (const k of Object.keys(DEFAULTS)) apply(k);
@@ -88,6 +95,7 @@ export function installSplitter(doc = document) {
     delete heights[k];
     apply(k);
     save();
+    if (k === 'devices') refit(true);
   });
   bar.addEventListener('keydown', (e) => {
     const d = { ArrowUp: STEP, ArrowDown: -STEP, PageUp: STEP * 4, PageDown: -STEP * 4 }[e.key];
@@ -106,5 +114,74 @@ export function installSplitter(doc = document) {
     set(k, shownHeight(k) + d);
     save();
   });
-  return { element: bar, heights: () => ({ ...heights }) };
+  // ---- Fitting the device panel to its devices ----
+  const panel = doc.getElementById('devices');
+  let sig = null, place = null, ids = [], queued = false, stale = true;
+  const shown = () => !!panel && !doc.body.classList.contains('roll-open') && !doc.body.classList.contains('no-devices')
+    && !doc.body.classList.contains('devices-detached') && !doc.body.classList.contains('panel-window');
+  // The cards shown, by id (or kind for an instrument's card), and whose chain they are.
+  const keys = () => [...panel.querySelectorAll('.device')].map((el) => el.dataset.device || el.classList[1] || '');
+  const placeOf = () => panel.querySelector('.dev-track .name')?.textContent ?? panel.firstElementChild?.className ?? '';
+  // The tallest top-level card's own height (not stretched to the panel), and the panel's chrome.
+  function measure() {
+    panel.classList.add('fit-measure');
+    let tallest = 0;
+    for (const c of panel.children) if (c.matches('.device, .frozen-chain, .frozen-banner')) tallest = Math.max(tallest, c.offsetHeight);
+    panel.classList.remove('fit-measure');
+    const cs = win.getComputedStyle(panel);
+    const chrome = panel.offsetHeight - panel.clientHeight + (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    return { tallest, chrome };
+  }
+  function refit(force = false) {
+    if (heights.devices || !shown()) { stale = true; return; }
+    if (!force && !stale) return;
+    stale = false;
+    const { tallest, chrome } = measure();
+    const h = clampHeight(fitHeight(tallest, chrome, DEFAULTS.devices), win.innerHeight, barH());
+    if (h === fitted) return;
+    fitted = h;
+    apply('devices');
+  }
+  // A card that appeared in the chain shown, scrolled into view (sideways, and down if needed).
+  function reveal(el) {
+    const v = panel.getBoundingClientRect(), r = el.getBoundingClientRect();
+    const dx = scrollToShow(v.left + panel.clientLeft, v.left + panel.clientLeft + panel.clientWidth, r.left, r.right);
+    const dy = scrollToShow(v.top + panel.clientTop, v.top + panel.clientTop + panel.clientHeight, r.top, r.bottom, 2);
+    if (dx) panel.scrollLeft += dx;
+    if (dy) panel.scrollTop += dy;
+  }
+  function check() {
+    queued = false;
+    if (!shown()) { stale = true; return; }
+    const now = keys(), where = placeOf(), s = `${where}|${now.join(',')}`;
+    if (s === sig) { if (stale) refit(); return; }
+    const fresh = where === place && sig != null ? added(ids, now) : [];
+    sig = s; place = where; ids = now;
+    refit(true);
+    const last = fresh.at(-1);
+    if (last != null) {
+      const el = [...panel.querySelectorAll('.device')].findLast((d) => (d.dataset.device || d.classList[1] || '') === last);
+      if (el) reveal(el);
+    }
+  }
+  const queue = () => { if (!queued) { queued = true; win.requestAnimationFrame(check); } };
+  if (panel) {
+    // Only cards coming and going count (not a knob's text changing).
+    const cardIn = (n) => n.nodeType === 1 && (n.matches('.device, .dev-track') || !!n.querySelector('.device'));
+    new win.MutationObserver((list) => {
+      if (list.some((m) => [...m.addedNodes].some(cardIn) || [...m.removedNodes].some(cardIn))) queue();
+    }).observe(panel, { childList: true, subtree: true });
+    new win.MutationObserver(queue).observe(doc.body, { attributes: true, attributeFilter: ['class'] });
+    win.addEventListener('resize', () => { stale = true; queue(); });
+    // A card clicked that the panel cuts off is brought into view, once it has its new size (a
+    // tab that shows a wider view).
+    panel.addEventListener('click', (e) => {
+      const el = e.target.closest?.('.device');
+      if (!el || e.target.closest('.add-device-menu')) return;
+      win.requestAnimationFrame(() => { if (el.isConnected) reveal(el); });
+    }, true);
+    queue();
+  }
+
+  return { element: bar, heights: () => ({ ...heights }), fitted: () => fitted, refit: () => refit(true) };
 }

@@ -195,10 +195,11 @@ const shot = process.argv[3];
     await page.keyboard.press('Escape');
     const b2 = await page.evaluate(() => {
       const r = document.getElementById('ink').getBoundingClientRect();
-      return { x0: r.left + ripple.view.x(1.5), y0: r.top + ripple.view.y(0) + 10, x1: r.left + ripple.view.x(4.5), y1: r.top + ripple.view.y(1) + 60 };
+      // (from inside the arrangement: the device panel's height follows its devices)
+      return { x0: r.left + ripple.view.x(1.5), y0: r.top + ripple.view.y(0) + 10, x1: r.left + ripple.view.x(4.5), y1: r.top + ripple.view.y(1) + 60, bottom: r.bottom - 4 };
     });
     await page.mouse.move(b2.x1 + 300, b2.y0 + 200);
-    await page.mouse.move(b2.x0, b2.y1 + 72 * 4);
+    await page.mouse.move(b2.x0, Math.min(b2.y1 + 72 * 4, b2.bottom));
     await page.mouse.down();
     await page.mouse.move(b2.x1, b2.y0, { steps: 6 });
     await page.mouse.up();
@@ -2384,7 +2385,7 @@ const shot = process.argv[3];
       const r = document.getElementById('ink').getBoundingClientRect();
       const scene = ripple.song.room.session?.scenes?.[0]?.id || 'scene-1';
       const slot = document.querySelector(`.slot[data-lane="${c.lane}"][data-scene="${scene}"]`).getBoundingClientRect();
-      return { id: c.id, lane: c.lane, scene, media: c.media, from: { x: r.left + ripple.view.x(c.at) + 12, y: r.top + ripple.view.y(c.lane) + 30 }, to: { x: slot.left + slot.width / 2, y: slot.top + slot.height / 2 } };
+      return { id: c.id, lane: c.lane, scene, media: c.media, from: { x: r.left + ripple.view.x(c.at) + 12, y: r.top + ripple.view.y(c.lane) + 12 }, to: { x: slot.left + slot.width / 2, y: slot.top + slot.height / 2 } };
     });
     await page.waitForTimeout(100);
     await page.mouse.move(drag.from.x, drag.from.y);
