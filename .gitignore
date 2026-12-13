@@ -6,3 +6,4 @@ app/web/ripple_mp3.wasm
 /models/
 /dist/
 app/web/ripple_pd.wasm
+engine/proto/native-ui/target/

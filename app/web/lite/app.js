@@ -3091,6 +3091,17 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
 // A song brought back after a crash comes first: the first-run flow waits for another start.
-offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
+// The UI benchmark (bench-ui.js): ?bench=ui, or the desktop app started with RIPPLE_BENCH_UI.
+const benchUi = new URLSearchParams(location.search).get('bench') === 'ui' || !!window.__RIPPLE_BENCH__;
+if (benchUi) {
+  import('./bench-ui.js').then((m) => m.runUiBench(window.ripple)).then((report) => {
+    window.ripple.benchResult = report;
+    console.log('ripple-bench-ui', JSON.stringify(report));
+    if (window.__RIPPLE_BENCH__ && window.ipc) window.ipc.postMessage(JSON.stringify({ type: 'benchui', report }));
+    toast(`UI benchmark: ${report.fps} fps, p95 ${report.interval?.p95} ms`);
+  }, (e) => console.error('ripple-bench-ui failed', e));
+} else {
+  offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
+}
 window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates }; // for the console and the browser test
 window.ripple.layout = barLayout;
