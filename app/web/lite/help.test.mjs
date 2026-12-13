@@ -248,6 +248,9 @@ const MERGED = {
     ['W7 The Live user\'s first song as a check', /Drum Synth's default level/],
     ['W8 Docs and lessons', /lesson, Beat from Empty/],
   ],
+  M28: [
+    ['legacy-a Legacy kinds in files of their own', /MIDI effects, racks and modulators each live in a file of their own/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {
