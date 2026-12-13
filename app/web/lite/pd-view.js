@@ -116,7 +116,7 @@ function style() {
   styled = true;
   const s = document.createElement('style');
   s.textContent = `
-.pdv-preview { display: block; height: clamp(92px, calc(var(--dev-h, 190px) - 104px), 560px); width: clamp(260px, calc((var(--dev-h, 190px) - 104px) * 2.8), 1100px); background: rgba(0,0,0,0.22); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; cursor: zoom-in; }
+.pdv-preview { display: block; height: clamp(92px, calc(var(--dev-h, 190px) - 104px), 560px); width: clamp(200px, min(calc((var(--dev-h, 190px) - 104px) * 2.8), calc(100vw - var(--browser-w, 0px) - 560px)), 1100px); background: rgba(0,0,0,0.22); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; cursor: zoom-in; }
 .pdv-previewrow { display: flex; align-items: flex-start; gap: 8px; }
 .pdv-svg text, .pdv-preview text { font: 12px/1 ui-monospace, "DejaVu Sans Mono", Menlo, monospace; fill: var(--text, #e8eaf0); white-space: pre; }
 .pdv-text { pointer-events: none; }
@@ -134,9 +134,11 @@ function style() {
 .pdv-wire.on { stroke: var(--accent, #46d1e0); }
 .pdv-wirehit { stroke: transparent; stroke-width: 8; cursor: pointer; }
 .pdv-drag { stroke: var(--accent, #46d1e0); stroke-width: 1.5; stroke-dasharray: 4 3; }
-.pdv-overlay { position: fixed; inset: 0; background: rgba(5,6,9,0.55); z-index: 20; display: flex; align-items: center; justify-content: center; }
-.pdv-panel { width: min(1600px, 96vw); height: min(1000px, 92vh); min-width: min(640px, 96vw); min-height: min(360px, 92vh); max-width: 98vw; max-height: 96vh; resize: both; background: var(--panel, #12141a); border: 1px solid #333949; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; }
-.pdv-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line, #22262f); flex-wrap: wrap; }
+.pdv-overlay { position: fixed; inset: 0; z-index: 20; pointer-events: none; }
+.pdv-panel { position: absolute; pointer-events: auto; width: min(1100px, calc(100vw - 24px)); height: min(720px, calc(100vh - 24px)); min-width: min(480px, calc(100vw - 24px)); min-height: min(280px, calc(100vh - 24px)); max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); resize: both; background: var(--panel, #12141a); border: 1px solid #333949; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; }
+.pdv-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line, #22262f); flex-wrap: wrap; cursor: grab; }
+.pdv-panel.moving .pdv-head { cursor: grabbing; }
+.pdv-head button { cursor: pointer; }
 .pdv-head h2 { margin: 0 8px 0 0; font-size: 14px; font-weight: 600; }
 .pdv-crumbs { display: flex; gap: 4px; align-items: center; font-size: 12px; color: var(--muted, #8a90a0); }
 .pdv-crumbs button { background: none; border: none; color: var(--accent, #46d1e0); cursor: pointer; padding: 0 2px; font: inherit; }
@@ -205,8 +207,21 @@ function chooseFiles(multiple = true) {
 }
 
 let current = null; // the open editor (one at a time)
+let placed = null; // where the editor was last moved to ({ x, y }), for the next one
 
-// Opens the editor over the page. `getPatch()` the device's patch now ({ name, text, files }),
+// Where a floating panel `w` × `h` goes in a window `W` × `H`: at `at` ({ x, y }, its top left)
+// if given, else centred; always inside the window, `margin` px from its edges where it fits.
+export function placePanel(w, h, W, H, at = null, margin = 8) {
+  const fit = (p, size, room) => {
+    if (size + 2 * margin > room) return Math.round(Math.max(0, (room - size) / 2));
+    return Math.round(Math.min(Math.max(p, margin), room - size - margin));
+  };
+  const x = at ? at.x : (W - w) / 2, y = at ? at.y : (H - h) / 2;
+  return { x: fit(x, w, W), y: fit(y, h, H) };
+}
+
+// Opens the editor in a floating panel inside the window (moved by its head, sized by its corner;
+// the page stays usable around it, and the editor has the keys while it has the focus). `getPatch()` the device's patch now ({ name, text, files }),
 // or null once the device is gone; `save(patch, label)` sets it as one undo step; `song` for
 // undo and for following changes; `title` the device's name.
 export function openEditor({ song, title, getPatch, save }) {
@@ -553,6 +568,7 @@ export function openEditor({ song, title, getPatch, save }) {
 
   // ---- Keys (kept from the page while the editor is open) ----
   const onKey = (e) => {
+    if (!overlay.contains(document.activeElement)) return;
     if (editing && editing.contains(e.target)) return;
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
@@ -567,7 +583,35 @@ export function openEditor({ song, title, getPatch, save }) {
     if (used) { e.preventDefault(); e.stopPropagation(); }
   };
   document.addEventListener('keydown', onKey, true);
-  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeIt(); });
+  // Moved by its head; kept inside the window as it moves, as the window changes and as it is sized.
+  const place = (at) => {
+    const p = placePanel(panel.offsetWidth, panel.offsetHeight, window.innerWidth, window.innerHeight, at);
+    panel.style.left = `${p.x}px`;
+    panel.style.top = `${p.y}px`;
+    return p;
+  };
+  head.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || e.target.closest('button')) return;
+    e.preventDefault();
+    panel.focus();
+    const x0 = e.clientX - panel.offsetLeft, y0 = e.clientY - panel.offsetTop;
+    head.setPointerCapture?.(e.pointerId);
+    panel.classList.add('moving');
+    const move = (ev) => { placed = place({ x: ev.clientX - x0, y: ev.clientY - y0 }); };
+    const up = () => {
+      head.removeEventListener('pointermove', move);
+      head.removeEventListener('pointerup', up);
+      head.removeEventListener('pointercancel', up);
+      panel.classList.remove('moving');
+    };
+    head.addEventListener('pointermove', move);
+    head.addEventListener('pointerup', up);
+    head.addEventListener('pointercancel', up);
+  });
+  panel.addEventListener('mousedown', () => { if (!panel.contains(document.activeElement)) panel.focus(); });
+  const keepIn = () => place({ x: panel.offsetLeft, y: panel.offsetTop });
+  window.addEventListener('resize', keepIn);
+  const sized = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(keepIn) : null;
   close.onclick = (e) => { e.stopPropagation(); closeIt(); };
   const off = song?.onChange?.(() => { if (!editing) refresh(); });
 
@@ -575,6 +619,8 @@ export function openEditor({ song, title, getPatch, save }) {
     document.removeEventListener('keydown', onKey, true);
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', onUp);
+    window.removeEventListener('resize', keepIn);
+    sized?.disconnect();
     off?.();
     overlay.remove();
     if (current?.overlay === overlay) current = null;
@@ -583,6 +629,8 @@ export function openEditor({ song, title, getPatch, save }) {
   document.body.append(overlay);
   current = { overlay, close: closeIt };
   refresh();
+  place(placed);
+  sized?.observe(panel);
   panel.focus();
   return current;
 }

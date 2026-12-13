@@ -30,14 +30,19 @@
 // the groove are one clip's at a time (open that clip alone).
 
 import * as L from '../../../core/lite.js';
+import { noteName } from '../../../core/lite.js';
 import * as N from './notes.js';
 import * as G from './notegen.js';
 import { Commands, keyName } from './commands.js';
 import { createStepView } from './stepseq.js';
+import { drumRackOf, padRows, padLabel, kickPad } from './drumpads.js';
+import { createRollOverflow } from './rollbar.js';
 
-const KEYS_W = 52;
+const KEYS_NARROW = 52; // the keys' width; a Drum Rack's pad names take more
+const KEYS_PADS = 96;
 const RULER = 18;
-const ROW = 11;
+const ROW_KEYS = 11; // a row's height; a Drum Rack's pads grow to fill the roll, up to ROW_PADS
+const ROW_PADS = 22;
 const EDGE = 6;
 const VEL_H = 64;
 const CC_H = 76;
@@ -47,7 +52,6 @@ const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const GRIDS = [4, 2, 1, 0.5, 0.25, 0.125, 0.0625, 1 / 3, 1 / 6, 1 / 12];
 const Q_KEY = 'ripple-lite:quantize';
 
-export const noteName = (p) => `${NAMES[p % 12]}${Math.floor(p / 12) - 1}`;
 export { snapBeat, shift } from './notes.js';
 
 // "1/16", "1/8T", "1 bar" for a grid in beats.
@@ -105,7 +109,13 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   const clipBeats = (c) => (st.src ? c.len / beat() : L.beatAt(tmap(), c.at + c.len) - L.beatAt(tmap(), c.at));
   const beatIn = (c, t) => c.offset + L.beatAt(tmap(), t) - L.beatAt(tmap(), c.at);
   const scale = () => L.scaleOf(clip()?.scale);
-  const rows = () => N.rowsOf(st.notes, st.fold, scale());
+  // A Drum Rack's clip (drumpads.js): folded to its pads ('pads'), named, the lowest at the bottom.
+  const rack = () => drumRackOf(song.tracks()[clip()?.lane ?? -1]);
+  const padMode = () => st.fold === 'pads' && !!rack();
+  const rows = () => (padMode() ? padRows(rack(), st.notes) : N.rowsOf(st.notes, st.fold === 'pads' ? null : st.fold, scale()));
+  const rowName = (p) => (padMode() ? padLabel(rack(), p) : noteName(p));
+  let KEYS_W = KEYS_NARROW;
+  let ROW = ROW_KEYS;
 
   function size() {
     const r = body.getBoundingClientRect();
@@ -121,6 +131,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   // or folded) fill the height above the velocity lane.
   function geo(list = rows()) {
     const c = clip();
+    const pads = padMode();
+    KEYS_W = pads ? KEYS_PADS : KEYS_NARROW;
+    ROW = ROW_KEYS;
     const W = canvas.width / devicePixelRatio, H = canvas.height / devicePixelRatio;
     const span = st.multi ? multiSpan() : null;
     const beats = span ? span.to - span.from : c ? clipBeats(c) : 4;
@@ -129,6 +142,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     // The controller lane at the bottom (when one is picked), the velocity lane above it.
     const velBottom = laneOn() ? Math.max(RULER + ROW + VEL_H, H - CC_H) : H;
     const bottom = Math.max(RULER + ROW, velBottom - VEL_H);
+    if (pads) ROW = Math.max(ROW_KEYS, Math.min(ROW_PADS, Math.floor((bottom - RULER) / Math.max(1, list.length))));
     const index = new Map(list.map((p, i) => [p, i]));
     const row = (y) => Math.max(0, Math.min(list.length - 1, Math.floor((y - RULER) / ROW) + st.scroll));
     return {
@@ -194,6 +208,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   // Scrolls the notes (or middle C) into view: centred when they fit, else the highest near the top.
   function home() {
     const k = geo();
+    // An empty Drum Rack clip shows its lowest pads, the kick at the bottom.
+    if (!st.notes.length && padMode()) { st.scroll = k.rows.length; clampScroll(k); return; }
     const ps = st.notes.length ? st.notes.map((n) => n.p) : [60, 72];
     const row = (p) => { const i = k.rows.findIndex((r) => r <= p); return i < 0 ? k.rows.length - 1 : i; };
     const top = row(Math.max(...ps)), low = row(Math.min(...ps));
@@ -214,6 +230,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     st.notes = st.multi ? multiNotes() : c.notes.map((n) => ({ ...n }));
     st.cc = L.ccLanesOf(c.cc);
     st.ccSel = null;
+    // A Drum Rack's clip opens folded to its pads (Live's); another clip unfolds from them.
+    if (rack()) st.fold = 'pads';
+    else if (st.fold === 'pads') st.fold = null;
     // A clip with a step pattern opens as steps (Live 13 keeps the clip's view).
     showSteps(!!c.seq && !st.multi);
     // A clip with lanes shows its first, if none is picked.
@@ -317,6 +336,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   }
 
   function setFold(f) {
+    // On a Drum Rack's clip Fold shows its pads, or every key.
+    if (f === 'notes' && rack()) f = 'pads';
     st.fold = st.fold === f ? null : f;
     if (st.fold === 'scale' && !scale().on) setScale({ on: true });
     home();
@@ -496,7 +517,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       const p = k.rows[i];
       const y = RULER + (i - st.scroll) * ROW;
       if (y > k.bottom) break;
-      const black = BLACK.has(p % 12);
+      const black = !padMode() && BLACK.has(p % 12);
       const inS = sc.on && N.inScale(p, sc);
       g.fillStyle = sc.on ? (inS ? '#151922' : '#0a0b0e') : black ? '#0b0c10' : '#12141a';
       g.fillRect(KEYS_W, y, k.W - KEYS_W, ROW);
@@ -508,9 +529,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       if (inS) { g.fillStyle = p % 12 === sc.root ? '#46d1e0' : 'rgba(70,209,224,0.55)'; g.fillRect(KEYS_W - 5, y, 3, ROW - 1); }
       if (p % 12 === 0 || folded) {
         g.fillStyle = black ? '#9aa0b0' : '#5b6070';
-        g.font = '9px system-ui';
+        g.font = ROW >= 16 ? '11px system-ui' : '9px system-ui';
         g.textBaseline = 'middle';
-        g.fillText(noteName(p), 4, y + ROW / 2);
+        g.fillText(rowName(p), 4, y + ROW / 2, KEYS_W - 8);
       }
     }
     // Grid
@@ -689,7 +710,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const k = geo();
     const sc = scale();
     let p = k.p(y);
-    if (sc.on) p = N.snapToScale(p, sc);
+    if (sc.on && !padMode()) p = N.snapToScale(p, sc); // a pad is a pad, in a scale or not
     return { p, t: Math.max(k.from, N.snapBeat(k.t(x) - st.grid / 2, st.grid)), d: st.lastLen, v: 100 };
   }
 
@@ -835,7 +856,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       const dt = N.snapBeat((x - d.x0) / k.ppb, grid);
       const drow = Math.round((y - d.y0) / ROW);
       st.notes = moveBy(d.start, dt, drow, d.rows);
-      st.hint = { x, y, text: noteName(st.notes[d.i].p) };
+      st.hint = { x, y, text: rowName(st.notes[d.i].p) };
     } else if (d.kind === 'resize') {
       const base = d.start[d.i];
       const end = Math.max(base.t + grid, N.snapBeat(k.t(x), grid));
@@ -1038,7 +1059,14 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   });
   const stepsGroup = group(stepsBtn);
   stepsGroup.classList.add('keep');
-  bar.append(name, stepsGroup, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(grooveSel, gMore, commitBtn), group(legatoBtn, revBtn, invBtn), group(genSel, xformSel), group(exprSel), group(laneSel, clearLane), el('span', 'spacer'), velLabel, chanceLabel, rangeLabel, el('span', 'roll-hint', 'Esc closes'));
+  const barGroups = {
+    scale: group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), quantise: group(qBtn, qMore), groove: group(grooveSel, gMore, commitBtn),
+    edit: group(legatoBtn, revBtn, invBtn), tools: group(genSel, xformSel), expr: group(exprSel), lane: group(laneSel, clearLane),
+    chance: chanceLabel, range: rangeLabel, hint: el('span', 'roll-hint', 'Esc closes'),
+  };
+  bar.append(name, stepsGroup, group(drawBtn, gridSel), barGroups.scale, barGroups.quantise, barGroups.groove, barGroups.edit, barGroups.tools, barGroups.expr, barGroups.lane, el('span', 'spacer'), velLabel, barGroups.chance, barGroups.range, barGroups.hint);
+  // What doesn't fit gives way into a "⋯" menu at the bar's end (rollbar.js).
+  const overflow = createRollOverflow({ bar, root, items: barGroups });
 
   // The groove pool's amounts: the global amount (0..130%) and the clip's groove's own.
   const slider = (max) => { const r = el('input', 'roll-amount'); r.type = 'range'; r.min = '0'; r.max = String(max); r.step = '1'; return r; };
@@ -1073,8 +1101,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   }
   gpop.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') { e.preventDefault(); closeGroovePop(); } });
 
-  // Keys typed in the bar's fields stay there; Esc hands the keys back to the roll.
-  bar.addEventListener('keydown', (e) => {
+  // Keys typed in the bar's fields (or the "⋯" menu's) stay there; Esc hands the keys back to the roll.
+  for (const x of [bar, overflow.menu]) x.addEventListener('keydown', (e) => {
     if (!e.target.matches('select, input')) return;
     e.stopPropagation();
     if (e.key === 'Escape') { e.target.blur(); st.focus = true; }
@@ -1128,7 +1156,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     rootSel.value = String(sc.root);
     modeSel.value = sc.mode;
     rootSel.disabled = modeSel.disabled = !sc.on;
-    foldBtn.classList.toggle('on', st.fold === 'notes');
+    foldBtn.classList.toggle('on', st.fold === 'notes' || st.fold === 'pads');
     foldScaleBtn.classList.toggle('on', st.fold === 'scale');
     laneOptions();
     laneSel.value = st.lane || '';
@@ -1237,9 +1265,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     return out;
   })), has);
   add('chance-field', 'Type the selection\'s chance', ['Alt+C'], () => { chanceIn.focus(); chanceIn.select(); }, has);
-  add('gen-euclid', 'Generate a Euclidean rhythm (5 hits in 16 steps) on the lowest selected pitch, or C1', [], () => {
+  add('gen-euclid', 'Generate a Euclidean rhythm (5 hits in 16 steps) on the lowest selected pitch, or the kick pad (C1)', [], () => {
     const sel = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
-    const pitch = sel.length ? Math.min(...sel.map((x) => x.p)) : 36;
+    const pitch = sel.length ? Math.min(...sel.map((x) => x.p)) : kickPad(rack());
     generate('Euclidean rhythm', (n) => G.euclid(n, { ...span(), grid: Math.min(st.grid, 0.25), steps: 16, pulses: 5, pitch }));
   });
   add('gen-seed', 'Generate random notes in the scale (again for another set)', [], () => {
@@ -1253,10 +1281,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const each = Math.max(st.grid, span().len / 4);
     generate('Stacks', (n) => G.stacks(n, { from: span().from, degrees: [1, 5, 6, 4], each, voices: 3, base: 48 + sc.root, scale: sc }));
   });
-  add('gen-rhythm', 'Generate a rhythm on the lowest selected pitch, or C1 (again for another)', [], () => {
+  add('gen-rhythm', 'Generate a rhythm on the lowest selected pitch, or the kick pad (C1) (again for another)', [], () => {
     rhythmCount += 1;
     const sel = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
-    const pitch = sel.length ? Math.min(...sel.map((x) => x.p)) : 36;
+    const pitch = sel.length ? Math.min(...sel.map((x) => x.p)) : kickPad(rack());
     generate('Rhythm', (n) => G.rhythm(n, { ...span(), grid: Math.min(st.grid, 0.25), steps: 16, density: 0.5, pattern: rhythmCount, pitch }));
   });
   add('gen-shape', 'Generate a line of notes along a shape, in the scale (again for the next shape)', [], () => {
@@ -1357,6 +1385,18 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       return y == null || y < RULER || y + ROW > k.bottom ? null : { x: r.left + (k.x(n.t) + k.x(n.t + n.d)) / 2, y: r.top + y + ROW / 2, ppb: k.ppb };
     },
     steps: () => (st.steps ? steps.pattern() : null), // the step pattern shown (for the browser test)
+    // The fold ('pads' on a Drum Rack's clip) and the rows in view, top down, with their names
+    // and page y (for the browser test).
+    get fold() { return st.fold; },
+    rowsShown() {
+      const k = geo(), r = canvas.getBoundingClientRect(), out = [];
+      for (let i = st.scroll; i < k.rows.length; i++) {
+        const y = RULER + (i - st.scroll) * ROW;
+        if (y + ROW > k.bottom) break;
+        out.push({ p: k.rows[i], name: rowName(k.rows[i]), y: r.top + y + ROW / 2, x: r.left + KEYS_W });
+      }
+      return out;
+    },
     close() { st.id = null; st.src = null; st.multi = null; st.focus = false; closePop(); },
     blur() { st.focus = false; },
   };

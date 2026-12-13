@@ -2,7 +2,13 @@
   --bg: #0b0c10; --panel: #12141a; --panel-2: #181b23; --line: #22262f; --text: #e8eaf0; --muted: #8a90a0;
   --accent: #46d1e0; --head-w: 208px; --bin-w: 220px; --bar-h: 52px; --track-h: 72px; --ruler-h: 50px; --dev-h: 190px;
 }
+:root { color-scheme: dark; }
 * { box-sizing: border-box; }
+/* Native selects in the app's colours (a card that styles its own keeps its look). */
+select { background-color: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; font: inherit; font-size: 12px; padding: 2px 4px; }
+select:focus-visible { outline: none; border-color: var(--accent); }
+select:disabled { opacity: 0.45; }
+option, optgroup { background: var(--panel-2); color: var(--text); }
 html, body { height: 100%; margin: 0; overflow: hidden; }
 body { background: var(--bg); color: var(--text); font: 13px/1.35 system-ui, -apple-system, 'Segoe UI', sans-serif; user-select: none; }
 button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 6px 12px; font: inherit; cursor: pointer; transition: border-color 0.12s, background 0.12s; }
@@ -118,7 +124,8 @@ button.ghost.on { background: transparent; color: var(--accent); border-color: v
 /* Its height: the splitter's (splitter.js, remembered), never so tall the timeline loses its room. */
 :root { --dev-h: min(var(--dev-panel-h, 190px), calc(100vh - var(--bar-h) - 140px)); }
 .panel-split { position: fixed; left: var(--browser-w, 0px); right: 0; bottom: calc(var(--dev-h) - 4px); height: 8px; z-index: 8; cursor: ns-resize; touch-action: none; outline: none; }
-.panel-split::after { content: ''; position: absolute; left: 50%; top: 3px; width: 36px; height: 2px; margin-left: -18px; border-radius: 1px; background: var(--line); opacity: 0; transition: opacity 0.12s; }
+/* Its grip is always shown (as Live's Detail View border is): three dots' worth of line, lit on hover. */
+.panel-split::after { content: ''; position: absolute; left: 50%; top: 2px; width: 44px; height: 4px; margin-left: -22px; border-radius: 2px; background: #3a4050; opacity: 0.9; transition: background 0.12s, opacity 0.12s; }
 .panel-split:hover::after, .panel-split:focus-visible::after, body.panel-resizing .panel-split::after { opacity: 1; background: var(--accent); }
 .panel-split:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
 body.panel-resizing, body.panel-resizing * { cursor: ns-resize !important; user-select: none; }
@@ -127,6 +134,9 @@ body.no-devices { --dev-h: 0px; }
 body.no-devices .devices { display: none; }
 .devices { position: absolute; left: 0; right: 0; bottom: 0; height: var(--dev-h); display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); overflow-x: auto; align-items: stretch; }
 .devices .spacer { flex: 1; min-width: 8px; }
+/* splitter.js measures each card's own height this way (not stretched to the panel), for a moment. */
+.devices.fit-measure { align-items: flex-start; }
+.devices.fit-measure .pdv-preview { height: 92px; }
 /* A frozen track (Freeze): its chain greyed and inert, a banner with Unfreeze; its head ice blue. */
 .devices .frozen-banner { flex: 0 0 auto; display: flex; flex-direction: column; justify-content: center; gap: 8px; max-width: 220px; padding: 8px 10px; border: 1px solid #6fb6e0; border-radius: 6px; background: #13222c; color: #bfe6ff; font-size: 12px; }
 .devices .frozen-banner button { align-self: flex-start; }
@@ -245,6 +255,17 @@ select.roll-select { max-width: 132px; }
 input.roll-vel { width: 68px; padding: 2px 6px; font: 600 11px ui-monospace, Consolas, monospace; height: 23px; }
 input.roll-vel:disabled { opacity: 0.45; }
 .roll-hint { color: var(--muted); font-size: 11px; opacity: 0.7; }
+/* Nothing in the tool bar shrinks: what doesn't fit goes into the "⋯" (rollbar.js) instead. */
+.roll > .roll-bar > :not(.spacer) { flex: none; }
+/* The tool bar's "⋯" (rollbar.js): what doesn't fit, in a menu under the bar's end. */
+button.roll-btn.roll-overflow { flex: none; width: 30px; padding: 3px 0; font-size: 14px; line-height: 1; }
+button.roll-btn.roll-overflow[hidden] { display: none; }
+button.roll-btn.roll-overflow.on { background: rgba(70, 209, 224, 0.12); border-color: var(--accent); color: var(--accent); }
+.roll-more-menu { position: absolute; top: 36px; right: 6px; z-index: 7; max-width: calc(100% - 12px); max-height: calc(100% - 44px); overflow: auto; padding: 6px; display: grid; gap: 4px; background: var(--panel); border: 1px solid #333949; border-radius: 10px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); }
+.roll-more-menu[hidden] { display: none; }
+.roll-more-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 3px 4px 3px 8px; border-radius: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.roll-more-row:hover { background: var(--panel-2); color: var(--text); }
+.roll-more-row > .roll-group { padding-left: 0; border-left: 0; }
 .roll-pop { position: absolute; top: 38px; width: 230px; z-index: 6; background: var(--panel); border: 1px solid #333949; border-radius: 10px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); padding: 12px 14px; display: grid; gap: 10px; }
 .roll-pop[hidden] { display: none; }
 .roll-pop-title { font-weight: 600; font-size: 12px; }
@@ -646,8 +667,9 @@ button.br-cat.br-add:hover { color: var(--accent); }
 .k-sample .br-ic { background: #ff7ac6; border-radius: 50%; }
 .k-clip .br-ic { background: #f5e663; }
 .k-note .br-ic { visibility: hidden; }
-.br-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.br-hint { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; color: #5b6070; font-size: 11px; }
+.br-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Names take the width before paths: the path gets what is left, and gives way first. */
+.br-hint { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #5b6070; font-size: 11px; }
 input.br-rename { width: 100%; padding: 1px 4px; font-size: 12px; }
 .br-foot { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-top: 1px solid var(--line); }
 .br-foot button { font-size: 11px; padding: 3px 8px; }
@@ -864,7 +886,7 @@ select.mod-target, select.smp-slice-by { font-size: 11px; max-width: 170px; heig
 .hybrid-ir { align-items: center; gap: 8px; }
 
 /* The step sequencer view (stepseq.js), in the piano roll's place. */
-.roll.steps .roll-bar > .roll-group:not(.keep), .roll.steps .roll-bar > .roll-label { display: none; }
+.roll.steps .roll-bar > .roll-group:not(.keep), .roll.steps .roll-bar > .roll-label, .roll.steps .roll-more-row, .roll.steps .roll-overflow { display: none; }
 .seq-view { position: absolute; inset: 0; display: flex; flex-direction: column; --seq-head: 384px; }
 .seq-view[hidden] { display: none; }
 .seq-bar { height: 30px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -1055,7 +1077,13 @@ button.pt-aud.on { background: var(--c); border-color: var(--c); color: #0d0f14;
 .pt-sel { position: absolute; background: rgba(255, 255, 255, 0.18); outline: 1px solid rgba(255, 255, 255, 0.6); pointer-events: none; border-radius: 2px; }
 .pt-ph { position: absolute; top: 0; bottom: 0; width: 1px; left: calc(var(--nw) + (100% - var(--nw)) * var(--ph, 0)); background: #fff; opacity: 0.8; pointer-events: none; }
 .pd-warn { color: #e8a33a; margin-left: 6px; font-size: 12px; cursor: help; }
-.pd-library { font-size: 11px; max-width: 130px; }
+.pd-library { font-size: 11px; max-width: 130px; height: 23px; }
+/* A patch card in two columns: the patch's name, buttons and tabs, then the view chosen. It
+   stays within the window: the Patch view's drawing gives way first (pd-view.js). */
+.device.pdpatch .plug-body { display: grid; grid-template-columns: minmax(0, 250px) minmax(0, auto); grid-auto-flow: row; column-gap: 12px; row-gap: 4px; align-items: start; }
+.device.pdpatch .plug-body > :not(.pd-view) { grid-column: 1; }
+.device.pdpatch .plug-body > .pd-view { grid-column: 2; grid-row: 1 / span 6; }
+.device.pdpatch .pd-tabs { margin: 2px 0 0; flex-wrap: wrap; }
 .pd-tabs { display: flex; gap: 2px; margin: 6px 0 4px; }
 .pd-tab { font-size: 11px; padding: 2px 8px; border-radius: 4px; background: transparent; border: 1px solid rgba(255,255,255,0.12); color: inherit; opacity: 0.7; cursor: pointer; }
 .pd-tab.on { opacity: 1; background: rgba(255,255,255,0.1); }

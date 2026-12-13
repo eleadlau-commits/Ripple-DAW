@@ -329,7 +329,7 @@ Each pass becomes a take, and the takes show as lanes under the track, as in Abl
 take plays in the main lane. Drag across a take lane to select part of it (a click selects the
 stretch of the comp under it, and a take's name selects all of it). Enter puts the selection in
 the comp, and ↑ ↓ give the selected range to the take above or below. Where two parts of the comp
-meet they crossfade over 10 ms. Ctrl+Shift+T shows or hides a track's take lanes. The comp is
+meet they crossfade over 10 ms. Ctrl+Alt+U shows or hides a track's take lanes. The comp is
 ordinary clips, so it can be edited, undone and saved, and Flowstate sees one recording with
 its takes.
 
@@ -419,7 +419,7 @@ check page is `app/web/engine-check.html`.
 | Tab | Session View (the clip-launch grid) or back to the arrangement |
 | Ctrl+Shift+M | New MIDI clip (one bar) at the playhead; the track becomes an instrument track |
 | Ctrl+Alt+I | Instrument track or audio track |
-| Ctrl+Shift+T | Show or hide the selected track's take lanes |
+| Ctrl+Alt+U | Show or hide the selected track's take lanes |
 | Enter, ↑ ↓ (take lanes) | Put the selected take range in the comp; the take above or below plays it |
 | Ctrl+Shift+E | Open the selected MIDI clip in the piano roll (or double-click it); Esc closes |
 | Ctrl+Shift+K | Computer MIDI keyboard: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity |
@@ -430,7 +430,7 @@ check page is `app/web/engine-check.html`.
 | Ctrl+Alt+T | Insert a return track |
 | Ctrl+K, Ctrl+Shift+P | All commands: fuzzy search, the ones you ran last first, each with its keys |
 | Ctrl+, | Keyboard shortcuts: change any command's keys (a key in use says where; Reset; Export and Import as JSON; kept on this computer) |
-| Ctrl+T, Ctrl+Alt+Shift+T | Insert an audio or MIDI track after the selected one; drag a track's head to move it, Ctrl+Alt+↑ ↓; Ctrl+Delete deletes |
+| Ctrl+T, Ctrl+Shift+T | Insert an audio or MIDI track after the selected one; drag a track's head to move it, Ctrl+Alt+↑ ↓; Ctrl+Delete deletes |
 | Ctrl+Alt+Shift+M, D, B | The mixer, the devices or the browser in a window of their own (again, or closing it: back) |
 
 The devices along the bottom belong to the selected track: an EQ (low cut, low and high shelves,

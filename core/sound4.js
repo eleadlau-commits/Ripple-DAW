@@ -32,6 +32,7 @@
 //                slices: [starts as shares of the sample, in order] (up to MAX_SLICES) }
 
 import { DEVICE_KINDS } from './devices/registry.js';
+import { noteName } from './notes.js';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -375,10 +376,9 @@ export function keepProbes(slots, ids) {
 export const probeOf = (slots, id) => probeOwners.get(slots)?.get(id) ?? 0;
 
 // A pitch in Hz as a note: { note (MIDI, rounded), name, cents }.
-const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 export function pitchNote(hz, a4 = 440) {
   if (!(hz > 0)) return null;
   const n = 69 + 12 * Math.log2(hz / a4);
   const note = Math.round(n);
-  return { note, name: `${NOTE_NAMES[((note % 12) + 12) % 12]}${Math.floor(note / 12) - 2}`, cents: Math.round((n - note) * 100) };
+  return { note, name: noteName(note), cents: Math.round((n - note) * 100) };
 }

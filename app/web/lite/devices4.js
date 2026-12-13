@@ -9,6 +9,7 @@
 // range it sweeps.
 
 import * as L from '../../../core/lite.js';
+import { noteName } from '../../../core/lite.js';
 import { xOfFreq as xOf } from './eqcurve.js';
 
 const hz = (f) => (Math.abs(f) >= 1000 ? `${(f / 1000).toFixed(Math.abs(f) >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
@@ -19,8 +20,6 @@ const signed = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
 const semis = (v) => `${v > 0 ? '+' : ''}${Math.round(v)} st`;
 const cents = (v) => `${v > 0 ? '+' : ''}${Math.round(v)} ct`;
 const oct = (v) => `${v.toFixed(1)} oct`;
-const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const noteName = (n) => { const r = Math.round(n); return `${NOTE[((r % 12) + 12) % 12]}${Math.floor(r / 12) - 2}`; };
 const noteHz = (n) => 440 * 2 ** ((n - 69) / 12);
 const nearest = (list, beats) => list.reduce((best, [b], i) => (Math.abs(b - beats) < Math.abs(list[best][0] - beats) ? i : best), 0);
 

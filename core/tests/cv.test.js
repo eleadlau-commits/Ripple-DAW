@@ -13,7 +13,8 @@ import { pulseFrames, cvClockOutOf } from '../devices/cv-clock.js';
 import { cvInstrumentOf, cvInstrumentFloats, cvNoteVolts, calibrated, calibrationSummary } from '../devices/cv-instrument.js';
 import { cvTriggersOf, cvTriggersFloats, triggersFor } from '../devices/cv-triggers.js';
 import { monitorSince } from '../devices/midi-monitor.js';
-import { boardSlot, monitorEntries, monitorLine, calibrationOf, MONITOR_WORDS, BOARD_WORDS, noteName } from '../devices/cv-card.js';
+import { boardSlot, monitorEntries, monitorLine, calibrationOf, MONITOR_WORDS, BOARD_WORDS } from '../devices/cv-card.js';
+import { noteName } from '../notes.js';
 
 // The engine's FLOATS for each (cv_*.rs, midi_monitor.rs).
 const ENGINE_FLOATS = { cvUtility: 15, cvLfo: 15, cvShaper: 46, cvEnvFollower: 10, cvIn: 8, cvClockIn: 6, cvClockOut: 8, midiMonitor: 2 };
