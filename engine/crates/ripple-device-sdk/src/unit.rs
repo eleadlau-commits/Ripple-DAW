@@ -22,7 +22,7 @@ pub fn key_of(v: &[f32]) -> Option<usize> {
 
 /// The sidechain number `i` of a device's numbers names (`1 +` its index; 0, or anything
 /// past the sidechains, names none). A Vocoder names its carrier this way too
-/// (`ripple_engine::fx2::VocoderUnit`).
+/// (`ripple_engine::kinds::vocoder::VocoderUnit`).
 pub fn key_at(v: &[f32], i: usize) -> Option<usize> {
     let k = f(v, i);
     (k >= 1.0 && k < SIDECHAINS as f32 + 1.0).then(|| k as usize - 1)

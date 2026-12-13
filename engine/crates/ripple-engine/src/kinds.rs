@@ -34,7 +34,7 @@ macro_rules! registry {
 
 registry! {
     // Kinds in the shared files they were first written in (each has `pub const KINDS`).
-    kinds: [chain, units, fx2, fx3, fx4, modulators, instparams, analog, electric],
+    kinds: [chain, units, modulators, instparams, analog, electric],
     // Instruments in files of their own at the crate root (each has `pub const INSTRUMENTS`).
     instruments: [analog, electric],
     // Devices in files of their own under src/kinds/: one line each.
@@ -96,6 +96,26 @@ registry! {
         cv_instrument,
         cv_triggers,
         midi_monitor,
+        // Effects rounds two to four (M28): first written in shared files, now one each.
+        echo,
+        drum_buss,
+        roar,
+        shifter,
+        vocoder,
+        hybrid,
+        beat_repeat,
+        grain_delay,
+        amp,
+        cabinet,
+        corpus,
+        spectral_resonator,
+        spectral_time,
+        pedal,
+        erosion,
+        vinyl,
+        resonators,
+        spectrum,
+        tuner,
     ],
 }
 

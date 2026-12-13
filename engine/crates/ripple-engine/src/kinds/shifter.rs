@@ -16,11 +16,87 @@
 //!   right channel the other way. Feedback sends the output back in (the barber-pole effect).
 //! * **Ring** multiplies by a sine: both sidebands.
 
+use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::db_to_gain;
 use crate::fx2::flush;
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::interp::ring_for;
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 19;
+/// How many numbers its settings take.
+pub const FLOATS: usize = SHIFTER_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "shifter", FLOATS, Role::Audio, |m| {
+    shifter_unit_at(m.sample_rate)
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// What it rings on for, seconds.
+const SHORT_TAIL_S: f32 = 0.5;
+
+/// Shifter: its grain lines made with it.
+pub struct ShifterUnit(Shifter);
+
+/// A new Shifter at the standard rate (control side: allocates).
+pub fn shifter_unit() -> Box<dyn Unit> {
+    shifter_unit_at(SAMPLE_RATE as f32)
+}
+
+/// A new Shifter at sample rate `fs` (control side: allocates).
+pub fn shifter_unit_at(fs: f32) -> Box<dyn Unit> {
+    let mut s = Shifter::at_rate(fs);
+    let _ = s.give(Box::new(ShifterLines::at_rate(fs)));
+    Box::new(ShifterUnit(s))
+}
+
+impl Unit for ShifterUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = ShifterSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
+        self.0.process(l, r);
+    }
+    fn tail(&self, _frames_per_beat: f64) -> u64 {
+        if self.0.on() {
+            (SHORT_TAIL_S * self.0.fs) as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// The numbers the kind reads for these settings (the inverse of `from_floats`).
+pub fn shifter_floats(s: &ShifterSettings) -> [f32; FLOATS] {
+    let b = |x: bool| x as u32 as f32;
+    [
+        b(s.on),
+        s.mode as u32 as f32,
+        s.semis,
+        s.fine,
+        s.window_ms,
+        s.freq,
+        b(s.wide),
+        s.feedback,
+        s.lfo_amount,
+        s.lfo_rate,
+        s.mix,
+    ]
+}
+
+// ---- The DSP ----
+
+/// The standard rate, for the tests.
+#[cfg(test)]
 const FS: f32 = SAMPLE_RATE as f32;
+
 pub const SHIFTER_FLOATS: usize = 11;
 /// The input ring, per channel (a power of two: room for a 4x shift of a 100 ms window).
 const RING: usize = 1 << 15;
@@ -109,7 +185,8 @@ const HILBERT_A: [f32; 4] = [0.692_387_8, 0.936_065_4, 0.988_229_5, 0.998_748_8]
 const HILBERT_B: [f32; 4] = [0.402_192_1, 0.856_171_1, 0.972_290_9, 0.995_288_5];
 
 /// Splits a signal into two outputs a quarter cycle apart, flat in level, across 20 Hz to
-/// 20 kHz (within about a degree, at 44.1 or 48 kHz).
+/// 20 kHz (within about a degree, at 44.1 or 48 kHz; the band is a share of the rate, so at
+/// 96 kHz its low end is about 40 Hz).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Hilbert {
     /// Per path and section: the last two inputs and outputs.
@@ -166,8 +243,16 @@ pub struct ShifterLines {
 
 impl Default for ShifterLines {
     fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
+impl ShifterLines {
+    /// The rings for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let len = ring_for(RING, fs);
         Self {
-            ring: [vec![0.0; RING], vec![0.0; RING]],
+            ring: [vec![0.0; len], vec![0.0; len]],
         }
     }
 }
@@ -185,13 +270,16 @@ fn tap(buf: &[f32], write: usize, delay: f32) -> f32 {
     let d = delay.max(1.0);
     let whole = d as usize;
     let f = d - whole as f32;
-    let a = buf[write.wrapping_sub(whole) & (RING - 1)];
-    let b = buf[write.wrapping_sub(whole + 1) & (RING - 1)];
+    let mask = buf.len() - 1;
+    let a = buf[write.wrapping_sub(whole) & mask];
+    let b = buf[write.wrapping_sub(whole + 1) & mask];
     a + (b - a) * f
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Shifter {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ShifterSettings,
     mem: Option<Box<ShifterLines>>,
     write: usize,
@@ -206,8 +294,9 @@ pub struct Shifter {
 /// The best place for a grain to start, between `lo` and `hi` frames back: where the input
 /// (mono, `l` + `r`) looks most like what a head `other` frames back is about to read.
 fn best_start(l: &[f32], r: &[f32], write: usize, other: f32, lo: f32, hi: f32) -> f32 {
+    let mask = l.len() - 1;
     let at = |d: usize, j: usize| {
-        let i = write.wrapping_sub(d).wrapping_add(j) & (RING - 1);
+        let i = write.wrapping_sub(d).wrapping_add(j) & mask;
         l[i] + r[i]
     };
     let o = other as usize;
@@ -241,7 +330,29 @@ fn best_start(l: &[f32], r: &[f32], write: usize, other: f32, lo: f32, hi: f32) 
     best.1 as f32
 }
 
+impl Default for Shifter {
+    fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
 impl Shifter {
+    /// A Shifter for sample rate `fs` (its rings come with [`Shifter::give`]).
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            s: ShifterSettings::default(),
+            mem: None,
+            write: 0,
+            grains: Default::default(),
+            hilbert: Default::default(),
+            phase: 0.0,
+            lfo: 0.0,
+            last: [0.0; 2],
+            gains: [0.0; 2],
+        }
+    }
+
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -253,7 +364,7 @@ impl Shifter {
     pub fn set(&mut self, s: &ShifterSettings) {
         if s.on && !self.s.on {
             self.gains = Self::gains(s);
-            let w = s.window_ms * 0.001 * FS;
+            let w = s.window_ms * 0.001 * self.fs;
             self.grains = [
                 Grain {
                     t: 0.0,
@@ -280,13 +391,15 @@ impl Shifter {
         let n = left.len();
         let to = Self::gains(&s);
         let from = self.gains;
-        let lfo_step = s.lfo_rate / FS;
+        let fs = self.fs;
+        let lfo_step = s.lfo_rate / fs;
         match s.mode {
             ShiftMode::Pitch => {
                 let Some(mem) = &mut self.mem else { return };
-                let w = s.window_ms * 0.001 * FS;
-                let search = (0.01 * FS).min(0.5 * w);
+                let w = s.window_ms * 0.001 * fs;
+                let search = (0.01 * fs).min(0.5 * w);
                 let [rl, rr] = &mut mem.ring;
+                let len = rl.len();
                 for i in 0..n {
                     let t = (i + 1) as f32 / n as f32;
                     let wet = from[0] + (to[0] - from[0]) * t;
@@ -294,7 +407,7 @@ impl Shifter {
                     let (l, r) = (left[i], right[i]);
                     rl[self.write] = l;
                     rr[self.write] = r;
-                    self.write = (self.write + 1) & (RING - 1);
+                    self.write = (self.write + 1) & (len - 1);
                     let lfo = (std::f32::consts::TAU * self.lfo).sin();
                     self.lfo = (self.lfo + lfo_step).fract();
                     let semis = s.semis + s.fine * 0.01 + 12.0 * s.lfo_amount * lfo;
@@ -321,7 +434,7 @@ impl Shifter {
                         }
                         let gr = &mut self.grains[g];
                         let win = 0.5 - 0.5 * (std::f32::consts::TAU * gr.t / w).cos();
-                        let d = gr.delay.clamp(MARGIN, (RING - 4) as f32);
+                        let d = gr.delay.clamp(MARGIN, (len - 4) as f32);
                         ol += win * tap(rl, self.write, d);
                         or += win * tap(rr, self.write, d);
                         gr.delay += 1.0 - ratio;
@@ -342,7 +455,7 @@ impl Shifter {
                     let hz = s.freq + 500.0 * s.lfo_amount * lfo;
                     let ph = std::f64::consts::TAU * self.phase;
                     let (sn, cs) = (ph.sin() as f32, ph.cos() as f32);
-                    self.phase = (self.phase + hz as f64 / FS as f64).rem_euclid(1.0);
+                    self.phase = (self.phase + hz as f64 / fs as f64).rem_euclid(1.0);
                     let x = [left[i], right[i]];
                     let mut y = [0.0f32; 2];
                     for c in 0..2 {
@@ -502,5 +615,15 @@ mod tests {
         let s = ShifterSettings::from_floats(&v).unwrap();
         assert_eq!(s.mode, ShiftMode::Frequency);
         assert_eq!(s.window_ms, 100.0);
+    }
+
+    #[test]
+    fn the_numbers_come_back_as_its_settings() {
+        let sh = ShifterSettings {
+            on: true,
+            mode: ShiftMode::Ring,
+            ..Default::default()
+        };
+        assert_eq!(ShifterSettings::from_floats(&shifter_floats(&sh)), Some(sh));
     }
 }

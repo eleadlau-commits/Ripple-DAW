@@ -21,10 +21,48 @@
 //! their own positions. The modes sit in plain arrays the compiler runs side by side (SIMD), and
 //! their coefficients are worked out when a setting changes, never per sample.
 
-use crate::effects::{svf_g, svf_k, FilterKind, Svf, SvfCoefs};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
+use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
 use crate::fx::db_to_gain;
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::svf::svf_g_at;
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 27;
+/// How many numbers its settings take.
+pub const FLOATS: usize = CORPUS_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "corpus", FLOATS, Role::Audio, |m| {
+    Box::new(CorpusUnit(Corpus::at_rate(m.sample_rate)))
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// Corpus as the free chain runs it.
+#[derive(Default)]
+pub struct CorpusUnit(Corpus);
+
+impl Unit for CorpusUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = CorpusSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
+        self.0.process(l, r);
+    }
+    fn tail(&self, _frames_per_beat: f64) -> u64 {
+        self.0.tail()
+    }
+}
+
+// ---- The DSP ----
+
+/// The standard rate.
 const FS: f32 = SAMPLE_RATE as f32;
 /// How many numbers [`CorpusSettings::from_floats`] reads.
 pub const CORPUS_FLOATS: usize = 17;
@@ -269,6 +307,8 @@ pub fn resonator_at(freq: f32, t60: f32, fs: f32) -> (f32, f32, f32) {
 
 #[derive(Debug, Clone)]
 pub struct Corpus {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: CorpusSettings,
     /// Per mode: the recursion's coefficients, input gain, the two pickups' weights, and state.
     c1: [f32; MODES],
@@ -286,7 +326,15 @@ pub struct Corpus {
 
 impl Default for Corpus {
     fn default() -> Self {
+        Self::at_rate(FS)
+    }
+}
+
+impl Corpus {
+    /// A Corpus for sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut c = Self {
+            fs,
             s: CorpusSettings::default(),
             c1: [0.0; MODES],
             c2: [0.0; MODES],
@@ -296,16 +344,14 @@ impl Default for Corpus {
             y1: [0.0; MODES],
             y2: [0.0; MODES],
             filter: [Svf::default(); 2],
-            hp: SvfCoefs::new(svf_g(20.0), svf_k(0.0)),
-            lp: SvfCoefs::new(svf_g(20_000.0), svf_k(0.0)),
+            hp: SvfCoefs::new(svf_g_at(20.0, fs), svf_k(0.0)),
+            lp: SvfCoefs::new(svf_g_at(20_000.0, fs), svf_k(0.0)),
             open: true,
         };
         c.set(&CorpusSettings::default());
         c
     }
-}
 
-impl Corpus {
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -313,7 +359,7 @@ impl Corpus {
     /// Frames it rings on after its input stops.
     pub fn tail(&self) -> u64 {
         if self.s.on {
-            (self.s.t60() * FS) as u64
+            (self.s.t60() * self.fs) as u64
         } else {
             0
         }
@@ -331,11 +377,12 @@ impl Corpus {
             _ => s.material,
         };
         let pi = std::f32::consts::PI;
+        let fs = self.fs;
         let mut total = 0.0;
         for k in 0..MODES {
             let ratio = ratios[k] * ratios[k].powf(0.12 * s.inharmonic);
             let f = f0 * ratio;
-            if f > 0.45 * FS {
+            if f > 0.45 * fs {
                 self.c1[k] = 0.0;
                 self.c2[k] = 0.0;
                 self.b[k] = 0.0;
@@ -344,7 +391,7 @@ impl Corpus {
                 continue;
             }
             let t = t60 * ratio.powf(-1.5 * material);
-            let (c1, c2, g) = resonator(f, t);
+            let (c1, c2, g) = resonator_at(f, t, fs);
             let (a, b) = shapes[k];
             let at = |x: f32| (pi * a * (0.02 + 0.96 * x) + b).sin();
             let mut level = ratio.powf(0.6 * s.brightness - 0.5) * at(s.hit);
@@ -369,8 +416,11 @@ impl Corpus {
         }
         self.open = s.filter_width >= 9.99;
         let half = (0.5 * s.filter_width).exp2();
-        self.hp = SvfCoefs::new(svf_g(s.filter_freq / half), svf_k(0.1));
-        self.lp = SvfCoefs::new(svf_g((s.filter_freq * half).min(0.45 * FS)), svf_k(0.1));
+        self.hp = SvfCoefs::new(svf_g_at(s.filter_freq / half, fs), svf_k(0.1));
+        self.lp = SvfCoefs::new(
+            svf_g_at((s.filter_freq * half).min(0.45 * fs), fs),
+            svf_k(0.1),
+        );
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {

@@ -250,6 +250,7 @@ const MERGED = {
   ],
   M28: [
     ['W5 The mixer as Live 13', /Unsolo on the master/],
+    ['legacy-b Effects rounds two to four on any rate', /Nineteen effects \(Echo to Tuner\)/],
   ],
 };
 

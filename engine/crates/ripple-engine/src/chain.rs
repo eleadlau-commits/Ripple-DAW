@@ -48,11 +48,11 @@ pub const UNIT_AUTOS: usize = 64;
 pub const DEPTH: usize = 4;
 /// The racks' kinds (every other kind lives with its device and is listed in
 /// [`crate::kinds`], the device registry). Codes 1..15 are the round-one devices
-/// ([`crate::units`]); 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three
-/// ([`crate::fx3`], [`crate::kinds::auto_pan`]), 30 and 31 are free for new audio effects,
+/// ([`crate::units`]); 16..21 are effects round two, 22..29 effects round three (each in its own
+/// file in [`crate::kinds`]), 30 and 31 are free for new audio effects,
 /// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..76 are
 /// effects round six (instrument parameter kinds, [`crate::instparams`], take 96 on), 78..83 are effects round four
-/// ([`crate::fx4`]) and 84..86 the modulators ([`crate::modulators`]); new kinds take 87 on.
+/// ([`crate::kinds`]) and 84..86 the modulators ([`crate::modulators`]); new kinds take 87 on.
 pub const KINDS: &[KindInfo] = &[
     // A Multiband Rack's linear-phase filters follow its numbers (crate::splitter).
     KindInfo::new(RACK, "rack", RACK_FLOATS, Role::Rack, |_| {
