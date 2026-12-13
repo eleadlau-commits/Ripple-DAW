@@ -198,6 +198,36 @@ of its recording and their levels 0..1) · `renameGroove {groove, name}` ·
 MIDI or audio clip; `''` none) · `commitGroove {id, hits?}` (MIDI: the notes move; audio: warp
 markers at the transients).
 
+Recording and capture (M30 songrec, `src/cmd/rec.rs`; the JavaScript it replaced is the oracle of
+`core/tests/song-rs-rec.test.js`, kept in `core/tests/rec-oracle.js`). The page keeps what
+belongs to the live input (the note events as played, loop passes, punch, MPE expression:
+`capture.js`; Capture's tempo found from the playing; which tracks are armed); what becomes of
+them in the song is Rust's, one undo step a take, a pass or a capture:
+
+`recordMidi {lanes, from, to, notes, grid?, merge?, name?, cc?}` (Record MIDI, loop record
+MIDI and Capture MIDI while playing: notes in song seconds into a clip per instrument track, or,
+with `merge` (overdub, loop passes), into the clip under them, which grows; answers each lane's
+clip) · `captureLoop {lanes, at, bars, notes, bpm?}` (Capture while stopped: the tempo found,
+the clips from the bar the playhead is in, a loop over them) · `captureSlots {lanes, notes,
+beats | at, to, grid, from?}` (Capture in Session View: into each lane's first empty slot from
+scene `from`, a new scene when there is none) · `recordSlot {lane, scene, at, end, rate, notes,
+name?, passes?, pass?, take?}` (a MIDI Session Record landing: frames as the engine counts;
+loop recording's passes as takes) · `clipToSlot {id, lane, scene}` (Copy clip to slot) ·
+`slotToArrangement {lane, slot, at, base?, end, mime?}` (Record Session into Arrangement, one
+per stretch, the list one step) · `compToArrangement {lane, scene, at}` ·
+`setSlotEnvelope {lane, scene, key, points}` (a slot's clip envelope from the clip editor,
+Session Record's automation and Capture Automation) · `endFollow {bpm}` (following an outside
+tempo ended: each followed tempo is a quiet `setTempo`; this makes one step from the song at
+`bpm` to the song as it is, every edit made meanwhile kept).
+
+A recorded automation pass written while a controller's glide has a live step open joins that
+step (`song.settle(cmds)`, `song.commandLive`): still one undo step. Giving a track without an
+instrument one before a capture (lite.js setTrack's `instrument`) is still JS (the instruments
+family), made in the same step (`song.editThen`). Where Rust and the JS differ: Comp to
+Arrangement's take lanes are set by Rust's setTrack (only `takeLanes` written; lite.js wrote the
+whole track in its normal form: the same track to tracksOf), and a note's unknown fields are
+kept.
+
 Saved: `room.groove {amount, grooves: {[id]: {timing, random, velocity, base?, quantize?}},
 custom?: [{id, name, len, hits, base}]}` and a clip's `groove` (MIDI clips, MIDI slots, and memo
 items). The pool's questions need no song: `song_groove` (`lib.groove({q})` in
@@ -431,19 +461,18 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
 1. Port lite.js's edits to commands, most used first (tracks, devices; M29 did tempo, sections,
    the loop, session and track automation), each with its differential test in
    `song-rs.test.js`. Of M29's family these still edit the page's copy: the automation of
-   return tracks and the master, recording automation during a controller's glide (a live
-   step), clip-envelope writes made through a clip editor's write function, Capture MIDI (a
-   tempo, a track, clips and the loop at once) and Capture into slots, Copy clip to slot (from
-   the arrangement), Record Session into Arrangement and Comp to Arrangement, a MIDI file's
-   tempo on import, a tempo followed from MIDI clock or Link (no undo step), and the control
-   surface's scene and slot edits. Until then they go over as
+   return tracks and the master (recording automation during a controller's glide, clip-envelope
+   writes from a clip editor, Capture MIDI and Capture into slots, Copy clip to slot, Record
+   Session into Arrangement, Comp to Arrangement and a tempo followed from MIDI clock or Link
+   are commands since M30: see "Recording and capture"), a MIDI file's tempo on import, and the
+   control surface's scene and slot edits. Until then they go over as
    generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
    fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
    drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.
    The arrangement's clip edits are done (M29): move, nudge, copy, paste, duplicate, split,
    trim, fade, crossfade, delete, warp and warp markers, clip envelopes, crop, reverse,
-   consolidate, comping and the time edits call the commands above. Still in JS: MIDI
-   recording and capture (with the track edits they make), stem placement (stemrange.js),
+   consolidate, comping and the time edits call the commands above, and (M30) MIDI recording
+   and capture. Still in JS: stem placement (stemrange.js),
    bounce placement, MIDI file import, Convert to MIDI, the control surface's step and quantise
    edits, and Commit groove.
 2. The engine sync reads the primitive edits for everything (tracks, devices, automation, MIDI

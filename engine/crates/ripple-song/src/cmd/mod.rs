@@ -3,5 +3,6 @@
 
 pub mod clips;
 pub mod groove;
+pub mod rec;
 pub mod time;
 pub mod trackdelay;

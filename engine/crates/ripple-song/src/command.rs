@@ -65,6 +65,7 @@ pub fn label_of(cmd: &str) -> &str {
         "ungroup" => "Ungroup",
         c => crate::cmd::clips::label(c)
             .or_else(|| crate::cmd::time::label(c))
+            .or_else(|| crate::cmd::rec::label(c))
             .unwrap_or(c),
     }
 }
@@ -331,6 +332,7 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         n if crate::time::NAMES.contains(&n) => crate::time::exec(tx, n, c, now)?,
         n if crate::session::NAMES.contains(&n) => crate::session::exec(tx, n, c, now)?,
         n if crate::automation::NAMES.contains(&n) => crate::automation::exec(tx, n, c, now)?,
+        n if crate::cmd::rec::NAMES.contains(&n) => crate::cmd::rec::exec(tx, n, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;
