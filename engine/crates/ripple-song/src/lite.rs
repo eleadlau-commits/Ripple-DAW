@@ -40,14 +40,9 @@ const STEP_RATES: [f64; 6] = [0.125, 1.0 / 6.0, 0.25, 1.0 / 3.0, 0.5, 1.0];
 const STEP_DIRS: [&str; 3] = ["fwd", "rev", "pingpong"];
 const SEQ_MODES: [&str; 2] = ["drum", "melodic"];
 
-/// lite.js GROOVES' ids: swing8-54 ... swing16-71.
+/// lite.js isGrooveId: a built-in groove (swing8-54 ... swing16-71) or a custom one of the pool.
 fn is_groove(v: Option<&Value>) -> bool {
-    let Some(Value::Str(g)) = v else { return false };
-    [8, 16].iter().any(|d| {
-        [54, 58, 62, 66, 71]
-            .iter()
-            .any(|p| *g == format!("swing{d}-{p}"))
-    })
+    crate::groove::is_groove_id(v)
 }
 
 fn num(v: Option<&Value>, d: f64) -> f64 {

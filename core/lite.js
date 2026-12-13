@@ -128,15 +128,20 @@
 //                track's clip scale), root, mode }; midiLength { on, beats }; midiRandom { on,
 //                chance 0..1, choices, interval, direction (0 up, 1 down, 2 both) };
 //                midiVelocity { on, drive -1..1, low, high, random (0..1) }
-//   room.midi[]  groove?: the id of a groove from GROOVES, applied as the clip plays
+//   room.midi[]  groove?: the id of a groove of the pool (core/groove.js isGrooveId), applied as
+//                the clip plays; a memo item (audio clip) may have one too (M29), applied to
+//                its warping
 //   room.midi[] and MIDI slots  seq?: the clip's step pattern (Live 13's Step Sequencer), which
 //                writes ordinary notes into it; see core/steps.js
 //   room.ara?    [{ factory, name, archive, file }] ARA plug-ins' edits (desktop app): one per
 //                document controller (ARA factory `factory`, the plug-in `name`), its archive
 //                (written by a plug-in whose archive ID is `archive`) kept as `file` in the
 //                song's own ARA folder (one folder per project). See araArchivesOf
-//   room.groove  { amount 0..1.3, grooves: { [id]: { timing, random, velocity } } } the groove
-//                pool: its global amount and each groove's amounts (0..1)
+//   room.groove  { amount 0..1.3, grooves: { [id]: { timing, random, velocity, base?, quantize? } },
+//                custom?: [{ id, name, len, hits: [[beat, velocity]], base }] } the groove
+//                pool: its global amount, each groove's settings (0..1; velocity -1..1; base in
+//                beats) and the grooves added to it (M29: written by ripple-song's groove
+//                commands only, core/groove.js)
 //   room.session { scenes: [{ id, name }], slots: { [lane]: { [sceneId]: slot } } }   the Session
 //                view's clip grid. A track is its lane (tracks have no other id), so slots move
 //                with lanes as clips do. An audio slot { kind: 'audio', media, name, offset,
@@ -192,6 +197,7 @@ export { registerDevice, registerInstrument, instrumentFloats } from './devices/
 export { autoPanOf } from './devices/auto-pan.js';
 export * from './sound4.js';
 import { seqOf } from './steps.js';
+import { isGrooveId, playedNotes } from './groove.js';
 export * from './steps.js';
 export { GRAIN_MODES, GRANULATOR_FLOATS, GRANULATOR_PRESETS, granulatorOf, granulatorFloats, granulatorPreset, grainWindow } from './granular.js';
 import { granulatorOf } from './granular.js';
@@ -3175,6 +3181,7 @@ export function clipOf(item, room = null) {
     beat0,
     raw,
     src: [trimStart, trimEnd], // what of the recording it plays, its own seconds (ARA)
+    ...(isGrooveId(item.groove) ? { groove: item.groove } : {}), // its groove (when warped)
   };
 }
 
@@ -3674,7 +3681,7 @@ export function scaleOf(s) {
 function normMidi(c) {
   return {
     ...(c.scale ? { scale: scaleOf(c.scale) } : {}),
-    ...(GROOVES.some((g) => g.id === c.groove) ? { groove: c.groove } : {}),
+    ...(isGrooveId(c.groove) ? { groove: c.groove } : {}),
     ...(seqOf(c.seq) ? { seq: seqOf(c.seq) } : {}),
     id: String(c.id),
     lane: clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1),
@@ -3787,7 +3794,8 @@ export function midiView(c, tempo, pool = null) {
   const map = tempoMap(tempo);
   const notes = [];
   // A groove moves the notes (in beats) as the clip plays; the clip keeps them where they are.
-  if (c.groove && pool) c = { ...c, notes: grooveNotes(c.notes, c.groove, pool, beatAt(map, c.at) - c.offset) };
+  // `pool`: room.groove (the arithmetic is Rust's: core/groove.js).
+  if (c.groove && pool) c = { ...c, notes: playedNotes(c.notes, c.groove, pool, beatAt(map, c.at) - c.offset) };
   if (map.steady) {
     const beat = 60 / tempo.bpm;
     for (const n of c.notes) {
@@ -4257,7 +4265,7 @@ export function slotOf(x) {
       notes: (Array.isArray(x.notes) ? x.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
       loop: loopBeats(x.loop),
       ...withLanes(x.cc),
-      ...(GROOVES.some((g) => g.id === x.groove) ? { groove: x.groove } : {}),
+      ...(isGrooveId(x.groove) ? { groove: x.groove } : {}),
       ...(seqOf(x.seq) ? { seq: seqOf(x.seq) } : {}),
       ...slotEnvelopes(x),
       ...slotTakesOf(x, 'midi'),
@@ -5028,6 +5036,10 @@ export function midiFxFloats(t, clipScale = null) {
 }
 
 // ---- Grooves: swing applied to MIDI clips as they play (Live's groove pool) ----
+//
+// Since M29 the groove pool is Rust's (ripple-song src/groove.rs, src/cmd/groove.rs; the page
+// reads it through core/groove.js). What follows is kept only as the oracle the differential
+// test checks Rust against (core/tests/groove.test.js); the page doesn't call it.
 
 // Generated swing grooves: `base` beats a step (8ths or 16ths), and where the second step of
 // each pair lands, as a share of the pair (0.5 straight).

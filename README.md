@@ -564,9 +564,13 @@ hold), Chord (six shifts), Scale (the clip's scale, or a root and scale of its o
 Random and Velocity, before the instrument. They run in the engine (`midifx.rs`) on the clips'
 notes and on live input, and their knobs automate like any device's.
 
-**Grooves:** the piano roll's groove menu gives a clip one of ten generated swing grooves (8ths
-and 16ths, 54 to 71%), applied as it plays; ▾ sets the pool's global amount and the groove's
-timing, random and velocity; Commit writes it into the notes.
+**Grooves** (Live's groove pool): the piano roll's groove menu gives a clip a groove from the
+pool, ten generated swings (8ths and 16ths, 54 to 71%) and any added to it, applied as it plays;
+▾ opens the pool: Global Amount (to 130%) and the groove's Base, Quantize, Timing, Random and
+Velocity (-100 to 100%), Extract (this clip's timing and accents as a new groove), Import and
+Export (`.agr`: Ripple's own groove file, since Live's format isn't published), Rename and Remove.
+Commit writes it into the notes. A warped audio clip takes a groove too (the Clip device's Groove,
+Commit and Pool): its transients move with it as it plays, and Commit makes them warp markers.
 
 **MIDI map mode** (Ctrl+Alt+K, or MIDI in the top bar) works like Ableton's: the controls you can
 map turn blue (volumes, pans, sends, mute, solo, arm, device knobs, plug-in parameters, the
