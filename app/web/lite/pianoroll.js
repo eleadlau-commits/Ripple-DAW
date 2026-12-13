@@ -36,6 +36,7 @@ import * as G from './notegen.js';
 import { Commands, keyName } from './commands.js';
 import { createStepView } from './stepseq.js';
 import { drumRackOf, padRows, padLabel, kickPad } from './drumpads.js';
+import { createRollOverflow } from './rollbar.js';
 
 const KEYS_NARROW = 52; // the keys' width; a Drum Rack's pad names take more
 const KEYS_PADS = 96;
@@ -1058,7 +1059,14 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   });
   const stepsGroup = group(stepsBtn);
   stepsGroup.classList.add('keep');
-  bar.append(name, stepsGroup, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(grooveSel, gMore, commitBtn), group(legatoBtn, revBtn, invBtn), group(genSel, xformSel), group(exprSel), group(laneSel, clearLane), el('span', 'spacer'), velLabel, chanceLabel, rangeLabel, el('span', 'roll-hint', 'Esc closes'));
+  const barGroups = {
+    scale: group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), quantise: group(qBtn, qMore), groove: group(grooveSel, gMore, commitBtn),
+    edit: group(legatoBtn, revBtn, invBtn), tools: group(genSel, xformSel), expr: group(exprSel), lane: group(laneSel, clearLane),
+    chance: chanceLabel, range: rangeLabel, hint: el('span', 'roll-hint', 'Esc closes'),
+  };
+  bar.append(name, stepsGroup, group(drawBtn, gridSel), barGroups.scale, barGroups.quantise, barGroups.groove, barGroups.edit, barGroups.tools, barGroups.expr, barGroups.lane, el('span', 'spacer'), velLabel, barGroups.chance, barGroups.range, barGroups.hint);
+  // What doesn't fit gives way into a "⋯" menu at the bar's end (rollbar.js).
+  const overflow = createRollOverflow({ bar, root, items: barGroups });
 
   // The groove pool's amounts: the global amount (0..130%) and the clip's groove's own.
   const slider = (max) => { const r = el('input', 'roll-amount'); r.type = 'range'; r.min = '0'; r.max = String(max); r.step = '1'; return r; };
@@ -1093,8 +1101,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   }
   gpop.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') { e.preventDefault(); closeGroovePop(); } });
 
-  // Keys typed in the bar's fields stay there; Esc hands the keys back to the roll.
-  bar.addEventListener('keydown', (e) => {
+  // Keys typed in the bar's fields (or the "⋯" menu's) stay there; Esc hands the keys back to the roll.
+  for (const x of [bar, overflow.menu]) x.addEventListener('keydown', (e) => {
     if (!e.target.matches('select, input')) return;
     e.stopPropagation();
     if (e.key === 'Escape') { e.target.blur(); st.focus = true; }
