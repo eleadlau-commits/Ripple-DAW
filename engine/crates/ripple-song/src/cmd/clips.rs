@@ -672,9 +672,19 @@ pub fn move_warp_marker(
         return Ok(Value::Null);
     };
     let item = tx.item(k).clone();
-    let mut m = markers_of(&item);
-    if !(i >= 0.0 && i.fract() == 0.0 && (i as usize) < m.len()) {
+    if !(i >= 0.0 && i.fract() == 0.0 && (i as usize) < markers_of(&item).len()) {
         return Ok(Value::Null);
+    }
+    let ch = moved_marker_changes(&item, i, b);
+    update_item(tx, id, &ch, &[], now)
+}
+
+/// lite.js rewarp of movedMarkers: the changes that move warp marker `i` of `item` to beat `b`
+/// of the recording, between its neighbours (also the warp drag's preview: cmd/place.rs).
+pub(crate) fn moved_marker_changes(item: &Value, i: f64, b: Option<&Value>) -> Obj {
+    let mut m = markers_of(item);
+    if !(i >= 0.0 && i.fract() == 0.0 && (i as usize) < m.len()) {
+        return rewarp(item, (!m.is_empty()).then(|| marker_values(&m)));
     }
     let i = i as usize;
     let gap = 1.0 / 64.0;
@@ -689,8 +699,7 @@ pub fn move_warp_marker(
         f64::INFINITY
     };
     m[i].1 = r5(clamp(num(b, m[i].1), lo, hi));
-    let ch = rewarp(&item, Some(marker_values(&m)));
-    update_item(tx, id, &ch, &[], now)
+    rewarp(item, Some(marker_values(&m)))
 }
 
 /// lite.js removeWarpMarker.
@@ -1286,15 +1295,15 @@ struct Range {
     made: bool,
 }
 
-struct Group {
-    id: Value,
+pub(crate) struct Group {
+    pub(crate) id: Value,
     ref_id: Value,
-    lane: f64,
-    origin: f64,
-    length: f64,
-    stretch: f64,
-    takes: Vec<Value>,
-    segments: Vec<Clip>,
+    pub(crate) lane: f64,
+    pub(crate) origin: f64,
+    pub(crate) length: f64,
+    pub(crate) stretch: f64,
+    pub(crate) takes: Vec<Value>,
+    pub(crate) segments: Vec<Clip>,
     ranges: Vec<Range>,
 }
 
@@ -1323,7 +1332,7 @@ fn ranges_of(segs: &[Clip]) -> Vec<Range> {
 }
 
 /// lite.js takeGroupsOf (all lanes), as the comp needs them.
-fn take_groups(tx: &Tx) -> Vec<Group> {
+pub(crate) fn take_groups(tx: &Tx) -> Vec<Group> {
     let mut by: Vec<(Value, Vec<usize>)> = Vec::new();
     for i in tx.in_room() {
         let it = tx.item(i);

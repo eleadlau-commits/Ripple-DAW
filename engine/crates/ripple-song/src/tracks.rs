@@ -1300,3 +1300,15 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Option<Result<Value, 
         _ => return None,
     })
 }
+
+/// Track `lane`'s mixer or routing field `k` (one of [`MIXER_KEYS`]) as lite.js tracksOf reads
+/// it from the saved track (M30 songimport: what a bounce copies to its new track).
+pub fn mixer_field(tx: &Tx, lane: usize, k: &str) -> Value {
+    let here = Value::Num(lane as f64);
+    let saved = saved_list(tx)
+        .and_then(|l| l.iter().find(|t| t.get("lane") == Some(&here)))
+        .and_then(Value::as_obj)
+        .cloned()
+        .unwrap_or_default();
+    norm(k, &saved, lane)
+}
