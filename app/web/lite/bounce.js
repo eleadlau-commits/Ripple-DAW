@@ -70,6 +70,14 @@ export function mergeSpans(spans) {
   return out;
 }
 
+// The tracks of group `lane` whose sends to returns go with them when it is bounced in place
+// (as in Live: the bus is bounced, the tracks and their sends are deleted). Their names, for
+// the toast that says so; [] for a track that isn't a group.
+export function lostSends(tracks, lane) {
+  if (!tracks[lane]?.group) return [];
+  return L.groupMembers(tracks, lane).filter((l) => L.sendsUsed(tracks[l])).map((l) => tracks[l].name || `Track ${l + 1}`);
+}
+
 // The clips a bounce makes from a render of `left`/`right` that starts at `start` (seconds on
 // the time scale): one per span of the clips' layout (`spans`, mergeSpans), trimmed to it as
 // Live trims bounced clips, except that what still sounds after a span (a reverb's tail, a

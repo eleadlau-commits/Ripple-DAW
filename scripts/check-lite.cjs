@@ -4426,8 +4426,11 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.evaluate(() => ripple.song.undo());
       await page.waitForFunction((l) => ripple.song.tracks()[l].devices.some((d) => d.kind === 'delay' && d.on !== false), lane);
 
-      // A group of it, with a saturator: bounced in place, its bus is one audio track.
+      // A group of it, with a saturator: bounced in place, its bus is one audio track. (Its
+      // track's sends to the returns go with the track, as in Live, and the toast says so; for
+      // the null test it sends nothing.)
       const g = await page.evaluate((l) => ripple.song.change('Group', (w, r) => {
+        ripple.L.setTrack(w, r, l, { sends: ripple.song.tracks()[l].sends.map(() => 0) });
         const g = ripple.L.groupTracks(w, r, [l], 'Bounce Bus');
         ripple.L.insertDevice(w, r, g, 'saturator');
         return g;
@@ -4438,6 +4441,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(await page.evaluate((x) => { const t = ripple.song.tracks()[x]; return t.name === 'Bounce Bus' && !t.group; }, g), 'the group is an audio track');
       cmp = await against();
       assert.ok(cmp.diff < 1e-4 && cmp.peak > 0.02, `a group bounced in place sounds as it did: ${JSON.stringify(cmp)}`);
+      assert.doesNotMatch(await page.textContent('#toast'), /sends of/, 'no sends went');
       await page.evaluate(() => ripple.song.undo());
       await page.waitForFunction((x) => ripple.song.tracks()[x]?.group, g);
       // (The group goes too: through its saturator the float noise of any two renders of the

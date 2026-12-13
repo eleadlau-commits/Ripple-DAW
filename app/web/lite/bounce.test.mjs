@@ -15,7 +15,7 @@ import { renderWith, transientsWith } from './warp.js';
 import { WASM_ENV } from './wasmenv.js';
 import {
   bounceName, bounceFile, mergeSpans, layoutSegments, spanWarp, mixRenders, placeInTake, bypassedChain, mixerOf,
-  bounceRefusal, newTrackSources, pasteTargetOf, onlyClips, bounceInPlace, bounceToNewTrack, pasteBounced,
+  bounceRefusal, newTrackSources, pasteTargetOf, onlyClips, bounceInPlace, bounceToNewTrack, pasteBounced, lostSends,
 } from './bounce.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
@@ -242,6 +242,17 @@ test('Bounce Track in Place on an instrument track and on a frozen track', async
   assert.equal(m2.length, 1);
   assert.equal(s2.tracks()[1].frozen, null);
   assert.ok(worst(live2, await mix(s2)) < 1e-4);
+});
+
+test('lostSends: the tracks of a group whose sends go with them when it is bounced in place', () => {
+  const tracks = [
+    { lane: 0, name: 'Bus', group: true, sends: [0.5] },
+    { lane: 1, name: 'Keys', output: 0, sends: [0.4] },
+    { lane: 2, name: 'Bass', output: 0, sends: [0] },
+    { lane: 3, name: 'Vox', sends: [0.7] },
+  ];
+  assert.deepEqual(lostSends(tracks, 0), ['Keys'], 'its own sends stay; a track outside it is not its');
+  assert.deepEqual(lostSends(tracks, 3), [], 'a track bounced in place keeps its sends');
 });
 
 test('Bounce Group in Place: the group becomes an audio track playing its bus', async () => {

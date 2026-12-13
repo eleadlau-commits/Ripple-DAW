@@ -42,7 +42,7 @@ import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
 import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
-import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced } from './bounce.js';
+import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced, lostSends } from './bounce.js';
 import { createConvert } from './convert.js';
 import { createFirstRun } from './firstrun.js';
 import { createReporter, captureConsole, log as pageLog } from './report.js';
@@ -742,8 +742,10 @@ async function bouncing(lane, what, run) {
 async function bounceHere(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
+  const lost = lostSends(ui.tracks, lane);
   const made = await bouncing(lane, `Bouncing ${t.name} in place`, () => bounceInPlace(song, lane));
-  if (made) toast(t.group ? `${t.name} is an audio track playing its bus; its tracks are gone (undo brings them back)` : `${t.name} plays its bounce; its devices are kept, switched off`);
+  const sends = lost.length ? `; the sends of ${lost.join(', ')} to the returns went with ${lost.length > 1 ? 'them' : 'it'}` : '';
+  if (made) toast(t.group ? `${t.name} is an audio track playing its bus; its tracks are gone${sends} (undo brings them back)` : `${t.name} plays its bounce; its devices are kept, switched off`);
   else if (made === null) toast(`${t.name} has nothing to bounce`);
 }
 async function bounceNew() {
