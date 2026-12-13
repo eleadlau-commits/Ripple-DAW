@@ -17,7 +17,8 @@ import { reshapeGain, reEnveloperOf } from '../../../core/devices/re-enveloper.j
 import { stepLit, flipStep, stepAt, gatedDelayOf } from '../../../core/devices/gated-delay.js';
 import { limitDb, colorLimiterOf } from '../../../core/devices/color-limiter.js';
 import { loopRatio, pitchLoopOf } from '../../../core/devices/pitch-loop.js';
-import { movedPitch, midiPitchOf, noteName } from '../../../core/devices/midi-pitch.js';
+import { movedPitch, midiPitchOf } from '../../../core/devices/midi-pitch.js';
+import { noteName } from '../../../core/lite.js';
 import { echoesOf, noteEchoOf } from '../../../core/devices/note-echo.js';
 import { ccControlOf, ccValue } from '../../../core/devices/cc-control.js';
 import { expressionShape, expressionControlOf } from '../../../core/devices/expression-control.js';
