@@ -1601,6 +1601,17 @@ export class Song {
     });
   }
 
+  // Rust commands and then an edit in JS (`fn(world, roomId)`, of a family not yet in Rust:
+  // the automation that moves with clips) as one undoable step. Returns what the commands return.
+  async commandAnd(label, cmd, fn) {
+    return this.step1(label, true, () => {
+      const result = this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label });
+      fn(this.world, this.roomId, result);
+      this.store.push();
+      return { result, changed: true };
+    });
+  }
+
   // One step: `run` makes it (in Rust, the copy in step) → { result, changed }. Refused (a
   // frozen track's edit, the beats moved while recording), it is taken back.
   // Edits made on the copy outside any step before it (`lists`: in the lists too) go to Rust
@@ -1831,20 +1842,16 @@ export class Song {
         lane: p.lane, at: p.at, media: p.media, mime: p.mime, seconds: p.seconds, takeName: 'Take 1', text: `Recording ${count + i + 1}`, warp: { on: true, bpm },
       })), many ? 'Record takes' : 'Record');
     }
-    return this.change(looped.length ? 'Loop record' : many ? 'Record takes' : 'Record', (w, roomId) => [
-      ...placed.map((p, i) => {
-        const item = M.makeItem(w, roomId, {
-          kind: 'memo', media: p.media, mime: p.mime, seconds: p.seconds,
-          takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
-        });
-        L.setWarp(w, item.id, { on: true, bpm });
-        return item;
-      }),
-      ...looped.map((g, i) => {
-        this.rust({ cmd: 'setTrack', lane: g.lane, changes: { takeLanes: true } });
-        return L.addTakeGroup(w, roomId, { lane: g.lane, at: g.at, takes: g.takes, text: `Recording ${count + placed.length + i + 1}`, bpm });
-      }),
-    ]);
+    // Take groups (Rust's addTakeGroup) with the plain takes; their tracks show take lanes.
+    const cmds = [
+      ...placed.map((p, i) => ({
+        cmd: 'addClip', lane: p.lane, at: p.at, media: p.media, mime: p.mime, seconds: p.seconds, takeName: 'Take 1', text: `Recording ${count + i + 1}`, warp: { on: true, bpm },
+      })),
+      ...looped.map((g, i) => ({ cmd: 'addTakeGroup', lane: g.lane, at: g.at, takes: g.takes, text: `Recording ${count + placed.length + i + 1}`, bpm })),
+    ];
+    return this.commandAnd('Loop record', cmds, () => {
+      for (const g of looped) this.rust({ cmd: 'setTrack', lane: g.lane, changes: { takeLanes: true } });
+    });
   }
 
   // What an export renders: every clip with its audio, the tracks' settings and the master,

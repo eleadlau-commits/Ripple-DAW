@@ -204,6 +204,16 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForTimeout(200);
     bass = (await clipsNow()).filter((c) => c.name === 'Bass');
     assert.deepEqual([bass[0].at, bass[0].len], [2, 1], 'trimmed by its edge');
+    // Insert Time over the first second (Rust's editTime, M29): every clip goes a second later,
+    // in one undo step.
+    const beforeTime = await clipsNow();
+    await page.evaluate(() => { ripple.ui.range = { start: 0, end: 1, lanes: new Set([0]) }; return ripple.commands.run('insert-time'); });
+    await page.waitForTimeout(200);
+    assert.deepEqual((await clipsNow()).map((c) => c.at), beforeTime.map((c) => c.at + 1), 'Insert Time moves every clip');
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    assert.deepEqual(await clipsNow(), beforeTime, 'Insert Time undone');
+    await page.evaluate(() => { ripple.ui.range = null; });
     // A box from empty space selects what it touches.
     await page.keyboard.press('Escape');
     const b2 = await page.evaluate(() => {
@@ -4995,6 +5005,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         // (Ctrl+G and Audio To as the page makes them: Rust's groupTracks and setTrack, M29.)
         group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.command('Group', { cmd: 'groupTracks', lanes: [...r.ui.lanes] }); }),
         route: await timed((r) => r.song.setTrack('Output', 5, { output: 1 })),
+        // Clip and time edits as Rust commands (M29 songclips): a split, and Insert Time across all.
+        split: await timed((r) => r.song.command('Split', { cmd: 'splitClip', id: r.song.room.midi.find((c) => c.lane === 1).id, t: 2 })),
+        insertTime: await timed((r) => r.song.command('Insert time', { cmd: 'editTime', kind: 'insert', a: 4, b: 6 })),
       };
       console.log(`  500 tracks: this machine ${calib.toFixed(1)} ms for the reference copy (${REF_MS} ms on the reference machine), gate ${gate.toFixed(1)} ms`);
       console.log(`  500 tracks (ms, median of 11${Object.values(tries).some((t) => t.length > 1) ? '; tries' : ''}): ${Object.entries(tries).map(([k, v]) => `${k} ${v.map((x) => x.toFixed(1)).join(' / ')}`).join(', ')}`);

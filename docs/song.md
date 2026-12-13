@@ -130,6 +130,23 @@ tracksOf's routing fix, routesLoop, routeReach, groupsOf, hiddenLanes, withMembe
 groupMembers, frozenGroupAbove and clipLane answer from Rust. `core/song-lib.js` loads the module
 once for the page, its workers and Node. The JavaScript they replaced is kept only as the oracle
 of the differential tests (`core/tests/lanes-oracle.js`).
+Clip and time edits (M29, `src/cmd/clips.rs` and `src/cmd/time.rs`, from `core/lite.js` and
+`core/arrange.js`; differential test `core/tests/song-clips.test.js`):
+
+`copyClip {id, at?, lane?}` · `splitClip {id, t}` (returns the right part) ·
+`resizeClip {id, edge: "start" | "end", t}` · `setCrossfade {id, seconds}` ·
+`addWarpMarker {id, s, b?}` (returns its index; `b`: moved there at once) ·
+`moveWarpMarker {id, i, b}` · `removeWarpMarker {id, i}` ·
+`setClipEnvelope {id, key, points}` (null: removed) · `setClipEnvLoop {id, beats}` ·
+`cropMidi {id}` · `cropAudio {id, media, mime?, seconds}` · `reverseAudio {id, media, mime?, seconds}` ·
+`consolidateMidi {ids, a, b}` · `placeConsolidated {ids, lane, at, media, mime?, seconds, name?}` ·
+`addTakeGroup {lane, at, takes, text?, bpm?}` · `compRange {group, take, from, to}` ·
+`editTime {kind: "insert" | "delete" | "duplicate", a, b}` (returns the clips made) ·
+`cutTime {a, b}` (returns what was cut) · `pasteTime {at, snap}` (`snap`: what cutTime returned).
+
+Where a clip may land on a group track, `lite.rs` says where it goes (`clip_lane`, `is_group`).
+Differences from the JS on purpose: `cropMidi` normalises the clip it crops (the JS left that
+to the clip's next edit), and unknown fields on a clip, its notes and its warp are kept.
 
 Clip starts, loops and MIDI lengths land on the beat grid as `lite.js gridTime`/`gridSpan` put
 them (a millionth of a beat, through the room's tempo map: `ripple-song/src/tempo.rs`), not on
@@ -239,6 +256,11 @@ dev machine):
 | Today's JS model + snapshot undo, no engine sync | ~150 s (2.4 s for 1,500, growing with the square) | |
 | Today's app (model, undo and engine sync) | ~9 minutes | |
 
+Clip and time edits in that song (12,000 audio and 2,000 MIDI clips, `--example bench`, the
+shared machine under load): a split 30-60 µs, a copy or a resize about 25 µs, a warp marker 13 µs,
+a MIDI split about 100 µs; Insert, Duplicate or Delete Time across all 16,000 clips 130-260 ms
+(in the wasm from Node, 2,000 splits 60 ms and Insert Time 127 ms: `song-clips.test.js`).
+
 Undo of 200 steps takes under 0.1 ms. Opening and saving the 12,000-clip song (4 MB) take about
 80 and 45 ms.
 
@@ -347,8 +369,12 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
    generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
    fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
    drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.
-   Then move the page's other clip edits (move, nudge, fade, delete, warp settings) onto the
-   commands that exist (`moveClip`, `fadeClip`, `removeClip`, `setWarp`).
+   The arrangement's clip edits are done (M29): move, nudge, copy, paste, duplicate, split,
+   trim, fade, crossfade, delete, warp and warp markers, clip envelopes, crop, reverse,
+   consolidate, comping and the time edits call the commands above. Still in JS: MIDI
+   recording and capture (with the track edits they make), stem placement (stemrange.js),
+   bounce placement, MIDI file import, Convert to MIDI, the control surface's step and quantise
+   edits, and Commit groove.
 2. The engine sync reads the primitive edits for everything (tracks, devices, automation, MIDI
    clips), not only audio clips; the page's redraw likewise.
 3. Flowstate loads the same `ripple_song.wasm` (one module per pinned version) in place of its

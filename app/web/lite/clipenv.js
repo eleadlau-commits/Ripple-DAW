@@ -113,7 +113,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
   // Writes a change to the clip's envelopes or loop as one undo step.
   const setEnv = (label, key, list) => {
     const ref = slotRef(st.id);
-    if (!ref) return change(label, (w) => A.setClipEnvelope(w, st.id, key, list));
+    if (!ref) return song.command(label, { cmd: 'setClipEnvelope', id: st.id, key, points: list ?? null });
     return change(label, (w, r) => {
       const x = L.sessionSlot(M.roomOf(w, r), ref.lane, ref.scene);
       const envelopes = { ...(x?.envelopes || {}) };
@@ -123,7 +123,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
   };
   const setLoop = (beats) => {
     const ref = slotRef(st.id);
-    if (!ref) return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w) => A.setClipEnvLoop(w, st.id, beats || 0));
+    if (!ref) return song.command(beats ? 'Unlinked envelopes' : 'Linked envelopes', { cmd: 'setClipEnvLoop', id: st.id, beats: beats || 0 });
     return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w, r) => L.updateSlot(w, r, ref.lane, ref.scene, { envLoop: beats || 0 }));
   };
   linkSel.onchange = () => {

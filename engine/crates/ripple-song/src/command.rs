@@ -60,7 +60,9 @@ pub fn label_of(cmd: &str) -> &str {
         "moveTracks" => "Move tracks",
         "groupTracks" => "Group tracks",
         "ungroup" => "Ungroup",
-        c => c,
+        c => crate::cmd::clips::label(c)
+            .or_else(|| crate::cmd::time::label(c))
+            .unwrap_or(c),
     }
 }
 
@@ -415,7 +417,15 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         }
         // Device chains (devices/: M29 songdevices).
         d if crate::devices::is_command(d) => crate::devices::exec(tx, d, c, now)?,
-        other => return err(format!("unknown command {other:?}")),
+        other => {
+            if let Some(r) = crate::cmd::clips::exec(tx, other, c, now) {
+                return r;
+            }
+            if let Some(r) = crate::cmd::time::exec(tx, other, c, now) {
+                return r;
+            }
+            return err(format!("unknown command {other:?}"));
+        }
     })
 }
 

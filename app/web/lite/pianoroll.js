@@ -334,7 +334,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   function setScale(changes) {
     const s = { ...scale(), ...changes };
     if (st.src) return; // a slot keeps no scale of its own yet
-    change(s.on !== scale().on ? (s.on ? 'Scale on' : 'Scale off') : 'Scale', (w) => L.updateMidi(w, st.id, { scale: s }));
+    song.command(s.on !== scale().on ? (s.on ? 'Scale on' : 'Scale off') : 'Scale', { cmd: 'updateMidi', id: st.id, changes: { scale: s } });
   }
 
   function setFold(f) {

@@ -398,12 +398,12 @@ export function createDevices({ root, song, engine, change, ui }) {
   // Warp: the clip follows the song's tempo, at the same pitch. Its tempo is the one it was
   // recorded at; Detect finds it from the beat, and "Song tempo" makes the song follow the clip.
   function clipDevice(c) {
-    const d = device('Clip', 'clip', c.warp.on, () => change(c.warp.on ? 'Warp off' : 'Warp on', (w) => L.setWarp(w, c.id, { on: !c.warp.on })));
+    const d = device('Clip', 'clip', c.warp.on, () => song.command(c.warp.on ? 'Warp off' : 'Warp on', { cmd: 'setWarp', id: c.id, changes: { on: !c.warp.on } }));
     d.title = `${c.name}: warp ${c.warp.on ? 'on' : 'off'} (Ctrl+Alt+W)`;
     d.append(h('div', 'dev-clip-name', c.name));
     const row = h('div', 'params');
     row.append(param('Tempo', {
-      get: () => c.warp.bpm, set: () => {}, commit: (v) => change('Clip tempo', (w) => L.setWarp(w, c.id, { bpm: Math.round(v * 100) / 100 })),
+      get: () => c.warp.bpm, set: () => {}, commit: (v) => song.command('Clip tempo', { cmd: 'setWarp', id: c.id, changes: { bpm: Math.round(v * 100) / 100 } }),
       min: 20, max: 999, step: 0.5, reset: song.tempo().bpm, show: (v) => `${v.toFixed(2)} bpm`,
     }));
     const detect = h('button', 'dev-btn', 'Detect');
@@ -413,12 +413,12 @@ export function createDevices({ root, song, engine, change, ui }) {
       detect.disabled = true;
       detect.textContent = '…';
       const bpm = await song.detectTempo(c);
-      if (bpm) change('Detect tempo', (w) => L.setWarp(w, c.id, { on: true, bpm }));
+      if (bpm) song.command('Detect tempo', { cmd: 'setWarp', id: c.id, changes: { on: true, bpm } });
       else { detect.textContent = 'No beat'; detect.disabled = false; }
     };
     const follow = h('button', 'dev-btn', 'Song tempo');
     follow.title = 'Set the song’s tempo to this clip’s';
-    follow.onclick = (e) => { e.stopPropagation(); change('Tempo from clip', (w, r) => { L.setWarp(w, c.id, { on: true }); L.setTempo(w, r, { bpm: c.warp.bpm }); }); };
+    follow.onclick = (e) => { e.stopPropagation(); song.commandAnd('Tempo from clip', { cmd: 'setWarp', id: c.id, changes: { on: true } }, (w, r) => L.setTempo(w, r, { bpm: c.warp.bpm })); };
     const buttons = h('div', 'dev-buttons');
     buttons.append(detect, follow);
     row.append(buttons);
@@ -433,13 +433,13 @@ export function createDevices({ root, song, engine, change, ui }) {
     mb.onclick = (e) => {
       e.stopPropagation();
       const next = L.WARP_MODES[(L.WARP_MODES.indexOf(mode) + 1) % L.WARP_MODES.length];
-      change('Warp mode', (w) => L.setWarp(w, c.id, { mode: next }));
+      song.command('Warp mode', { cmd: 'setWarp', id: c.id, changes: { mode: next } });
     };
     modeBox.append(mb);
     row.append(modeBox);
     if (mode === 'beats') {
       row.append(param('Envelope', {
-        get: () => c.warp.envelope ?? 100, set: () => {}, commit: (v) => change('Transient envelope', (w) => L.setWarp(w, c.id, { envelope: Math.round(v) })),
+        get: () => c.warp.envelope ?? 100, set: () => {}, commit: (v) => song.command('Transient envelope', { cmd: 'setWarp', id: c.id, changes: { envelope: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 100, show: (v) => `${Math.round(v)}`,
       }));
     }
@@ -448,13 +448,13 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (mode === 'texture') {
       // Grain size (stretch.rs texture_grain: 10 ms at 0, 250 ms at 100) and flux (scatter).
       const gs = param('Grain', {
-        get: () => c.warp.grain ?? 40, set: () => {}, commit: (v) => change('Grain size', (w) => L.setWarp(w, c.id, { grain: Math.round(v) })),
+        get: () => c.warp.grain ?? 40, set: () => {}, commit: (v) => song.command('Grain size', { cmd: 'setWarp', id: c.id, changes: { grain: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 40, show: (v) => `${Math.round(10 * 25 ** (v / 100))} ms`,
       });
       gs.dataset.warpGrain = '';
       gs.title = 'Grain size: short grains keep detail, long ones smear into a cloud';
       const fl = param('Flux', {
-        get: () => c.warp.flux ?? 0, set: () => {}, commit: (v) => change('Flux', (w) => L.setWarp(w, c.id, { flux: Math.round(v) })),
+        get: () => c.warp.flux ?? 0, set: () => {}, commit: (v) => song.command('Flux', { cmd: 'setWarp', id: c.id, changes: { flux: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 0, show: (v) => `${Math.round(v)}%`,
       });
       fl.dataset.warpFlux = '';
@@ -463,7 +463,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     if (mode === 'beats' || mode === 'complex' || mode === 'complexpro' || mode === 'texture') {
       const tp = param('Transpose', {
-        get: () => c.warp.transpose || 0, set: () => {}, commit: (v) => change('Clip transpose', (w) => L.setWarp(w, c.id, { transpose: Math.round(v) })),
+        get: () => c.warp.transpose || 0, set: () => {}, commit: (v) => song.command('Clip transpose', { cmd: 'setWarp', id: c.id, changes: { transpose: Math.round(v) } }),
         min: -48, max: 48, step: 1, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${Math.round(v)} st`,
       });
       tp.dataset.warpTranspose = '';
@@ -471,7 +471,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     if (mode === 'complexpro') {
       row.append(param('Formants', {
-        get: () => c.warp.formants ?? 100, set: () => {}, commit: (v) => change('Formants', (w) => L.setWarp(w, c.id, { formants: Math.round(v) })),
+        get: () => c.warp.formants ?? 100, set: () => {}, commit: (v) => song.command('Formants', { cmd: 'setWarp', id: c.id, changes: { formants: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 100, show: (v) => `${Math.round(v)}%`,
       }));
     }
@@ -479,7 +479,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const clear = h('button', 'dev-btn', n ? `Clear ${n} marker${n > 1 ? 's' : ''}` : 'No markers');
     clear.title = 'Warp markers: double-click the waveform (or a transient) to add one, drag its handle to stretch, Delete to remove; Alt+I adds one at the playhead';
     clear.disabled = !n;
-    clear.onclick = (e) => { e.stopPropagation(); change('Clear warp markers', (w) => L.setWarp(w, c.id, { markers: [] })); };
+    clear.onclick = (e) => { e.stopPropagation(); song.command('Clear warp markers', { cmd: 'setWarp', id: c.id, changes: { markers: [] } }); };
     const more = h('div', 'dev-buttons');
     more.append(clear);
     row.append(more);
