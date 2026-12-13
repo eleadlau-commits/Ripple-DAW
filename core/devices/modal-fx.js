@@ -5,12 +5,11 @@
 // which plays the same bank.
 import { registerDevice, kp } from './registry.js';
 import * as D from '../drumsynth.js';
+import { noteName } from '../notes.js';
 
 const pct = (v) => `${Math.round(v * 100)}%`;
 const signed = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
-const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const noteName = (n) => { const r = Math.round(n); return `${NOTE[((r % 12) + 12) % 12]}${Math.floor(r / 12) - 2}`; };
 const secs = (v) => { const s = D.bankSeconds(v); return s >= 1 ? `${s.toFixed(1)} s` : `${Math.round(s * 1000)} ms`; };
 
 // The resonator's knobs, shared with the Mallet's card (app/web/lite/drumsynth-ui.js).
