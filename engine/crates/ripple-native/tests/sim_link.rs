@@ -44,6 +44,7 @@ impl View {
 enum Ask {
     Play,
     Tempo(f64),
+    FollowOnly,
 }
 
 struct Peer {
@@ -106,9 +107,13 @@ fn peer(bpm: f64, skew_us: i64, others: Arc<Mutex<Vec<SocketAddr>>>) -> Peer {
                         core.set_playing(true, now());
                     }
                     Ask::Tempo(b) => {
-                        app_bpm = b;
+                        // Follow Only greys out the app's tempo.
+                        if !core.follow_only {
+                            app_bpm = b;
+                        }
                         core.set_tempo(b, now());
                     }
+                    Ask::FollowOnly => core.set_follow_only(true, playing, now()),
                 }
             }
             while let Ok((n, from)) = meas.recv_from(&mut buf) {
@@ -271,4 +276,39 @@ fn two_link_peers_started_together_settle_on_one_session_and_tempo() {
         took * 1e3
     );
     assert!((va.bpm - 100.0).abs() < 0.01 || (va.bpm - 140.0).abs() < 0.01);
+}
+
+#[test]
+fn a_follow_only_peer_takes_the_sessions_tempo_and_never_sends_its_own() {
+    let to_a = Arc::new(Mutex::new(Vec::new()));
+    let to_b = Arc::new(Mutex::new(Vec::new()));
+    let a = peer(120.0, 0, to_a.clone());
+    a.ask.send(Ask::Play).unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let b = peer(95.0, -7_000_000, to_b.clone());
+    b.ask.send(Ask::FollowOnly).unwrap();
+    to_a.lock().unwrap().push(b.discovery);
+    to_b.lock().unwrap().push(a.discovery);
+    wait_for("b joins a's session", 5.0, || {
+        let (va, vb) = (*a.view.lock().unwrap(), *b.view.lock().unwrap());
+        va.session == vb.session && (vb.bpm - 120.0).abs() < 0.01
+    });
+    // b's own tempo stays home; a's reaches b.
+    b.ask.send(Ask::Tempo(150.0)).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let va = *a.view.lock().unwrap();
+    assert!(
+        (va.session_bpm - 120.0).abs() < 0.01,
+        "a's session: {}",
+        va.session_bpm
+    );
+    assert!((va.bpm - 120.0).abs() < 0.01);
+    a.ask.send(Ask::Tempo(111.0)).unwrap();
+    let took = wait_for("b follows a's tempo", 3.0, || {
+        (b.view.lock().unwrap().bpm - 111.0).abs() < 0.01
+    });
+    println!(
+        "Link Follow Only: a's tempo reached b in {:.0} ms; b's never left",
+        took * 1e3
+    );
 }
