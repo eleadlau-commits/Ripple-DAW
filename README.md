@@ -71,6 +71,11 @@ track whose device sends to the interface (a CV device's levels, a CV Instrument
 hears the interface (an External device, CV In) runs live.
 A track you touch (a fader, a device, an arm, a note) is live once the blocks it has ahead are
 heard, for a second.
+Inserting, moving, grouping or deleting tracks renumbers them in one command
+(`Command::Relane`, `src/relane.rs`): every per-track index (routing, sidechains, MIDI From and To,
+taps, rings ahead) moves with its track, and the page moves what it last sent each lane, so a
+500-track insert sends one message instead of every track again (`tests/multicore.rs` checks it
+against a full resync bit for bit; the desktop, which keeps plug-ins per lane, still resyncs).
 A heavy rack (Instrument, Drum, Audio Effect, Multiband or Mid-Side) runs its chains side by side
 on the same workers (`src/parchains.rs`), still summed in chain order. In
 the browser the same pool runs on Web Workers when the page is cross-origin isolated (a small

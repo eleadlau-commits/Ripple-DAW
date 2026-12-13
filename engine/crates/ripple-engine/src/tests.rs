@@ -4387,3 +4387,46 @@ fn inserts_next_to_each_other_run_together() {
     assert_eq!((l[0], r[0]), (105.0, -105.0));
     assert_eq!(runs.load(Ordering::Relaxed), 1);
 }
+
+/// M25 referee: the control side's per-lane bookkeeping follows a renumbering
+/// ([`Controller::relane`]): insert buffers handed over, rack chains' and registered
+/// instruments made (by track and by chain lane), devices' buffers made for; returns stay. A
+/// renumbering that isn't one, or names lanes past the engine's tracks, sends nothing.
+#[test]
+fn the_controller_renumbers_its_own_bookkeeping() {
+    let (mut e, mut ctl) = small();
+    let ret = ctl.tracks; // return 0's index on this side
+    ctl.fx_memory = vec![1, 2, 3, 0, 9];
+    ctl.chain_made.insert(racks::chain_lane(0, 3));
+    ctl.units_made.insert((1, 4));
+    ctl.units_made.insert((racks::chain_lane(2, 1), 7));
+    ctl.unit_renewals.insert((2, 4), 11);
+    ctl.renewals.insert((0, 5), (3, 12));
+    ctl.renewals.insert((ret, 5), (3, 13));
+    assert!(!ctl.relane(&[0, 0, 1]).unwrap());
+    assert!(
+        !ctl.relane(&[1, 2, 3, 4, 0]).unwrap(),
+        "past the engine's tracks"
+    );
+    assert!(ctl.relane(&[2, 0, 1]).unwrap());
+    assert_eq!(ctl.fx_memory, vec![2, 3, 1, 0, 9]);
+    assert!(ctl.chain_made.contains(&racks::chain_lane(2, 3)));
+    assert_eq!(ctl.chain_made.len(), 1);
+    assert!(ctl.units_made.contains(&(0, 4)));
+    assert!(ctl.units_made.contains(&(racks::chain_lane(1, 1), 7)));
+    assert_eq!(ctl.unit_renewals.get(&(1, 4)), Some(&11));
+    assert_eq!(ctl.renewals.get(&(2, 5)), Some(&(3, 12)));
+    assert_eq!(ctl.renewals.get(&(ret, 5)), Some(&(3, 13)));
+    // The engine's side: track 0's gain is on lane 2 now, and comes back with the garbage.
+    let (mut e2, mut ctl2) = small();
+    ctl2.send(Command::SetTrackGain {
+        track: 0,
+        gain: 0.25,
+    })
+    .unwrap();
+    assert!(ctl2.relane(&[2, 0, 1]).unwrap());
+    run(&mut e2, 64);
+    assert_eq!(e2.tracks[2].gain, 0.25);
+    assert_eq!(e2.tracks[0].gain, 1.0);
+    run(&mut e, 64);
+}

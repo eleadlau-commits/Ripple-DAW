@@ -1,4 +1,4 @@
-import { applyRoute, applySynth2, applySynth3, applyInstrumentSample, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices } from './lite/mixwasm.js';
+import { applyRoute, applySynth2, applySynth3, applyInstrumentSample, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices, relane } from './lite/mixwasm.js';
 import { wasmEnv } from './lite/wasmenv.js';
 import { PdBridge, registerPatch, consoleOf } from './lite/pd-bridge.js';
 import { wasiImports } from './lite/wasi-threads.js';
@@ -142,6 +142,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'nudge': w.rl_nudge_phase(m.frames); break;
       case 'fx': applyTrackFx(w, m.track, m); break;
       case 'devices': applyDevices(w, m.track, m.json ? JSON.parse(m.json) : m); break;
+      case 'relane': relane(w, m.to); break;
       case 'returns': applyReturns(w, m.list); break;
       case 'route': applyRoute(w, m.track, m); break;
       case 'crossfader': w.rl_crossfader(m.pos); break;

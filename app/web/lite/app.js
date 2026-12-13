@@ -758,7 +758,7 @@ function headKey(t) {
   const depth = L.groupsOf(ui.tracks, t.lane).length;
   const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
   return [keptId(t), t.lane, t.output, depth, depth ? ui.tracks[t.output].color : '', view.hidden(t.lane), view.takesOf(t.lane), g ? g.takes.map((x) => x.name).join('/') : '',
-    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.mute, t.solo, t.monitor, !!t.frozen, L.isActive(t), resting(t.lane)].join('|');
+    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.color, t.mute, t.solo, t.monitor, !!t.frozen, L.isActive(t), resting(t.lane)].join('|');
 }
 // The lanes the engine skips (switched off, or inside a group switched off or frozen), worked
 // out once per set of tracks.

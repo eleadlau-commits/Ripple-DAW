@@ -47,6 +47,14 @@ impl Taps {
         }
     }
 
+    /// The tracks are renumbered ([`crate::Command::Relane`]): each tap stays on its track.
+    pub(crate) fn relane(&mut self, r: &crate::relane::Relane) {
+        r.apply(&mut self.of);
+        for l in &mut self.lanes {
+            *l = r.lane(*l);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.bufs.len()
     }

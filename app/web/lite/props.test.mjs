@@ -16,13 +16,16 @@ const SEED = Number(process.env.PROPS_SEED) || 1;
 const STEPS = 60;
 
 // An engine that hears nothing (every message dropped) but decodes WAV files, so clips are placed.
-function quiet() {
+function quiet({ relane = false } = {}) {
   let next = 1;
   const buffer = (left, right) => ({ numberOfChannels: 2, length: left.length, duration: left.length / 48000, getChannelData: (c) => (c ? right : left) });
   const own = {
     native: false, timing: undefined, pluginAutomation: undefined,
     decode: async (bytes) => { const w = parseWav(bytes); return buffer(w.channels[0], w.channels[1] || w.channels[0]); },
     addSample: async () => next++,
+    // M25 referee: an engine that renumbers its tracks in one step (EngineLink.relane), so
+    // the song moves what it holds per lane instead of sending every track again.
+    ...(relane ? { relane: () => { own.relanes = (own.relanes || 0) + 1; return true; } } : {}),
   };
   return new Proxy(own, { get: (t, k) => (k in t ? t[k] : () => undefined) });
 }
@@ -52,8 +55,8 @@ const same = (a, b, what) => {
   assert.equal(a.file, b.file, `${what}: the saved file`);
 };
 
-async function newSong(seed) {
-  const song = new Song(quiet());
+async function newSong(seed, opts) {
+  const song = new Song(quiet(opts));
   const s = richSong(seed, 40);
   song.world = s.world;
   song.roomId = s.roomId;
@@ -63,11 +66,12 @@ async function newSong(seed) {
   return song;
 }
 
-test(`random edits undo and redo to the same song (${RUNS} songs from seed ${SEED})`, async () => {
+for (const relane of [false, true]) test(`random edits undo and redo to the same song (${RUNS} songs from seed ${SEED}${relane ? '; tracks renumbered in one step' : ''})`, async () => {
+  let relanes = 0;
   for (let run = 0; run < RUNS; run++) {
     const seed = SEED + run;
     const R = rng(seed * 7919);
-    const song = await newSong(seed);
+    const song = await newSong(seed, { relane });
     // history[k]: the song after k steps of what is undone and redone now.
     const history = [state(song)];
     let at = 0; // steps from the start, now
@@ -115,7 +119,9 @@ test(`random edits undo and redo to the same song (${RUNS} songs from seed ${SEE
     plain.newSong();
     await plain.sync();
     assert.deepEqual(held(song, plain), held(fresh), `seed ${seed}: the engine holds the song as a fresh open does`);
+    relanes += song.engine.relanes || 0;
   }
+  if (relane) assert.ok(relanes > RUNS, `the tracks were renumbered in one step (${relanes} times)`);
 });
 
 test('a change made live (a knob turned) is one step, and undoes with the edits around it', async () => {

@@ -5,7 +5,7 @@
 import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { pack, unpack, fromBase64, toBase64, fileName } from '../../../core/bundle.js';
-import { RATE } from './engine.js';
+import { RATE, relaneLane } from './engine.js';
 import { MessageRecorder } from './native.js';
 import { wavFloat32, same } from './wav.js';
 import { splitPasses } from './takes.js';
@@ -289,8 +289,9 @@ export class Song {
   }
   // Plain tracks (as a new track is) for the lanes past the song's tracks that the last sync
   // still sent a track to; from now on the engine holds as many as the song has.
-  goneLanes() {
-    const count = this.tracks().length;
+  // `count`: the song's tracks, when the caller has them (normalising them all again costs a
+  // 500-track song a millisecond).
+  goneLanes(count = this.tracks().length) {
     const was = this.lanesSynced ?? 0;
     this.lanesSynced = count;
     if (was <= count) return [];
@@ -775,7 +776,9 @@ export class Song {
     // The tempo goes at once, not after the clips (which may wait on stretched audio): a
     // keep-beat change has to move the playhead from where it is now, before anything seeks.
     if (this.world && this.roomId && this.room) this.sendTiming(this.tempo());
-    this.syncing = (this.syncing || Promise.resolve()).then(() => this.syncNow());
+    this.syncsWaiting = (this.syncsWaiting || 0) + 1;
+    const done = () => { this.syncsWaiting--; };
+    this.syncing = (this.syncing || Promise.resolve()).then(() => this.syncNow()).finally(done);
     return this.syncing;
   }
 
@@ -882,7 +885,8 @@ export class Song {
     // Lanes whose tracks were deleted since the last sync go back to a new track's settings (a
     // deleted last track that was soloed, monitoring or routed would otherwise stay so in the
     // engine: M24 W6, found by props.test.mjs).
-    const tracks = [...this.engineTracks(), ...this.goneLanes()];
+    const playing = this.engineTracks();
+    const tracks = [...playing, ...this.goneLanes(playing.length)];
     const midi = this.playedMidiClips(), tempoNow = this.tempo();
     const routeKeys = new Map(); // each track's, worked out once this sync
     const routeKey = (t) => { let k = routeKeys.get(t); if (k == null) routeKeys.set(t, (k = JSON.stringify([t.output, L.routeOf(t)]))); return k; };
@@ -1336,7 +1340,9 @@ export class Song {
     const before = this.snapshot();
     const tempo = this.roomId ? this.tempo() : null;
     const sources = this.roomId ? L.frozenSources(this.world, this.roomId) : null;
+    L.takeRelanes(this.world); // only this change's renumberings count
     const result = fn(this.world, this.roomId);
+    const moves = L.takeRelanes(this.world);
     if (this.snapshot() === before) return result;
     if (this.refuseFrozen(sources, before)) return null;
     // While recording, the beats stay where they are (as Live's warped clips do): a tempo
@@ -1348,13 +1354,60 @@ export class Song {
     }
     // Recording MIDI only: the tempo may change, and what was played so far keeps its beats.
     if (tempo && this.onTempoMoved && L.movesBeats(tempo, this.tempo())) this.onTempoMoved(tempo, this.tempo());
-    this.undos.push({ label, state: before });
+    // Tracks renumbered: the engine moves them in one step (relaneNow), and so do undo and redo.
+    const relane = moves.length && this.roomId ? L.relaneTable(moves, this.roomId, L.trackCount(this.world, this.roomId)) : null;
+    this.undos.push({ label, state: before, ...(relane ? { relane } : {}) });
     if (this.undos.length > UNDO_LIMIT) this.undos.shift();
     this.redos = [];
     this.dirty = true;
+    if (relane) this.relaneNow(relane);
     this.emit();
     await this.sync();
     return result;
+  }
+
+  // The tracks were renumbered (`to`: old lane → new, core/lite.js relaneTable): the engine
+  // moves each track as it is (EngineLink.relane), and what this side remembers sending each
+  // lane moves with it, so the sync that follows sends only what really changed (the M21-M25
+  // referees' O(1) renumbering: a 500-track insert no longer sends every track again). Only
+  // between syncs (one under way reads lanes as they were); otherwise, or where the engine
+  // can't, the sync sends everything renumbered, as before. Whether it was done.
+  relaneNow(to) {
+    if (this.offline || this.syncsWaiting > 0 || this.freezing != null || !this.engine.relane) return false;
+    if (!this.engine.relane(to)) return false;
+    const lane = (l) => relaneLane(to, l);
+    const byLane = (m) => { const out = new Map(); for (const [k, v] of m) out.set(lane(k), v); return out; };
+    const keyLane = (k, sep) => { const i = k.indexOf(sep); return i < 0 ? k : `${lane(Number(k.slice(0, i)))}${k.slice(i)}`; };
+    const byKey = (m, sep) => { const out = new Map(); for (const [k, v] of m) out.set(keyLane(k, sep), v); return out; };
+    // Clips go with their tracks: their keys (which start with the lane) say the new one, so
+    // the sync doesn't take them off and put them back.
+    const rekey = (k, was, now, sep) => (typeof k === 'string' && k.startsWith(`${was}${sep}`) ? `${now}${sep}${k.slice(String(was).length + sep.length)}` : k);
+    for (const [id, v] of this.placed) {
+      if (!Number.isInteger(v?.lane) || lane(v.lane) === v.lane) continue;
+      const now = lane(v.lane);
+      this.placed.set(id, { ...v, lane: now, key: rekey(v.key, v.lane, now, '|'), ...(v.liveKey ? { liveKey: rekey(v.liveKey, v.lane, now, '|') } : {}) });
+    }
+    for (const [id, v] of this.midiPlaced) {
+      if (!Number.isInteger(v?.lane) || lane(v.lane) === v.lane) continue;
+      const now = lane(v.lane);
+      this.midiPlaced.set(id, { ...v, lane: now, key: rekey(v.key, `[${v.lane}`, `[${now}`, ',') });
+    }
+    this.pluginPlaced = byKey(this.pluginPlaced, ':');
+    this.pluginErrors = byKey(this.pluginErrors, ':');
+    this.pluginAra = byKey(this.pluginAra, ':');
+    this.pluginEditors = new Set([...this.pluginEditors].map((k) => keyLane(k, ':')));
+    this.pluginCrashed = new Set([...this.pluginCrashed].map((k) => keyLane(k, ':')));
+    const auto = new PlacedByLane();
+    for (const [k, v] of this.autoPlaced) auto.set(keyLane(k, ':'), v);
+    this.autoPlaced = auto;
+    this.plugAutoPlaced = byKey(this.plugAutoPlaced, '|');
+    for (const k of ['routePlaced', 'monitorPlaced', 'extPlaced', 'laneSynced']) if (this[k]) this[k] = byLane(this[k]);
+    if (this.chainLanes) {
+      const out = new Map();
+      for (const [l, list] of this.chainLanes) out.set(lane(l), list.map(lane));
+      this.chainLanes = out;
+    }
+    return true;
   }
 
   async undo() { return this.step(this.undos, this.redos); }
@@ -1368,8 +1421,10 @@ export class Song {
       if (L.movesBeats(this.tempo(), L.tempoOf(JSON.parse(s.state).room))) { from.push(s); this.onTempoLocked?.(); return null; }
     }
     const was = this.onTempoMoved && this.roomId ? this.tempo() : null;
-    to.push({ label: s.label, state: this.snapshot() });
+    to.push({ label: s.label, state: this.snapshot(), ...(s.relane ? { relane: s.relane } : {}) });
     this.restore(s.state);
+    // A step that renumbered the tracks: undone, they go back; redone, they move again.
+    if (s.relane) this.relaneNow(from === this.undos ? L.relaneInverse(s.relane) : s.relane);
     if (was && L.movesBeats(was, this.tempo())) this.onTempoMoved(was, this.tempo());
     this.dirty = true;
     this.emit();

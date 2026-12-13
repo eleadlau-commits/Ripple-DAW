@@ -403,6 +403,42 @@ impl Routing {
         self.outputs.len() - self.tracks
     }
 
+    /// The tracks are renumbered ([`crate::Command::Relane`]): each track's routes move with
+    /// it, and every route naming a renumbered lane names its new one. The order, the counts
+    /// and the compensation are made again ([`Routing::dirty`]); a renumbering makes no loop.
+    pub fn relane(&mut self, r: &crate::relane::Relane) {
+        let t = self.tracks;
+        if r.len() > t {
+            return;
+        }
+        r.apply(&mut self.outputs[..t]);
+        r.apply(&mut self.keys[..t]);
+        r.apply(&mut self.key_tap[..t]);
+        r.apply(&mut self.from[..t]);
+        r.apply(&mut self.midi_from[..t]);
+        r.apply(&mut self.midi_to[..t]);
+        r.apply(&mut self.side[..t]);
+        r.apply(&mut self.own[..t]);
+        r.apply(&mut self.midi_out[..t]);
+        let lane = |l: usize| r.lane(l);
+        for v in 0..self.outputs.len() {
+            self.outputs[v] = self.outputs[v].map(lane);
+            for k in self.keys[v].iter_mut() {
+                *k = k.map(lane);
+            }
+            if let Some((Source::Lane(s), _)) = &mut self.from[v] {
+                *s = lane(*s);
+            }
+            self.midi_from[v] = self.midi_from[v].map(lane);
+            self.midi_to[v] = self.midi_to[v].map(lane);
+        }
+        self.listeners.fill(0);
+        for v in 0..self.outputs.len() {
+            self.count_sources(v, true);
+        }
+        self.dirty = true;
+    }
+
     /// The track a track's Audio From hears in the same block (a track or group, which runs
     /// first), if that is what it hears.
     fn early_from(&self, t: usize) -> Option<usize> {
