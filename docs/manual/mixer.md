@@ -15,6 +15,14 @@ From top to bottom:
 
 Drag a fader or knob; Shift is finer and a double-click resets it. Click a strip's name to show its devices.
 
+**Unsolo** on the master strip (and under the Session's scene column) takes every track's and return's solo off at once, as one undo step. It lights while something is soloed.
+
+## Configure the mixer
+
+Right-click a strip for **Configure Mixer**: show or hide Device Slots, Performance Impact, In/Out, Sends, Returns and the Crossfader, or **Show All**. Right-click a section for **Hide Section**. Right-click a send to show the sends as **sliders** or as dials. The faders grow into the room a hidden section leaves.
+
+These are this computer's settings, not the song's, and both mixers follow them. On a small window the faders shorten so the track buttons always show; on a very small one the mixer scrolls.
+
 ## Return tracks
 
 Return tracks take the sends of every track and add a shared effect. A new song has two: A, a reverb, and B, a delay on the beat. **Ctrl+Alt+T** adds one, up to eight. A return can send to the returns after it.

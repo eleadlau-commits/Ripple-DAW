@@ -3,6 +3,10 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- The mixer as Live 13: Unsolo on the master clears every solo, sends can be sliders, and Configure Mixer hides sections.
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.
