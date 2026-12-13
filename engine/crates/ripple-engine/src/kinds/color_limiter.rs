@@ -21,7 +21,8 @@
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::fx::{db_to_gain, gain_to_db};
-use crate::fx2::{flush, one_pole};
+use crate::fx2::flush;
+use ripple_dsp::smooth::one_pole_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/color-limiter.js` has the same). Never
@@ -29,8 +30,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 75;
 pub const FLOATS: usize = COLOR_LIMITER_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "colorLimiter", FLOATS, Role::Audio, |_| {
-    Box::new(ColorLimiterUnit(ColorLimiter::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "colorLimiter", FLOATS, Role::Audio, |m| {
+    Box::new(ColorLimiterUnit(ColorLimiter::at_rate(m.sample_rate)))
 })
 .bench("Color Limiter (+12 dB, saturated, bright)", || {
     ColorLimiterSettings {
@@ -79,11 +80,15 @@ impl Unit for ColorLimiterUnit {
 // ---- Settings ----
 
 pub const COLOR_LIMITER_FLOATS: usize = 8;
-const FS: f32 = crate::SAMPLE_RATE as f32;
 /// The look-ahead choices, ms.
 pub const LOOKAHEADS: [f32; 3] = [1.5, 3.0, 6.0];
-/// The longest window, frames.
-const MOST: usize = 288;
+/// The longest window, frames at the standard rate.
+pub const MOST: usize = 288;
+
+/// The longest window, frames at sample rate `fs` ([`MOST`] at 48 kHz).
+pub fn most_frames(fs: f32) -> usize {
+    ((LOOKAHEADS[2] * 0.001 * fs) as usize).max(1)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorLimiterSettings {
@@ -153,7 +158,12 @@ impl ColorLimiterSettings {
 
 /// The look-ahead window, frames.
 pub fn window_frames(lookahead: u32) -> usize {
-    ((LOOKAHEADS[lookahead.min(2) as usize] * 0.001 * FS) as usize).clamp(1, MOST)
+    window_frames_at(lookahead, crate::SAMPLE_RATE as f32)
+}
+
+/// The look-ahead window, frames at sample rate `fs`.
+pub fn window_frames_at(lookahead: u32, fs: f32) -> usize {
+    ((LOOKAHEADS[lookahead.min(2) as usize] * 0.001 * fs) as usize).clamp(1, most_frames(fs))
 }
 
 /// The saturator: `sat` of a soft clipper (scaled so small signals pass at unity) mixed in.
@@ -170,13 +180,15 @@ pub fn tilt(color: f32) -> (f32, f32) {
 }
 
 /// A one-pole release's step per frame for `ms`.
-fn release_coef(ms: f32) -> f32 {
-    one_pole(1000.0 / (std::f32::consts::TAU * ms.max(0.1)))
+fn release_coef(ms: f32, fs: f32) -> f32 {
+    one_pole_at(1000.0 / (std::f32::consts::TAU * ms.max(0.1)), fs)
 }
 
 // ---- The DSP ----
 
 pub struct ColorLimiter {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ColorLimiterSettings,
     window: usize,
     /// The delay line (stereo, interleaved per frame) and the gains for the box average.
@@ -203,15 +215,22 @@ pub struct ColorLimiter {
 }
 
 impl ColorLimiter {
-    /// Makes its buffers (allocates: control side).
+    /// Makes its buffers at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its buffers for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let most = most_frames(fs);
         let mut c = Self {
+            fs,
             s: ColorLimiterSettings::default(),
             window: 0,
-            line: vec![[0.0; 2]; MOST].into_boxed_slice(),
-            raw: vec![[0.0; 2]; MOST].into_boxed_slice(),
-            gains: vec![1.0; MOST].into_boxed_slice(),
-            queue: vec![(0, 1.0); MOST + 1].into_boxed_slice(),
+            line: vec![[0.0; 2]; most].into_boxed_slice(),
+            raw: vec![[0.0; 2]; most].into_boxed_slice(),
+            gains: vec![1.0; most].into_boxed_slice(),
+            queue: vec![(0, 1.0); most + 1].into_boxed_slice(),
             head: 0,
             len: 0,
             at: 0,
@@ -220,7 +239,7 @@ impl ColorLimiter {
             sum: 0.0,
             gain: 1.0,
             lows: [[0.0; 2]; 2],
-            split: one_pole(1000.0),
+            split: one_pole_at(1000.0, fs),
             pre: (1.0, 1.0),
             drive: 1.0,
             ceiling: 1.0,
@@ -244,7 +263,7 @@ impl ColorLimiter {
     }
 
     pub fn set(&mut self, s: &ColorLimiterSettings) {
-        let w = window_frames(s.lookahead);
+        let w = window_frames_at(s.lookahead, self.fs);
         if w != self.window || (s.on && !self.s.on) {
             self.reset(w);
         }
@@ -252,7 +271,7 @@ impl ColorLimiter {
         self.pre = tilt(s.color);
         self.drive = db_to_gain(s.gain_db);
         self.ceiling = db_to_gain(s.ceiling_db);
-        self.release = release_coef(s.release_ms);
+        self.release = release_coef(s.release_ms, self.fs);
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {

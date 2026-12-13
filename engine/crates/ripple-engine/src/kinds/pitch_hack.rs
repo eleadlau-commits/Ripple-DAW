@@ -19,6 +19,7 @@
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx2::{flush, read_ring, Noise};
 use crate::instrument::InstrumentInfo;
+use ripple_dsp::interp::scale_frames;
 use crate::kinds::pitch_loop::ratio;
 
 /// Its code: saved by the page in songs (`core/devices/pitch-hack.js` has the same). Never
@@ -26,8 +27,8 @@ use crate::kinds::pitch_loop::ratio;
 pub const CODE: u16 = 73;
 pub const FLOATS: usize = PITCH_HACK_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pitchHack", FLOATS, Role::Audio, |_| {
-    Box::new(PitchHackUnit(PitchHack::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pitchHack", FLOATS, Role::Audio, |m| {
+    Box::new(PitchHackUnit(PitchHack::at_rate(m.sample_rate)))
 })
 .bench("Pitch Hack (octave jumps, half reversed, feedback)", || {
     PitchHackSettings {
@@ -55,19 +56,20 @@ impl Unit for PitchHackUnit {
         if !s.on {
             return 0;
         }
-        let d = s.delay_frames(frames_per_beat) as f64 + GRAIN_MOST as f64;
+        let fs = self.0.fs;
+        let d = s.delay_frames(frames_per_beat, fs) as f64 + scale_frames(GRAIN_MOST as f64, fs);
         let fb = s.feedback as f64;
         let repeats = if fb > 0.001 { (-3.0 / fb.log10()).ceil() } else { 1.0 };
-        (d * (repeats + 1.0)).min(48_000.0 * 30.0) as u64
+        (d * (repeats + 1.0)).min(fs as f64 * 30.0) as u64
     }
 }
 
 // ---- Settings ----
 
 pub const PITCH_HACK_FLOATS: usize = 10;
-const FS: f32 = crate::SAMPLE_RATE as f32;
 const RING: usize = 262_144;
-/// The longest delay and grain, frames (2 s, 300 ms).
+/// The longest delay and grain, and the shortest grain, frames at the standard rate (2 s,
+/// 300 ms, 20 ms; [`scale_frames`] gives them at another rate).
 const MOST: f32 = 96_000.0;
 const GRAIN_MOST: usize = 14_400;
 const GRAIN_LEAST: usize = 960;
@@ -139,21 +141,28 @@ impl PitchHackSettings {
         }
     }
 
-    pub fn delay_frames(&self, frames_per_beat: f64) -> f32 {
+    /// The delay, frames at a beat of `frames_per_beat` and sample rate `fs`.
+    pub fn delay_frames(&self, frames_per_beat: f64, fs: f32) -> f32 {
         let d = if self.sync {
             self.beats * frames_per_beat as f32
         } else {
-            self.ms * 0.001 * FS
+            self.ms * 0.001 * fs
         };
-        d.clamp(GRAIN_LEAST as f32, MOST)
+        d.clamp(
+            scale_frames(GRAIN_LEAST as f64, fs) as f32,
+            scale_frames(MOST as f64, fs) as f32,
+        )
     }
 }
 
 // ---- Pure arithmetic ----
 
-/// A grain's length for a delay, frames.
-pub fn grain_frames(delay: f32) -> usize {
-    (delay as usize).clamp(GRAIN_LEAST, GRAIN_MOST)
+/// A grain's length for a delay, frames at sample rate `fs`.
+pub fn grain_frames(delay: f32, fs: f32) -> usize {
+    (delay as usize).clamp(
+        scale_frames(GRAIN_LEAST as f64, fs) as usize,
+        scale_frames(GRAIN_MOST as f64, fs) as usize,
+    )
 }
 
 /// Where a grain starts reading (frames behind the write) and how far back it moves each
@@ -180,6 +189,8 @@ struct Grain {
 }
 
 pub struct PitchHack {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: PitchHackSettings,
     ring: [Box<[f32]>; 2],
     write: usize,
@@ -192,11 +203,18 @@ pub struct PitchHack {
 }
 
 impl PitchHack {
-    /// Makes its rings (allocates: control side).
+    /// Makes its rings at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its rings for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let ring = ripple_dsp::interp::ring_for(RING, fs);
         Self {
+            fs,
             s: PitchHackSettings::default(),
-            ring: [vec![0.0; RING].into_boxed_slice(), vec![0.0; RING].into_boxed_slice()],
+            ring: [vec![0.0; ring].into_boxed_slice(), vec![0.0; ring].into_boxed_slice()],
             write: 0,
             grains: [Grain::default(); 2],
             next: 0,
@@ -226,7 +244,7 @@ impl PitchHack {
         let jump = self.chance(s.random);
         let semis = (s.transpose + if jump { s.interval } else { 0.0 }).clamp(-36.0, 36.0);
         let reverse = self.chance(s.reverse);
-        let len = grain_frames(delay);
+        let len = grain_frames(delay, self.fs);
         let (back, step) = grain_path(delay, ratio(semis), reverse, len);
         self.grains[self.which] = Grain { at: 0, len, back, step };
         self.which = 1 - self.which;
@@ -238,8 +256,8 @@ impl PitchHack {
             return;
         }
         let s = self.s;
-        let delay = s.delay_frames(frames_per_beat);
-        let mask = RING - 1;
+        let delay = s.delay_frames(frames_per_beat, self.fs);
+        let mask = self.ring[0].len() - 1;
         for i in 0..left.len().min(right.len()) {
             if self.next == 0 {
                 self.start_grain(delay);
@@ -277,6 +295,9 @@ impl Default for PitchHack {
         Self::new()
     }
 }
+
+#[cfg(test)]
+const FS: f32 = crate::SAMPLE_RATE as f32;
 
 #[cfg(test)]
 mod tests {

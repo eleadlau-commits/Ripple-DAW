@@ -444,51 +444,9 @@ impl Noise {
     }
 }
 
-/// Zeroes values too small to matter (no denormals) and recovers from a blow-up.
-#[inline]
-pub fn flush(x: &mut f32) {
-    if !x.is_finite() || x.abs() < 1e-20 {
-        *x = 0.0;
-    }
-}
-
-/// A 4-point, 3rd-order Hermite interpolation between `x1` and `x2` at `t` (0..1), from
-/// Olli Niemitalo's "Polynomial Interpolators for High-Quality Resampling of Oversampled Audio"
-/// (2001).
-#[inline]
-pub fn hermite(x0: f32, x1: f32, x2: f32, x3: f32, t: f32) -> f32 {
-    let c1 = 0.5 * (x2 - x0);
-    let c2 = x0 - 2.5 * x1 + 2.0 * x2 - 0.5 * x3;
-    let c3 = 0.5 * (x3 - x0) + 1.5 * (x1 - x2);
-    ((c3 * t + c2) * t + c1) * t + x1
-}
-
-/// Reads a power-of-two ring `buf` `delay` frames (fractional, at least 1) behind `write`.
-#[inline]
-pub fn read_ring(buf: &[f32], write: usize, delay: f32) -> f32 {
-    let mask = buf.len() - 1;
-    let d = delay.max(1.0);
-    let whole = d as usize;
-    let t = d - whole as f32;
-    // Reading back from `write - whole` towards older samples as t grows.
-    let i1 = write.wrapping_sub(whole) & mask;
-    let i0 = (i1 + 1) & mask;
-    let i2 = i1.wrapping_sub(1) & mask;
-    let i3 = i1.wrapping_sub(2) & mask;
-    hermite(buf[i0], buf[i1], buf[i2], buf[i3], t)
-}
-
-/// A one-pole low pass's coefficient for a cutoff (Hz): y += a (x - y).
-#[inline]
-pub fn one_pole(freq: f32) -> f32 {
-    1.0 - (-std::f32::consts::TAU * freq.max(1.0) / crate::SAMPLE_RATE as f32).exp()
-}
-
-/// The frequency of a MIDI note.
-#[inline]
-pub fn note_hz(note: f32) -> f32 {
-    440.0 * ((note - 69.0) / 12.0).exp2()
-}
+pub use ripple_dsp::gain::flush;
+pub use ripple_dsp::interp::{hermite, note_hz, read_ring};
+pub use ripple_dsp::smooth::one_pole;
 
 #[cfg(test)]
 mod tests {

@@ -16,7 +16,8 @@
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::{Crossover, CHUNK};
 use crate::fx::db_to_gain;
-use crate::fx2::{flush, one_pole};
+use crate::fx2::flush;
+use ripple_dsp::smooth::one_pole_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/re-enveloper.js` has the same). Never
@@ -24,8 +25,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 72;
 pub const FLOATS: usize = RE_ENV_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "reEnveloper", FLOATS, Role::Audio, |_| {
-    Box::<ReEnveloperUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "reEnveloper", FLOATS, Role::Audio, |m| {
+    Box::new(ReEnveloperUnit(ReEnveloper::at_rate(m.sample_rate)))
 })
 .bench("Re-Enveloper (punchy lows, smooth highs)", || {
     ReEnvSettings {
@@ -147,14 +148,16 @@ pub fn reshape_gain(quick: f32, slow: f32, amount: f32) -> f32 {
     (quick / slow).powf(2.0 * amount).clamp(1.0 / 16.0, 16.0)
 }
 
-fn follow(ms: f32) -> f32 {
-    one_pole(1000.0 / (std::f32::consts::TAU * ms.max(0.01)))
+fn follow(ms: f32, fs: f32) -> f32 {
+    one_pole_at(1000.0 / (std::f32::consts::TAU * ms.max(0.01)), fs)
 }
 
 // ---- The DSP ----
 
 #[derive(Debug, Clone)]
 pub struct ReEnveloper {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ReEnvSettings,
     xo: Crossover,
     quick: [f32; 3],
@@ -166,7 +169,15 @@ pub struct ReEnveloper {
 
 impl Default for ReEnveloper {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl ReEnveloper {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut r = Self {
+            fs,
             s: ReEnvSettings::default(),
             xo: Crossover::default(),
             quick: [0.0; 3],
@@ -178,15 +189,14 @@ impl Default for ReEnveloper {
         r.set(&ReEnvSettings::default());
         r
     }
-}
 
-impl ReEnveloper {
     pub fn set(&mut self, s: &ReEnvSettings) {
         let snap = self.fresh || (s.on && !self.s.on);
         self.fresh = false;
         self.s = *s;
-        self.xo.set(s.low, s.high, snap);
-        self.coefs = (follow(s.attack_ms), follow(s.release_ms), follow(s.slow_ms));
+        let fs = self.fs;
+        self.xo.set_at(s.low, s.high, snap, fs as f64);
+        self.coefs = (follow(s.attack_ms, fs), follow(s.release_ms, fs), follow(s.slow_ms, fs));
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {

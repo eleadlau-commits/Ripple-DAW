@@ -8,7 +8,7 @@ pub const KEY_SOURCES: usize = 3;
 /// compressors and gates can hear. The fixed chain's compressor hears sidechain 0 and its gate
 /// sidechain 1 ([`crate::Command::SetSidechain`]); a free chain's compressor or gate names the
 /// one it hears in its settings (`chain::KEY_FLOAT`), so each device can have its own.
-pub const SIDECHAINS: usize = 4;
+pub use ripple_device_sdk::SIDECHAINS;
 /// A track's sidechain slots: sidechain `d`, source `j` is slot `d * KEY_SOURCES + j`.
 pub const KEYS: usize = SIDECHAINS * KEY_SOURCES;
 /// A track's sidechain inputs, by slot (see [`KEYS`]).

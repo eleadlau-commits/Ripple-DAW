@@ -14,7 +14,7 @@ use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::fx2::Noise;
 use crate::instrument::InstrumentInfo;
 use crate::midifx::FxClock;
-use crate::modulators::smoothing;
+use crate::modulators::smoothing_at;
 use crate::{EventKind, NoteEvent};
 
 /// Its code: saved by the page in songs (`core/devices/expression-control.js` has the same).
@@ -22,8 +22,8 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 44;
 pub const FLOATS: usize = EXPR_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "expressionControl", FLOATS, Role::Midi, |_| {
-    Box::<ExpressionControlUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "expressionControl", FLOATS, Role::Midi, |m| {
+    Box::new(ExpressionControlUnit::at_rate(m.sample_rate))
 })
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
@@ -133,7 +133,12 @@ impl Default for ModOut {
 impl ModOut {
     /// Moves a block of `n` frames towards `target`, smoothed over `ms`.
     pub fn glide(&mut self, target: f32, ms: f32, n: usize) {
-        self.value += (target - self.value) * smoothing(ms, n);
+        self.glide_at(target, ms, n, crate::SAMPLE_RATE as f32);
+    }
+
+    /// [`ModOut::glide`] at sample rate `fs`.
+    pub fn glide_at(&mut self, target: f32, ms: f32, n: usize, fs: f32) {
+        self.value += (target - self.value) * smoothing_at(ms, n, fs);
         if !self.value.is_finite() {
             self.value = target;
         }
@@ -158,6 +163,8 @@ impl ModOut {
 
 #[derive(Debug, Clone)]
 pub struct ExpressionControlUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ExprSettings,
     /// The source's raw value now (0..1).
     raw: f32,
@@ -168,6 +175,7 @@ pub struct ExpressionControlUnit {
 impl Default for ExpressionControlUnit {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: ExprSettings::default(),
             raw: 0.0,
             out: ModOut::default(),
@@ -177,6 +185,14 @@ impl Default for ExpressionControlUnit {
 }
 
 impl ExpressionControlUnit {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     /// The source's value an event sets, if it sets one.
     fn read(&mut self, e: &NoteEvent) -> Option<f32> {
         use EventKind as K;
@@ -216,7 +232,7 @@ impl Unit for ExpressionControlUnit {
             }
         }
         let s = self.s;
-        self.out.glide(shape(self.raw, s.curve, s.min, s.max), s.smooth_ms, clock.frames);
+        self.out.glide_at(shape(self.raw, s.curve, s.min, s.max), s.smooth_ms, clock.frames, self.fs);
         self.out.send(s.cc, events);
     }
     fn midi_active(&self) -> bool {

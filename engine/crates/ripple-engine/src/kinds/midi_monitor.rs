@@ -22,8 +22,8 @@ pub const FLOATS: usize = 2;
 pub const WORDS: usize = 6;
 pub const ENTRIES: usize = (BOARD_WORDS - 1) / WORDS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiMonitor", FLOATS, Role::Midi, |_| {
-    Box::<MidiMonitorUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiMonitor", FLOATS, Role::Midi, |m| {
+    Box::new(MidiMonitorUnit::at_rate(m.sample_rate))
 })];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
@@ -41,13 +41,32 @@ pub fn kind_code(e: &NoteEvent) -> u32 {
     }
 }
 
-#[derive(Default)]
 pub struct MidiMonitorUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     on: bool,
     slot: Option<usize>,
 }
 
+impl Default for MidiMonitorUnit {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            on: Default::default(),
+            slot: Default::default(),
+        }
+    }
+}
+
 impl MidiMonitorUnit {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     /// Writes the block's events to its slot.
     pub fn write(&self, events: &[NoteEvent], clock: &FxClock) {
         let Some(slot) = self.slot else {
@@ -56,7 +75,7 @@ impl MidiMonitorUnit {
         let mut count = board_get(slot, 0) as usize;
         for e in events {
             let at = clock.clock + e.at as u64;
-            let ms = (at * 1000 / crate::SAMPLE_RATE as u64) % (1 << 24);
+            let ms = (at * 1000 / self.fs as u64) % (1 << 24);
             let beat = clock.quarters + e.at as f64 / clock.beat.max(1.0);
             let base = 1 + WORDS * (count % ENTRIES);
             let words = [

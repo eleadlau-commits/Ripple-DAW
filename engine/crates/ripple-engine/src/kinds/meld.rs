@@ -54,7 +54,8 @@
 
 use crate::chain::KindInfo;
 use crate::drift::{pick_voice, poly_blep};
-use crate::effects::{svf_g, svf_k, FilterKind, Svf, SvfCoefs};
+use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
+use ripple_dsp::svf::svf_g_at;
 use crate::fx2::Noise;
 use crate::instrument::{Instrument, InstrumentInfo};
 use crate::mpe::Expr;
@@ -83,7 +84,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "meld",
     floats: MELD_FLOATS,
-    make: |voices| Box::new(Meld::new(voices.min(VOICES))),
+    make: |m| Box::new(Meld::at_rate(m.voices.min(VOICES), m.sample_rate)),
 }];
 
 impl Instrument for Meld {
@@ -891,6 +892,8 @@ struct Derived {
     f_fall: f32,
     harmonics: [[f32; PARTIALS]; 2],
     mask: u16,
+    /// The sample rate (kept here, as everything worked out from the settings uses it).
+    fs: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -916,6 +919,11 @@ impl Default for Meld {
 
 impl Meld {
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// A Meld with `voices` voices at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let voices = voices.max(1);
         let mut m = Meld {
             s: MeldSettings::default(),
@@ -926,6 +934,7 @@ impl Meld {
                 f_fall: 0.0,
                 harmonics: [[0.0; PARTIALS]; 2],
                 mask: 0,
+                fs,
             },
             voices: vec![Voice::idle(); voices].into_boxed_slice(),
             lines: vec![0.0; voices * 2 * LINE].into_boxed_slice(),
@@ -941,11 +950,12 @@ impl Meld {
 
     pub fn set(&mut self, s: &MeldSettings) {
         self.s = *s;
+        let fs = self.d.fs;
         self.d = Derived {
-            amp: Rates::of(&s.amp),
+            amp: Rates::at(&s.amp, fs),
             gain: crate::fx::db_to_gain(s.gain_db),
-            f_rise: 1.0 / (s.f_attack_ms.max(0.1) * 0.001 * FS),
-            f_fall: (-6.9 / (s.f_decay_ms.max(1.0) * 0.001 * FS)).exp(),
+            f_rise: 1.0 / (s.f_attack_ms.max(0.1) * 0.001 * fs),
+            f_fall: (-6.9 / (s.f_decay_ms.max(1.0) * 0.001 * fs)).exp(),
             harmonics: [
                 harmonic_levels(s.osc[0].macro1, s.osc[0].macro2),
                 harmonic_levels(s.osc[1].macro1, s.osc[1].macro2),
@@ -955,6 +965,7 @@ impl Meld {
             } else {
                 0
             },
+            fs,
         };
     }
 
@@ -1094,15 +1105,16 @@ impl Meld {
             pitch = snap(pitch, s.scale.root, d.mask);
         }
         let f = crate::fx2::note_hz(pitch + bend + 0.01 * o.fine);
-        let dt = (f / FS).min(0.45);
-        let bp = |hz: f32, res: f32| SvfCoefs::new(svf_g(hz), svf_k(res));
+        let fs = d.fs;
+        let dt = (f / fs).min(0.45);
+        let bp = |hz: f32, res: f32| SvfCoefs::new(svf_g_at(hz, fs), svf_k(res));
         let mut st = Step {
             m1,
             m2,
             level,
             dt,
-            a: SvfCoefs::new(svf_g(1000.0), 1.0),
-            b: SvfCoefs::new(svf_g(1000.0), 1.0),
+            a: SvfCoefs::new(svf_g_at(1000.0, fs), 1.0),
+            b: SvfCoefs::new(svf_g_at(1000.0, fs), 1.0),
             x: 0.0,
             y: 0.0,
             r: [1.0; 4],
@@ -1131,7 +1143,7 @@ impl Meld {
             Engine::String => {
                 // The loop's delay in frames, its low pass, and its gain a frame for a ring of
                 // 0.2 s (macro 2 at 0) to 10 s (at 1).
-                st.x = (FS / f).clamp(2.0, (LINE - 2) as f32);
+                st.x = (fs / f).clamp(2.0, (LINE - 2) as f32);
                 st.r[0] = 0.15 + 0.84 * m1;
                 let ring = 0.2 * 50f32.powf(m2);
                 st.y = 0.001f32.powf(1.0 / (f * ring));
@@ -1141,7 +1153,7 @@ impl Meld {
                 let ring = 0.08 * 60f32.powf(m2);
                 for j in 0..4 {
                     let t = ring / st.r[j].powf(0.7);
-                    st.harm[j] = (-6.9 / (t * FS)).exp();
+                    st.harm[j] = (-6.9 / (t * fs)).exp();
                 }
             }
             Engine::Particle => {
@@ -1167,7 +1179,7 @@ impl Meld {
         let wheel = self.controls.modulation;
         let (chan_pressure, chan_slide) = (self.pressure, self.slide);
         let noise = &mut self.noise;
-        let lfo_step = s.lfo_rate * STEP as f32 / FS;
+        let lfo_step = s.lfo_rate * STEP as f32 / d.fs;
         let quiet = s.mods.iter().all(|m| m.source == Source::None);
         for (vi, v) in self.voices.iter_mut().enumerate() {
             if !v.active() {
@@ -1220,7 +1232,7 @@ impl Meld {
                 let oct = key_oct + s.filter_env * v.fenv + 4.0 * m[Target::Cutoff as usize];
                 let fc = (s.cutoff * oct.exp2()).clamp(20.0, 20_000.0);
                 let res = (s.resonance + m[Target::Resonance as usize]).clamp(0.0, 1.0);
-                let lp = SvfCoefs::new(svf_g(fc), svf_k(res));
+                let lp = SvfCoefs::new(svf_g_at(fc, d.fs), svf_k(res));
                 let amp_mod = (1.0 + m[Target::Amp as usize]).max(0.0);
                 for j in i..end {
                     // The filter envelope: up over its attack, then down over its decay.

@@ -16,10 +16,9 @@ use crate::modulators::{lfo_value, lfo_wave, LfoSettings, LFO_N};
 /// Its code: saved by the page in songs (`core/devices/cv-lfo.js`). Never change it.
 pub const CODE: u16 = 114;
 pub const FLOATS: usize = LFO_N + 5;
-const FS: f64 = crate::SAMPLE_RATE as f64;
 
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvLfo", FLOATS, Role::Audio, |m| {
-    Box::new(CvLfoUnit::new(m.max_block))
+    Box::new(CvLfoUnit::at_rate(m.max_block, m.sample_rate))
 })
 .modulator()
 .bench("CV LFO (smooth random, synced)", || {
@@ -108,6 +107,8 @@ pub fn lfo_volts(s: &CvLfoSettings, wave: f32) -> f32 {
 }
 
 pub struct CvLfoUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: CvLfoSettings,
     phase: f64,
     held: [f32; 2],
@@ -120,7 +121,13 @@ pub struct CvLfoUnit {
 
 impl CvLfoUnit {
     pub fn new(max_block: usize) -> Self {
+        Self::at_rate(max_block, crate::SAMPLE_RATE as f32)
+    }
+
+    /// The same, at sample rate `fs`.
+    pub fn at_rate(max_block: usize, fs: f32) -> Self {
         Self {
+            fs,
             s: CvLfoSettings::default(),
             phase: 0.0,
             held: [0.0; 2],
@@ -141,9 +148,9 @@ impl CvLfoUnit {
         let step = if l.sync {
             1.0 / (l.beats.max(1.0 / 64.0) as f64 * fpb)
         } else {
-            l.hz.max(0.0) as f64 / FS
+            l.hz.max(0.0) as f64 / self.fs as f64
         };
-        let smooth = cv_io::slew_step(500.0 * l.smooth);
+        let smooth = cv_io::slew_step_at(500.0 * l.smooth, self.fs);
         for (i, o) in self.buf[..n].iter_mut().enumerate() {
             let was = self.phase;
             self.phase = if synced {

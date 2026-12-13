@@ -293,11 +293,17 @@ pub fn avx() -> bool {
 /// Eight lanes in one AVX register, with [`F8`]'s operations (and its results, to the bit).
 /// Only for code compiled with AVX on (`#[target_feature(enable = "avx")]`), run only where
 /// [`avx`] said yes.
+///
+/// # Safety
+///
+/// Every method needs AVX: call them only where [`avx`] returned true.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug)]
 pub struct F8x(arch::__m256);
 
+// The type's own docs give the one safety rule all its methods share.
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::missing_safety_doc)]
 impl F8x {
     #[target_feature(enable = "avx")]
     #[inline]

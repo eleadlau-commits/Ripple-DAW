@@ -19,15 +19,14 @@
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::instrument::InstrumentInfo;
-use crate::SAMPLE_RATE;
 
 /// Its code: saved by the page in songs (`core/devices/eq-three.js` has the same). Never change
 /// it.
 pub const CODE: u16 = 88;
 pub const FLOATS: usize = EQ_THREE_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "eqThree", FLOATS, Role::Audio, |_| {
-    Box::<EqThreeUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "eqThree", FLOATS, Role::Audio, |m| {
+    Box::new(EqThreeUnit(EqThree::at_rate(m.sample_rate)))
 })
 .bench("EQ Three (48 dB, mids killed)", || {
     EqThreeSettings {
@@ -57,7 +56,8 @@ impl Unit for EqThreeUnit {
 pub const EQ_THREE_FLOATS: usize = 10;
 /// A gain at or below this is off (minus infinity).
 pub const KILL_DB: f32 = -70.0;
-const FS: f32 = SAMPLE_RATE as f32;
+/// The standard rate, for the curves the card and the tests draw.
+const FS: f32 = crate::SAMPLE_RATE as f32;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqThreeSettings {
@@ -150,9 +150,9 @@ pub fn butterworth_qs(order: usize) -> &'static [f32] {
     }
 }
 
-fn w(freq: f32) -> (f64, f64) {
-    let f = (freq as f64).clamp(10.0, FS as f64 * 0.49);
-    let w = std::f64::consts::TAU * f / FS as f64;
+fn w(freq: f32, fs: f64) -> (f64, f64) {
+    let f = (freq as f64).clamp(10.0, fs * 0.49);
+    let w = std::f64::consts::TAU * f / fs;
     (w.cos(), w.sin())
 }
 
@@ -168,7 +168,12 @@ fn norm(b: [f64; 3], a: [f64; 3]) -> Coefs {
 
 /// A second-order low pass at `freq` with `q` (cookbook).
 pub fn low_pass(freq: f32, q: f32) -> Coefs {
-    let (c, s) = w(freq);
+    low_pass_at(freq, q, FS as f64)
+}
+
+/// [`low_pass`] at sample rate `fs`.
+pub fn low_pass_at(freq: f32, q: f32, fs: f64) -> Coefs {
+    let (c, s) = w(freq, fs);
     let al = s / (2.0 * q as f64);
     norm(
         [(1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0],
@@ -178,7 +183,12 @@ pub fn low_pass(freq: f32, q: f32) -> Coefs {
 
 /// A second-order high pass at `freq` with `q` (cookbook).
 pub fn high_pass(freq: f32, q: f32) -> Coefs {
-    let (c, s) = w(freq);
+    high_pass_at(freq, q, FS as f64)
+}
+
+/// [`high_pass`] at sample rate `fs`.
+pub fn high_pass_at(freq: f32, q: f32, fs: f64) -> Coefs {
+    let (c, s) = w(freq, fs);
     let al = s / (2.0 * q as f64);
     norm(
         [(1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0],
@@ -188,7 +198,12 @@ pub fn high_pass(freq: f32, q: f32) -> Coefs {
 
 /// A second-order allpass at `freq` with `q` (cookbook).
 pub fn all_pass(freq: f32, q: f32) -> Coefs {
-    let (c, s) = w(freq);
+    all_pass_at(freq, q, FS as f64)
+}
+
+/// [`all_pass`] at sample rate `fs`.
+pub fn all_pass_at(freq: f32, q: f32, fs: f64) -> Coefs {
+    let (c, s) = w(freq, fs);
     let al = s / (2.0 * q as f64);
     norm(
         [1.0 - al, -2.0 * c, 1.0 + al],
@@ -240,8 +255,10 @@ const MOST: usize = 4;
 /// Frames run at a time (the bands' buffers live on the stack).
 const CHUNK: usize = 64;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EqThree {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: EqThreeSettings,
     /// The low band (low passes at the low crossover, then the high crossover's allpasses).
     low: [Biquad; MOST + 2],
@@ -255,15 +272,41 @@ pub struct EqThree {
     target: [f32; 3],
 }
 
+impl Default for EqThree {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            s: Default::default(),
+            low: Default::default(),
+            rest: Default::default(),
+            mid: Default::default(),
+            high: Default::default(),
+            sections: Default::default(),
+            gains: Default::default(),
+            target: Default::default(),
+        }
+    }
+}
+
 impl EqThree {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &EqThreeSettings) {
         let order = if s.slope48 { 4 } else { 2 };
         let qs = butterworth_qs(order);
         let (f1, f2) = crossovers(s);
         let sections = 2 * qs.len();
+        let fs = self.fs as f64;
         if sections != self.sections || s.slope48 != self.s.slope48 {
             // A new slope: the filters start afresh (it clicks once, as a switch may).
             *self = EqThree {
+                fs: self.fs,
                 gains: self.gains,
                 ..Default::default()
             };
@@ -271,12 +314,12 @@ impl EqThree {
         for (k, &q) in qs.iter().enumerate() {
             for j in 0..2 {
                 let i = 2 * k + j;
-                self.low[i].set(low_pass(f1, q));
-                self.rest[i].set(high_pass(f1, q));
-                self.mid[i].set(low_pass(f2, q));
-                self.high[i].set(high_pass(f2, q));
+                self.low[i].set(low_pass_at(f1, q, fs));
+                self.rest[i].set(high_pass_at(f1, q, fs));
+                self.mid[i].set(low_pass_at(f2, q, fs));
+                self.high[i].set(high_pass_at(f2, q, fs));
             }
-            self.low[sections + k].set(all_pass(f2, q));
+            self.low[sections + k].set(all_pass_at(f2, q, fs));
         }
         self.sections = sections;
         self.target = [

@@ -22,6 +22,7 @@ pub const CLOCK_IN: u16 = 118;
 pub const CLOCK_OUT: u16 = 119;
 pub const IN_FLOATS: usize = 6;
 pub const OUT_FLOATS: usize = 8;
+#[cfg(test)]
 const FS: f64 = crate::SAMPLE_RATE as f64;
 
 /// The pulses a quarter note either can use.
@@ -29,7 +30,7 @@ pub const PPQN: [u32; 8] = [1, 2, 4, 8, 12, 16, 24, 48];
 
 pub const KINDS: &[KindInfo] = &[
     KindInfo::new(CLOCK_IN, "cvClockIn", IN_FLOATS, Role::Audio, |m| {
-        Box::new(ClockInUnit::new(m.max_block))
+        Box::new(ClockInUnit::at_rate(m.max_block, m.sample_rate))
     })
     .bench("CV Clock In (24 PPQN)", || {
         ClockInSettings {
@@ -287,18 +288,20 @@ impl ClockInSettings {
     }
 }
 
-/// Beats a minute for pulses `spacing` frames apart at `ppqn`.
-pub fn bpm_of(spacing: f64, ppqn: u32) -> f64 {
+/// Beats a minute for pulses `spacing` frames apart at `ppqn`, at sample rate `fs`.
+pub fn bpm_of(spacing: f64, ppqn: u32, fs: f64) -> f64 {
     if spacing <= 0.0 {
         0.0
     } else {
-        60.0 * FS / (spacing * ppqn as f64)
+        60.0 * fs / (spacing * ppqn as f64)
     }
 }
 
 /// A clock follower: pulses in, tempo out (no allocation).
 #[derive(Debug, Clone)]
 pub struct ClockFollower {
+    /// The sample rate, Hz.
+    fs: f64,
     armed: bool,
     last: f64,
     /// The frame the follower is at (frames heard in all).
@@ -312,7 +315,15 @@ pub struct ClockFollower {
 
 impl Default for ClockFollower {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl ClockFollower {
+    /// One hearing pulses at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         Self {
+            fs: fs as f64,
             armed: true,
             last: -1.0,
             at: 0.0,
@@ -323,9 +334,7 @@ impl Default for ClockFollower {
             pulses: 0,
         }
     }
-}
 
-impl ClockFollower {
     /// Hears a block of volts.
     pub fn hear(&mut self, volts: &[f32], threshold: f32, ppqn: u32) {
         let keep = (ppqn as usize).clamp(1, self.spacings.len());
@@ -355,7 +364,7 @@ impl ClockFollower {
             self.at += 1.0;
         }
         // Silent for two seconds: no clock.
-        if self.last >= 0.0 && self.at - self.last > 2.0 * FS {
+        if self.last >= 0.0 && self.at - self.last > 2.0 * self.fs {
             self.count = 0;
             self.last = -1.0;
         }
@@ -370,11 +379,12 @@ impl ClockFollower {
 
     /// The tempo it hears (0: none yet).
     pub fn bpm(&self, ppqn: u32) -> f64 {
-        bpm_of(self.average(), ppqn)
+        bpm_of(self.average(), ppqn, self.fs)
     }
 }
 
 pub struct ClockInUnit {
+    fs: f32,
     s: ClockInSettings,
     follower: ClockFollower,
     buf: Vec<f32>,
@@ -382,9 +392,15 @@ pub struct ClockInUnit {
 
 impl ClockInUnit {
     pub fn new(max_block: usize) -> Self {
+        Self::at_rate(max_block, crate::SAMPLE_RATE as f32)
+    }
+
+    /// One hearing pulses at sample rate `fs`.
+    pub fn at_rate(max_block: usize, fs: f32) -> Self {
         Self {
+            fs,
             s: ClockInSettings::default(),
-            follower: ClockFollower::default(),
+            follower: ClockFollower::at_rate(fs),
             buf: vec![0.0; max_block],
         }
     }
@@ -394,7 +410,7 @@ impl Unit for ClockInUnit {
     fn set(&mut self, v: &[f32]) {
         if let Some(s) = ClockInSettings::from_floats(&clean::<IN_FLOATS>(v)) {
             if s.ppqn != self.s.ppqn {
-                self.follower = ClockFollower::default();
+                self.follower = ClockFollower::at_rate(self.fs);
             }
             self.s = s;
         }

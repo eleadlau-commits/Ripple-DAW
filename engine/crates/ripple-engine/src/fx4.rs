@@ -1220,6 +1220,7 @@ mod tests {
             lookahead: false,
             cpu: None,
             io: crate::external::Io::NONE,
+            sample_rate: crate::SAMPLE_RATE as f32,
         };
         for (bl, br) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
             u.process(bl, br, &ctx);

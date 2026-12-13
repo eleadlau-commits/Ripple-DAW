@@ -16,9 +16,11 @@
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
-use crate::effects::{svf_g, svf_k, FilterKind, Svf, SvfCoefs};
+use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
+use ripple_dsp::svf::svf_g_at;
 use crate::fx::db_to_gain;
-use crate::fx2::{flush, one_pole};
+use crate::fx2::flush;
+use ripple_dsp::smooth::one_pole_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/overdrive.js` has the same). Never
@@ -26,8 +28,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 68;
 pub const FLOATS: usize = OVERDRIVE_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "overdrive", FLOATS, Role::Audio, |_| {
-    Box::<OverdriveUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "overdrive", FLOATS, Role::Audio, |m| {
+    Box::new(OverdriveUnit(Overdrive::at_rate(m.sample_rate)))
 })
 .bench("Overdrive (full drive, dynamics)", || {
     OverdriveSettings {
@@ -167,6 +169,8 @@ pub fn clip(x: f32) -> f32 {
 
 #[derive(Debug, Clone)]
 pub struct Overdrive {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: OverdriveSettings,
     hp: SvfCoefs,
     lp: SvfCoefs,
@@ -183,8 +187,16 @@ pub struct Overdrive {
 
 impl Default for Overdrive {
     fn default() -> Self {
-        let id = SvfCoefs::new(svf_g(1000.0), 1.4);
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl Overdrive {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        let id = SvfCoefs::new(svf_g_at(1000.0, fs), 1.4);
         let mut o = Self {
+            fs,
             s: OverdriveSettings::default(),
             hp: id,
             lp: id,
@@ -194,22 +206,21 @@ impl Default for Overdrive {
             out: 1.0,
             env_in: 0.0,
             env_out: 0.0,
-            env: one_pole(20.0),
+            env: one_pole_at(20.0, fs),
             dc: [[0.0; 2]; 2],
         };
         o.set(&OverdriveSettings::default());
         o
     }
-}
 
-impl Overdrive {
     pub fn set(&mut self, s: &OverdriveSettings) {
         self.s = *s;
         let (lo, hi) = band_edges(s.freq, s.width);
         let k = svf_k(0.3);
-        self.hp = SvfCoefs::new(svf_g(lo), k);
-        self.lp = SvfCoefs::new(svf_g(hi), k);
-        self.tone = SvfCoefs::new(svf_g(tone_hz(s.tone)), k);
+        let fs = self.fs;
+        self.hp = SvfCoefs::new(svf_g_at(lo, fs), k);
+        self.lp = SvfCoefs::new(svf_g_at(hi, fs), k);
+        self.tone = SvfCoefs::new(svf_g_at(tone_hz(s.tone), fs), k);
         self.drive = drive_gain(s.drive);
         // What the drive adds is made up for (level-matched; makeup_gain).
         self.out = db_to_gain(s.output_db) * makeup_gain(s.drive);
@@ -221,6 +232,8 @@ impl Overdrive {
         }
         let s = self.s;
         let a = self.env;
+        // The DC blocker after the clipper (about 5 Hz).
+        let dc_pole = ripple_dsp::smooth::rescale_pole(0.9993, self.fs);
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let mut y = [0.0f32; 2];
             for (c, v) in [*l, *r].into_iter().enumerate() {
@@ -243,7 +256,7 @@ impl Overdrive {
                 let dry = *v;
                 // DC blocker: the clipper's asymmetry leaves an offset.
                 let [x1, y1] = &mut self.dc[c];
-                let o = y[c] - *x1 + 0.9993 * *y1;
+                let o = y[c] - *x1 + dc_pole * *y1;
                 *x1 = y[c];
                 *y1 = o;
                 let wet = self.f[c][2].tick(&self.tone, FilterKind::LowPass, o) * self.out * back;

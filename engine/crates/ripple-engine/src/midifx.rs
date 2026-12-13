@@ -300,20 +300,7 @@ impl MidiFxSettings {
     }
 }
 
-/// Where the block is on the beat, for the arpeggiator and Note Length.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FxClock {
-    /// The engine's clock at the block's first frame (frames made since it started: it runs on
-    /// while the transport is stopped).
-    pub clock: u64,
-    /// Quarter notes at the block's first frame: the song's beat while rolling, else a beat
-    /// that runs with the clock.
-    pub quarters: f64,
-    /// Frames a quarter note.
-    pub beat: f64,
-    pub rolling: bool,
-    pub frames: usize,
-}
+pub use ripple_device_sdk::FxClock;
 
 // ---- Pure arithmetic ----
 

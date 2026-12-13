@@ -175,12 +175,12 @@ export function editTime(world, roomId, kind, a, b) {
   }
   for (const c of midi) {
     if (kind === 'delete' && inside(c)) { L.removeClip(world, c.id); continue; }
-    if (c.at >= from - 0.001) L.updateMidi(world, c.id, { at: ms(at(c.at)), len: Math.max(0.05, at(c.at + c.len) - at(c.at)) });
+    if (c.at >= from - 0.001) L.updateMidi(world, c.id, { at: at(c.at), len: Math.max(0.05, at(c.at + c.len) - at(c.at)) });
   }
   for (const c of dup) {
     const x = L.copyClip(world, c.id, { at: copy(c.at) });
     if (!x) continue;
-    if (L.isMidi(world, x.id)) L.updateMidi(world, x.id, { at: ms(copy(c.at)), len: Math.max(0.05, copy(c.at + c.len) - copy(c.at)) });
+    if (L.isMidi(world, x.id)) L.updateMidi(world, x.id, { at: copy(c.at), len: Math.max(0.05, copy(c.at + c.len) - copy(c.at)) });
     made.push(x);
   }
   // Automation, sections, what hangs on the time scale, the loop.
@@ -209,7 +209,7 @@ export function editTime(world, roomId, kind, a, b) {
   const l = L.loopOf(r);
   if (l.end > l.start) {
     const f = (t) => (kind === 'delete' ? (t < a ? t : t < b ? a : at(t)) : t >= from - EPS ? at(t) : t);
-    updateRoom(world, roomId, { loop: { start: ms(f(l.start)), end: ms(f(l.end)), on: l.on } });
+    updateRoom(world, roomId, { loop: { start: L.gridTime(m1, f(l.start)), end: L.gridTime(m1, f(l.end)), on: l.on } });
   }
   return made;
 }
@@ -479,7 +479,7 @@ export function consolidateMidi(world, roomId, ids, a, b, now = Date.now()) {
 // (Consolidate): the originals go to the bin. Returns the new clip's item.
 export function placeConsolidated(world, roomId, ids, { lane, at, media, mime = 'audio/wav', seconds, name = 'Consolidated' }, now = Date.now()) {
   for (const id of ids) L.removeClip(world, id);
-  return makeItem(world, roomId, { kind: 'memo', media, mime, seconds: ms(seconds), takeName: 'Take 1', text: name, at: ms(at), lane }, now);
+  return makeItem(world, roomId, { kind: 'memo', media, mime, seconds: ms(seconds), takeName: 'Take 1', text: name, at: L.gridTime(L.tempoMapOf(roomOf(world, roomId)), at), lane }, now);
 }
 
 // The audio clips whose sound falls in a..b on `lane`, and the MIDI clips.
@@ -579,7 +579,7 @@ export function pasteTime(world, roomId, at, snap, now = Date.now()) {
   editTime(world, roomId, 'insert', at, end);
   const made = [];
   for (const it of snap.audio) {
-    const copy = { ...JSON.parse(JSON.stringify(it)), id: newId('i', now), room: roomId, created: now, updated: now, at: ms(at + it.at) };
+    const copy = { ...JSON.parse(JSON.stringify(it)), id: newId('i', now), room: roomId, created: now, updated: now, at: L.gridTime(map, at + it.at) };
     world.items.push(copy);
     made.push(copy);
   }

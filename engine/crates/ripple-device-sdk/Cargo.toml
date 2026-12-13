@@ -1,0 +1,9 @@
+[package]
+name = "ripple-device-sdk"
+description = "The Ripple Device SDK: what a device (effect, MIDI effect, modulator, instrument) is written against."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ripple-dsp = { path = "../ripple-dsp" }

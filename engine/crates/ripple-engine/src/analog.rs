@@ -12,10 +12,12 @@
 //! Everything is sized when it is made; nothing here allocates once it plays.
 
 use crate::drift::{pick_voice, pulse, saw};
-use crate::effects::{svf_g, svf_k, FilterKind, Svf, SvfCoefs};
-use crate::fx2::{note_hz, one_pole, Noise};
+use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
+use crate::fx2::{note_hz, Noise};
 use crate::synth::{Adsr, Controls, Env, Rates, Stage};
 use crate::SAMPLE_RATE;
+use ripple_dsp::smooth::one_pole_at;
+use ripple_dsp::svf::svf_g_at;
 
 const FS: f32 = SAMPLE_RATE as f32;
 /// How many numbers [`AnalogSettings::from_floats`] reads.
@@ -364,6 +366,7 @@ pub struct Analog {
     lfo_held: [f32; 2],
     noise: Noise,
     last: f32,
+    fs: f32,
 }
 
 impl Default for Analog {
@@ -375,6 +378,11 @@ impl Default for Analog {
 impl Analog {
     /// With `voices` voices (made on the control side).
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// [`Analog::new`] at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let mut a = Self {
             s: AnalogSettings::default(),
             amp: Rates::default(),
@@ -387,6 +395,7 @@ impl Analog {
             lfo_held: [0.0; 2],
             noise: Noise(0x7f4a_7c15),
             last: f32::NAN,
+            fs,
         };
         a.set(&AnalogSettings::default());
         a
@@ -397,8 +406,8 @@ impl Analog {
             self.release_all();
         }
         self.s = *s;
-        self.amp = Rates::of(&s.amp);
-        self.fenv = Rates::of(&s.filter_env);
+        self.amp = Rates::at(&s.amp, self.fs);
+        self.fenv = Rates::at(&s.filter_env, self.fs);
         self.gain = crate::fx::db_to_gain(s.gain_db);
     }
 
@@ -502,6 +511,7 @@ impl Analog {
 
     /// Adds the voices into `left` and `right`; whether anything sounded.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let fs = self.fs;
         if !self.active() {
             return false;
         }
@@ -509,7 +519,7 @@ impl Analog {
         let s = self.s;
         let bend = crate::dsp::bend_semitones(self.controls.bend, self.controls.modulation, 0.0);
         let glide = if s.glide_ms > 0.0 {
-            1.0 - (-(CONTROL as f32) / (s.glide_ms * 0.001 * FS)).exp()
+            1.0 - (-(CONTROL as f32) / (s.glide_ms * 0.001 * fs)).exp()
         } else {
             1.0
         };
@@ -518,7 +528,7 @@ impl Analog {
             filter_stages(s.filter[1].kind),
         ];
         let drive = [1.0 + 8.0 * s.filter[0].drive, 1.0 + 8.0 * s.filter[1].drive];
-        let tint_a = one_pole(400.0 * 50f32.powf(s.noise_color));
+        let tint_a = one_pole_at(400.0 * 50f32.powf(s.noise_color), fs);
         // Noise is made only when something hears it.
         let noisy = s.noise > 0.0 || s.osc.iter().any(|o| o.wave == 3 && o.level > 0.0);
         let mut c0 = 0;
@@ -530,7 +540,7 @@ impl Analog {
                 let l = s.lfo[k];
                 let w = lfo_wave(l.wave, self.lfo_phase[k], self.lfo_held[k]) * l.amount;
                 push[l.dest.min(5) as usize] += w;
-                self.lfo_phase[k] += m as f32 * l.hz / FS;
+                self.lfo_phase[k] += m as f32 * l.hz / fs;
                 if self.lfo_phase[k] >= 1.0 {
                     self.lfo_phase[k] -= self.lfo_phase[k].floor();
                     self.lfo_held[k] = self.noise.sample();
@@ -546,7 +556,7 @@ impl Analog {
                 let mut dt = [0.0f32; 2];
                 for (k, o) in s.osc.iter().enumerate() {
                     let f = note_hz(pitch + 12.0 * o.octave + o.semi + o.detune / 100.0);
-                    dt[k] = (f / FS).min(0.45);
+                    dt[k] = (f / fs).min(0.45);
                 }
                 let widths = [
                     (s.osc[0].width + width_push).clamp(0.05, 0.95),
@@ -557,8 +567,8 @@ impl Analog {
                 let coefs = [0, 1].map(|k| {
                     let f = s.filter[k];
                     let oct = f.key * (v.pitch - 60.0) / 12.0 + f.env * fe + filt_push[k] + vel_oct;
-                    let fc = (f.cutoff * oct.exp2()).clamp(20.0, 0.45 * FS);
-                    SvfCoefs::new(svf_g(fc), svf_k(f.res * 0.97))
+                    let fc = (f.cutoff * oct.exp2()).clamp(20.0, 0.45 * fs);
+                    SvfCoefs::new(svf_g_at(fc, fs), svf_k(f.res * 0.97))
                 });
                 let vel = 1.0 - s.vel_amp + s.vel_amp * v.velocity;
                 let g = vel * amp_push * self.gain;
@@ -648,7 +658,7 @@ pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
         code: 6,
         name: "analog",
         floats: ANALOG_FLOATS,
-        make: |voices| Box::new(Analog::new(voices)),
+        make: |m| Box::new(Analog::at_rate(m.voices, m.sample_rate)),
     }];
 
 impl crate::instrument::Instrument for Analog {

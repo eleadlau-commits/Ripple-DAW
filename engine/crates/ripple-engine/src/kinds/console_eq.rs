@@ -27,8 +27,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 122;
 pub const FLOATS: usize = CONSOLE_EQ_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "consoleEq", FLOATS, Role::Audio, |_| {
-    Box::<ConsoleEqUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "consoleEq", FLOATS, Role::Audio, |m| {
+    Box::new(ConsoleEqUnit(ConsoleEq::at_rate(m.sample_rate)))
 })
 .bench("Console EQ (filters, four bands, drive)", || {
     ConsoleEqSettings {
@@ -203,29 +203,31 @@ pub fn console_drive(x: f32, drive: f32, stage: &[f32; 4]) -> f32 {
     (crate::devices::fast_tanh(g * x + b) - bt) * scale
 }
 
-/// The DC blocker's pole after the drive (about 5 Hz).
-const DC_POLE: f32 = 0.999_35;
-
 /// The sections for `s`, in order: high pass, low pass, low, low-mid, high-mid, high.
 pub fn sections(s: &ConsoleEqSettings) -> [Coefs; 6] {
+    sections_at(s, crate::SAMPLE_RATE as f64)
+}
+
+/// [`sections`] at sample rate `fs`.
+pub fn sections_at(s: &ConsoleEqSettings, fs: f64) -> [Coefs; 6] {
     [
         if s.high_pass {
-            Coefs::high_pass(s.hp_freq)
+            Coefs::high_pass_at(s.hp_freq, fs)
         } else {
             Coefs::IDENTITY
         },
-        Coefs::low_pass(s.lp_freq),
+        Coefs::low_pass_at(s.lp_freq, fs),
         if s.low_bell {
-            Coefs::peak(s.low_freq, s.low_db, console_q(0.9, s.low_db))
+            Coefs::peak_at(s.low_freq, s.low_db, console_q(0.9, s.low_db), fs)
         } else {
-            Coefs::low_shelf(s.low_freq, s.low_db)
+            Coefs::low_shelf_at(s.low_freq, s.low_db, fs)
         },
-        Coefs::peak(s.lm_freq, s.lm_db, console_q(s.lm_q, s.lm_db)),
-        Coefs::peak(s.hm_freq, s.hm_db, console_q(s.hm_q, s.hm_db)),
+        Coefs::peak_at(s.lm_freq, s.lm_db, console_q(s.lm_q, s.lm_db), fs),
+        Coefs::peak_at(s.hm_freq, s.hm_db, console_q(s.hm_q, s.hm_db), fs),
         if s.high_bell {
-            Coefs::peak(s.high_freq, s.high_db, console_q(0.9, s.high_db))
+            Coefs::peak_at(s.high_freq, s.high_db, console_q(0.9, s.high_db), fs)
         } else {
-            Coefs::high_shelf(s.high_freq, s.high_db)
+            Coefs::high_shelf_at(s.high_freq, s.high_db, fs)
         },
     ]
 }
@@ -239,8 +241,10 @@ pub fn response_db(s: &ConsoleEqSettings, freq: f32) -> f32 {
 
 // ---- The DSP ----
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ConsoleEq {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ConsoleEqSettings,
     filters: [Biquad; 6],
     gain: f32,
@@ -250,9 +254,31 @@ pub struct ConsoleEq {
     dc: [[f32; 2]; 2],
 }
 
+impl Default for ConsoleEq {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            s: Default::default(),
+            filters: Default::default(),
+            gain: Default::default(),
+            target: Default::default(),
+            stage: Default::default(),
+            dc: Default::default(),
+        }
+    }
+}
+
 impl ConsoleEq {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &ConsoleEqSettings) {
-        for (f, c) in self.filters.iter_mut().zip(sections(s)) {
+        for (f, c) in self.filters.iter_mut().zip(sections_at(s, self.fs as f64)) {
             f.set(c);
         }
         self.target = db_to_gain(s.output_db);
@@ -267,6 +293,8 @@ impl ConsoleEq {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        // The DC blocker after the drive (about 5 Hz).
+        let dc_pole = ripple_dsp::smooth::dc_pole(self.fs);
         if !self.s.on {
             self.gain = self.target;
             return;
@@ -301,7 +329,7 @@ impl ConsoleEq {
             for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
                 let g = ramp(i);
                 let (a, b) = (*l, *r);
-                let (oa, ob) = (a - *lx + DC_POLE * *ly, b - *rx + DC_POLE * *ry);
+                let (oa, ob) = (a - *lx + dc_pole * *ly, b - *rx + dc_pole * *ry);
                 (*lx, *ly, *rx, *ry) = (a, oa, b, ob);
                 *l = oa * g;
                 *r = ob * g;

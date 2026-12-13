@@ -366,6 +366,19 @@ export function timeAt(map, b) {
   const x = b - s.b;
   return s.t + rampSeconds(s.bpm, x < 0 ? 0 : s.k, x);
 }
+// A clip's place on the time scale (seconds, as saved) kept on the beat grid: to a millionth of
+// a beat and back. A time on a bar line comes back as exactly that bar's time, so clips copied,
+// duplicated or moved by whole bars stay on the line however often (rounding the seconds, as
+// clips did, lost up to half a millisecond each time: 15 ms over 32 bars at 124 bpm).
+export function gridTime(map, t) {
+  const b = Math.round(beatAt(map, Math.max(0, num(t, 0))) * 1e6) / 1e6;
+  return Math.max(0, timeAt(map, b));
+}
+// A clip's start and length (seconds) with both ends on the beat grid.
+export function gridSpan(map, at, len) {
+  const a = gridTime(map, at);
+  return { at: a, len: gridTime(map, num(at, 0) + num(len, 0)) - a };
+}
 // The tempo at time t, bpm.
 export function bpmAt(map, t) {
   const s = segAt(map.segs, 't', t);
@@ -488,8 +501,7 @@ function keepBeats(world, room, was, now) {
   const a = tempoMap(was), b = tempoMap(now);
   // To the microsecond (not the millisecond, as edits round): a tempo dragged through many
   // steps leaves everything on its beat, as the engine keeps it.
-  const us = (x) => Math.round(x * 1e6) / 1e6;
-  const at = (t) => us(Math.max(0, timeAt(b, beatAt(a, t))));
+  const at = (t) => gridTime(b, timeAt(b, beatAt(a, t)));
   for (const item of itemsIn(world, room.id)) {
     if (item.kind === 'memo' && item.at != null && warpOf(item).on) updateItem(world, item.id, { at: at(item.at) });
     // Lyrics and notes hung on a moment of the song stay on that moment of the music.
@@ -497,7 +509,7 @@ function keepBeats(world, room, was, now) {
   }
   // Flowstate's sections keep their bars too.
   if (Array.isArray(room.markers) && room.markers.length) updateRoom(world, room.id, { markers: room.markers.map((m) => ({ ...m, t: at(num(m.t, 0)) })) });
-  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: us(at(num(c.at, 0) + num(c.len, 0)) - at(num(c.at, 0))) } : c)) });
+  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: at(num(c.at, 0) + num(c.len, 0)) - at(num(c.at, 0)) } : c)) });
   if (Array.isArray(room.tracks) && room.tracks.some((t) => t?.automation)) {
     const move = (x) => Object.fromEntries(Object.entries(x).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1], ...(p?.[2] ? [p[2]] : [])]) : ps]));
     updateRoom(world, room.id, { tracks: room.tracks.map((t) => (t?.automation ? { ...t, automation: move(t.automation) } : t)) });
@@ -3481,7 +3493,8 @@ export function warpTimeMap(w, raw, map, beat0) {
   map.segs.forEach((g, i) => {
     const next = map.segs[i + 1]?.b ?? Infinity;
     if (g.b > beat0 && g.b < end) bs.add(g.b);
-    if (g.k !== 0) for (let b = Math.max(g.b, Math.ceil(beat0 * 8) / 8); b < Math.min(next, end); b += 1 / 8) if (b > beat0) bs.add(b);
+    // (A clip on the beat grid may start a hair before an eighth: no step of nothing there.)
+    if (g.k !== 0) for (let b = Math.max(g.b, Math.ceil(beat0 * 8) / 8); b < Math.min(next, end); b += 1 / 8) if (b > beat0 + 1e-9) bs.add(b);
   });
   const t0 = timeAt(map, beat0);
   return [...bs].sort((a, b) => a - b).map((b) => [timeAt(map, b) - t0, warpSecond(w, b - beat0)]);
@@ -3580,7 +3593,7 @@ export function moveClip(world, itemId, { at, lane }) {
   }
   if (m) return updateMidi(world, itemId, { at, lane });
   const changes = {};
-  if (at != null) changes.at = Math.max(0, Math.round(num(at, 0) * 1000) / 1000);
+  if (at != null) changes.at = gridTime(tempoMapOf(roomOf(world, roomId)), at);
   if (lane != null) changes.lane = clamp(Math.round(num(lane, 0)), 0, MAX_TRACKS - 1);
   return updateItem(world, itemId, changes);
 }
@@ -3594,6 +3607,9 @@ export function fadeClip(world, itemId, { fadeIn, fadeOut }) {
 }
 
 const ms = (t) => Math.round(t * 1000) / 1000;
+// A clip's trims (the recording's own seconds) to the nanosecond: a trim set from a bar line
+// keeps the clip's length on the bar, where the millisecond would not.
+const ns = (t) => Math.round(t * 1e9) / 1e9;
 
 // The loop brace. Off with no length until someone sets it.
 export function loopOf(room) {
@@ -3620,8 +3636,10 @@ export function setLoop(world, roomId, changes) {
   const room = roomOf(world, roomId);
   if (!room) return null;
   const next = { ...loopOf(room), ...changes };
-  const start = ms(Math.max(0, num(next.start, 0)));
-  const end = ms(Math.max(start, num(next.end, start)));
+  // On the beat grid (gridTime), so a loop of whole bars is exactly that long.
+  const map = tempoMapOf(room);
+  const start = gridTime(map, next.start);
+  const end = Math.max(start, gridTime(map, Math.max(num(next.start, 0), num(next.end, 0))));
   const punch = { ...(next.punchIn ? { punchIn: true } : {}), ...(next.punchOut ? { punchOut: true } : {}) };
   updateRoom(world, roomId, { loop: { start, end, on: !!next.on && end > start, ...punch } });
   return loopOf(roomOf(world, roomId));
@@ -3848,7 +3866,7 @@ export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {
   if (m) {
     const c = JSON.parse(JSON.stringify(m.list[m.i]));
     c.id = newId('x', now);
-    if (at != null) c.at = at;
+    if (at != null) Object.assign(c, gridSpan(tempoMapOf(m.room), at, c.len));
     if (lane != null) c.lane = lane;
     c.lane = clipLane(tracksOf(world, m.room.id), c.lane) ?? m.list[m.i].lane;
     m.list.push(normMidi(c));
@@ -3863,7 +3881,7 @@ export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {
   copy.updated = now;
   copy.x = num(src.x, 200) + 24;
   copy.y = num(src.y, 160) + 24;
-  if (at != null) copy.at = ms(Math.max(0, num(at, 0)));
+  if (at != null) copy.at = gridTime(tempoMapOf(roomOf(world, src.room)), at);
   if (lane != null) copy.lane = clamp(Math.round(num(lane, 0)), 0, MAX_TRACKS - 1);
   if (copy.lane != null) copy.lane = clipLane(tracksOf(world, src.room), copy.lane) ?? src.lane;
   world.items.push(copy);
@@ -3887,7 +3905,7 @@ export function splitClip(world, itemId, t, now = Date.now()) {
   const c = clipOfId(world, itemId);
   if (!c || t <= c.at + 0.001 || t >= c.at + c.len - 0.001) return null;
   // Trims are kept in the recording's own seconds.
-  const src = (o) => ms(clipSource(c, o));
+  const src = (o) => ns(clipSource(c, o));
   const cut = c.offset + (t - c.at);
   const right = copyClip(world, itemId, { at: t }, now);
   right.trim = { start: src(cut), end: src(c.offset + c.len) };
@@ -3915,11 +3933,11 @@ export function resizeClip(world, itemId, edge, t) {
   const c = clipOfId(world, itemId);
   if (!c) return null;
   const MIN = 0.01;
-  const src = (o) => ms(clamp(clipSource(c, o), 0, c.raw));
+  const src = (o) => ns(clamp(clipSource(c, o), 0, c.raw));
   if (edge === 'start') {
     const at = clamp(t, c.at - c.offset, c.at + c.len - MIN);
     const start = c.offset + (at - c.at);
-    return updateItem(world, itemId, { at: ms(Math.max(0, at)), trim: { start: src(start), end: src(c.offset + c.len) } });
+    return updateItem(world, itemId, { at: gridTime(tempoMapOf(roomOf(world, itemOf(world, itemId)?.room)), at), trim: { start: src(start), end: src(c.offset + c.len) } });
   }
   const end = clamp(c.offset + (t - c.at), c.offset + MIN, c.length);
   return updateItem(world, itemId, { trim: { start: src(c.offset), end: src(end) } });
@@ -4048,7 +4066,7 @@ function normMidi(c) {
     ...(seqOf(c.seq) ? { seq: seqOf(c.seq) } : {}),
     id: String(c.id),
     lane: clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1),
-    at: Math.max(0, Math.round(num(c.at, 0) * 1000) / 1000),
+    at: Math.max(0, num(c.at, 0)),
     len: Math.max(0.05, num(c.len, 2)),
     offset: Math.max(0, num(c.offset, 0)),
     name: typeof c.name === 'string' ? c.name.slice(0, 60) : 'MIDI',
@@ -4117,7 +4135,8 @@ export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI
   if (!room) return null;
   lane = clipLane(tracksOf(world, roomId), lane);
   if (lane == null) return null;
-  const clip = normMidi({ id: newId('x', now), lane, at, len: len ?? barLength(tempoMapOf(room), at), name, notes, offset });
+  const map = tempoMapOf(room);
+  const clip = normMidi({ id: newId('x', now), lane, ...gridSpan(map, at, len ?? barLength(map, at)), name, notes, offset });
   updateRoom(world, roomId, { midi: [...midiClipsOf(world, roomId), clip] });
   return clip;
 }
@@ -4130,6 +4149,8 @@ export function updateMidi(world, id, changes) {
   const c = m.list[m.i];
   if (changes.lane != null && isGroupLane(world, m.room.id, changes.lane)) changes = { ...changes, lane: null };
   const defined = Object.fromEntries(Object.entries(changes).filter(([, v]) => v != null));
+  // A new start or length lands on the beat grid (gridTime): the clip's end keeps its place.
+  if (defined.at != null || defined.len != null) Object.assign(defined, gridSpan(tempoMapOf(m.room), num(defined.at ?? c.at, 0), Math.max(0.05, num(defined.len ?? c.len, 2))));
   m.list[m.i] = normMidi({ ...c, ...defined });
   if (changes.groove === '') delete m.list[m.i].groove;
   if (changes.seq === '') delete m.list[m.i].seq;
@@ -5137,7 +5158,7 @@ export function slotToArrangement(world, roomId, slot, { lane, at, base = at, en
         notes.push({ p: n.p, t: (on - at) / beat, d: Math.min(n.d, end - on) / beat, v: n.v });
       }
     }
-    const c = addMidiClip(world, roomId, { lane, at: ms(at), len: end - at, name: x.name, notes });
+    const c = addMidiClip(world, roomId, { lane, at, len: end - at, name: x.name, notes });
     // Its envelopes keep looping as they did in the slot: with its loop, or on their own. The
     // clip starts `at - base` into the loop, so its points move back by that much.
     if (c && x.envelopes) {
@@ -5153,7 +5174,7 @@ export function slotToArrangement(world, roomId, slot, { lane, at, base = at, en
     const from = Math.max(s, at);
     const to = Math.min(s + Math.min(loop, t.len), end);
     if (to - from < 1e-3) continue;
-    const item = makeItem(world, roomId, { kind: 'memo', media: x.media, mime, seconds: x.seconds, takeName: 'Take 1', text: x.name, at: ms(from), lane });
+    const item = makeItem(world, roomId, { kind: 'memo', media: x.media, mime, seconds: x.seconds, takeName: 'Take 1', text: x.name, at: gridTime(tempoMapOf(roomOf(world, roomId)), from), lane });
     setWarp(world, item.id, x.warp);
     trimClip(world, item.id, { start: x.offset + (from - s) / f, end: x.offset + (to - s) / f });
     updateItem(world, item.id, { gain: x.gain, fade: { in: from === s ? x.fadeIn : 0, out: to === s + t.len ? x.fadeOut : 0 }, ...(x.envelopes ? { envelopes: x.envelopes } : {}), ...(x.envLoop ? { envLoop: x.envLoop } : {}) });

@@ -14,7 +14,7 @@ pub const CODE: u16 = 117;
 pub const FLOATS: usize = 8;
 
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvIn", FLOATS, Role::Audio, |m| {
-    Box::new(CvInUnit::new(m.max_block))
+    Box::new(CvInUnit::at_rate(m.max_block, m.sample_rate))
 })
 .modulator()
 .bench("CV In (smoothed)", || {
@@ -101,6 +101,8 @@ pub fn in_value(s: &CvInSettings, volts: f32) -> f32 {
 }
 
 pub struct CvInUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: CvInSettings,
     step: f32,
     volts: f32,
@@ -109,7 +111,13 @@ pub struct CvInUnit {
 
 impl CvInUnit {
     pub fn new(max_block: usize) -> Self {
+        Self::at_rate(max_block, crate::SAMPLE_RATE as f32)
+    }
+
+    /// The same, at sample rate `fs`.
+    pub fn at_rate(max_block: usize, fs: f32) -> Self {
         Self {
+            fs,
             s: CvInSettings::default(),
             step: 1.0,
             volts: 0.0,
@@ -137,7 +145,7 @@ impl Unit for CvInUnit {
     fn set(&mut self, v: &[f32]) {
         if let Some(s) = CvInSettings::from_floats(&clean::<FLOATS>(v)) {
             self.s = s;
-            self.step = cv_io::slew_step(s.smooth_ms);
+            self.step = cv_io::slew_step_at(s.smooth_ms, self.fs);
         }
     }
     fn always(&self) -> bool {

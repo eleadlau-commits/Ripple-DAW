@@ -34,7 +34,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "cvTriggers",
     floats: FLOATS,
-    make: |_| Box::new(CvTriggers::default()),
+    make: |m| Box::new(CvTriggers::at_rate(m.sample_rate)),
 }];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,6 +98,8 @@ impl CvTriggersSettings {
 }
 
 pub struct CvTriggers {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: CvTriggersSettings,
     /// Frames each trigger stays high (u32::MAX: a gate held), and its level.
     left: [u32; TRIGGERS],
@@ -113,6 +115,7 @@ pub struct CvTriggers {
 impl Default for CvTriggers {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: CvTriggersSettings::default(),
             left: [0; TRIGGERS],
             level: [0.0; TRIGGERS],
@@ -125,8 +128,16 @@ impl Default for CvTriggers {
 }
 
 impl CvTriggers {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     fn length(&self) -> u32 {
-        (self.s.length_ms * 0.001 * crate::SAMPLE_RATE as f32).max(1.0) as u32
+        (self.s.length_ms * 0.001 * self.fs).max(1.0) as u32
     }
 
     /// Trigger `k`'s next `out.len()` frames (volts), counting it down.

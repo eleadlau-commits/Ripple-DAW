@@ -6,7 +6,7 @@
 use crate::EventKind;
 
 /// The furthest a note's own bend reaches, semitones each way (MPE's default range).
-pub const BEND_RANGE: f32 = 48.0;
+pub const BEND_RANGE: f32 = ripple_device_sdk::NOTE_BEND_RANGE;
 
 /// How far a full slide opens a built-in synth's filter, octaves.
 pub const SLIDE_OCTAVES: f32 = 3.0;

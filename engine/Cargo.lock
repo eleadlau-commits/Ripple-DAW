@@ -2165,9 +2165,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripple-device-sdk"
+version = "0.1.0"
+dependencies = [
+ "ripple-dsp",
+]
+
+[[package]]
+name = "ripple-dsp"
+version = "0.1.0"
+
+[[package]]
 name = "ripple-engine"
 version = "0.1.0"
 dependencies = [
+ "ripple-device-sdk",
+ "ripple-dsp",
  "ripple-pd",
  "rtrb",
 ]
@@ -2256,6 +2269,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "vst3",
+]
+
+[[package]]
+name = "ripple-song"
+version = "0.1.0"
+
+[[package]]
+name = "ripple-song-wasm"
+version = "0.1.0"
+dependencies = [
+ "ripple-song",
 ]
 
 [[package]]

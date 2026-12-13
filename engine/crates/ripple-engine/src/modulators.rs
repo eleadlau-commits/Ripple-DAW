@@ -78,10 +78,15 @@ fn advance(phase: f64, sync: bool, hz: f32, beats: f32, n: usize, ctx: &Ctx) -> 
 /// How much of the way a one-pole follower moves towards its target over `n` frames for a
 /// time constant of `ms`.
 pub fn smoothing(ms: f32, n: usize) -> f32 {
+    smoothing_at(ms, n, FS)
+}
+
+/// [`smoothing`] at sample rate `fs`.
+pub fn smoothing_at(ms: f32, n: usize, fs: f32) -> f32 {
     if ms <= 0.0 {
         1.0
     } else {
-        1.0 - (-(n as f32) / (ms * 0.001 * FS)).exp()
+        1.0 - (-(n as f32) / (ms * 0.001 * fs)).exp()
     }
 }
 
@@ -499,6 +504,7 @@ mod tests {
             lookahead: false,
             cpu: None,
             io: crate::external::Io::NONE,
+            sample_rate: crate::SAMPLE_RATE as f32,
         }
     }
 

@@ -16,7 +16,7 @@
 //!
 //! Nothing allocates while it plays: the held notes are a fixed array.
 
-use super::cv_io::{self, board_slot, board_write, in_channel, out_channel, slew_step};
+use super::cv_io::{self, board_slot, board_write, in_channel, out_channel, slew_step_at};
 use crate::chain::KindInfo;
 use crate::instrument::{Instrument, InstrumentInfo};
 use crate::EventKind;
@@ -29,6 +29,7 @@ pub const PARAMS: u16 = 127;
 pub const CAL_POINTS: usize = 11;
 pub const CAL_FIRST: f32 = -2.0;
 pub const FLOATS: usize = 23 + CAL_POINTS;
+#[cfg(test)]
 const FS: f32 = crate::SAMPLE_RATE as f32;
 
 pub const KINDS: &[KindInfo] =
@@ -53,7 +54,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "cvInstrument",
     floats: FLOATS,
-    make: |_| Box::new(CvInstrument::new()),
+    make: |m| Box::new(CvInstrument::at_rate(m.sample_rate)),
 }];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -328,13 +329,16 @@ pub enum CalState {
     Failed = 3,
 }
 
-/// Frames to wait at each point before listening, and to listen for.
+/// Frames to wait at each point before listening, and to listen for, at the standard rate
+/// (150 ms and 300 ms; [`Calibrator::settle`] and [`Calibrator::listen`] at its rate).
 pub const CAL_SETTLE: u32 = 7_200;
 pub const CAL_LISTEN: u32 = 14_400;
 
 /// Steps the pitch output through the points and measures the oscillator at each.
 #[derive(Debug, Clone)]
 pub struct Calibrator {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     pub state: CalState,
     point: usize,
     left: u32,
@@ -357,6 +361,7 @@ pub struct Calibrator {
 impl Default for Calibrator {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             state: CalState::Idle,
             point: 0,
             left: 0,
@@ -377,10 +382,29 @@ impl Default for Calibrator {
 }
 
 impl Calibrator {
+    /// One measuring at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
+    /// Frames it waits at each point before listening.
+    pub fn settle(&self) -> u32 {
+        ripple_dsp::interp::scale_frames(CAL_SETTLE as f64, self.fs) as u32
+    }
+
+    /// Frames it listens for at each point.
+    pub fn listen(&self) -> u32 {
+        ripple_dsp::interp::scale_frames(CAL_LISTEN as f64, self.fs) as u32
+    }
+
     pub fn start(&mut self) {
         *self = Self {
+            fs: self.fs,
             state: CalState::Running,
-            left: CAL_SETTLE,
+            left: self.settle(),
             ..Self::default()
         };
     }
@@ -421,7 +445,7 @@ impl Calibrator {
             }
             self.prev = y;
             self.t += 1.0;
-        } else if self.left <= CAL_SETTLE / 2 {
+        } else if self.left <= self.settle() / 2 {
             // The mean over the settle's second half: where the crossings are counted.
             self.sum += x as f64;
             self.count += 1;
@@ -435,19 +459,19 @@ impl Calibrator {
             self.sum = 0.0;
             self.count = 0;
             self.listening = true;
-            self.left = CAL_LISTEN;
+            self.left = self.listen();
             return;
         }
         // A point measured: its frequency (none below 3 cycles or 15 Hz).
         let hz = if self.crossings >= 4 && self.last > self.first {
-            (self.crossings - 1) as f64 * FS as f64 / (self.last - self.first)
+            (self.crossings - 1) as f64 * self.fs as f64 / (self.last - self.first)
         } else {
             0.0
         };
         self.heard[self.point] = (self.volts(), if hz >= 15.0 { hz as f32 } else { 0.0 });
         self.point += 1;
         self.listening = false;
-        self.left = CAL_SETTLE;
+        self.left = self.settle();
         self.crossings = 0;
         self.armed = false;
         self.t = 0.0;
@@ -469,6 +493,8 @@ impl Calibrator {
 const GATE_GAP: u32 = 48;
 
 pub struct CvInstrument {
+    /// The sample rate, Hz (from the instrument's context).
+    fs: f32,
     s: CvInstrumentSettings,
     /// The notes held, oldest first, and how many.
     held: [(u8, f32); 16],
@@ -497,7 +523,13 @@ pub struct CvInstrument {
 
 impl CvInstrument {
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// One playing at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut i = Self {
+            fs,
             s: CvInstrumentSettings::default(),
             held: [(0, 0.0); 16],
             nheld: 0,
@@ -514,7 +546,7 @@ impl CvInstrument {
             rates: [1.0; 3],
             started: false,
             run: 0.0,
-            cal: Calibrator::default(),
+            cal: Calibrator::at_rate(fs),
             out: [[0.0; 256]; 3],
             input: [0.0; 256],
             io: crate::external::Io::NONE,
@@ -530,11 +562,12 @@ impl CvInstrument {
         }
         self.run = s.cal_run;
         self.started = true;
-        self.glide = slew_step(s.glide_ms);
+        let fs = self.fs;
+        self.glide = slew_step_at(s.glide_ms, fs);
         self.rates = [
-            slew_step(s.attack_ms),
-            slew_step(s.decay_ms),
-            slew_step(s.release_ms),
+            slew_step_at(s.attack_ms, fs),
+            slew_step_at(s.decay_ms, fs),
+            slew_step_at(s.release_ms, fs),
         ];
         self.s = s;
     }

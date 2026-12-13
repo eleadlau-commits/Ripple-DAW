@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ripple-engine", "crates/ripple-wasm", "crates/ripple-host", "crates/ripple-mp3", "crates/ripple-vst3", "crates/ripple-testplug", "crates/ripple-native", "crates/ripple-desktop", "crates/ripple-physmod", "crates/ripple-ara", "crates/ripple-testara", "crates/ripple-pd", "crates/ripple-plugin", "crates/ripple-plugin-spectral", "crates/ripple-plugin-stems"]
+members = ["crates/ripple-dsp", "crates/ripple-device-sdk", "crates/ripple-engine", "crates/ripple-wasm", "crates/ripple-host", "crates/ripple-mp3", "crates/ripple-vst3", "crates/ripple-testplug", "crates/ripple-native", "crates/ripple-desktop", "crates/ripple-physmod", "crates/ripple-ara", "crates/ripple-testara", "crates/ripple-pd", "crates/ripple-plugin", "crates/ripple-plugin-spectral", "crates/ripple-plugin-stems", "crates/ripple-song", "crates/ripple-song-wasm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,3 +15,8 @@ debug = false
 
 [profile.release.package.ripple-wasm]
 opt-level = 3
+
+[profile.release.package.ripple-song-wasm]
+opt-level = "s"
+strip = true
+debug = false
