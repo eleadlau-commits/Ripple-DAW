@@ -261,6 +261,12 @@ const MERGED = {
     ['songswitch The song in Rust', /song is now held in Rust/],
   ],
   M29: [
+    ['fixes29 W1 Track Delay', /Track Delay, as in Live/],
+    ['fixes29 M28 referee bugs', /Configure Mixer's ticked sections can be read/],
+    ['legacymf The legacy kinds\' manifests', /built-in instruments' parameters are written once/],
+    ['songtracks Tracks, groups and routing in Rust', /Tracks, groups and routing now run in Rust/],
+    ['songdevices Device chains as song commands', /devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust/],
+    ['songclips Clip edits in Rust', /Clip edits run in Rust/],
     ['songtime Time, Session View and automation in Rust', /Session View and track automation now edit the song in Rust/],
   ],
 };

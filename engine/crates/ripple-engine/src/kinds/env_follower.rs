@@ -3,6 +3,7 @@
 //! ch. 4), its value (0..1, once a block) driving its mappings as a rack's macro does
 //! ([`crate::modulators`]). Its times read the sample rate from the context each block.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::modulators::smoothing_at;
@@ -14,6 +15,38 @@ pub const FOLLOWER: u16 = 85;
 /// How many numbers its settings take.
 pub const FOLLOWER_N: usize = 6;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/envFollower.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 85,
+    key: "envFollower",
+    name: "Envelope Follower",
+    role: Role::Audio,
+    about: "Follows how loud the sound is and uses that to move other controls, such as opening a filter as a part gets louder. Rise and Fall set how quickly it follows. The sound passes through unchanged.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("gain", "Gain", -24.0, 24.0, 0.0, "dB")
+            .param("Envelope Follower gain"),
+        Field::log("rise", "Rise", 0.1, 1000.0, 10.0, "ms")
+            .param("Envelope Follower rise"),
+        Field::log("fall", "Fall", 1.0, 5000.0, 200.0, "ms")
+            .param("Envelope Follower fall"),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "")
+            .param("Envelope Follower amount"),
+        Field::flag("invert", "Invert", false),
+    ],
+    presets: &[
+        ("Fast Follow", &[("rise", Value::Num(3.0)), ("fall", Value::Num(80.0)), ("gain", Value::Num(6.0))]),
+        ("Ducking Follow", &[("rise", Value::Num(5.0)), ("fall", Value::Num(250.0)), ("invert", Value::Flag(true))]),
+    ],
+    round_trip: Some(|v| {
+        FollowerSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(
     FOLLOWER,
     "envFollower",
@@ -21,7 +54,8 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     Role::Audio,
     |_| Box::<FollowerUnit>::default(),
 )
-.modulator()];
+.modulator()
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

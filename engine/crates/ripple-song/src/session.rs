@@ -438,7 +438,7 @@ fn default_scenes() -> Vec<Value> {
 
 /// lite.js slotLane: lanes that hold slots (tracks', and returns' for envelope clips).
 fn slot_lane(l: f64) -> bool {
-    l.fract() == 0.0 && ((0.0..MAX_TRACKS).contains(&l) || is_return_lane(l))
+    l.fract() == 0.0 && ((0.0..MAX_TRACKS).contains(&l) || is_return_lane(Some(&Value::Num(l))))
 }
 
 /// `for (const [k, v] of Object.entries(x))` of an object or an array, by reference.
@@ -491,7 +491,7 @@ pub fn session_of(room: &Obj) -> Obj {
             let Some(slot) = slot_of(Some(x)) else {
                 return;
             };
-            if (slot.get("kind") == Some(&s("env"))) != is_return_lane(l) {
+            if (slot.get("kind") == Some(&s("env"))) != is_return_lane(Some(&Value::Num(l))) {
                 return;
             }
             if !slots.has(&key) {
@@ -661,7 +661,7 @@ pub fn set_slot(
         return Ok(Value::Null);
     };
     let l = *l;
-    if !slot_lane(l) || (x.get("kind") == Some(&s("env"))) != is_return_lane(l) {
+    if !slot_lane(l) || (x.get("kind") == Some(&s("env"))) != is_return_lane(Some(&Value::Num(l))) {
         return Ok(Value::Null);
     }
     let key = num_to_string(l);

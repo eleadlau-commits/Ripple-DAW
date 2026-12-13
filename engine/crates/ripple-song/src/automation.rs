@@ -167,7 +167,7 @@ pub fn set_automation(
     let Some(key) = key.as_str() else {
         return Ok(Value::Null);
     };
-    if lane.fract() != 0.0 || lane < 0.0 || lane as usize >= track_count(tx) {
+    if lane.fract() != 0.0 || lane < 0.0 || lane as usize >= track_count(tx.song()) {
         return Ok(Value::Null);
     }
     if range_of(key).is_none() {

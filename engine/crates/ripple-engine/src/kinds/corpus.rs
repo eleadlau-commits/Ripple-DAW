@@ -21,6 +21,7 @@
 //! their own positions. The modes sit in plain arrays the compiler runs side by side (SIMD), and
 //! their coefficients are worked out when a setting changes, never per sample.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
 use crate::fx::db_to_gain;
@@ -35,10 +36,61 @@ pub const CODE: u16 = 27;
 /// How many numbers its settings take.
 pub const FLOATS: usize = CORPUS_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/corpus.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 27,
+    key: "corpus",
+    name: "Corpus",
+    role: Role::Audio,
+    about: "Makes the sound ring like a physical body: a beam, a marimba bar, a string, a membrane, a plate, a pipe or a tube. Tune it to a note, then set its decay, material and where it is struck.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("body", "Body", &["beam", "marimba", "string", "membrane", "plate", "pipe", "tube"], 0),
+        Field::log("freq", "Tune", 20.0, 4000.0, 220.0, "Hz")
+            .param("Corpus tune"),
+        Field::linear("fine", "Fine", -50.0, 50.0, 0.0, ""),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.5, "")
+            .param("Corpus decay"),
+        Field::linear("material", "Material", 0.0, 1.0, 0.3, "")
+            .param("Corpus material"),
+        Field::linear("inharmonic", "Inharmonics", -1.0, 1.0, 0.0, "")
+            .param("Corpus inharmonics"),
+        Field::linear("ratio", "Ratio", 0.0, 1.0, 0.5, ""),
+        Field::linear("hit", "Hit", 0.0, 1.0, 0.3, "")
+            .param("Corpus hit"),
+        Field::linear("listenL", "Listen l", 0.0, 1.0, 0.2, ""),
+        Field::linear("listenR", "Listen r", 0.0, 1.0, 0.7, ""),
+        Field::linear("brightness", "Brightness", -1.0, 1.0, 0.0, "")
+            .param("Corpus brightness"),
+        Field::linear("bleed", "Bleed", 0.0, 1.0, 0.0, ""),
+        Field::linear("filterFreq", "Filter freq", 50.0, 16000.0, 1000.0, ""),
+        Field::linear("filterWidth", "Filter width", 0.5, 10.0, 10.0, ""),
+        Field::linear("gain", "Gain", -36.0, 24.0, -15.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.5, "")
+            .param("Corpus dry/wet"),
+    ],
+    param_order: &["freq", "decay", "material", "hit", "brightness", "inharmonic", "mix"],
+    presets: &[
+        ("Marimba Body", &[("body", Value::Name("marimba")), ("freq", Value::Num(440.0)), ("decay", Value::Num(0.45)), ("material", Value::Num(0.7)), ("mix", Value::Num(0.6))]),
+        ("Steel Plate", &[("body", Value::Name("plate")), ("freq", Value::Num(180.0)), ("decay", Value::Num(0.7)), ("material", Value::Num(0.05))]),
+        ("Tuned String", &[("body", Value::Name("string")), ("freq", Value::Num(110.0)), ("decay", Value::Num(0.6)), ("hit", Value::Num(0.15))]),
+        ("Drum Membrane", &[("body", Value::Name("membrane")), ("freq", Value::Num(90.0)), ("decay", Value::Num(0.35)), ("mix", Value::Num(0.7))]),
+        ("Hollow Tube", &[("body", Value::Name("tube")), ("freq", Value::Num(330.0)), ("decay", Value::Num(0.5))]),
+    ],
+    round_trip: Some(|v| {
+        CorpusSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "corpus", FLOATS, Role::Audio, |m| {
     Box::new(CorpusUnit(Corpus::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

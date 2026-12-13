@@ -32,9 +32,12 @@ export function createAutoKeys({ ui, song, view, change, toast, autoKey, selectL
   const current = (x = f()) => x.points || stored(x);
   const map = () => L.tempoMapOf(song.room);
   const changed = () => { dirty(); };
-  // The focus, when the lane is still there and showing what it was focused on.
+  // The focus, when the lane is still there and showing what it was focused on. A focus made
+  // in a song that has since been replaced (opened, new, a template, a version restored) is
+  // dropped, with its pending edit: it belongs to the song that was there.
   function active() {
     const x = f();
+    if (x && x.song !== song.replaced) { forget(); return null; }
     if (!x || !ui.auto || !track(x.lane)) return null;
     if (autoKey(x.lane) !== x.key) { // the picker showed another parameter: start again there
       x.key = autoKey(x.lane);
@@ -48,13 +51,20 @@ export function createAutoKeys({ ui, song, view, change, toast, autoKey, selectL
 
   function focus(lane, t, sel = null) {
     commit();
-    ui.autoFocus = { lane, key: autoKey(lane), at: Math.max(0, t), sel: null, base: null, points: null, from: null, typed: '' };
+    ui.autoFocus = { lane, key: autoKey(lane), at: Math.max(0, t), sel: null, base: null, points: null, from: null, typed: '', song: song.replaced };
     if (sel != null) select(sel);
     changed();
   }
   function blur() {
+    if (f() && f().song !== song.replaced) return forget();
     commit();
     ui.autoFocus = null;
+    changed();
+  }
+  // Leaves without writing anything: the song the focus was made in is gone.
+  function forget() {
+    ui.autoFocus = null;
+    lastCommit = null;
     changed();
   }
 
@@ -71,6 +81,7 @@ export function createAutoKeys({ ui, song, view, change, toast, autoKey, selectL
 
   // The pending edit into the song: one undo step (none when it changed nothing).
   function commit(label = EDIT_LABEL) {
+    if (f() && f().song !== song.replaced) { forget(); return null; }
     const x = f();
     if (!x?.points) return null;
     const { lane, key, points, base, from } = x;
@@ -228,6 +239,7 @@ export function createAutoKeys({ ui, song, view, change, toast, autoKey, selectL
     commands,
     focus,
     blur,
+    forget,
     commit,
     active,
     // A press on the timeline: on an automation lane it focuses that lane, elsewhere it leaves.

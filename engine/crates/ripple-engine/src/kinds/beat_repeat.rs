@@ -16,6 +16,7 @@
 //! click. The band-pass is the zero-delay-feedback state-variable filter
 //! ([`crate::effects::Svf`]).
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{svf_k, Clock, FilterKind, Svf, SvfCoefs};
 use crate::fx::db_to_gain;
@@ -32,10 +33,59 @@ pub const CODE: u16 = 23;
 /// How many numbers its settings take.
 pub const FLOATS: usize = BEAT_REPEAT_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/beatRepeat.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 23,
+    key: "beatRepeat",
+    name: "Beat Repeat",
+    role: Role::Audio,
+    about: "Grabs a slice of the sound and repeats it, for stutters and fills. Interval and Offset set when it catches, Grid the slice length, and Chance how often it happens. Pitch and filter can drop with each repeat.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("interval", "Interval", 0.125, 16.0, 4.0, ""),
+        Field::int("offset", "Offset", 0.0, 15.0, 8.0),
+        Field::linear("grid", "Grid", 0.125, 4.0, 0.25, ""),
+        Field::linear("variation", "Variation", 0.0, 10.0, 0.0, "")
+            .param("Beat Repeat variation"),
+        Field::flag("auto", "Auto", false),
+        Field::linear("chance", "Chance", 0.0, 1.0, 1.0, "")
+            .param("Beat Repeat chance"),
+        Field::int("gate", "Gate", 1.0, 64.0, 8.0),
+        Field::linear("pitch", "Pitch", -48.0, 0.0, 0.0, "st")
+            .param("Beat Repeat pitch"),
+        Field::linear("pitchDecay", "Pitch decay", 0.0, 1.0, 0.0, ""),
+        Field::flag("filter", "Filter", false),
+        Field::log("freq", "Filter", 50.0, 18000.0, 1000.0, "Hz")
+            .param("Beat Repeat filter"),
+        Field::linear("width", "Width", 0.5, 9.0, 5.0, ""),
+        Field::linear("volume", "Volume", -36.0, 6.0, 0.0, "dB")
+            .param("Beat Repeat volume"),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.0, "")
+            .param("Beat Repeat decay"),
+        Field::choice("mixMode", "Mix mode", &["mix", "insert", "gate"], 0),
+        Field::flag("repeat", "Repeat", false).param("Beat Repeat repeat"),
+    ],
+    param_order: &["chance", "variation", "pitch", "decay", "freq", "volume", "repeat"],
+    presets: &[
+        ("Stutter Fill", &[("interval", Value::Num(4.0)), ("offset", Value::Num(12.0)), ("grid", Value::Num(0.125)), ("gate", Value::Num(4.0)), ("mixMode", Value::Name("insert"))]),
+        ("Halftime Repeats", &[("grid", Value::Num(0.5)), ("pitch", Value::Num(-12.0)), ("pitchDecay", Value::Num(0.3)), ("gate", Value::Num(8.0)), ("mixMode", Value::Name("insert"))]),
+        ("Glitch Variation", &[("interval", Value::Num(1.0)), ("offset", Value::Num(2.0)), ("chance", Value::Num(0.4)), ("variation", Value::Num(6.0)), ("auto", Value::Flag(true)), ("gate", Value::Num(2.0)), ("mixMode", Value::Name("insert"))]),
+        ("Filtered Roll", &[("grid", Value::Num(0.25)), ("decay", Value::Num(0.3)), ("filter", Value::Flag(true)), ("freq", Value::Num(2000.0)), ("width", Value::Num(2.0)), ("gate", Value::Num(16.0))]),
+    ],
+    round_trip: Some(|v| {
+        BeatRepeatSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "beatRepeat", FLOATS, Role::Audio, |m| {
     Box::new(BeatRepeatUnit(Box::new(BeatRepeat::at_rate(m.sample_rate))))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

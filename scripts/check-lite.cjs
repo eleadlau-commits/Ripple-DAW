@@ -204,6 +204,16 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForTimeout(200);
     bass = (await clipsNow()).filter((c) => c.name === 'Bass');
     assert.deepEqual([bass[0].at, bass[0].len], [2, 1], 'trimmed by its edge');
+    // Insert Time over the first second (Rust's editTime, M29): every clip goes a second later,
+    // in one undo step.
+    const beforeTime = await clipsNow();
+    await page.evaluate(() => { ripple.ui.range = { start: 0, end: 1, lanes: new Set([0]) }; return ripple.commands.run('insert-time'); });
+    await page.waitForTimeout(200);
+    assert.deepEqual((await clipsNow()).map((c) => c.at), beforeTime.map((c) => c.at + 1), 'Insert Time moves every clip');
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    assert.deepEqual(await clipsNow(), beforeTime, 'Insert Time undone');
+    await page.evaluate(() => { ripple.ui.range = null; });
     // A box from empty space selects what it touches.
     await page.keyboard.press('Escape');
     const b2 = await page.evaluate(() => {
@@ -4992,8 +5002,12 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const tries = {
         insert: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-track').run(); }),
         move: await timed((r) => r.tracks.moveTo([2], 20)),
-        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.change('Group', (w, room) => r.L.groupTracks(w, room, [...r.ui.lanes])); }),
-        route: await timed((r) => r.song.change('Output', (w, room) => r.L.setTrack(w, room, 5, { output: 1 }))),
+        // (Ctrl+G and Audio To as the page makes them: Rust's groupTracks and setTrack, M29.)
+        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.command('Group', { cmd: 'groupTracks', lanes: [...r.ui.lanes] }); }),
+        route: await timed((r) => r.song.setTrack('Output', 5, { output: 1 })),
+        // Clip and time edits as Rust commands (M29 songclips): a split, and Insert Time across all.
+        split: await timed((r) => r.song.command('Split', { cmd: 'splitClip', id: r.song.room.midi.find((c) => c.lane === 1).id, t: 2 })),
+        insertTime: await timed((r) => r.song.command('Insert time', { cmd: 'editTime', kind: 'insert', a: 4, b: 6 })),
         // M29 songtime: an envelope drawn on a track (ripple-song's setAutomation).
         auto: await timed((r) => r.song.writeAutomation('Draw automation', [[7, 'gain', [[0, 1], [2, 0.5, 0.3], [4, 0.8]]]])),
       };
@@ -5030,6 +5044,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // The mixer as Live 13 (M28 W5: Unsolo, sends as sliders, Configure Mixer) and at 1280 × 800.
     await require('./check-mixer.cjs')(browser, url, errors);
+
+    // Track Delay in the mixer (M29 W1) and the keyboard-automation focus across songs (M28 bug 2).
+    await require('./check-trackdelay.cjs')(browser, url, errors);
 
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);

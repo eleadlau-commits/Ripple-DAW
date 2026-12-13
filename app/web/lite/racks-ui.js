@@ -39,33 +39,33 @@ export function rackCards(kit) {
     if (!r) return;
     const has = r.macros[m.macro].maps.some((p) => p.device === k.dataset.dev && p.field === k.dataset.field);
     const { dev, field } = k.dataset;
-    change(has ? 'Unmap macro' : 'Map macro', (w, rr) => (has ? L.unmapMacro(w, rr, m.lane, m.rack, m.macro, dev, field) : L.mapMacro(w, rr, m.lane, m.rack, m.macro, dev, field)));
+    song.command(has ? 'Unmap macro' : 'Map macro', { cmd: has ? 'unmapMacro' : 'mapMacro', lane: m.lane, rack: m.rack, macro: m.macro, device: dev, field });
   }, true);
 
   // ---- Macros, Randomize, variations, the chain selector ----
 
   function macros(t, r, ck) {
     const box = h('div', 'rack-macro-area');
-    box.append(macroPanel({ h, param, change }, ck, mapping, t, r, { chained: true, render }));
+    box.append(macroPanel({ h, param, command: song.command.bind(song) }, ck, mapping, t, r, { chained: true, render }));
     // Randomize the mapped macros; store, recall and delete variations.
     const tools = h('div', 'dev-buttons rack-vars');
     const rand = h('button', 'dev-btn rack-rand', 'Rand');
     rand.title = 'Randomize the macros that move something';
-    rand.onclick = (e) => { e.stopPropagation(); change('Randomize macros', (w, rr) => L.randomizeMacros(w, rr, t.lane, r.id)); };
+    rand.onclick = (e) => { e.stopPropagation(); song.command('Randomize macros', { cmd: 'randomizeMacros', lane: t.lane, rack: r.id, random: Array.from({ length: L.MACROS }, () => Math.random()) }); };
     const store = h('button', 'dev-btn rack-store', 'Store');
     store.title = 'Store the macros’ values as a variation';
     store.disabled = r.variations.length >= L.MAX_VARIATIONS;
-    store.onclick = (e) => { e.stopPropagation(); change('Store variation', (w, rr) => L.storeVariation(w, rr, t.lane, r.id)); };
+    store.onclick = (e) => { e.stopPropagation(); song.command('Store variation', { cmd: 'storeVariation', lane: t.lane, rack: r.id }); };
     tools.append(rand, store);
     r.variations.forEach((v, i) => {
       const chip = h('span', 'rack-var');
       const b = h('button', 'dev-btn rack-var-recall', v.name);
       b.dataset.variation = i;
       b.title = `Recall ${v.name} (${v.values.slice(0, L.macroCountOf(r)).map((x) => Math.round(x * 100)).join(' · ')})`;
-      b.onclick = (e) => { e.stopPropagation(); change(`Recall ${v.name}`, (w, rr) => L.recallVariation(w, rr, t.lane, r.id, i)); };
+      b.onclick = (e) => { e.stopPropagation(); song.command(`Recall ${v.name}`, { cmd: 'recallVariation', lane: t.lane, rack: r.id, index: i }); };
       const x = h('button', 'dev-btn rack-var-delete', '×');
       x.title = `Delete ${v.name}`;
-      x.onclick = (e) => { e.stopPropagation(); change('Delete variation', (w, rr) => L.deleteVariation(w, rr, t.lane, r.id, i)); };
+      x.onclick = (e) => { e.stopPropagation(); song.command('Delete variation', { cmd: 'deleteVariation', lane: t.lane, rack: r.id, index: i }); };
       chip.append(b, x);
       tools.append(chip);
     });
@@ -148,13 +148,13 @@ export function rackCards(kit) {
       tabs.append(b);
     }
     // Round Robin (Live 13): each note to the next chain in turn, the selector left out.
-    const rr = toggle('RR', !!r.roundRobin, r.roundRobin ? 'Round Robin: each note goes to the next chain in turn that takes it (click for the chain selector)' : 'Round Robin: play each note on the next chain in turn, in place of the chain selector', () => change('Round Robin', (w, rr2) => L.setDevice(w, rr2, t.lane, r.id, { roundRobin: !r.roundRobin })));
+    const rr = toggle('RR', !!r.roundRobin, r.roundRobin ? 'Round Robin: each note goes to the next chain in turn that takes it (click for the chain selector)' : 'Round Robin: play each note on the next chain in turn, in place of the chain selector', () => song.command('Round Robin', { cmd: 'setDevice', lane: t.lane, id: r.id, changes: { roundRobin: !r.roundRobin } }));
     rr.classList.add('text', 'rack-round-robin');
     rr.dataset.roundRobin = r.roundRobin ? 'on' : 'off';
     tabs.append(rr);
     box.append(tabs);
     const live = (ci, changes) => ck.live(r.id, 'chains', r.chains.map((c, j) => (j === ci ? { ...c, ...changes } : c)));
-    const set = (ci, label, changes) => change(label, (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));
+    const set = (ci, label, changes) => song.command(label, { cmd: 'setRackChain', lane: t.lane, rack: r.id, index: ci, changes });
     r.chains.forEach((c, ci) => {
       const row = h('div', `chain-row${ci === sel ? ' sel' : ''}${c.mute ? ' muted' : ''}`);
       row.dataset.chain = ci;
@@ -185,7 +185,7 @@ export function rackCards(kit) {
       if (r.chains.length > 1) {
         const x = h('button', 'dev-btn rack-chain-remove', '×');
         x.title = `Remove ${c.name} and its devices`;
-        x.onclick = (e) => { e.stopPropagation(); selChain.set(key, Math.max(0, ci - 1)); change('Remove chain', (w, rr) => L.removeRackChain(w, rr, t.lane, r.id, ci)); };
+        x.onclick = (e) => { e.stopPropagation(); selChain.set(key, Math.max(0, ci - 1)); song.command('Remove chain', { cmd: 'removeRackChain', lane: t.lane, rack: r.id, index: ci }); };
         row.append(x);
       }
       box.append(row);
@@ -198,10 +198,8 @@ export function rackCards(kit) {
       add.onclick = (e) => {
         e.stopPropagation();
         selChain.set(key, r.chains.length);
-        change('Add chain', (w, rr) => {
-          const out = L.addRackChain(w, rr, t.lane, r.id);
-          return midi ? out : L.insertDevice(w, rr, t.lane, 'synth', { into: { rack: r.id, chain: r.chains.length } })?.track ?? out;
-        });
+        const chain = { cmd: 'addRackChain', lane: t.lane, rack: r.id };
+        song.command('Add chain', midi ? chain : [chain, { cmd: 'insertDevice', lane: t.lane, kind: 'synth', into: { rack: r.id, chain: r.chains.length } }]);
       };
       foot.append(add);
     }
@@ -220,7 +218,7 @@ export function rackCards(kit) {
       for (const [i, el] of [...knobs.children].entries()) el.querySelector('.knob').dataset.zone = ['lo', 'hi', 'fadeLo', 'fadeHi'][i];
       // The chain selector picks chains by their chain-select zones.
       knobs.append(ck.withAuto(r, () => param('Chain Select', {
-        get: () => r.selector, set: (v) => ck.live(r.id, 'selector', Math.round(v)), commit: (v) => change('Chain Selector', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { selector: Math.round(v) })),
+        get: () => r.selector, set: (v) => ck.live(r.id, 'selector', Math.round(v)), commit: (v) => song.command('Chain Selector', { cmd: 'setDevice', lane: t.lane, id: r.id, changes: { selector: Math.round(v) } }),
         min: 0, max: 127, step: 0.15, reset: 0, show: (v) => String(Math.round(v)), field: 'selector',
       })));
       box.append(knobs);
@@ -280,7 +278,7 @@ export function rackCards(kit) {
       }
       const x = h('button', 'dev-btn plug-remove', '×');
       x.title = `Remove ${p.name}`;
-      x.onclick = (e) => { e.stopPropagation(); change('Remove plug-in', (w, rr) => L.setChainPlugin(w, rr, t.lane, r.id, ci, null)); };
+      x.onclick = (e) => { e.stopPropagation(); song.command('Remove plug-in', { cmd: 'setChainPlugin', lane: t.lane, rack: r.id, index: ci, plugin: null }); };
       box.append(x);
       return box;
     }
@@ -300,7 +298,7 @@ export function rackCards(kit) {
         for (const p of fits) {
           const b = h('button', 'plug-choice', p.name);
           b.title = `${p.vendor || ''} · ${p.categories || ''}\n${p.path}`;
-          b.onclick = (e) => { e.stopPropagation(); pickingFor = null; change('Add plug-in', (w, rr) => L.setChainPlugin(w, rr, t.lane, r.id, ci, { path: p.path, cid: p.cid, name: p.name })); };
+          b.onclick = (e) => { e.stopPropagation(); pickingFor = null; song.command('Add plug-in', { cmd: 'setChainPlugin', lane: t.lane, rack: r.id, index: ci, plugin: { path: p.path, cid: p.cid, name: p.name } }); };
           list.append(b);
         }
       }
@@ -314,7 +312,7 @@ export function rackCards(kit) {
   function zonedRack(t, r, ck) {
     const key = keyOf(t, r);
     const sel = Math.min(selChain.get(key) ?? 0, Math.max(0, r.chains.length - 1));
-    const el = device(r.name, `chain-rack ${r.kind === 'midiRack' ? 'midi-rack' : 'inst-rack'}`, r.on, () => change('Rack on/off', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { on: !r.on })));
+    const el = device(r.name, `chain-rack ${r.kind === 'midiRack' ? 'midi-rack' : 'inst-rack'}`, r.on, () => song.command('Rack on/off', { cmd: 'setDevice', lane: t.lane, id: r.id, changes: { on: !r.on } }));
     // Live's layout: the macros on the left, the chains, then the selected chain's devices.
     const body = h('div', 'chain-rack-body');
     body.append(macros(t, r, ck), chainList(t, r, ck, sel), chainDevices(t, r, ck, sel));
@@ -330,7 +328,7 @@ export function rackCards(kit) {
     const key = keyOf(t, r);
     const first = bankAt.get(key) ?? L.FIRST_PAD;
     const note = selNote.get(key) ?? first;
-    const el = device(r.name, 'chain-rack drum-rack', r.on, () => change('Rack on/off', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { on: !r.on })));
+    const el = device(r.name, 'chain-rack drum-rack', r.on, () => song.command('Rack on/off', { cmd: 'setDevice', lane: t.lane, id: r.id, changes: { on: !r.on } }));
     const body = h('div', 'chain-rack-body');
     body.append(macros(t, r, ck));
     // The pads: 16 notes at a time (Live's layout: the lowest bottom left), rows of four up and
@@ -349,7 +347,7 @@ export function rackCards(kit) {
         b.append(h('span', 'pad-name', c ? c.name : ''), h('small', 'pad-note', L.noteName(n)));
         b.title = `${c ? c.name : 'Empty'} (${L.noteName(n)}): click to hear it and show its chain; drop audio or a clip to load it`;
         kit.holdNote(b, t.lane, () => n, () => { if ((selNote.get(key) ?? first) !== n) { selNote.set(key, n); render(); } });
-        kit.sampleDrop(b, (m) => { selNote.set(key, n); change('Load pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, n, { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 })); }, null);
+        kit.sampleDrop(b, (m) => { selNote.set(key, n); song.command('Load pad', { cmd: 'setDrumPad', lane: t.lane, rack: r.id, note: n, changes: { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 } }); }, null);
         if (ci >= 0 && ci < 32) els[ci] = b;
         grid.append(b);
       }
@@ -399,12 +397,12 @@ export function rackCards(kit) {
       box.append(h('small', 'dev-note', `${L.noteName(note)} is empty: drop a sample on it, or`));
       const add = h('button', 'dev-btn drum-pad-add', '+ Pad chain');
       add.title = 'Give this pad a chain with a Drum Sampler';
-      add.onclick = (e) => { e.stopPropagation(); change('Add pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, note, {})); };
-      box.append(add, kit.loadButton('Load…', 'Load an audio file onto this pad', (m) => change('Load pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, note, { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 }))));
+      add.onclick = (e) => { e.stopPropagation(); song.command('Add pad', { cmd: 'setDrumPad', lane: t.lane, rack: r.id, note, changes: {} }); };
+      box.append(add, kit.loadButton('Load…', 'Load an audio file onto this pad', (m) => song.command('Load pad', { cmd: 'setDrumPad', lane: t.lane, rack: r.id, note, changes: { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 } })));
       return box;
     }
     const live = (changes) => ck.live(r.id, 'chains', r.chains.map((x, j) => (j === ci ? { ...x, ...changes } : x)));
-    const set = (label, changes) => change(label, (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));
+    const set = (label, changes) => song.command(label, { cmd: 'setRackChain', lane: t.lane, rack: r.id, index: ci, changes });
     const head = h('div', 'params drum-chain-head');
     const name = h('b', 'chain-name', `${L.noteName(note)} ${c.name}`);
     name.title = 'Double-click to rename';
@@ -416,7 +414,7 @@ export function rackCards(kit) {
     // The pad's sample swapped for similar ones (its name follows), as its Drum Sampler's ‹ › do.
     const ds = L.chainInstrument(c);
     if (ds?.kind === 'drumSampler' && ds.media) {
-      head.append(name, swapButtons({ key: `ds:${t.lane}:${ds.id}`, media: ds.media, name: ds.name }, (m) => change('Load pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, note, { media: m.media, name: m.name, start: 0, end: 1 }))));
+      head.append(name, swapButtons({ key: `ds:${t.lane}:${ds.id}`, media: ds.media, name: ds.name }, (m) => song.command('Load pad', { cmd: 'setDrumPad', lane: t.lane, rack: r.id, note, changes: { media: m.media, name: m.name, start: 0, end: 1 } })));
     } else head.append(name);
     head.append(mute, solo,
       param('Vol', { get: () => L.toDb(Math.max(1e-4, c.volume)), set: (v) => live({ volume: L.fromDb(v) }), commit: (v) => set('Pad volume', { volume: L.fromDb(v) }), min: -70, max: 6, step: 0.1, reset: 0, show: (v) => (v <= -70 ? '-inf' : fmt.db(v)) }),
@@ -435,7 +433,7 @@ export function rackCards(kit) {
     });
     const x = h('button', 'dev-btn rack-chain-remove', '×');
     x.title = `Take ${c.name}'s chain away`;
-    x.onclick = (e) => { e.stopPropagation(); change('Remove pad', (w, rr) => L.removeRackChain(w, rr, t.lane, r.id, ci)); };
+    x.onclick = (e) => { e.stopPropagation(); song.command('Remove pad', { cmd: 'removeRackChain', lane: t.lane, rack: r.id, index: ci }); };
     head.append(x);
     box.append(head, chainDevices(t, r, ck, ci));
     return box;
@@ -448,7 +446,7 @@ export function rackCards(kit) {
       const row = h('div', 'rack-chain drum-return');
       row.dataset.ret = ri;
       const head = h('div', 'rack-chain-head');
-      const set = (label, changes) => change(label, (w, rr) => L.setDrumReturn(w, rr, t.lane, r.id, ri, changes));
+      const set = (label, changes) => song.command(label, { cmd: 'setDrumReturn', lane: t.lane, rack: r.id, index: ri, changes });
       const live = (changes) => ck.live(r.id, 'returns', r.returns.map((x, j) => (j === ri ? { ...x, ...changes } : x)));
       head.append(h('span', 'rack-chain-name', ret.name),
         param('Vol', { get: () => L.toDb(Math.max(1e-4, ret.volume)), set: (v) => live({ volume: L.fromDb(v) }), commit: (v) => set('Return volume', { volume: L.fromDb(v) }), min: -70, max: 6, step: 0.1, reset: 0, show: (v) => (v <= -70 ? '-inf' : fmt.db(v)) }),
@@ -457,7 +455,7 @@ export function rackCards(kit) {
       mute.classList.add('text', 'rack-mute');
       const x = h('button', 'dev-btn rack-chain-remove', '×');
       x.title = `Remove ${ret.name} (the pads' sends to it go too)`;
-      x.onclick = (e) => { e.stopPropagation(); change('Remove return', (w, rr) => L.removeDrumReturn(w, rr, t.lane, r.id, ri)); };
+      x.onclick = (e) => { e.stopPropagation(); song.command('Remove return', { cmd: 'removeDrumReturn', lane: t.lane, rack: r.id, index: ri }); };
       head.append(mute, x);
       row.append(head, chainDevices(t, r, ck, r.chains.length + ri));
       box.append(row);
@@ -465,7 +463,7 @@ export function rackCards(kit) {
     if (r.returns.length < L.DRUM_RETURNS) {
       const add = h('button', 'dev-btn drum-add-return', '+ Return');
       add.title = `Add a return chain the pads can send to (up to ${L.DRUM_RETURNS})`;
-      add.onclick = (e) => { e.stopPropagation(); change('Add return', (w, rr) => L.addDrumReturn(w, rr, t.lane, r.id)); };
+      add.onclick = (e) => { e.stopPropagation(); song.command('Add return', { cmd: 'addDrumReturn', lane: t.lane, rack: r.id }); };
       box.append(add);
     }
     return box;
@@ -478,12 +476,12 @@ export function rackCards(kit) {
     const sampleId = async (q) => (q.media ? (await song.media(q.media))?.sample ?? null : null);
     const withValue = (path, v) => { const [a, b] = path.split('.'); return b ? { ...p, [a]: { ...p[a], [b]: v } } : { ...p, [a]: v }; };
     const live = async (next) => engine.pad(lane, 0, await sampleId(next), L.padOf(next));
-    const commit = (label, changes) => change(label, (w, r) => L.setInstrumentDevice(w, r, t.lane, d.id, { pad: changes }));
+    const commit = (label, changes) => song.command(label, { cmd: 'setInstrumentDevice', lane: t.lane, id: d.id, changes: { pad: changes } });
     const pp = (label, path, o) => param(label, {
       get: () => path.split('.').reduce((o2, k) => o2[k], p), set: (v) => live(withValue(path, v)),
       commit: (v) => { const [a, b] = path.split('.'); commit('Drum Sampler', b ? { [a]: { [b]: v } } : { [a]: v }); }, ...o,
     });
-    const el = device('Drum Sampler', 'drum-sampler', d.on, () => change('Drum Sampler on/off', (w, r) => L.setDevice(w, r, t.lane, d.id, { on: !d.on })));
+    const el = device('Drum Sampler', 'drum-sampler', d.on, () => song.command('Drum Sampler on/off', { cmd: 'setDevice', lane: t.lane, id: d.id, changes: { on: !d.on } }));
     const head = h('div', 'pad-head');
     const label = h('span', 'smp-name', p.media ? p.name || 'Sample' : 'No sample');
     head.append(label);
