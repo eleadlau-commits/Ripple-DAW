@@ -13,6 +13,8 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Instruments with more outputs play each pair on its own track: Audio From picks the track, then "Kit 3-4".
 - Automation from the keyboard, as in Live 12.2: click a lane, then arrows walk the grid, Enter makes or picks a point, Tab steps, typing sets its value.
 - Export Tempo and Time Signatures: Export adds `<name> tempo.mid` with the range's tempo map and meters, so the audio lines up in another DAW.
+- Separate to Stems takes only what a clip plays; Separate Stems for Time Selection only what the selection covers.
+- Pick which stems to make; Merge to Single Track sums two or three of them into one track.
 
 ## M26 · December 2026
 

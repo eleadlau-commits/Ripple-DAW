@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { realFft, stft, istft, resample } from './spectral.js';
-import { specInput, ispecChannel, applyModel, segmentPlan, segmentWeights, separate, shareResidual, SOURCES, NFFT, runsFor } from './demucs.js';
+import { specInput, ispecChannel, applyModel, segmentPlan, segmentWeights, separate, shareResidual, SOURCES, NFFT, runsFor, contextRange, keepRange, mergeStems, CONTEXT } from './demucs.js';
 
 const ref = JSON.parse(readFileSync(new URL('./fixtures/ml-reference.json', import.meta.url)));
 const close = (a, b, tol, what) => {
@@ -132,6 +132,51 @@ test('the whole separation, with a stand-in network that splits the mix in four,
     for (let i = 0; i < n; i++) worst = Math.max(worst, Math.abs(sum[i] - x[i]));
     assert.ok(worst < 1e-5, `${ch} off by ${worst}: the residual is shared out`);
   }
+});
+
+test('a part of a recording (Live 12.4): separated with context, only the part comes back, the same as the whole gives there', async () => {
+  // A stand-in that hears the sources apart: shares of 10, 20, 30 and 40% of the spectrogram.
+  const share = [0.1, 0.2, 0.3, 0.4];
+  const run = async (mix, spec) => {
+    const freq = new Float32Array(4 * spec.length);
+    for (let s = 0; s < 4; s++) for (let i = 0; i < spec.length; i++) freq[s * spec.length + i] = spec[i] * share[s];
+    return { freq, time: new Float32Array(4 * mix.length) };
+  };
+  const n = 48000 * 12;
+  const left = Float32Array.from({ length: n }, (_, i) => 0.3 * Math.sin(i * 0.01) + 0.1 * Math.sin(i * 0.31));
+  const right = Float32Array.from({ length: n }, (_, i) => 0.2 * Math.sin(i * 0.013 + 1));
+  const from = 48000 * 4 + 123, to = 48000 * 7 + 77;
+  const ctx = contextRange(n, from, to);
+  assert.deepEqual([ctx.start, ctx.end, ...ctx.keep], [from - CONTEXT, to + CONTEXT, CONTEXT, CONTEXT + to - from]);
+  const part = await separate(left.slice(ctx.start, ctx.end), right.slice(ctx.start, ctx.end), run, { keep: ctx.keep });
+  const whole = keepRange(await separate(left, right, run), [from, to]);
+  for (const [x, ch] of [[left, 'left'], [right, 'right']]) {
+    const sum = new Float32Array(to - from);
+    let off = 0;
+    for (const k of SOURCES) {
+      const y = part[k][ch];
+      assert.equal(y.length, to - from, `${k}: the part's length`);
+      for (let i = 0; i < y.length; i++) { sum[i] += y[i]; off = Math.max(off, Math.abs(y[i] - whole[k][ch][i])); }
+    }
+    let worst = 0;
+    for (let i = 0; i < sum.length; i++) worst = Math.max(worst, Math.abs(sum[i] - x[from + i]));
+    assert.ok(worst < 1e-5, `${ch}: the part's stems add up to the part (${worst})`);
+    assert.ok(off < 2e-3, `${ch}: the same stems as the whole recording's there (${off})`);
+  }
+  // Each stem is its own share, not a quarter: the separation is heard, the edges are clean.
+  const v = part.vocals.left, d = part.drums.left;
+  let rv = 0, rd = 0;
+  for (let i = 0; i < v.length; i++) { rv += v[i] * v[i]; rd += d[i] * d[i]; }
+  assert.ok(Math.abs(Math.sqrt(rv / rd) - 4) < 0.1, `vocals four times drums (${Math.sqrt(rv / rd)})`);
+});
+
+test('context stops at the recording\'s ends; Merge to Single Track sums the stems picked', () => {
+  assert.deepEqual(contextRange(100000, 1000, 99000), { start: 0, end: 100000, keep: [1000, 99000] });
+  assert.deepEqual(contextRange(100000, -5, 200000), { start: 0, end: 100000, keep: [0, 100000] });
+  const st = (v) => ({ left: Float32Array.from([v, 2 * v]), right: Float32Array.from([-v, 0]) });
+  const m = mergeStems({ drums: st(1), bass: st(10), other: st(100), vocals: st(1000) }, ['drums', 'bass', 'other']);
+  assert.deepEqual([...m.left], [111, 222]);
+  assert.deepEqual([...m.right], [-111, 0]);
 });
 
 test('a cancelled separation stops before the next segment', async () => {

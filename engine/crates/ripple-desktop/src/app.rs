@@ -316,8 +316,8 @@ fn write_takes(takes: &[ripple_engine::Recording]) -> Vec<u8> {
 }
 
 /// Separate to Stems (ripple_plugin_stems::jobs): GET /stems/model says whether Demucs is here
-/// yet; POST /stems?quality= with a recording (as POST /sample's body) starts a separation and
-/// answers its job; GET /stems?job= its progress; GET /stems/result?job= its four stems (once);
+/// yet; POST /stems?quality=&from=&to= with a recording (as POST /sample's body) starts a
+/// separation (only frames from..to of the stems kept, when given) and answers its job; GET /stems?job= its progress; GET /stems/result?job= its four stems (once);
 /// DELETE /stems?job= cancels it.
 fn stems_route(
     jobs: &ripple_plugin_stems::jobs::Jobs,
@@ -349,7 +349,9 @@ fn stems_route(
         ("POST", "/stems") => match read_sample(body) {
             Some((l, r)) => {
                 let q = Quality::parse(&places::query_param(query, "quality").unwrap_or_default());
-                json(json!({ "job": jobs.start(l, r, q) }))
+                let frame = |k| places::query_param(query, k).and_then(|v| v.parse::<usize>().ok());
+                let keep = ripple_plugin_stems::jobs::part(frame("from"), frame("to"));
+                json(json!({ "job": jobs.start_part(l, r, q, keep) }))
             }
             None => respond(
                 StatusCode::BAD_REQUEST,
