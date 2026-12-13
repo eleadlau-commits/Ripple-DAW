@@ -114,6 +114,7 @@ fn main() {
     tracks();
     devices();
     clip_edits();
+    time_family();
 }
 
 /// The track family (M29 songtracks) in a 500-track song: each a step of its own.
@@ -388,6 +389,88 @@ fn clip_edits() {
     time("undo 200 of them", 200, || {
         for _ in 0..200 {
             s.undo();
+        }
+    });
+}
+
+/// M29 songtime: the song's time, Session View and automation (time.rs, session.rs,
+/// automation.rs) in a 500-track song with 2,000 MIDI clips.
+fn time_family() {
+    let mut s = Song::new_song("Bench", NOW, 1);
+    let mut setup =
+        vec![r#"{"cmd":"set","target":"room","path":["tracks"],"value":[]}"#.to_string()];
+    for l in 0..500 {
+        setup.push(format!(
+            r#"{{"cmd":"insert","target":"room","path":["tracks"],"index":{l},"value":{{"lane":{l},"name":"T{l}","devices":[{{"id":"eq","kind":"eq","on":false}},{{"id":"comp","kind":"comp","on":false}}]}}}}"#
+        ));
+    }
+    for i in 0..2000 {
+        setup.push(format!(
+            r#"{{"cmd":"addMidiClip","lane":{},"at":{},"len":2,"notes":[{{"p":60,"t":0,"d":1}}]}}"#,
+            i % 500,
+            (i / 500) * 2
+        ));
+    }
+    for c in &setup {
+        s.apply(&parse(c).unwrap()).unwrap();
+    }
+    let auto: Vec<_> = (0..2000)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"setAutomation","lane":{},"key":"gain","points":[[0,1],[{},0.5,0.3]]}}"#,
+                (i * 7) % 500,
+                1 + i % 9
+            ))
+            .unwrap()
+        })
+        .collect();
+    time("500 tracks: 2,000 automation edits", 2000, || {
+        for c in &auto {
+            s.apply(c).unwrap();
+        }
+    });
+    let tempo: Vec<_> = (0..200)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"setTempo","changes":{{"bpm":{}}}}}"#,
+                100 + i % 40
+            ))
+            .unwrap()
+        })
+        .collect();
+    time("500 tracks: 200 tempo changes (keep beats)", 200, || {
+        for c in &tempo {
+            s.apply(c).unwrap();
+        }
+    });
+    let loops: Vec<_> = (0..2000)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"setLoop","changes":{{"start":{},"end":{},"on":true}}}}"#,
+                i % 8,
+                8 + i % 8
+            ))
+            .unwrap()
+        })
+        .collect();
+    time("500 tracks: 2,000 loop edits", 2000, || {
+        for c in &loops {
+            s.apply(c).unwrap();
+        }
+    });
+    let sc: Vec<_> = (0..1000)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"newSlot","lane":{},"scene":"scene-{}","kind":"midi"}}"#,
+                i % 500,
+                1 + i % 8
+            ))
+            .unwrap()
+        })
+        .collect();
+    time("500 tracks: 1,000 new MIDI slots", 1000, || {
+        for c in &sc {
+            s.apply(c).unwrap();
         }
     });
 }

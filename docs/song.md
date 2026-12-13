@@ -147,6 +147,36 @@ Clip and time edits (M29, `src/cmd/clips.rs` and `src/cmd/time.rs`, from `core/l
 Where a clip may land on a group track, `lite.rs` says where it goes (`clip_lane`, `is_group`).
 Differences from the JS on purpose: `cropMidi` normalises the clip it crops (the JS left that
 to the clip's next edit), and unknown fields on a clip, its notes and its warp are kept.
+From `core/lite.js` (M29: the song's time, Session View and automation; `ripple-song/src/time.rs`,
+`session.rs`, `automation.rs`; differential tests in `core/tests/song-rs-time.test.js`):
+
+- Tempo and time signatures (`tempo.rs`'s map; a change that moves the beats keeps warped
+  recordings, MIDI clips, lyrics on the time scale, sections, the tracks' automation and the
+  loop on their bars, as lite.js keepBeats): `setTempo {changes}` · `addTempoPoint {b, bpm, ramp?}`
+  · `moveTempoPoint {i, b?, bpm?}` · `removeTempoPoint {i}` · `setTempoRamp {i, ramp}` ·
+  `setTimeSig {bar, beats, unit?}` · `removeTimeSig {bar}`. Ramps go through `fdlibm.rs`
+  (`Math.log1p`/`Math.expm1` as JavaScript engines compute them), so beats land on the page's
+  numbers to the last bit.
+- Sections (Live's locators) and the loop brace: `addSection {t, name?}` ·
+  `moveSection {id, t}` · `renameSection {id, name}` (empty: removed) · `setLoop {changes}`
+  (`start`, `end`, `on`, `punchIn`, `punchOut`; both ends on the beat grid).
+- Session View: `addScene {index?, name?}` · `renameScene {id, name}` · `deleteScene {id}` ·
+  `duplicateScene {id}` · `setSceneTempo {id, changes: {bpm?, beats?, unit?}}` (null takes one
+  off) · `setSceneFollow {id, changes}` · `setSessionQuant {quant}` ·
+  `setSlot {lane, scene, slot}` · `newSlot {lane, scene, kind: "midi" | "env"}` (a bar long) ·
+  `clearSlot {lane, scene}` · `copySlot {from, to, move?}` · `moveSlot {from, to}` ·
+  `updateSlot {lane, scene, changes}` (notes, name, loop, gain, cc, groove, envelopes, envLoop,
+  seq, launch, follow) · `setSlotComp {lane, scene, changes: {comp, media?, seconds?, notes?}}` ·
+  `consolidateComp {lane, scene}`. Each writes the session made valid (lite.js sessionOf), by
+  the fewest edits (only the slot or scene that changed is put).
+- Automation: `setAutomation {lane, key, points}` on a track (no points: none), points made valid
+  in the parameter's range (`autoparams.rs`, generated from lite.js by
+  `node scripts/gen-song-params.mjs`; a test fails when it is out of date). Only the track's
+  `automation` is written, in place: a track saved in setTrack's normal form (any the page has
+  written) comes out byte for byte as lite.js writes it; one saved otherwise keeps its other
+  fields as saved (the same track to tracksOf; tested). Return tracks' and the master's lanes
+  are refused: lite.js rebuilds their whole settings on every edit, which isn't ported yet, so
+  the page edits those in JS (`song.writeAutomation` picks).
 
 Clip starts, loops and MIDI lengths land on the beat grid as `lite.js gridTime`/`gridSpan` put
 them (a millionth of a beat, through the room's tempo map: `ripple-song/src/tempo.rs`), not on
@@ -366,6 +396,15 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
    routing, insert/move/delete/group; still in JS: returns and the master's fields, sidechain
    choices (they live on the devices), freeze and flatten, a track's devices; then devices,
    automation, tempo, session), each with its differential test in `song-rs.test.js`. Until then they go over as
+1. Port lite.js's edits to commands, most used first (tracks, devices; M29 did tempo, sections,
+   the loop, session and track automation), each with its differential test in
+   `song-rs.test.js`. Of M29's family these still edit the page's copy: the automation of
+   return tracks and the master, recording automation during a controller's glide (a live
+   step), clip-envelope writes made through a clip editor's write function, Capture MIDI (a
+   tempo, a track, clips and the loop at once) and Capture into slots, Copy clip to slot (from
+   the arrangement), Record Session into Arrangement and Comp to Arrangement, a MIDI file's
+   tempo on import, a tempo followed from MIDI clock or Link (no undo step), and the control
+   surface's scene and slot edits. Until then they go over as
    generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
    fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
    drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.
