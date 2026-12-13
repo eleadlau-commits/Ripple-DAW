@@ -10,9 +10,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ripple-plugin = { path = "../ripple-plugin" }
+ripple-engine = { path = "../ripple-engine" }
 
 [dev-dependencies]
-ripple-engine = { path = "../ripple-engine" }
 ripple-vst3 = { path = "../ripple-vst3" }
 vst3 = "0.3"
 clap-sys = "0.6"

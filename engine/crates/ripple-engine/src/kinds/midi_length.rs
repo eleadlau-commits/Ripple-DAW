@@ -3,6 +3,7 @@
 //! ([`crate::midifx`]) with this effect alone ([`MidiFxUnit`]); every time it keeps is in beats,
 //! so it runs at any sample rate as it is.
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{KindInfo, Role};
 use crate::instrument::InstrumentInfo;
 use crate::midifx::MidiFxUnit;
@@ -12,9 +13,26 @@ pub const CODE: u16 = 35;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 2;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/midiLength.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 35,
+    key: "midiLength",
+    name: "Note Length",
+    role: Role::Midi,
+    about: "Sets every note to the same length, in beats, whatever you played.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::log("beats", "Note Length", 0.015625, 16.0, 0.25, "beats")
+            .param("Note Length"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiLength", FLOATS, Role::Midi, |_| {
     Box::new(MidiFxUnit::new(3))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

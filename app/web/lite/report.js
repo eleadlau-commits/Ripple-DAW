@@ -214,6 +214,8 @@ export function createReporter({ song, engine, midi = null, toast = () => {}, st
       screen: { width: scr.width || null, height: scr.height || null, scale: globalThis.devicePixelRatio || 1 },
       window: { width: globalThis.innerWidth || null, height: globalThis.innerHeight || null },
       song: { title: song.room?.title || null, tracks: song.tracks?.().length ?? null, clips: song.clips?.().length ?? null },
+      // Times the undo history was dropped because it no longer applied (song.js historyLost).
+      undoHistoryResets: song.historyResets || 0,
     };
     const lat = engine.latency?.() || {};
     const ctx = native ? null : engine.ctx;

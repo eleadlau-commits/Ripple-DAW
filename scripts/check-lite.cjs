@@ -204,6 +204,16 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForTimeout(200);
     bass = (await clipsNow()).filter((c) => c.name === 'Bass');
     assert.deepEqual([bass[0].at, bass[0].len], [2, 1], 'trimmed by its edge');
+    // Insert Time over the first second (Rust's editTime, M29): every clip goes a second later,
+    // in one undo step.
+    const beforeTime = await clipsNow();
+    await page.evaluate(() => { ripple.ui.range = { start: 0, end: 1, lanes: new Set([0]) }; return ripple.commands.run('insert-time'); });
+    await page.waitForTimeout(200);
+    assert.deepEqual((await clipsNow()).map((c) => c.at), beforeTime.map((c) => c.at + 1), 'Insert Time moves every clip');
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    assert.deepEqual(await clipsNow(), beforeTime, 'Insert Time undone');
+    await page.evaluate(() => { ripple.ui.range = null; });
     // A box from empty space selects what it touches.
     await page.keyboard.press('Escape');
     const b2 = await page.evaluate(() => {
@@ -2115,6 +2125,24 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.click('#devices [data-warp-mode]');
     await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.mode === 'repitch', warpId);
     for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+    // Grooves on audio (M29, Live's groove pool on warped clips): the Clip device's groove moves
+    // the recording's transients in the warp points the engine plays; Commit writes them as warp
+    // markers and takes the groove off; undo takes both back.
+    {
+      const sent = await page.evaluate((id) => { ripple.ui.sel = new Set([id]); ripple.song.emit(); return JSON.stringify(ripple.song.placed.get(id)?.warp?.points); }, warpId);
+      await page.waitForSelector('#devices .dev-groove-select');
+      const marks = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0, warpId);
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.selectOption('#devices .dev-groove-select', 'swing8-71');
+      await page.waitForFunction((id) => ripple.song.world.items.find((i) => i.id === id).groove === 'swing8-71', warpId, { timeout: 5000 });
+      await page.waitForFunction(([id, was]) => { const p = ripple.song.placed.get(id)?.warp?.points; return p && JSON.stringify(p) !== was; }, [warpId, sent], { timeout: 15000 });
+      await page.click('#devices .dev-groove button:has-text("Commit")');
+      await page.waitForFunction((id) => !ripple.song.world.items.find((i) => i.id === id).groove, warpId, { timeout: 15000 });
+      const after = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0, warpId);
+      assert.ok(after > marks, `Commit wrote warp markers at the transients (${marks} → ${after})`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(([id, n]) => (ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0) === n && !ripple.song.world.items.find((i) => i.id === id).groove, [warpId, marks], { timeout: 5000 });
+    }
     await page.evaluate(() => { ripple.view.pps = 60; ripple.view.scrollX = 0; ripple.ui.sel = new Set(); });
 
     // Automation: Shift+A, click two points into track 1's volume lane, drag one, double-click
@@ -3409,6 +3437,18 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await m.click('#roll button:has-text("Commit")');
       await m.waitForFunction((id) => !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
       assert.deepEqual(await m.evaluate((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => +n.t.toFixed(3)), id), [0, 0.66, 1, 1.66]);
+      // Extract Groove (M29): the clip's timing and accents as a new groove of the pool, which the
+      // clip then plays; its Base from the pool's panel; Remove takes it out and frees the clip.
+      await m.click('#roll .roll-more[title^="The groove pool"]');
+      await m.click('#roll [data-groove-extract]');
+      await m.waitForFunction((id) => (ripple.song.room.groove?.custom || []).length === 1 && ripple.song.room.midi.find((c) => c.id === id).groove === ripple.song.room.groove.custom[0].id, id, { timeout: 5000 });
+      const gid = await m.evaluate(() => ripple.song.room.groove.custom[0].id);
+      await m.waitForFunction((g) => document.querySelector('#roll .roll-groove').value === g, gid, { timeout: 3000 });
+      assert.equal(await m.evaluate(() => ripple.song.room.groove.custom[0].hits.length), 4, 'a hit for each note');
+      await m.selectOption('#roll .groove-base', String(0.5));
+      await m.waitForFunction((g) => ripple.song.room.groove.grooves[g].base === 0.5, gid, { timeout: 3000 });
+      await m.click('#roll [data-groove-remove]');
+      await m.waitForFunction((id) => !ripple.song.room.groove.custom.length && !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
       await mctx.close();
     }
 
@@ -4992,8 +5032,14 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const tries = {
         insert: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-track').run(); }),
         move: await timed((r) => r.tracks.moveTo([2], 20)),
-        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.change('Group', (w, room) => r.L.groupTracks(w, room, [...r.ui.lanes])); }),
-        route: await timed((r) => r.song.change('Output', (w, room) => r.L.setTrack(w, room, 5, { output: 1 }))),
+        // (Ctrl+G and Audio To as the page makes them: Rust's groupTracks and setTrack, M29.)
+        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.command('Group', { cmd: 'groupTracks', lanes: [...r.ui.lanes] }); }),
+        route: await timed((r) => r.song.setTrack('Output', 5, { output: 1 })),
+        // Clip and time edits as Rust commands (M29 songclips): a split, and Insert Time across all.
+        split: await timed((r) => r.song.command('Split', { cmd: 'splitClip', id: r.song.room.midi.find((c) => c.lane === 1).id, t: 2 })),
+        insertTime: await timed((r) => r.song.command('Insert time', { cmd: 'editTime', kind: 'insert', a: 4, b: 6 })),
+        // M29 songtime: an envelope drawn on a track (ripple-song's setAutomation).
+        auto: await timed((r) => r.song.writeAutomation('Draw automation', [[7, 'gain', [[0, 1], [2, 0.5, 0.3], [4, 0.8]]]])),
       };
       console.log(`  500 tracks: this machine ${calib.toFixed(1)} ms for the reference copy (${REF_MS} ms on the reference machine), gate ${gate.toFixed(1)} ms`);
       console.log(`  500 tracks (ms, median of 11${Object.values(tries).some((t) => t.length > 1) ? '; tries' : ''}): ${Object.entries(tries).map(([k, v]) => `${k} ${v.map((x) => x.toFixed(1)).join(' / ')}`).join(', ')}`);
@@ -5015,6 +5061,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // The song in Rust (M28): 12,000 clips added one at a time, in a page of its own.
     await require('./check-lite-songswitch.cjs')(browser, url, errors);
 
+    // M29 songtime: tempo, sections, the loop, Session View and automation as Rust commands.
+    await require('./check-lite-songtime.cjs')(browser, url, errors);
+
     // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
     // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
     await require('./check-firstrun.cjs')(browser, url, errors);
@@ -5025,6 +5074,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // The mixer as Live 13 (M28 W5: Unsolo, sends as sliders, Configure Mixer) and at 1280 × 800.
     await require('./check-mixer.cjs')(browser, url, errors);
+
+    // Track Delay in the mixer (M29 W1) and the keyboard-automation focus across songs (M28 bug 2).
+    await require('./check-trackdelay.cjs')(browser, url, errors);
 
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);

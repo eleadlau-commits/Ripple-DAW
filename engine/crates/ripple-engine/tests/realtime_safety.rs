@@ -377,6 +377,28 @@ fn check(workers: usize) {
             solo: round % 7 == 0,
         })
         .unwrap();
+        // Track Delay: later (a longer line now and then, the old one handed back), earlier
+        // (delay compensation), on a return, and on no such track (its line handed back).
+        ctl.send(Command::SetTrackDelay {
+            track,
+            frames: [480, -240, 0, 9_000, 30][(round % 5) as usize],
+            line: None,
+        })
+        .unwrap();
+        if round % 17 == 0 {
+            ctl.send(Command::SetTrackDelay {
+                track: RETURN_LANE,
+                frames: if round % 34 == 0 { 100 } else { -100 },
+                line: None,
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackDelay {
+                track: 99,
+                frames: 10,
+                line: Some(Box::new(ripple_engine::trackdelay::Line::new(64))),
+            })
+            .unwrap();
+        }
         // Tracks go off and come back (their rings swapped and handed back), one to no such
         // track (refused, its rings handed back), and a return.
         ctl.send(Command::SetTrackActive {

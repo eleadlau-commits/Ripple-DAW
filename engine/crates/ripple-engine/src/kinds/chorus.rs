@@ -4,6 +4,7 @@
 //! sized for it. The track's built-in chain runs the same [`Chorus`]
 //! (`crate::effects::Chorus`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::{effect_of, flush, glide, read_frac, short_tail, Effect};
@@ -17,12 +18,37 @@ pub const CODE: u16 = 9;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 7;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/chorus.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 9,
+    key: "chorus",
+    name: "Chorus",
+    role: Role::Audio,
+    about: "Thickens the sound with short, moving delays. Rate and Depth set the movement, Feedback adds a metallic edge, and Ensemble gives a richer three-voice chorus. Vibrato plays only the moving copy.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("ensemble", "Ensemble", false),
+        Field::log("rate", "Rate", 0.01, 20.0, 0.8, "Hz")
+            .param("Chorus rate"),
+        Field::linear("depth", "Depth", 0.0, 1.0, 0.5, "")
+            .param("Chorus depth"),
+        Field::linear("feedback", "Feedback", -0.9, 0.9, 0.0, "")
+            .param("Chorus feedback"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.5, "")
+            .param("Chorus dry/wet"),
+        Field::flag("vibrato", "Vibrato", false),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "chorus", FLOATS, Role::Audio, |m| {
     Box::new(ChorusUnit {
         dev: Chorus::at_rate(m.sample_rate),
         on: false,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

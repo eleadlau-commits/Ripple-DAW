@@ -39,6 +39,9 @@ fn flag(c: &Obj, k: &str, d: bool) -> bool {
 
 /// The undo step's name a command gets when it names none (the page's names where it has one).
 pub fn label_of(cmd: &str) -> &str {
+    if let Some(l) = crate::cmd::groove::label_of(cmd) {
+        return l;
+    }
     match cmd {
         "addClip" => "Add audio",
         "moveClip" => "Move clip",
@@ -48,11 +51,21 @@ pub fn label_of(cmd: &str) -> &str {
         "removeClip" => "Delete clip",
         "addMidiClip" => "Add MIDI clip",
         "updateMidi" => "Edit MIDI clip",
+        "setTrackDelay" => "Track Delay",
         "makeItem" => "Add",
         "removeItem" => "Delete",
         "addMarker" => "Add section",
         "addComment" => "Comment",
-        c => c,
+        "setTrack" => "Track",
+        "insertTrack" => "Insert track",
+        "insertTracks" => "Insert tracks",
+        "deleteTracks" => "Delete tracks",
+        "moveTracks" => "Move tracks",
+        "groupTracks" => "Group tracks",
+        "ungroup" => "Ungroup",
+        c => crate::cmd::clips::label(c)
+            .or_else(|| crate::cmd::time::label(c))
+            .unwrap_or(c),
     }
 }
 
@@ -244,8 +257,15 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         Some(Value::Num(t)) => *t,
         _ => tx.now(),
     };
+    if let Some(v) = crate::cmd::groove::exec(tx, &name, c, now)? {
+        return Ok(v);
+    }
     let id = val(c, "id");
     let item = val(c, "item");
+    // Tracks: mixer, routing, insert, move, delete, groups (tracks.rs).
+    if let Some(r) = crate::tracks::exec(tx, &name, c, now) {
+        return r;
+    }
     Ok(match name.as_str() {
         // model.js
         "updateRoom" => model::update_room(tx, obj_arg(c, "changes"), &strings(c, "unset"), now)?,
@@ -306,6 +326,11 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         "removeClip" => lite::remove_clip(tx, id, now)?,
         "addMidiClip" => lite::add_midi_clip(tx, c, now)?,
         "updateMidi" => lite::update_midi(tx, id, obj_arg(c, "changes"), now)?,
+        "setTrackDelay" => crate::cmd::trackdelay::set_track_delay(tx, c, now)?,
+        // M29: the song's time (time.rs), Session View (session.rs), automation (automation.rs).
+        n if crate::time::NAMES.contains(&n) => crate::time::exec(tx, n, c, now)?,
+        n if crate::session::NAMES.contains(&n) => crate::session::exec(tx, n, c, now)?,
+        n if crate::automation::NAMES.contains(&n) => crate::automation::exec(tx, n, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;
@@ -400,7 +425,17 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
             }
             Value::Arr(out)
         }
-        other => return err(format!("unknown command {other:?}")),
+        // Device chains (devices/: M29 songdevices).
+        d if crate::devices::is_command(d) => crate::devices::exec(tx, d, c, now)?,
+        other => {
+            if let Some(r) = crate::cmd::clips::exec(tx, other, c, now) {
+                return r;
+            }
+            if let Some(r) = crate::cmd::time::exec(tx, other, c, now) {
+                return r;
+            }
+            return err(format!("unknown command {other:?}"));
+        }
     })
 }
 

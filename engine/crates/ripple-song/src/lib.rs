@@ -17,13 +17,22 @@
 
 pub mod json;
 
+pub mod automation;
+pub mod autoparams;
+pub mod cmd;
 pub mod command;
+pub mod devices;
+pub mod fdlibm;
 pub mod format;
+pub mod groove;
 pub mod js;
 pub mod lite;
 pub mod model;
+pub mod session;
 pub mod song;
 pub mod tempo;
+pub mod time;
+pub mod tracks;
 
 pub use format::{OpenError, APPS, FORMAT, READS};
 pub use json::{Obj, Value};

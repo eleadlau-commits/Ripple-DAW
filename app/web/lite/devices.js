@@ -24,6 +24,7 @@ import { soundCards4, instrumentCards4, withUserIr, mapLister } from './devices4
 import { granulatorCards } from './granular-cards.js';
 import { drumSynthCards } from './drumsynth-ui.js';
 import { tensionCard } from './devices-tension.js';
+import { audioHits, createGroovePanel, fillGrooveSelect } from './groovepool.js';
 import { splitStrip } from './racks-split-ui.js';
 import { araLanes } from './ara.js';
 import { cardMeters } from './cpumeter.js';
@@ -220,7 +221,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         app.onclick = async (e) => {
           e.stopPropagation();
           await song.keepPluginStates?.();
-          change(p.inApp ? 'Sandbox plug-in' : 'Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: !p.inApp }));
+          song.command(p.inApp ? 'Sandbox plug-in' : 'Run plug-in in the app', { cmd: 'setPlugin', lane: t.lane, slot, plugin: { ...p, inApp: !p.inApp } });
         };
         row.append(app);
       }
@@ -241,7 +242,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           e.stopPropagation();
           if (stable) return song.setPluginStable?.(p, true);
           await song.keepPluginStates?.();
-          change('Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: true }));
+          song.command('Run plug-in in the app', { cmd: 'setPlugin', lane: t.lane, slot, plugin: { ...p, inApp: true } });
         };
         card.append(go);
       }
@@ -268,13 +269,13 @@ export function createDevices({ root, song, engine, change, ui }) {
             openOnLoad = key;
             song.pluginEditors?.delete(key); // until the plug-in, loaded in the app, says so
             await song.keepPluginStates?.();
-            change('Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: true }));
+            song.command('Run plug-in in the app', { cmd: 'setPlugin', lane: t.lane, slot, plugin: { ...p, inApp: true } });
           };
           card.append(run);
         }
         const x = h('button', 'dev-btn plug-remove', '×');
         x.title = `Remove ${p.name}`;
-        x.onclick = (e) => { e.stopPropagation(); if (open === key) open = null; params.delete(key); change('Remove plug-in', (w, r) => L.setPlugin(w, r, t.lane, slot, null)); };
+        x.onclick = (e) => { e.stopPropagation(); if (open === key) open = null; params.delete(key); song.command('Remove plug-in', { cmd: 'setPlugin', lane: t.lane, slot, plugin: null }); };
         row.append(x);
       } else if (native) {
         const add = h('button', 'dev-btn plug-add', '+');
@@ -340,7 +341,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         e.stopPropagation();
         picking = null;
         open = `${t.lane}:${slot}`;
-        change('Add plug-in', (w, r) => L.setPlugin(w, r, t.lane, slot, { path: p.path, cid: p.cid, name: p.name, instrument: p.instrument }));
+        song.command('Add plug-in', { cmd: 'setPlugin', lane: t.lane, slot, plugin: { path: p.path, cid: p.cid, name: p.name, instrument: p.instrument } });
       };
       box.append(b);
     }
@@ -381,7 +382,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     k.dataset.map = `track:${t.lane}:${key}`; // MIDI mapping (midimap.js)
     const show = () => {
       const p = t.plugins.find((x) => x.slot === slot);
-      if (p?.names?.[q.id] !== q.name) change('Automate plug-in parameter', (w, r) => L.nameParam(w, r, t.lane, slot, q.id, q.name, q.value));
+      if (p?.names?.[q.id] !== q.name) song.command('Automate plug-in parameter', { cmd: 'nameParam', lane: t.lane, slot, param: q.id, name: q.name, value: q.value });
       window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: t.lane, key } }));
     };
     k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
@@ -398,12 +399,12 @@ export function createDevices({ root, song, engine, change, ui }) {
   // Warp: the clip follows the song's tempo, at the same pitch. Its tempo is the one it was
   // recorded at; Detect finds it from the beat, and "Song tempo" makes the song follow the clip.
   function clipDevice(c) {
-    const d = device('Clip', 'clip', c.warp.on, () => change(c.warp.on ? 'Warp off' : 'Warp on', (w) => L.setWarp(w, c.id, { on: !c.warp.on })));
+    const d = device('Clip', 'clip', c.warp.on, () => song.command(c.warp.on ? 'Warp off' : 'Warp on', { cmd: 'setWarp', id: c.id, changes: { on: !c.warp.on } }));
     d.title = `${c.name}: warp ${c.warp.on ? 'on' : 'off'} (Ctrl+Alt+W)`;
     d.append(h('div', 'dev-clip-name', c.name));
     const row = h('div', 'params');
     row.append(param('Tempo', {
-      get: () => c.warp.bpm, set: () => {}, commit: (v) => change('Clip tempo', (w) => L.setWarp(w, c.id, { bpm: Math.round(v * 100) / 100 })),
+      get: () => c.warp.bpm, set: () => {}, commit: (v) => song.command('Clip tempo', { cmd: 'setWarp', id: c.id, changes: { bpm: Math.round(v * 100) / 100 } }),
       min: 20, max: 999, step: 0.5, reset: song.tempo().bpm, show: (v) => `${v.toFixed(2)} bpm`,
     }));
     const detect = h('button', 'dev-btn', 'Detect');
@@ -413,12 +414,12 @@ export function createDevices({ root, song, engine, change, ui }) {
       detect.disabled = true;
       detect.textContent = '…';
       const bpm = await song.detectTempo(c);
-      if (bpm) change('Detect tempo', (w) => L.setWarp(w, c.id, { on: true, bpm }));
+      if (bpm) song.command('Detect tempo', { cmd: 'setWarp', id: c.id, changes: { on: true, bpm } });
       else { detect.textContent = 'No beat'; detect.disabled = false; }
     };
     const follow = h('button', 'dev-btn', 'Song tempo');
     follow.title = 'Set the song’s tempo to this clip’s';
-    follow.onclick = (e) => { e.stopPropagation(); change('Tempo from clip', (w, r) => { L.setWarp(w, c.id, { on: true }); L.setTempo(w, r, { bpm: c.warp.bpm }); }); };
+    follow.onclick = (e) => { e.stopPropagation(); song.command('Tempo from clip', [{ cmd: 'setWarp', id: c.id, changes: { on: true } }, { cmd: 'setTempo', changes: { bpm: c.warp.bpm } }]); };
     const buttons = h('div', 'dev-buttons');
     buttons.append(detect, follow);
     row.append(buttons);
@@ -433,13 +434,13 @@ export function createDevices({ root, song, engine, change, ui }) {
     mb.onclick = (e) => {
       e.stopPropagation();
       const next = L.WARP_MODES[(L.WARP_MODES.indexOf(mode) + 1) % L.WARP_MODES.length];
-      change('Warp mode', (w) => L.setWarp(w, c.id, { mode: next }));
+      song.command('Warp mode', { cmd: 'setWarp', id: c.id, changes: { mode: next } });
     };
     modeBox.append(mb);
     row.append(modeBox);
     if (mode === 'beats') {
       row.append(param('Envelope', {
-        get: () => c.warp.envelope ?? 100, set: () => {}, commit: (v) => change('Transient envelope', (w) => L.setWarp(w, c.id, { envelope: Math.round(v) })),
+        get: () => c.warp.envelope ?? 100, set: () => {}, commit: (v) => song.command('Transient envelope', { cmd: 'setWarp', id: c.id, changes: { envelope: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 100, show: (v) => `${Math.round(v)}`,
       }));
     }
@@ -448,13 +449,13 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (mode === 'texture') {
       // Grain size (stretch.rs texture_grain: 10 ms at 0, 250 ms at 100) and flux (scatter).
       const gs = param('Grain', {
-        get: () => c.warp.grain ?? 40, set: () => {}, commit: (v) => change('Grain size', (w) => L.setWarp(w, c.id, { grain: Math.round(v) })),
+        get: () => c.warp.grain ?? 40, set: () => {}, commit: (v) => song.command('Grain size', { cmd: 'setWarp', id: c.id, changes: { grain: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 40, show: (v) => `${Math.round(10 * 25 ** (v / 100))} ms`,
       });
       gs.dataset.warpGrain = '';
       gs.title = 'Grain size: short grains keep detail, long ones smear into a cloud';
       const fl = param('Flux', {
-        get: () => c.warp.flux ?? 0, set: () => {}, commit: (v) => change('Flux', (w) => L.setWarp(w, c.id, { flux: Math.round(v) })),
+        get: () => c.warp.flux ?? 0, set: () => {}, commit: (v) => song.command('Flux', { cmd: 'setWarp', id: c.id, changes: { flux: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 0, show: (v) => `${Math.round(v)}%`,
       });
       fl.dataset.warpFlux = '';
@@ -463,7 +464,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     if (mode === 'beats' || mode === 'complex' || mode === 'complexpro' || mode === 'texture') {
       const tp = param('Transpose', {
-        get: () => c.warp.transpose || 0, set: () => {}, commit: (v) => change('Clip transpose', (w) => L.setWarp(w, c.id, { transpose: Math.round(v) })),
+        get: () => c.warp.transpose || 0, set: () => {}, commit: (v) => song.command('Clip transpose', { cmd: 'setWarp', id: c.id, changes: { transpose: Math.round(v) } }),
         min: -48, max: 48, step: 1, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${Math.round(v)} st`,
       });
       tp.dataset.warpTranspose = '';
@@ -471,7 +472,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     if (mode === 'complexpro') {
       row.append(param('Formants', {
-        get: () => c.warp.formants ?? 100, set: () => {}, commit: (v) => change('Formants', (w) => L.setWarp(w, c.id, { formants: Math.round(v) })),
+        get: () => c.warp.formants ?? 100, set: () => {}, commit: (v) => song.command('Formants', { cmd: 'setWarp', id: c.id, changes: { formants: Math.round(v) } }),
         min: 0, max: 100, step: 1, reset: 100, show: (v) => `${Math.round(v)}%`,
       }));
     }
@@ -479,12 +480,49 @@ export function createDevices({ root, song, engine, change, ui }) {
     const clear = h('button', 'dev-btn', n ? `Clear ${n} marker${n > 1 ? 's' : ''}` : 'No markers');
     clear.title = 'Warp markers: double-click the waveform (or a transient) to add one, drag its handle to stretch, Delete to remove; Alt+I adds one at the playhead';
     clear.disabled = !n;
-    clear.onclick = (e) => { e.stopPropagation(); change('Clear warp markers', (w) => L.setWarp(w, c.id, { markers: [] })); };
+    clear.onclick = (e) => { e.stopPropagation(); song.command('Clear warp markers', { cmd: 'setWarp', id: c.id, changes: { markers: [] } }); };
     const more = h('div', 'dev-buttons');
     more.append(clear);
     row.append(more);
     d.append(row);
+    d.append(clipGroove(c));
     return d;
+  }
+
+  // Its groove (Live's groove pool on audio: it moves the clip's transients by its warping, so
+  // only while warp is on), Commit (warp markers where the groove plays them) and the pool.
+  function clipGroove(c) {
+    const row = h('div', 'params dev-groove');
+    const box = h('label', 'param');
+    box.append(h('small', null, 'Groove'));
+    const sel = document.createElement('select');
+    sel.className = 'dev-groove-select';
+    fillGrooveSelect(sel, song.room?.groove, c.groove || '');
+    sel.title = c.warp.on ? 'Groove: from the groove pool, moving this clip\'s transients as it plays' : 'Groove: applies while warp is on';
+    sel.onclick = (e) => e.stopPropagation();
+    sel.onchange = () => song.command(sel.value ? 'Groove' : 'No groove', { cmd: 'setClipGroove', id: c.id, groove: sel.value });
+    box.append(sel);
+    const commit = h('button', 'dev-btn', 'Commit');
+    commit.title = 'Write the groove into warp markers at the transients and take it off the clip';
+    commit.disabled = !c.groove || !c.warp.on;
+    commit.onclick = async (e) => {
+      e.stopPropagation();
+      const { hits } = await audioHits(song, c.media);
+      song.command('Commit groove', { cmd: 'commitGroove', id: c.id, hits });
+    };
+    const poolBtn = h('button', 'dev-btn', 'Pool');
+    poolBtn.title = 'The groove pool: Global Amount, the groove\'s Base, Quantize, Timing, Random and Velocity; Extract, Import, Export';
+    const panel = createGroovePanel({ song, clip: () => song.audioClips().find((x) => x.id === c.id) || null, run: (label, cmd) => song.command(label, cmd) });
+    panel.root.classList.add('dev-groove-pool');
+    panel.root.hidden = !ui.groovePool;
+    panel.root.onclick = (e) => e.stopPropagation();
+    panel.root.addEventListener('pointerdown', (e) => e.stopPropagation());
+    if (!panel.root.hidden) panel.sync();
+    poolBtn.onclick = (e) => { e.stopPropagation(); ui.groovePool = panel.root.hidden; panel.root.hidden = !ui.groovePool; if (ui.groovePool) panel.sync(); };
+    const buttons = h('div', 'dev-buttons');
+    buttons.append(commit, poolBtn);
+    row.append(box, buttons, panel.root);
+    return row;
   }
 
   // The one audio clip selected, if exactly one is.
@@ -522,7 +560,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
     if (t.ret) { /* a return goes to the master */ } else if (groups.length || t.output != null) {
       const to = routeSelect('Audio to', [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], t.output,
-        (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })));
+        (v) => song.setTrack('Audio to', t.lane, { output: v }));
       to.classList.add('audio-to');
       name.append(to);
     }
@@ -630,7 +668,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   // carrier (`carrier`: the first select's name and its empty choice).
   function sidechainSelect(t, d, carrier = false, none = null) {
     const sc = d.sidechain || { from: [], pre: false };
-    const set = (from) => change('Sidechain', (w, r) => L.setDevice(w, r, t.lane, d.id, { sidechain: { ...sc, from } }));
+    const set = (from) => song.command('Sidechain', { cmd: 'setDevice', lane: t.lane, id: d.id, changes: { sidechain: { ...sc, from } } });
     const wrap = h('div', 'sc-sources' + (carrier ? ' carrier-track' : ''));
     const n = Math.min(sc.from.length + 1, L.KEY_SOURCES);
     for (let i = 0; i < n; i++) {
@@ -651,7 +689,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       const pre = h('button', 'toggle sc-pre' + (sc.pre ? ' on' : ''), 'Pre');
       pre.title = 'Listen before those tracks’ faders and mutes (a muted ghost kick still ducks)';
       pre.onpointerdown = (e) => e.stopPropagation();
-      pre.onclick = () => change('Sidechain', (w, r) => L.setDevice(w, r, t.lane, d.id, { sidechain: { ...sc, pre: !sc.pre } }));
+      pre.onclick = () => song.command('Sidechain', { cmd: 'setDevice', lane: t.lane, id: d.id, changes: { sidechain: { ...sc, pre: !sc.pre } } });
       wrap.append(pre);
     }
     return wrap;
@@ -678,7 +716,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const sound = (devices) => (t.master ? engine.devices(L.MASTER_LANE, devices) : engine.fx(t.lane, with_(devices)));
     const kit = {
       live: (id, k, v) => sound(L.mapDevices(t.devices, (d) => (d.id === id ? { ...d, [k]: v } : d))),
-      commit: (label, id, k, v) => change(label, (w, r) => L.setDevice(w, r, t.lane, id, { [k]: v })),
+      commit: (label, id, k, v) => song.command(label, { cmd: 'setDevice', lane: t.lane, id, changes: { [k]: v } }),
       withAuto: (d, fn) => { const was = autoCtx; autoCtx = { track: t, id: d.id, kind: d.kind, auto }; try { return fn(); } finally { autoCtx = was; } },
       controls: (el, d, into) => chainControls(t, el, d, into),
       card: (d, into) => {
@@ -857,7 +895,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         const from = list.findIndex((x) => x.id === d.id);
         if (from >= 0 && from < index) index--;
         if (from === index && (target?.rack ?? null) === (into?.rack ?? null) && (target?.chain ?? 0) === (into?.chain ?? 0)) return;
-        change('Move device', (w, r) => L.placeDevice(w, r, t.lane, d.id, index, target));
+        song.command('Move device', { cmd: 'placeDevice', lane: t.lane, id: d.id, index, into: target });
       };
       win.addEventListener('pointermove', move);
       win.addEventListener('pointerup', up);
@@ -865,7 +903,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (!plug && L.topInstrument(t.devices)?.id !== d.id) {
       const x = h('button', 'dev-btn dev-remove', '×');
       x.title = `Remove the ${L.deviceName(d).toLowerCase()} from this ${t.master ? 'master' : t.ret ? 'return' : 'track'}`;
-      x.onclick = (e) => { e.stopPropagation(); change('Remove device', (w, r) => L.deleteDevice(w, r, t.lane, d.id)); };
+      x.onclick = (e) => { e.stopPropagation(); song.command('Remove device', { cmd: 'deleteDevice', lane: t.lane, id: d.id }); };
       head.append(x);
     }
   }
@@ -922,7 +960,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       // In the browser build, what needs the desktop app is greyed, with the reason
       // (desktop-only.js); it can still be added, for a song played there later.
       const why = desktopReason(kind, engine.native);
-      entries.push({ key: kind, name, data, category, why, pick: () => change(`Add ${name}`, (w, r) => L.insertDevice(w, r, t.lane, kind, { into })?.track) });
+      entries.push({ key: kind, name, data, category, why, pick: () => song.command(`Add ${name}`, { cmd: 'insertDevice', lane: t.lane, kind, into }) });
     };
     const host = into ? L.findDevice(t.devices, into.rack) : null;
     const chain = host ? L.subChains(host)[into.chain] : null;
@@ -941,7 +979,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         for (const p of L.allPlugins(t.devices)) {
           if (L.placeOf(t.devices, p.id)?.rack != null) continue;
           const name = t.plugins.find((x) => x.slot === p.slot)?.name || `Plug-in ${p.slot + 1}`;
-          entries.push({ key: `plug:${p.slot}`, name, data: { addPlug: p.slot }, category: 'Plug-ins', recent: false, pick: () => change('Move plug-in', (w, r) => L.placeDevice(w, r, t.lane, p.id, chain.devices.length, into)) });
+          entries.push({ key: `plug:${p.slot}`, name, data: { addPlug: p.slot }, category: 'Plug-ins', recent: false, pick: () => song.command('Move plug-in', { cmd: 'placeDevice', lane: t.lane, id: p.id, index: chain.devices.length, into }) });
         }
       }
     }
@@ -968,11 +1006,11 @@ export function createDevices({ root, song, engine, change, ui }) {
   // min and a max on a curve (Map: click the macro's Map, then the knobs it should move).
   let mapping = null; // { lane, rack, macro } while a macro's Map is on
   function rackCard(t, r, kit) {
-    const el = device(r.name, 'rack', r.on, () => change('Rack on/off', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { on: !r.on })));
+    const el = device(r.name, 'rack', r.on, () => song.command('Rack on/off', { cmd: 'setDevice', lane: t.lane, id: r.id, changes: { on: !r.on } }));
     // Macros (macros-ui.js): up to 32, reordered by dragging, with curves and modulation.
-    el.append(macroPanel({ h, param, change }, kit, { get: () => mapping, set: (v) => { mapping = v; } }, t, r, { render }));
+    el.append(macroPanel({ h, param, command: song.command.bind(song) }, kit, { get: () => mapping, set: (v) => { mapping = v; } }, t, r, { render }));
     // Its layout: parallel chains, or a Multiband or Mid-Side Rack (a band a chain).
-    el.append(splitStrip({ h, param, change, kit }, t, r));
+    el.append(splitStrip({ h, param, command: song.command.bind(song), kit }, t, r));
     const fed = r.split ? L.splitBranches(r.split) : L.RACK_CHAINS;
     // Chains, side by side.
     const chains = h('div', 'rack-chains');
@@ -981,7 +1019,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       row.dataset.chain = ci;
       if (ci >= fed) row.title = 'The split has no band for this chain: it is silent until it has';
       const head = h('div', 'rack-chain-head');
-      const set = (changes) => change('Rack chain', (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));
+      const set = (changes) => song.command('Rack chain', { cmd: 'setRackChain', lane: t.lane, rack: r.id, index: ci, changes });
       const chainsWith = (changes) => r.chains.map((x, j) => (j === ci ? { ...x, ...changes } : x));
       head.append(h('span', 'rack-chain-name', c.name));
       head.append(param('Vol', {
@@ -1000,7 +1038,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       if (r.chains.length > 1 && !(r.split && ci < fed)) {
         const x = h('button', 'dev-btn rack-chain-remove', '×');
         x.title = `Remove ${c.name} and its devices`;
-        x.onclick = (e) => { e.stopPropagation(); change('Remove chain', (w, rr) => L.removeRackChain(w, rr, t.lane, r.id, ci)); };
+        x.onclick = (e) => { e.stopPropagation(); song.command('Remove chain', { cmd: 'removeRackChain', lane: t.lane, rack: r.id, index: ci }); };
         head.append(x);
       }
       const devs = h('div', 'rack-chain-devices');
@@ -1014,7 +1052,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (r.chains.length < L.RACK_CHAINS && !r.split) {
       const add = h('button', 'dev-btn rack-add-chain', '+ Chain');
       add.title = 'Add a chain that runs beside the others (up to eight)';
-      add.onclick = (e) => { e.stopPropagation(); change('Add chain', (w, rr) => L.addRackChain(w, rr, t.lane, r.id)); };
+      add.onclick = (e) => { e.stopPropagation(); song.command('Add chain', { cmd: 'addRackChain', lane: t.lane, rack: r.id }); };
       chains.append(add);
     }
     el.append(chains);
@@ -1029,7 +1067,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         const m = r.macros[mapping.macro];
         const has = m.maps.some((p) => p.device === k.dataset.dev && p.field === k.dataset.field);
         const macro = mapping.macro;
-        change(has ? 'Unmap macro' : 'Map macro', (w, rr) => (has ? L.unmapMacro(w, rr, t.lane, r.id, macro, k.dataset.dev, k.dataset.field) : L.mapMacro(w, rr, t.lane, r.id, macro, k.dataset.dev, k.dataset.field)));
+        song.command(has ? 'Unmap macro' : 'Map macro', { cmd: has ? 'unmapMacro' : 'mapMacro', lane: t.lane, rack: r.id, macro, device: k.dataset.dev, field: k.dataset.field });
       }, true);
     }
     // Parameters a macro moves show it.
@@ -1252,7 +1290,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       if (!t || t.master || t.ret || t.group || !ui.tracks[t.lane]) return null;
       const reach = L.routeReach(ui.tracks);
       const choices = [[null, 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && x.instrument && reach.fits(t.lane, 'midiFrom', x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
-      const box = routeSelect(label, choices, ui.tracks[t.lane].midiFrom ?? null, (v) => change('MIDI From', (w, r) => L.setTrack(w, r, t.lane, { midiFrom: v })));
+      const box = routeSelect(label, choices, ui.tracks[t.lane].midiFrom ?? null, (v) => song.setTrack('MIDI From', t.lane, { midiFrom: v }));
       box.dataset.midiFrom = '';
       box.title = 'The instrument track whose notes it follows (this track’s MIDI From)';
       return box;

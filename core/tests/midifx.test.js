@@ -1,6 +1,12 @@
 import { test, assert } from './testing.js';
 import * as M from '../model.js';
 import * as L from '../lite.js';
+import { readFileSync } from 'node:fs';
+import { loadSong } from '../song-wasm.js';
+import { useGrooveMaths } from '../groove.js';
+
+// Clips play their grooves through Rust's arithmetic (core/groove.js), as in the page.
+useGrooveMaths(await loadSong(readFileSync(new URL('../../app/web/ripple_song.wasm', import.meta.url))));
 
 function song() {
   const w = M.emptyWorld();
@@ -90,7 +96,7 @@ test('a clip\'s groove plays and commits into its notes', () => {
   L.updateMidi(w, c.id, { groove: 'swing8-66' });
   assert.equal(L.midiClipsOf(w, room.id)[0].groove, 'swing8-66');
   const tempo = L.tempoOf(M.roomOf(w, room.id));
-  const view = L.midiView(L.midiClipsOf(w, room.id)[0], tempo, L.groovePoolOf(M.roomOf(w, room.id)));
+  const view = L.midiView(L.midiClipsOf(w, room.id)[0], tempo, M.roomOf(w, room.id).groove || {});
   assert.ok(Math.abs(view.notes[1].t - 0.66 * 0.5) < 1e-9, 'played late, in seconds at 120 bpm');
   assert.equal(L.midiClipsOf(w, room.id)[0].notes[1].t, 0.5, 'the clip keeps its notes');
   L.setGroovePool(w, room.id, { amount: 0 });

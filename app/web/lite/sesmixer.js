@@ -59,7 +59,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     cell.style.setProperty('--c', t.color);
     cell.dataset.lane = t.lane;
     cell.onpointerdown = (e) => { if (e.button === 0) { if (t.ret) actions.selectReturn?.(t.index); else actions.selectLane?.(t.lane); } };
-    const set = (label, c) => change(t.ret ? `Return ${label.toLowerCase()}` : label, (w, r) => (t.ret ? L.setReturn(w, r, t.index, c) : L.setTrack(w, r, t.lane, c)));
+    const set = (label, c) => (t.ret ? change(`Return ${label.toLowerCase()}`, (w, r) => L.setReturn(w, r, t.index, c)) : song.setTrack(label, t.lane, c));
     // Sends, a row per return (a return's only to the returns after it).
     const view = mixView();
     const sends = h('div', 'sm-sends');
@@ -134,7 +134,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     un.title = soloed ? 'Unsolo all: take every track’s and return’s solo off (one undo step)' : 'Unsolo all: nothing is soloed';
     un.disabled = !soloed;
     un.onpointerdown = stop;
-    un.onclick = () => change('Unsolo all', (w, r) => unsoloAll(w, r));
+    un.onclick = () => change('Unsolo all', (w, r) => unsoloAll(w, r, (c) => song.rust(c)));
     cell.oncontextmenu = (e) => openMixMenu(e);
     cell.append(...[vol.el, sectionShown(mixView(), 'impact') ? impact.el : null, un].filter(Boolean));
     return cell;

@@ -9,6 +9,7 @@
 
 import * as L from '../../../core/lite.js';
 import * as DS from '../../../core/drumsynth.js';
+import { LEGACY } from '../../../core/devices/legacy.js';
 import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
@@ -127,13 +128,13 @@ export function applyPreset(world, roomId, lane, p) {
   return L.insertDevice(world, roomId, lane, p.kind, { settings: structuredClone(p.settings) })?.track ?? null;
 }
 
-// Loads a preset into a rack's chain (`into`: { rack, chain }): a device preset as a new device
-// at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
-// track, or null when it can't go there.
-export function applyPresetInto(world, roomId, lane, p, into) {
+// Loading a preset into a rack's chain (`into`: { rack, chain }): a device preset as a new device
+// at the chain's end, an instrument preset (not a kit) as the chain's instrument. The device
+// command that does it (docs/song.md "Devices"), or null when it can't go there.
+export function presetInto(lane, p, into) {
   const kind = L.INSTRUMENT_DEVICES.includes(p.kind) ? p.kind : INSTRUMENTS.includes(p.kind) ? null : p.kind;
   if (!kind) return null;
-  return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
+  return { cmd: 'insertDevice', lane, kind, into, settings: structuredClone(p.settings) };
 }
 
 // ---- Factory presets ----
@@ -240,31 +241,10 @@ export const FACTORY_FM = [
 
 // The new effects' factory presets, by device key (each starts from the device's defaults).
 const fx = (kind, name, x) => makePreset(kind, name, x);
-export const FACTORY_FX = [
-  fx('echo', 'Tape Slap', { sync: false, timeL: 110, feedback: 0.15, wow: 0.3, flutter: 0.25, noise: 0.1, lowPass: 5000, mix: 0.3 }),
-  fx('echo', 'Dub Delay', { beatsL: 0.75, feedback: 0.8, highPass: 300, lowPass: 2500, resonance: 0.35, reverb: 0.3, reverbLoop: true, mix: 0.4 }),
-  fx('echo', 'Ping-Pong Eighths', { beatsL: 0.5, mode: 'pingPong', feedback: 0.5, wow: 0.05, flutter: 0.02, mix: 0.3 }),
-  fx('echo', 'Ducked Vocal Echo', { beatsL: 0.75, beatsR: 1, link: false, feedback: 0.4, duck: 0.8, mix: 0.35 }),
-  fx('drumBuss', 'Punchy Kit', { drive: 0.3, crunch: 0.15, transients: 0.4, boom: 0.25, boomFreq: 55 }),
-  fx('drumBuss', 'Crushed Room', { driveType: 'hard', drive: 0.8, crunch: 0.6, damp: 6000, transients: -0.3, mix: 0.7 }),
-  fx('drumBuss', '808 Boom', { drive: 0.15, boom: 0.6, boomFreq: 45, boomDecay: 0.7 }),
-  fx('roar', 'Warm Saturation', { routing: 'single', shape1: 'tube', drive1: 9, mix: 0.8 }),
-  fx('roar', 'Fold Growl', { routing: 'serial', shape1: 'fold', drive1: 18, filter1: 'bandpass', freq1: 900, res1: 0.5, shape2: 'soft', drive2: 6 }),
-  fx('roar', 'Multiband Grit', { routing: 'multiband', shape1: 'soft', drive1: 6, shape2: 'tube', drive2: 12, shape3: 'crush', drive3: 4, level3: -6, comp: 0.3 }),
-  fx('roar', 'Screaming Feedback', { routing: 'single', shape1: 'diode', drive1: 20, feedback: 0.6, fbTime: 12, fbFreq: 1800, mix: 0.6 }),
-  fx('shifter', 'Octave Up', { mode: 'pitch', pitch: 12, mix: 0.5 }),
-  fx('shifter', 'Fifth Below', { mode: 'pitch', pitch: -7, mix: 0.4 }),
-  fx('shifter', 'Barber Pole', { mode: 'frequency', freq: 2, feedback: 0.6, mix: 0.5 }),
-  fx('shifter', 'Ring Bells', { mode: 'ring', freq: 440, lfoAmount: 0.2, lfoRate: 0.3, mix: 0.6 }),
-  fx('vocoder', 'Robot Voice', { carrier: 'saw', pitch: 45, bands: 24 }),
-  fx('vocoder', 'Whisper', { carrier: 'noise', bands: 32, release: 40 }),
-  fx('vocoder', 'Track Carrier', { carrier: 'external', bands: 40, unvoiced: 0.3 }),
-  fx('hybrid', 'Concert Hall', { space: 'hall', decay: 2.8, size: 0.75, predelay: 25, mix: 0.3 }),
-  fx('hybrid', 'Small Room', { space: 'room', decay: 0.7, size: 0.3, damp: 0.5, mix: 0.25 }),
-  fx('hybrid', 'Bright Plate', { space: 'plate', decay: 1.8, damp: 0.15, mix: 0.3 }),
-  fx('hybrid', 'Cathedral', { space: 'cathedral', decay: 5.5, size: 1, predelay: 60, blend: 0.3, mix: 0.35 }),
-  fx('hybrid', 'Gated Drums', { space: 'gated', decay: 1, size: 0.5, mix: 0.4 }),
-];
+// The legacy effects' factory presets are their manifests' (core/devices/legacy.js; M29), by
+// device, in the browser's order.
+const legacyPresets = (keys) => keys.flatMap((k) => (LEGACY[k].presets || []).map(([name, x]) => fx(k, name, x)));
+export const FACTORY_FX = legacyPresets(['echo', 'drumBuss', 'roar', 'shifter', 'vocoder', 'hybrid']);
 
 // The factory presets of devices in modules of their own (core/devices/, each module's
 // `presets`), in their kinds' order.
@@ -273,66 +253,15 @@ export const FACTORY_DEVICES = Object.values(L.DEVICE_MODULES).sort((a, b) => (a
 
 // Round three effects' factory presets (each starts from the device's defaults; Auto Pan's are
 // in its module).
-export const FACTORY_FX3 = [
-  fx('beatRepeat', 'Stutter Fill', { interval: 4, offset: 12, grid: 0.125, gate: 4, mixMode: 'insert' }),
-  fx('beatRepeat', 'Halftime Repeats', { grid: 0.5, pitch: -12, pitchDecay: 0.3, gate: 8, mixMode: 'insert' }),
-  fx('beatRepeat', 'Glitch Variation', { interval: 1, offset: 2, chance: 0.4, variation: 6, auto: true, gate: 2, mixMode: 'insert' }),
-  fx('beatRepeat', 'Filtered Roll', { grid: 0.25, decay: 0.3, filter: true, freq: 2000, width: 2, gate: 16 }),
-  fx('grainDelay', 'Shimmer', { pitch: 12, spray: 30, feedback: 0.6, freq: 40, mix: 0.35 }),
-  fx('grainDelay', 'Octave Down Cloud', { pitch: -12, spray: 200, random: 0.1, freq: 20, feedback: 0.4 }),
-  fx('grainDelay', 'Granular Smear', { time: 250, spray: 500, random: 0.4, freq: 100 }),
-  fx('grainDelay', 'Synced Sparkle', { sync: true, beats: 0.75, pitch: 7, random: 0.2, feedback: 0.5 }),
-  fx('amp', 'Clean Sparkle', { model: 'clean', gain: 0.3, treble: 0.7, presence: 0.6 }),
-  fx('amp', 'Blues Crunch', { model: 'blues', gain: 0.6, middle: 0.7 }),
-  fx('amp', 'Rock Rhythm', { model: 'rock', gain: 0.65, bass: 0.6, treble: 0.6 }),
-  fx('amp', 'Lead Sustain', { model: 'lead', gain: 0.85, middle: 0.65, presence: 0.6 }),
-  fx('amp', 'Heavy Chug', { model: 'heavy', gain: 0.9, bass: 0.7, middle: 0.3 }),
-  fx('amp', 'Bass Grit', { model: 'bass', gain: 0.45, bass: 0.7 }),
-  fx('cabinet', '4x12 Close', { speaker: '4x12' }),
-  fx('cabinet', '2x12 Room', { speaker: '2x12', mic: 'condenser', position: 'far' }),
-  fx('cabinet', '1x12 Off Axis', { speaker: '1x12', position: 'offAxis' }),
-  fx('cabinet', 'Bass 4x10', { speaker: '4x10bass' }),
-  fx('corpus', 'Marimba Body', { body: 'marimba', freq: 440, decay: 0.45, material: 0.7, mix: 0.6 }),
-  fx('corpus', 'Steel Plate', { body: 'plate', freq: 180, decay: 0.7, material: 0.05 }),
-  fx('corpus', 'Tuned String', { body: 'string', freq: 110, decay: 0.6, hit: 0.15 }),
-  fx('corpus', 'Drum Membrane', { body: 'membrane', freq: 90, decay: 0.35, mix: 0.7 }),
-  fx('corpus', 'Hollow Tube', { body: 'tube', freq: 330, decay: 0.5 }),
-  fx('spectralResonator', 'Harmonic Drone', { pitch: 36, decay: 4000, harmonics: 32, mix: 0.6 }),
-  fx('spectralResonator', 'Bell Shimmer', { pitch: 72, stretch: 0.6, harmonics: 16, decay: 2500 }),
-  fx('spectralResonator', 'Unison Choir', { pitch: 48, unison: 4, detune: 20, tilt: -0.5 }),
-  fx('spectralResonator', 'Metallic', { pitch: 60, stretch: -0.7, sharpness: 1 }),
-  fx('spectralTime', 'Frozen Pad', { freeze: true, delay: false, fade: 400, mix: 1 }),
-  fx('spectralTime', 'Spectral Echoes', { time: 375, feedback: 0.6, tilt: 0.4, delayMix: 0.6 }),
-  fx('spectralTime', 'Smeared Shimmer', { spray: 0.7, shift: 120, feedback: 0.7, mix: 0.4 }),
-  fx('spectralTime', 'Beat Freeze', { freeze: true, retrigger: true, freezeBeats: 1, fade: 30, delay: false, mix: 1 }),
-];
+export const FACTORY_FX3 = legacyPresets(['beatRepeat', 'grainDelay', 'amp', 'cabinet', 'corpus', 'spectralResonator', 'spectralTime']);
 
 // Round four's effects and modulators (core/sound4.js).
 export const FACTORY_FX4 = [
-  fx('pedal', 'Warm Overdrive', { type: 'overdrive', gain: 0.4, mid: 0.3, treble: -0.1 }),
-  fx('pedal', 'Crunch Distortion', { type: 'distortion', gain: 0.6, bass: 0.2, treble: 0.2, output: -4 }),
-  fx('pedal', 'Fuzz Wall', { type: 'fuzz', gain: 0.85, mid: -0.4, sub: true, output: -6 }),
-  fx('pedal', 'Bass Drive', { type: 'overdrive', gain: 0.5, sub: true, midFreq: 'low', mix: 0.7 }),
-  fx('erosion', 'Digital Grit', { mode: 'noise', freq: 9000, width: 0.3, amount: 0.4 }),
-  fx('erosion', 'Ring Fizz', { mode: 'sine', freq: 3200, amount: 0.5 }),
-  fx('erosion', 'Wide Hiss', { mode: 'wide', freq: 12000, width: 0.8, amount: 0.25 }),
-  fx('vinyl', 'Old Record', { traceDrive: 0.5, crackle: 0.35, density: 0.4 }),
-  fx('vinyl', 'Dusty Loop', { traceDrive: 0.3, pinchDrive: 0.25, crackle: 0.5, density: 0.6 }),
-  fx('vinyl', 'Pinched Mids', { traceDrive: 0, pinchDrive: 0.6, pinchFreq: 1500, crackle: 0 }),
-  fx('resonators', 'Minor Chord', { note: 48, decay: 0.6, mix: 0.5 }),
-  fx('resonators', 'Octaves', { note: 36, res: [{ semis: 12 }, { semis: 24 }, { semis: -12 }, { semis: 19 }], decay: 0.7, color: 0.7 }),
-  fx('resonators', 'Hollow Mode B', { note: 55, modeB: true, decay: 0.5, filter: 'bandpass', filterFreq: 800 }),
-  fx('spectrum', 'Spectrum', {}),
-  fx('tuner', 'Tuner', {}),
-  fx('lfo', 'Slow Sine', { wave: 'sine', rate: 0.25, amount: 1 }),
-  fx('lfo', 'Eighth Square', { wave: 'square', sync: true, beats: 0.5, amount: 0.8 }),
-  fx('lfo', 'Random Steps', { wave: 'random', sync: true, beats: 0.25, smooth: 0.2 }),
-  fx('envFollower', 'Fast Follow', { rise: 3, fall: 80, gain: 6 }),
-  fx('envFollower', 'Ducking Follow', { rise: 5, fall: 250, invert: true }),
+  ...legacyPresets(['pedal', 'erosion', 'vinyl', 'resonators', 'spectrum', 'tuner', 'lfo', 'envFollower']),
+  // By hand: a Shaper's drawn points aren't fields of its manifest.
   fx('shaper', 'Ramp Up', { sync: true, beats: 4, points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] }),
   fx('shaper', 'Pumping', { sync: true, beats: 1, points: [{ x: 0, y: 0 }, { x: 0.15, y: 1 }, { x: 1, y: 1 }] }),
   fx('shaper', 'Stutter Gate', { sync: true, beats: 1, points: [{ x: 0, y: 1 }, { x: 0.25, y: 1 }, { x: 0.26, y: 0 }, { x: 0.5, y: 0 }, { x: 0.51, y: 1 }, { x: 0.75, y: 1 }, { x: 0.76, y: 0 }, { x: 1, y: 0 }] }),
-  fx('hybrid', 'Your Own Space', { space: 'user', decay: 2, mix: 0.3 }),
 ];
 
 // Round four's instruments (core/sound4.js): Analog and Electric.

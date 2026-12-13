@@ -3,6 +3,7 @@
 //! ([`crate::modulators`]). Its rate and smoothing read the sample rate from the context each
 //! block.
 
+use ripple_device_sdk::{Field, Manifest, Saved};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::modulators::{advance, smoothing_at};
@@ -16,10 +17,35 @@ pub const SHAPER_POINTS: usize = 16;
 /// How many numbers its settings take.
 pub const SHAPER_N: usize = 8 + 2 * SHAPER_POINTS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/shaper.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 86,
+    key: "shaper",
+    name: "Shaper",
+    role: Role::Audio,
+    about: "Draws a shape over time, with up to 16 points, and uses it to move other controls. It runs free or on the beat. Map it to any parameter on the track.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("sync", "Sync", true).saved(Saved::Truthy),
+        Field::log("rate", "Rate", 0.01, 40.0, 1.0, "Hz")
+            .param("Shaper rate"),
+        Field::linear("beats", "Beats", 0.0625, 64.0, 4.0, ""),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "")
+            .param("Shaper amount"),
+        Field::linear("offset", "Offset", 0.0, 1.0, 0.0, "")
+            .param("Shaper offset"),
+        Field::linear("count", "Count", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("smooth", "Smooth", 0.0, 1.0, 0.0, ""),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(SHAPER, "shaper", SHAPER_N, Role::Audio, |_| {
     Box::<ShaperUnit>::default()
 })
-.modulator()];
+.modulator()
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

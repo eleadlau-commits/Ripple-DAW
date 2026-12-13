@@ -259,3 +259,25 @@ test('M28 fields (a plug-in output, a plug-in\'s sidechain) survive save, open, 
   inStep(song, 'redone');
   assert.deepEqual(fields(JSON.parse(song.save().text)), [1, { from: [0], pre: true }], 'redone');
 });
+
+// M29 W1: Track Delay (`trackDelay`) is set through Rust's setTrackDelay, survives another
+// edit of the track (setTrack's normaliser knows it), saving and opening, and undoes exactly.
+test('Track Delay survives an edit of its track, save and open, and undo', async () => {
+  const song = new Song(quiet());
+  song.newSong('Delay');
+  await song.change('Name', (w, r) => L.setTrack(w, r, 1, { name: 'Bass' }));
+  await song.setTrackDelay(1, -12.5);
+  assert.equal(song.undos.at(-1).label, 'Track Delay');
+  assert.equal(await song.setTrackDelay(1, -12.5), null, 'the same delay again: no step');
+  await song.change('Volume', (w, r) => L.setTrack(w, r, 1, { gain: 0.5 }));
+  inStep(song, 'set and edited');
+  assert.equal(song.tracks()[1].trackDelay, -12.5, 'kept through setTrack');
+  const again = new Song(quiet());
+  await again.open(song.save().text);
+  assert.equal(again.tracks()[1].trackDelay, -12.5, 'saved and opened');
+  await song.undo();
+  await song.undo();
+  inStep(song, 'undone');
+  assert.equal(song.tracks()[1].trackDelay, 0);
+  assert.equal(JSON.stringify(song.room.tracks).includes('trackDelay'), false, 'not stored at 0');
+});
