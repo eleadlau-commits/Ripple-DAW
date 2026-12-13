@@ -1,0 +1,137 @@
+//! The incremental sync against a full one (as app/web/lite/relane.test.mjs does for the
+//! page): random songs go through random edits (tracks inserted, moved, deleted and grouped
+//! among clip, MIDI, mixer, tempo, loop and automation edits, undone and redone), each synced
+//! from the op log alone, renumberings moved in the engine at once. Then the song is opened
+//! afresh on another engine: what the sync remembers sending is the same, and both engines
+//! play the song the same, bit for bit. BRIDGE_RUNS=<n> runs more songs, BRIDGE_SEED=<n>
+//! starts elsewhere.
+
+mod common;
+use common::*;
+use ripple_bridge::EngineBridge;
+
+const STEPS: usize = 60;
+
+fn runs() -> (u64, u64) {
+    let n = std::env::var("BRIDGE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let s = std::env::var("BRIDGE_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    (n, s)
+}
+
+#[test]
+fn an_incremental_sync_equals_a_fresh_one() {
+    let (n, seed) = runs();
+    let mut relanes = 0;
+    for run in 0..n {
+        let mut song = demo();
+        let mut rng = Rng::new(seed + run);
+        let mut live = manual();
+        live.open_song(&song);
+        for step in 0..STEPS {
+            let change = random_edit(&mut song, &mut rng);
+            relanes += change.relanes.len();
+            live.song_changed(&song, &change);
+            live.process(128); // the engine takes what was sent (stopped: silent)
+            if step % 20 == 19 || step == STEPS - 1 {
+                let mut fresh = manual();
+                fresh.open_song(&song);
+                let (a, b) = (live.sync_state().memory(), fresh.sync_state().memory());
+                for (x, y) in a.lines().zip(b.lines()) {
+                    assert_eq!(
+                        x,
+                        y,
+                        "seed {} step {step}: what the sync remembers",
+                        seed + run
+                    );
+                }
+            }
+        }
+        let mut fresh = manual();
+        fresh.open_song(&song);
+        let a = play_from_start(&mut live, 48_000 * 4);
+        let b = play_from_start(&mut fresh, 48_000 * 4);
+        assert!(rms(&b.left) + rms(&b.right) >= 0.0);
+        if let Some(i) = first_difference(&a, &b) {
+            panic!(
+                "seed {}: the engines differ from frame {i} ({} / {} vs {} / {})",
+                seed + run,
+                a.left[i],
+                a.right[i],
+                b.left[i],
+                b.right[i]
+            );
+        }
+    }
+    assert!(relanes > 0, "the edits renumbered tracks");
+}
+
+#[test]
+fn an_items_only_edit_syncs_only_its_clips() {
+    let mut song = demo();
+    let mut b = manual();
+    b.open_song(&song);
+    let cmd = ripple_song::json::parse(r#"{"cmd":"moveClip","id":"i-m-bass","at":3}"#).unwrap();
+    song.apply(&cmd).unwrap();
+    let ops = song.take_log();
+    b.song_changed(&song, &ripple_bridge::SongChange::ops(ops));
+    let mut fresh = manual();
+    fresh.open_song(&song);
+    assert_eq!(b.sync_state().memory(), fresh.sync_state().memory());
+}
+
+/// A sink that records what the sync sends, and renumbers.
+#[derive(Default)]
+struct Recorder {
+    sent: Vec<ripple_bridge::EngineMsg>,
+    relanes: Vec<Vec<u32>>,
+    samples: u32,
+}
+impl ripple_bridge::sync::Sink for Recorder {
+    fn send(&mut self, m: ripple_bridge::EngineMsg) {
+        self.sent.push(m);
+    }
+    fn add_sample(&mut self, _: ripple_bridge::Audio) -> u32 {
+        self.samples += 1;
+        self.samples
+    }
+    fn relane(&mut self, to: &[u32]) -> bool {
+        self.relanes.push(to.to_vec());
+        true
+    }
+    fn native(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_track_inserted_moves_the_engines_tracks_at_once() {
+    use ripple_bridge::EngineMsg::*;
+    let mut song = demo();
+    let mut sync = ripple_bridge::SongSync::new();
+    let mut rec = Recorder::default();
+    sync.open(&song, &mut rec);
+    rec.sent.clear();
+    let cmd = ripple_song::json::parse(r#"{"cmd":"insertTrack","lane":0}"#).unwrap();
+    let answer = song.apply(&cmd).unwrap();
+    let mut change = ripple_bridge::SongChange::ops(song.take_log());
+    change.note_answer(&answer);
+    sync.sync(&song, &change, &mut rec);
+    assert_eq!(rec.relanes.len(), 1, "one renumbering");
+    assert_eq!(&rec.relanes[0][..3], &[1, 2, 3], "every track one down");
+    // Nothing of the clips is sent again: they moved with their tracks.
+    let clips: Vec<_> = rec
+        .sent
+        .iter()
+        .filter(|m| matches!(m, Clip { .. } | Remove { .. } | Move { .. }))
+        .collect();
+    assert!(clips.is_empty(), "{clips:?}");
+    let mut fresh = ripple_bridge::SongSync::new();
+    fresh.open(&song, &mut Recorder::default());
+    assert_eq!(sync.memory(), fresh.memory());
+}

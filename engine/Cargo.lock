@@ -2152,6 +2152,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripple-bridge"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "ripple-bridge",
+ "ripple-engine",
+ "ripple-native",
+ "ripple-song",
+ "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "ripple-desktop"
 version = "0.1.0"
 dependencies = [

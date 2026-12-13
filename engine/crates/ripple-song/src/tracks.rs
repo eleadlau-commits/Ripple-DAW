@@ -1335,14 +1335,19 @@ pub fn stored_field(k: &str, saved: &Obj, lane: usize) -> Option<Value> {
     (v != norm(k, &Obj::new(), lane)).then_some(v)
 }
 
-/// Track `lane`'s mixer or routing field `k` (name, color, mute, solo, folded...) as lite.js
-/// normTrackFields reads it from `saved`, the track's saved entry (None: a track never saved).
-/// What a view of the song shows (the native UI's track list).
-pub fn track_field(saved: Option<&Value>, lane: usize, k: &str) -> Value {
+/// A saved track's (`saved`: its entry in `room.tracks`, none for a new track) mixer or routing
+/// field `k` (one of [`MIXER_KEYS`], or `group`) as lite.js tracksOf reads it: what a client that
+/// plays the song (ripple-bridge's engine sync) reads, without a transaction.
+pub fn field_of(saved: Option<&Value>, lane: usize, k: &str) -> Value {
     match saved.and_then(Value::as_obj) {
         Some(o) => norm(k, o, lane),
         None => norm(k, &Obj::new(), lane),
     }
+}
+
+/// The same as [`field_of`], under the name the native UI's track list uses.
+pub fn track_field(saved: Option<&Value>, lane: usize, k: &str) -> Value {
+    field_of(saved, lane, k)
 }
 
 /// Track `lane`'s mixer or routing field `k` (one of [`MIXER_KEYS`]) as lite.js tracksOf reads

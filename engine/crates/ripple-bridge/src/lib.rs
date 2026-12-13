@@ -1,0 +1,316 @@
+//! The engine bridge: how a native UI (ripple-ui) drives the engine. The UI edits only the song
+//! (ripple-song commands, docs/song.md); after each change it hands the bridge the song and the
+//! ops the change made, and the bridge brings the engine in line ([`sync::SongSync`], the port
+//! of the page's song.js / engine.js sync). Everything else that isn't the song goes through
+//! the bridge too: transport, meters and the playhead, live (uncommitted) changes while a knob
+//! is dragged, the audio interface, recording, plug-in windows and export.
+//!
+//! Two bridges implement [`EngineBridge`]:
+//! - [`NativeBridge`] (desktop): ripple-native's `Backend` in process, the engine on the audio
+//!   interface (or the simulated one, or pulled by hand for tests and offline work).
+//! - [`WebBridge`] (browser): today's AudioWorklet engine (`app/web/engine-worklet.js` on
+//!   `ripple_wasm.wasm`), over its message port, with the very messages the page sends.
+//!
+//! docs/bridge.md describes the trait, how a UI adopts it, and what the sync covers.
+//!
+//! ```no_run
+//! use ripple_bridge::{EngineBridge, NativeBridge, SongChange};
+//! use ripple_song::{json, Song};
+//! let text = std::fs::read_to_string("core/samples/demo.briktion").unwrap();
+//! let mut song = Song::open(&text, 0.0, 1).unwrap();
+//! song.set_logging(true);
+//! let mut bridge = NativeBridge::manual();
+//! bridge.open_song(&song);
+//! bridge.play();
+//! // An edit: a command, then its ops (and renumberings) to the bridge.
+//! let cmd = json::parse(r#"{"cmd":"setTrack","lane":0,"changes":{"gain":0.5}}"#).unwrap();
+//! let answer = song.apply(&cmd).unwrap();
+//! let mut change = SongChange::ops(song.take_log());
+//! change.note_answer(&answer);
+//! bridge.song_changed(&song, &change);
+//! ```
+
+pub mod media;
+pub mod msg;
+pub mod status;
+pub mod sync;
+pub mod web;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native;
+#[cfg(target_arch = "wasm32")]
+pub mod worklet;
+
+pub use media::Audio;
+pub use msg::EngineMsg;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::NativeBridge;
+pub use ripple_song::Song;
+pub use sync::{SongChange, SongSync};
+pub use web::{Port, WebBridge};
+
+/// Ripple's one sample rate.
+pub const RATE: f64 = 48_000.0;
+
+/// The bridge's id for audio it handed the engine.
+pub type SampleId = u32;
+
+/// The transport as the engine last told it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Transport {
+    pub playing: bool,
+    /// The playhead, frames at 48 kHz (smoothed between the engine's reports while playing).
+    pub position: f64,
+    /// Counting in (the count-in's frames left), not yet playing the song.
+    pub counting: bool,
+    pub recording: bool,
+}
+
+/// The meters since they were last read: peaks (linear, 0..), gain reductions (dB, ≤ 0) and
+/// loudness (LUFS, -inf unmeasured).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meters {
+    /// Per track lane.
+    pub tracks: Vec<f32>,
+    pub reductions: Vec<f32>,
+    /// Per return.
+    pub returns: Vec<f32>,
+    pub master: [f32; 2],
+    pub master_reductions: [f32; 2],
+    /// Momentary, short-term, integrated.
+    pub loudness: [f32; 3],
+}
+
+/// What a live change moves (a knob or fader dragged, not yet committed as a command). Lanes as
+/// the song numbers them: a track, a return at `sync::RETURN_LANE + r`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveTarget {
+    /// A track's or return's fader (linear gain 0..4).
+    Gain(usize),
+    /// Pan -1..1.
+    Pan(usize),
+    /// Send `send` (0 = A) of a track or return, 0..1.
+    Send { lane: usize, send: usize },
+    /// The master fader (linear gain).
+    MasterGain,
+    /// The crossfader, -1 (A) .. 1 (B).
+    Crossfader,
+    /// A VST3 plug-in's parameter (normalised 0..1), on the desktop.
+    Plugin { lane: usize, slot: i32, id: u32 },
+    /// A device's parameter by its id and field (as automation keys name it). Not yet: device
+    /// chains aren't synced by the bridge (`live` answers false).
+    Device {
+        lane: usize,
+        device: String,
+        field: String,
+    },
+}
+
+/// A track's audio input for recording: an interface channel (0-based), one or a pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackInput {
+    pub channel: u16,
+    pub stereo: bool,
+}
+
+/// A finished recording.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Take {
+    pub lane: usize,
+    /// Where it starts on the timeline, frames (latency compensated).
+    pub start: u64,
+    pub audio: Audio,
+}
+
+/// The audio interface as it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSetup {
+    pub device: String,
+    /// Frames per callback.
+    pub buffer: u32,
+    pub in_ms: Option<f64>,
+    pub out_ms: Option<f64>,
+    pub outputs: u32,
+    /// Callbacks the driver reported late (dropouts).
+    pub late: u64,
+}
+
+/// A change to the audio interface (none: as it is).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioRequest {
+    pub device: Option<String>,
+    pub buffer: Option<u32>,
+}
+
+/// The window a plug-in's editor opens in (an HWND on Windows), or the app window that owns a
+/// sandboxed plug-in's own window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowParent(pub isize);
+
+/// An open plug-in window. Dropping it closes the editor (a sandboxed plug-in's own window
+/// stays its process's).
+pub struct PluginWindow {
+    pub name: String,
+    /// Its size in pixels (0, 0 for a sandboxed window, which sizes itself).
+    pub size: (i32, i32),
+    /// Keeps the editor open.
+    pub handle: Option<Box<dyn std::any::Any>>,
+}
+
+/// What to render: frames from `start`, for `frames`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderRequest {
+    pub start: u64,
+    pub frames: u64,
+}
+
+/// A render: the master at 48 kHz.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rendered {
+    pub audio: Audio,
+}
+
+impl Rendered {
+    /// As a WAV file: 48 kHz, 32-bit float, stereo (the project's own format).
+    pub fn wav(&self) -> Vec<u8> {
+        let n = self.audio.frames();
+        let data = n * 8;
+        let mut out = Vec::with_capacity(44 + data);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&48_000u32.to_le_bytes());
+        out.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data as u32).to_le_bytes());
+        for i in 0..n {
+            out.extend_from_slice(&self.audio.left[i].to_le_bytes());
+            out.extend_from_slice(&self.audio.right[i].to_le_bytes());
+        }
+        out
+    }
+}
+
+/// How a UI drives the engine. One per engine; every call is on the UI thread and returns at
+/// once (nothing waits for the audio thread).
+pub trait EngineBridge {
+    // ---- The song ----
+
+    /// A song was opened (or another one): the engine is brought in line with all of it.
+    fn open_song(&mut self, song: &Song);
+    /// The song changed: `change` holds the ops `Song::take_log` gave since the last call (undo
+    /// and redo included) and the renumberings the commands answered. Only what changed is
+    /// sent; renumbered tracks move in the engine in one step where it can.
+    fn song_changed(&mut self, song: &Song, change: &SongChange);
+    /// Audio the UI decoded itself for media `id` (formats the bridge doesn't read: it reads
+    /// WAV from the song's files), or the files it kept after `Song::take_files`.
+    fn add_media(&mut self, id: &str, audio: Audio);
+    /// What the song has that the bridge doesn't play yet, as of the last sync.
+    fn skipped(&self) -> Vec<String>;
+
+    // ---- Transport ----
+
+    fn play(&mut self);
+    fn stop(&mut self);
+    /// Moves the playhead to `frame`.
+    fn locate(&mut self, frame: u64);
+    /// The loop heard now, while a loop brace is dragged (none: off); the song's comes back at
+    /// the next sync or [`EngineBridge::end_preview`].
+    fn preview_loop(&mut self, range: Option<(u64, u64)>);
+    /// The tempo heard now, while the tempo is dragged; as `preview_loop`.
+    fn preview_tempo(&mut self, bpm: f64);
+    /// The song's loop and tempo back (a preview ended without a command).
+    fn end_preview(&mut self, song: &Song);
+    fn set_metronome(&mut self, on: bool);
+    /// The count-in before recording or playing, frames (0: none).
+    fn set_count_in(&mut self, frames: u64);
+
+    // ---- Reading the engine ----
+
+    fn transport(&self) -> Transport;
+    /// The meters since the last read (peaks are held until read).
+    fn meters(&mut self) -> Meters;
+
+    // ---- Live changes ----
+
+    /// Moves `target` to `value` now, without a command (a drag under way). False if the
+    /// bridge can't move it live (commit a command instead).
+    fn live(&mut self, target: &LiveTarget, value: f64) -> bool;
+    /// The drag ended: `target` goes back to what the song says (if the drag committed a
+    /// command, call after `song_changed`).
+    fn end_live(&mut self, song: &Song, target: &LiveTarget);
+    /// A note played now on a track's instrument (velocity 0..1; 0 lets it go): `audition`
+    /// plays it armed or not.
+    fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool);
+
+    // ---- The audio interface ----
+
+    /// The drivers there are (empty in the browser, which picks its own output).
+    fn audio_devices(&self) -> Vec<String>;
+    /// The interface as it runs (none when no device is open).
+    fn audio_setup(&self) -> Option<AudioSetup>;
+    /// Opens another driver or buffer size.
+    fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String>;
+
+    // ---- Recording ----
+
+    /// Arms a track with its input (none disarms it).
+    fn arm(&mut self, lane: usize, input: Option<TrackInput>);
+    /// Recording on or off (with the transport: Live's arrangement record).
+    fn record(&mut self, on: bool);
+    /// The recordings finished since the last call (the UI adds them to the song).
+    fn take_recordings(&mut self) -> Vec<Take>;
+
+    // ---- Plug-in windows ----
+
+    /// Opens the editor of the plug-in in `slot` (-1 the instrument) of `lane`, inside `parent`
+    /// (or, sandboxed, above it). Errors where there is none or it has no window.
+    ///
+    /// # Safety
+    /// `parent` must be a live window of the caller's (an HWND), and this is called on the UI
+    /// thread that owns it.
+    unsafe fn open_plugin_window(
+        &mut self,
+        lane: usize,
+        slot: i32,
+        parent: WindowParent,
+    ) -> Result<PluginWindow, String>;
+
+    // ---- Export ----
+
+    /// Renders the song offline (faster than real time, plug-ins in offline mode), on this
+    /// thread: the master at 48 kHz.
+    fn render(&mut self, song: &Song, request: &RenderRequest) -> Result<Rendered, String>;
+
+    /// Call every UI frame: frees what the engine let go of, reads its status.
+    fn poll(&mut self);
+}
+
+/// The engine message for a live change the bridges send as it is (sends and devices need the
+/// sync's memory or aren't live yet).
+pub(crate) fn live_message(target: &LiveTarget, value: f64) -> Option<EngineMsg> {
+    Some(match *target {
+        LiveTarget::Gain(lane) => EngineMsg::Gain {
+            track: lane,
+            gain: value as f32,
+        },
+        LiveTarget::Pan(lane) => EngineMsg::Pan {
+            track: lane,
+            pan: value as f32,
+        },
+        LiveTarget::MasterGain => EngineMsg::Master { gain: value as f32 },
+        LiveTarget::Crossfader => EngineMsg::Crossfader { pos: value as f32 },
+        LiveTarget::Plugin { lane, slot, id } => EngineMsg::Param {
+            track: lane,
+            slot,
+            id,
+            value,
+        },
+        LiveTarget::Send { .. } | LiveTarget::Device { .. } => return None,
+    })
+}

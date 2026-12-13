@@ -1,0 +1,445 @@
+//! The bridge on the desktop: ripple-native's [`Backend`] in process (the page's engine side,
+//! without the page: the sync's messages go to it as `ripple_native::Msg` values, never as
+//! text), the engine on the audio interface ([`audio::Audio`]), on the simulated one (feature
+//! `sim`), or pulled by hand ([`NativeBridge::manual`]: tests, offline work).
+
+use crate::media::Audio;
+use crate::msg::EngineMsg;
+use crate::sync::{Sink, SongChange, SongSync, RETURNS};
+use crate::{
+    live_message, AudioRequest, AudioSetup, EngineBridge, LiveTarget, Meters, PluginWindow,
+    RenderRequest, Rendered, SampleId, Song, Take, TrackInput, Transport, WindowParent,
+};
+use ripple_engine::{Config, Engine};
+use ripple_native::{audio, Backend, Msg};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// Where the engine runs.
+enum Output {
+    /// Held here, run by [`NativeBridge::process`].
+    Manual(Box<Engine>),
+    /// On an audio interface.
+    Device(audio::Audio),
+    /// On the simulated interface.
+    #[cfg(feature = "sim")]
+    Sim(ripple_native::sim::Loopback),
+    /// Gone (stopped).
+    #[cfg_attr(not(feature = "sim"), allow(dead_code))]
+    None,
+}
+
+/// The backend as the sync's sink: each message handled at once.
+struct Handler<'a> {
+    backend: &'a mut Backend,
+    /// A manual engine takes its commands now and then, so a big sync never fills the queue.
+    engine: Option<&'a mut Engine>,
+    sent: usize,
+}
+
+impl Sink for Handler<'_> {
+    fn send(&mut self, m: EngineMsg) {
+        if let Some(msg) = m.to_native() {
+            let _ = self.backend.handle(msg);
+        }
+        self.sent += 1;
+        if self.sent.is_multiple_of(4096) {
+            if let Some(e) = self.engine.as_deref_mut() {
+                e.process(&mut [], &mut []);
+                self.backend.collect();
+            }
+        }
+    }
+    fn add_sample(&mut self, audio: Audio) -> SampleId {
+        self.backend.add_sample(audio.left, audio.right)
+    }
+    fn relane(&mut self, to: &[u32]) -> bool {
+        self.backend.relane(to)
+    }
+    fn native(&self) -> bool {
+        true
+    }
+}
+
+/// Records an offline song's messages (an export), its samples added to the live backend
+/// (which the offline engine shares).
+struct Recorder<'a> {
+    backend: &'a mut Backend,
+    messages: Vec<Msg>,
+}
+
+impl Sink for Recorder<'_> {
+    fn send(&mut self, m: EngineMsg) {
+        if let Some(msg) = m.to_native() {
+            self.messages.push(msg);
+        }
+    }
+    fn add_sample(&mut self, audio: Audio) -> SampleId {
+        self.backend.add_sample(audio.left, audio.right)
+    }
+    fn relane(&mut self, _: &[u32]) -> bool {
+        false
+    }
+    fn native(&self) -> bool {
+        true
+    }
+}
+
+/// The bridge to the desktop's native engine.
+pub struct NativeBridge {
+    backend: Backend,
+    output: Output,
+    sync: SongSync,
+    status: Arc<ripple_engine::Status>,
+    tracks: usize,
+}
+
+impl NativeBridge {
+    fn with(backend: Backend, output: Output, tracks: usize) -> Self {
+        let status = backend.engine_status();
+        NativeBridge {
+            backend,
+            output,
+            sync: SongSync::new(),
+            status,
+            tracks,
+        }
+    }
+
+    /// The engine held here, run by [`NativeBridge::process`] (no audio device): the desktop
+    /// app's size.
+    pub fn manual() -> Self {
+        Self::manual_with(ripple_native::config(1024))
+    }
+
+    /// As [`NativeBridge::manual`], at another size (tests use fewer tracks).
+    pub fn manual_with(config: Config) -> Self {
+        let tracks = config.tracks;
+        let (backend, engine) = Backend::new(config);
+        Self::with(backend, Output::Manual(Box::new(engine)), tracks)
+    }
+
+    /// The engine on the audio interface named like `device` (or the default), `buffer`
+    /// frames a callback, its inputs open with `record`.
+    pub fn open(device: Option<&str>, buffer: u32, record: bool) -> Result<Self, String> {
+        let config = ripple_native::config(buffer.max(1024) as usize);
+        let tracks = config.tracks;
+        let (backend, engine) = Backend::new(config);
+        let a = audio::Audio::start(device, audio::Options { buffer, record }, engine)?;
+        Ok(Self::with(backend, Output::Device(a), tracks))
+    }
+
+    /// The engine on the simulated interface (no hardware: tests and CI).
+    #[cfg(feature = "sim")]
+    pub fn simulated(config: Config, options: ripple_native::sim::Options) -> Self {
+        let tracks = config.tracks;
+        let (backend, engine) = Backend::new(config);
+        let l = ripple_native::sim::Loopback::start(engine, options, Vec::new());
+        Self::with(backend, Output::Sim(l), tracks)
+    }
+
+    /// The simulated interface: device frames played so far, and (once stopped) what it played.
+    #[cfg(feature = "sim")]
+    pub fn sim_frames(&self) -> u64 {
+        match &self.output {
+            Output::Sim(l) => l.frames(),
+            _ => 0,
+        }
+    }
+
+    /// Stops the simulated interface: what it played (left, right).
+    #[cfg(feature = "sim")]
+    pub fn stop_sim(&mut self) -> Option<Audio> {
+        match std::mem::replace(&mut self.output, Output::None) {
+            Output::Sim(l) => {
+                let (engine, cap, _) = l.stop();
+                self.output = Output::Manual(Box::new(engine));
+                let mut out = cap.output.into_iter();
+                Some(Audio {
+                    left: out.next().unwrap_or_default(),
+                    right: out.next().unwrap_or_default(),
+                })
+            }
+            o => {
+                self.output = o;
+                None
+            }
+        }
+    }
+
+    /// Runs a manual engine for `frames` frames (blocks of 128): what it played.
+    pub fn process(&mut self, frames: usize) -> Audio {
+        let mut out = Audio {
+            left: vec![0.0; frames],
+            right: vec![0.0; frames],
+        };
+        if let Output::Manual(e) = &mut self.output {
+            let mut at = 0;
+            while at < frames {
+                let n = 128.min(frames - at);
+                e.process(&mut out.left[at..at + n], &mut out.right[at..at + n]);
+                at += n;
+            }
+        }
+        self.backend.collect();
+        out
+    }
+
+    /// The backend (what the bridge doesn't cover yet goes to it directly).
+    pub fn backend(&mut self) -> &mut Backend {
+        &mut self.backend
+    }
+
+    /// The sync's memory (tests).
+    pub fn sync_state(&self) -> &SongSync {
+        &self.sync
+    }
+
+    fn run<R>(&mut self, f: impl FnOnce(&mut SongSync, &mut Handler) -> R) -> R {
+        let engine = match &mut self.output {
+            Output::Manual(e) => Some(&mut **e),
+            _ => None,
+        };
+        let mut h = Handler {
+            backend: &mut self.backend,
+            engine,
+            sent: 0,
+        };
+        f(&mut self.sync, &mut h)
+    }
+
+    fn send(&mut self, m: EngineMsg) {
+        self.run(|_, h| h.send(m));
+    }
+
+    fn shared(&self) -> Option<&audio::Shared> {
+        match &self.output {
+            Output::Device(a) => Some(&a.shared),
+            #[cfg(feature = "sim")]
+            Output::Sim(l) => Some(&l.shared),
+            _ => None,
+        }
+    }
+}
+
+impl EngineBridge for NativeBridge {
+    fn open_song(&mut self, song: &Song) {
+        self.run(|s, h| s.open(song, h));
+    }
+    fn song_changed(&mut self, song: &Song, change: &SongChange) {
+        self.run(|s, h| s.sync(song, change, h));
+    }
+    fn add_media(&mut self, id: &str, audio: Audio) {
+        self.run(|s, h| {
+            s.add_media(h, id, audio);
+        });
+    }
+    fn skipped(&self) -> Vec<String> {
+        self.sync.skipped.clone()
+    }
+
+    fn play(&mut self) {
+        self.send(EngineMsg::Play);
+    }
+    fn stop(&mut self) {
+        self.send(EngineMsg::Stop);
+    }
+    fn locate(&mut self, frame: u64) {
+        self.send(EngineMsg::Seek { frame, seq: 0 });
+    }
+    fn preview_loop(&mut self, range: Option<(u64, u64)>) {
+        let (start, end) = range.unwrap_or((0, 0));
+        self.send(EngineMsg::Loop { start, end });
+        self.sync.forget_transport();
+    }
+    fn preview_tempo(&mut self, bpm: f64) {
+        let m = self.sync.preview_timing(bpm);
+        self.send(m);
+        self.sync.forget_transport();
+    }
+    fn end_preview(&mut self, song: &Song) {
+        self.sync.forget_transport();
+        self.run(|s, h| s.sync_all(song, h));
+    }
+    fn set_metronome(&mut self, on: bool) {
+        self.send(EngineMsg::Metronome { on });
+    }
+    fn set_count_in(&mut self, frames: u64) {
+        self.send(EngineMsg::CountIn { frames });
+    }
+
+    fn transport(&self) -> Transport {
+        let s = &self.status;
+        Transport {
+            playing: s.playing(),
+            position: s.position() as f64,
+            counting: s.counting() > 0,
+            recording: s.recording(),
+        }
+    }
+    fn meters(&mut self) -> Meters {
+        let s = &self.status;
+        let n = self.sync.lanes().min(self.tracks);
+        Meters {
+            tracks: (0..n).map(|t| s.take_track_peak(t)).collect(),
+            reductions: (0..n).map(|t| s.take_track_reduction(t)).collect(),
+            returns: (0..RETURNS).map(|r| s.take_return_peak(r)).collect(),
+            master: s.take_master_peak(),
+            master_reductions: s.take_master_reduction(),
+            loudness: s.loudness(),
+        }
+    }
+
+    fn live(&mut self, target: &LiveTarget, value: f64) -> bool {
+        let m = match target {
+            LiveTarget::Send { lane, send } => self.sync.live_send(*lane, *send, value as f32),
+            LiveTarget::Device { .. } => None,
+            t => live_message(t, value),
+        };
+        let Some(m) = m else { return false };
+        self.sync.forget_live(target);
+        self.send(m);
+        true
+    }
+    fn end_live(&mut self, song: &Song, target: &LiveTarget) {
+        self.sync.forget_live(target);
+        self.run(|s, h| s.sync_all(song, h));
+    }
+    fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
+        self.send(if audition {
+            EngineMsg::Audition {
+                track: lane,
+                pitch,
+                velocity,
+            }
+        } else {
+            EngineMsg::Note {
+                track: lane,
+                pitch,
+                velocity,
+            }
+        });
+    }
+
+    fn audio_devices(&self) -> Vec<String> {
+        audio::device_names().unwrap_or_default()
+    }
+    fn audio_setup(&self) -> Option<AudioSetup> {
+        let sh = self.shared()?;
+        let ms = |ns: u64| (ns > 0).then(|| ns as f64 / 1e6);
+        let (device, buffer) = match &self.output {
+            Output::Device(a) => (a.device_name(), a.options.buffer),
+            #[cfg(feature = "sim")]
+            Output::Sim(l) => ("Simulated interface".to_string(), l.options.block),
+            _ => return None,
+        };
+        Some(AudioSetup {
+            device,
+            buffer,
+            in_ms: ms(sh.in_latency_ns.load(Ordering::Relaxed)),
+            out_ms: ms(sh.out_latency_ns.load(Ordering::Relaxed)),
+            outputs: sh.out_channels.load(Ordering::Relaxed),
+            late: sh.late.load(Ordering::Relaxed),
+        })
+    }
+    fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String> {
+        let Output::Device(a) = &mut self.output else {
+            return Err("no audio interface is open (a manual or simulated engine)".into());
+        };
+        if let Some(d) = &request.device {
+            a.set_device(d)?;
+        }
+        if let Some(b) = request.buffer {
+            a.set_buffer(b)?;
+        }
+        Ok(())
+    }
+
+    fn arm(&mut self, lane: usize, input: Option<TrackInput>) {
+        self.send(EngineMsg::Input {
+            track: lane,
+            channel: input.map(|i| i.channel as i32),
+            stereo: input.is_some_and(|i| i.stereo),
+        });
+        self.send(EngineMsg::Arm {
+            track: lane,
+            on: input.is_some(),
+        });
+    }
+    fn record(&mut self, on: bool) {
+        self.send(EngineMsg::Record { on });
+    }
+    fn take_recordings(&mut self) -> Vec<Take> {
+        self.backend
+            .take_takes()
+            .into_iter()
+            .map(|r| Take {
+                lane: r.track,
+                start: r.start,
+                audio: Audio {
+                    left: r.sample.left,
+                    right: r.sample.right,
+                },
+            })
+            .collect()
+    }
+
+    unsafe fn open_plugin_window(
+        &mut self,
+        lane: usize,
+        slot: i32,
+        parent: WindowParent,
+    ) -> Result<PluginWindow, String> {
+        if let Some(r) = self.backend.open_sandboxed_editor(lane, slot, parent.0) {
+            return r.map(|_| PluginWindow {
+                name: String::new(),
+                size: (0, 0),
+                handle: None,
+            });
+        }
+        if parent.0 == 0 {
+            return Err("no window to open the plug-in in".into());
+        }
+        // SAFETY: the caller's (this method's contract): `parent` is a live window of theirs,
+        // on the UI thread.
+        let (editor, size, name) = unsafe {
+            self.backend.open_editor(
+                lane,
+                slot,
+                parent.0 as *mut std::ffi::c_void,
+                Box::new(|_, _| {}),
+            )
+        }?;
+        Ok(PluginWindow {
+            name,
+            size,
+            handle: Some(Box::new(editor)),
+        })
+    }
+
+    fn render(&mut self, song: &Song, request: &RenderRequest) -> Result<Rendered, String> {
+        let mut fresh = SongSync::new();
+        fresh.share_media(&self.sync);
+        let mut rec = Recorder {
+            backend: &mut self.backend,
+            messages: vec![Msg::Arrangement],
+        };
+        fresh.open(song, &mut rec);
+        let messages = rec.messages;
+        let (offline, mut engine) = self.backend.offline(messages, request.start);
+        let (left, right) = ripple_native::render(&mut engine, request.frames, |_| {});
+        drop(engine); // its plug-ins' audio halves, before their control halves
+        drop(offline);
+        Ok(Rendered {
+            audio: Audio { left, right },
+        })
+    }
+
+    fn poll(&mut self) {
+        self.backend.collect();
+        if let Output::Device(a) = &mut self.output {
+            let _ = a.poll();
+            self.backend.set_record_offset(a.shared.record_offset());
+        }
+    }
+}

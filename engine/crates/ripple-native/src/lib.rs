@@ -2421,6 +2421,31 @@ impl Backend {
         std::mem::take(&mut self.takes)
     }
 
+    /// Renumbers the tracks in one step ([`Command::Relane`], as the browser's engine does):
+    /// lane `i` (`i < to.len()`) becomes lane `to[i]`, with everything the engine holds for it,
+    /// and this side's free device chains as last sent move with them. False (nothing done)
+    /// where it can't: `to` isn't a renumbering of the engine's tracks, the queue is full, or
+    /// plug-ins or ARA hold tracks by lane on this side (the caller then sends the renumbered
+    /// tracks again). For ripple-bridge's song sync (a native UI); the page doesn't send it.
+    pub fn relane(&mut self, to: &[u32]) -> bool {
+        if !self.plugins.is_empty()
+            || !self.plug_keys.is_empty()
+            || !self.plug_auto.is_empty()
+            || !self.ara_tracks.is_empty()
+        {
+            return false;
+        }
+        if !matches!(self.ctl.relane(to), Ok(true)) {
+            return false;
+        }
+        let Some(r) = ripple_engine::relane::Relane::new(to) else {
+            return true;
+        };
+        self.devices.relane(|l| r.lane(l));
+        self.cpu_watch = self.cpu_watch.map(|l| r.lane(l));
+        true
+    }
+
     /// How far recordings move earlier: the interface's round trip, in frames.
     pub fn set_record_offset(&mut self, frames: u64) {
         self.ctl.set_record_offset(frames);

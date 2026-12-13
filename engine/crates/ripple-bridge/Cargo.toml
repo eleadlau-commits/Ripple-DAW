@@ -1,0 +1,26 @@
+[package]
+name = "ripple-bridge"
+description = "The engine bridge a native UI drives the engine through: the song synced to the engine (full, and incremental from ripple-song's op log), transport, meters, live changes, audio setup, recording, plug-in windows and export. NativeBridge runs ripple-native in process; WebBridge talks to the browser's AudioWorklet engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The simulated audio interface (ripple-native's `sim`): a NativeBridge on no hardware (tests, CI).
+sim = ["ripple-native/sim"]
+
+[dependencies]
+ripple-song = { path = "../ripple-song" }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ripple-native = { path = "../ripple-native" }
+ripple-engine = { path = "../ripple-engine" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["MessagePort", "MessageEvent"] }
+
+[dev-dependencies]
+ripple-bridge = { path = ".", features = ["sim"] }
