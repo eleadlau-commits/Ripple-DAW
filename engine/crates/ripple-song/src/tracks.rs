@@ -1335,6 +1335,16 @@ pub fn stored_field(k: &str, saved: &Obj, lane: usize) -> Option<Value> {
     (v != norm(k, &Obj::new(), lane)).then_some(v)
 }
 
+/// Track `lane`'s mixer or routing field `k` (name, color, mute, solo, folded...) as lite.js
+/// normTrackFields reads it from `saved`, the track's saved entry (None: a track never saved).
+/// What a view of the song shows (the native UI's track list).
+pub fn track_field(saved: Option<&Value>, lane: usize, k: &str) -> Value {
+    match saved.and_then(Value::as_obj) {
+        Some(o) => norm(k, o, lane),
+        None => norm(k, &Obj::new(), lane),
+    }
+}
+
 /// Track `lane`'s mixer or routing field `k` (one of [`MIXER_KEYS`]) as lite.js tracksOf reads
 /// it from the saved track (M30 songimport: what a bounce copies to its new track).
 pub fn mixer_field(tx: &Tx, lane: usize, k: &str) -> Value {
