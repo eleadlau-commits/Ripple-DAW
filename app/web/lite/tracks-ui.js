@@ -33,12 +33,9 @@ export function createTracks({ ui, song, toast, selectLane, disarmAll, rows, lan
     // Selected as it is made, so the page draws the new track's devices once (not the old
     // track's, then the new one's on the next frame).
     const select = (made) => { if (made != null) { ui.lane = made; ui.lanes.clear(); ui.lanes.add(made); } };
-    // Rust's insertTrack (ripple-song tracks.rs); a MIDI track then gets the synth, in the
-    // same step. (An audio track is the command alone: nothing edited in JS to compare.)
+    // Rust's insertTrack (ripple-song tracks.rs), a MIDI track with its synth: one command.
     const cmd = { cmd: 'insertTrack', lane: at, midi, ...(group !== undefined ? { group } : {}) };
-    const made = midi
-      ? await song.commandAnd('Insert MIDI track', cmd, (w, r, made) => { if (made != null) L.setInstrument(w, r, made, 'synth'); select(made); })
-      : await song.command('Insert audio track', cmd, select);
+    const made = await song.command(midi ? 'Insert MIDI track' : 'Insert audio track', cmd, select);
     if (made == null) return toast(`No room for another track (${L.MAX_TRACKS} at most)`);
     relane((l) => (l >= made ? l + 1 : l));
     selectLane(made);

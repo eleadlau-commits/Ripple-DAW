@@ -113,6 +113,7 @@ fn main() {
     });
     tracks();
     devices();
+    instruments();
     clip_edits();
     time_family();
     groove_rows();
@@ -579,6 +580,92 @@ fn groove_rows() {
         s.apply(&parse(&format!(r#"{{"cmd":"commitGroove","id":"{id}"}}"#)).unwrap())
             .unwrap();
     });
+}
+
+// A track's own instrument (src/devices/inst.rs, M30 songinst), with the small registry: 64
+// instrument tracks inserted (Insert MIDI track), their instruments switched, pads loaded,
+// presets and modulator maps, each its own step.
+fn instruments() {
+    ripple_song::devices::set_registry(std::rc::Rc::new(
+        ripple_song::devices::simple::Simple::default(),
+    ));
+    let mut d = Song::new_song("Bench", NOW, 1);
+    let cmds = |f: &dyn Fn(usize) -> String, n: usize| -> Vec<_> {
+        (0..n).map(|i| parse(&f(i)).unwrap()).collect()
+    };
+    let run = |d: &mut Song, label: &str, list: &[ripple_song::Value]| {
+        time(label, list.len(), || {
+            for c in list {
+                d.apply(c).unwrap();
+            }
+        });
+    };
+    let inserts = cmds(
+        &|i| format!(r#"{{"cmd":"insertTrack","lane":{i},"midi":true}}"#),
+        64,
+    );
+    run(
+        &mut d,
+        "Insert MIDI track 64 times (the synth with it), a step each",
+        &inserts,
+    );
+    const KINDS: [&str; 4] = ["drums", "instrumentRack", "synth", "drumRack"];
+    let switch = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"setInstrument","lane":{},"kind":"{}"}}"#,
+                i % 64,
+                KINDS[(i / 64) % 4]
+            )
+        },
+        256,
+    );
+    run(
+        &mut d,
+        "switch 256 tracks' instruments (synth, racks, pads)",
+        &switch,
+    );
+    let drums = cmds(
+        &|i| format!(r#"{{"cmd":"setInstrument","lane":{i},"kind":"drums"}}"#),
+        64,
+    );
+    for c in &drums {
+        d.apply(c).unwrap();
+    }
+    let pads = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"setPad","lane":{},"pad":{},"changes":{{"media":"m-{i}","name":"P{i}"}}}}"#,
+                i % 64,
+                (i / 64) % 16
+            )
+        },
+        1_024,
+    );
+    run(&mut d, "load 1,024 pads (Drum Racks' chains follow)", &pads);
+    let presets = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"applyPreset","lane":{},"preset":{{"kind":"synth","settings":{{"cutoff":{}}}}}}}"#,
+                i % 64,
+                200 + i
+            )
+        },
+        256,
+    );
+    run(&mut d, "load 256 instrument presets", &presets);
+    let lfos = cmds(
+        &|i| format!(r#"{{"cmd":"insertDevice","lane":{i},"kind":"lfo"}}"#),
+        64,
+    );
+    for c in &lfos {
+        d.apply(c).unwrap();
+    }
+    let maps = cmds(
+        &|i| format!(r#"{{"cmd":"addModMap","lane":{},"id":"lfo"}}"#, i % 64),
+        512,
+    );
+    run(&mut d, "map modulators 512 times", &maps);
 }
 
 /// Returns, the master, freeze and flatten (M30, cmd/returns.rs and cmd/freeze.rs) in a

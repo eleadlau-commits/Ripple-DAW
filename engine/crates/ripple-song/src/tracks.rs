@@ -905,6 +905,10 @@ pub fn insert_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         fresh.insert("output", if g >= at { g + 1 } else { g } as f64);
     }
     set_track(tx, at, &fresh, now)?;
+    // A MIDI track plays the synth (lite.js setInstrument; the device commands' own).
+    if truthy(c.get("midi")) {
+        crate::devices::set_instrument(tx, at as f64, "synth", now)?;
+    }
     Ok(answer(Value::Num(at as f64), vec![relane]))
 }
 
@@ -1314,4 +1318,14 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Option<Result<Value, 
         "ungroup" => ungroup(tx, c, now),
         _ => return None,
     })
+}
+
+/// A saved track's field `k` as setTrack stores it (the mixer's and the routes' made valid), or
+/// None where a new track has the same (setTrack leaves it out). Other fields as saved.
+pub fn stored_field(k: &str, saved: &Obj, lane: usize) -> Option<Value> {
+    if !is_norm_key(k) {
+        return saved.get(k).cloned();
+    }
+    let v = norm(k, saved, lane);
+    (v != norm(k, &Obj::new(), lane)).then_some(v)
 }

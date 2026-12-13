@@ -16,7 +16,7 @@
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
 import { eachDoc } from './docs.js';
-import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, presetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
+import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, presetCommand, presetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -645,7 +645,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     if (t.group) { toast('A group track plays no instrument or device of its own'); return false; }
     if (t.ret && (INSTRUMENTS.includes(p.kind) || RACK_PRESETS.includes(p.kind))) { toast('A return track plays no instrument'); return false; }
     await presetSamples(p);
-    await change(`Load ${p.name}`, (w, r) => applyPreset(w, r, lane, p));
+    await song.command(`Load ${p.name}`, presetCommand(lane, p));
     toast(`${p.name} on ${t.name}`);
     return true;
   }
@@ -674,10 +674,10 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       if (n.kind === 'instrument') {
         const t = ui.tracks[target.lane];
         if (!t || t.group) { toast('Pick a track for the instrument'); return false; }
-        await change(KIND_NAMES[n.inst], (w, r) => {
-          if (t.plugins.some((x) => x.slot === -1)) L.setPlugin(w, r, target.lane, -1, null);
-          return L.setInstrument(w, r, target.lane, n.inst);
-        });
+        await song.command(KIND_NAMES[n.inst], [
+          ...(t.plugins.some((x) => x.slot === -1) ? [{ cmd: 'setPlugin', lane: target.lane, slot: -1, plugin: null }] : []),
+          { cmd: 'setInstrument', lane: target.lane, kind: n.inst },
+        ]);
         return true;
       }
       if (n.kind === 'device') {
@@ -691,10 +691,10 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
         const lane = target.lane;
         const t = ui.tracks[lane];
         if (!t || L.isReturnLane(lane) || t.group) { toast('MIDI effects go on an instrument track'); return false; }
-        await change(`Add ${n.name}`, (w, r) => {
-          if (!t.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-          return n.device === 'midiRack' ? L.insertDevice(w, r, lane, 'midiRack')?.track ?? null : L.addMidiFx(w, r, lane, n.device);
-        });
+        await song.command(`Add ${n.name}`, [
+          ...(t.instrument ? [] : [{ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } }]),
+          n.device === 'midiRack' ? { cmd: 'insertDevice', lane, kind: 'midiRack' } : { cmd: 'addMidiFx', lane, key: n.device },
+        ]);
         return true;
       }
       if (n.kind === 'plugin') return loadPlugin(n.plugin, target.lane);
@@ -713,7 +713,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const plug = { path: p.path, cid: p.cid, name: p.name, instrument: p.instrument };
     if (p.instrument) {
       if (t.ret) { toast('A return track plays no instrument'); return false; }
-      await change('Add plug-in', (w, r) => { if (!t.instrument) L.setInstrument(w, r, lane, 'synth'); return L.setPlugin(w, r, lane, -1, plug); });
+      await song.command('Add plug-in', [...(t.instrument ? [] : [{ cmd: 'setInstrument', lane, kind: 'synth' }]), { cmd: 'setPlugin', lane, slot: -1, plugin: plug }]);
       return true;
     }
     const slot = Array.from({ length: L.INSERTS }, (_, i) => i).find((i) => !t.plugins.some((x) => x.slot === i));
@@ -726,15 +726,15 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const t = ui.tracks[target.lane];
     if (target.type === 'pad') {
       const m = await sampleMedia(n);
-      await change('Load pad', (w, r) => L.setPad(w, r, target.lane, target.pad, { media: m.media, name: m.name, start: 0, end: 1 }));
+      await song.command('Load pad', { cmd: 'setPad', lane: target.lane, pad: target.pad, changes: { media: m.media, name: m.name, start: 0, end: 1 } });
       return true;
     }
     if (target.type === 'sampler') {
       const m = await sampleMedia(n);
-      await change('Load sample', (w, r) => {
-        if (t.instrumentKind !== 'sampler' || !t.instrument) L.setInstrument(w, r, target.lane, 'sampler');
-        return L.setTrack(w, r, target.lane, { sampler: { media: m.media, name: m.name, start: 0, end: 1, loopStart: 0, loopEnd: 1 } });
-      });
+      await song.command('Load sample', [
+        ...(t.instrumentKind !== 'sampler' || !t.instrument ? [{ cmd: 'setInstrument', lane: target.lane, kind: 'sampler' }] : []),
+        { cmd: 'setTrackInstrument', lane: target.lane, changes: { sampler: { media: m.media, name: m.name, start: 0, end: 1, loopStart: 0, loopEnd: 1 } } },
+      ]);
       return true;
     }
     if (target.type === 'slot') {
@@ -791,7 +791,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const at = target.at ?? actions.position();
     if (c.kind === 'midi') {
       const made = await change('Add MIDI clip', (w, r) => {
-        if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+        if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
         if (n.user) return L.addMidiClip(w, r, { lane, at, len: c.loop * beat, name: c.name, notes: c.notes });
         return L.copyClip(w, c.songClip, { at, lane });
       });

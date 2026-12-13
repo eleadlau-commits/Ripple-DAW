@@ -17,6 +17,8 @@ pub struct Kind {
     pub keyed: bool,
     /// Its automatable parameters: (field, min, max, log).
     pub params: Vec<(String, f64, f64, bool)>,
+    /// A modulator: its `maps` move other devices' parameters (sound4.js isModulator).
+    pub modulator: bool,
 }
 
 /// An instrument a track plays (core/devices/registry.js INSTRUMENTS), in picker order.
@@ -26,6 +28,8 @@ pub struct Instrument {
     pub field: String,
     pub deep: Vec<String>,
     pub rack: bool,
+    /// It plays a sample of its own (a preset without one keeps the one playing).
+    pub media: bool,
 }
 
 /// The registry's data (core/song-devices.js deviceSchema).
@@ -93,6 +97,7 @@ impl Schema {
                     role: x.get("role").and_then(Value::as_str).unwrap_or("").into(),
                     keyed: x.get("keyed") == Some(&Value::Bool(true)),
                     params,
+                    modulator: x.get("modulator") == Some(&Value::Bool(true)),
                 },
             );
         }
@@ -106,6 +111,7 @@ impl Schema {
                         field: i.get("field").and_then(Value::as_str).unwrap_or("").into(),
                         deep: strings(i.get("deep")),
                         rack: i.get("rack") == Some(&Value::Bool(true)),
+                        media: i.get("media") == Some(&Value::Bool(true)),
                     })
                     .collect()
             })
@@ -179,6 +185,14 @@ impl Schema {
         self.instrument(kind)
             .filter(|i| !i.rack)
             .map(|i| i.field.as_str())
+    }
+    /// A modulator kind (its `maps` move other devices' parameters).
+    pub fn is_modulator(&self, kind: &str) -> bool {
+        self.kinds.get(kind).is_some_and(|k| k.modulator)
+    }
+    /// lite.js INSTRUMENT_KINDS: what a track can play.
+    pub fn is_track_instrument(&self, kind: &str) -> bool {
+        self.instruments.iter().any(|i| i.key == kind)
     }
     /// A kind's automatable parameter.
     pub fn param(&self, kind: &str, field: &str) -> Option<(f64, f64, bool)> {

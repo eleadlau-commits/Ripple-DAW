@@ -12,9 +12,12 @@
 //! - `owner`: a track's, a return's or the master's devices read and written back with the
 //!   fields written from them (lite.js setTrack, setReturn, setMaster).
 //! - `cmd`: the commands.
+//! - `inst`: a track's own instrument, its pads, presets, MIDI effects and modulators' targets
+//!   (M30 songinst).
 //! - `simple`: a small registry for Rust's own tests and benches.
 
 mod cmd;
+mod inst;
 pub(crate) mod norm;
 pub(crate) mod owner;
 pub(crate) mod schema;
@@ -22,6 +25,7 @@ pub(crate) mod schema;
 pub mod simple;
 
 pub use cmd::{exec, is_command};
+pub use inst::{query, set_instrument};
 pub use schema::{registry, set_registry, Registry, Schema};
 
 /// The engine's numbers (core/lite.js; ripple_engine::chain and racks).
@@ -44,3 +48,5 @@ pub const MASTER_LANE: f64 = 65535.0;
 pub const MAX_RETURNS: usize = 8;
 pub const FIRST_PAD: f64 = 36.0;
 pub const PADS: usize = 16;
+/// A modulator's mappings at most (sound4.js MOD_MAPS; ripple_engine::chain::MACRO_MAPS).
+pub const MOD_MAPS: usize = 32;

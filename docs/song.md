@@ -313,10 +313,49 @@ byte-identical after every step (`SONG_RS_RUNS=40` ran 480 sequences of 150 step
 - `moveMacro` renumbers the session's and the MIDI map's macro keys without normalising the rest
   of them (lite.js rewrote both whole).
 - Plug-in commands on the master return null (the master has no plug-in slots).
-- Not ported (still JS edits that go over as generic ones): `setInstrument` and `setPad` (a
-  track's own instrument, the legacy 16 pads), `slicesToDrumRack`, `addMidiFx`, instrument
-  presets (`presets.js applyPreset`'s instrument branch, Load a kit), a track's own instrument
-  card (`setTrack` of its settings), Pd patch reloads (`setPatch`).
+- A track's own instrument, its pads, presets, MIDI effects and modulators' targets: M30, below.
+
+### Instruments (M30)
+
+From `core/lite.js` and `app/web/lite/presets.js` (`engine/crates/ripple-song/src/devices/inst.rs`,
+through the device registry as every device command). Each returns `{lane}`, or null when it
+changes nothing or can't (as the JS returned null):
+
+`setInstrument {lane, kind}` (an instrument the track plays: `synth`, `sampler`, `drums`, each
+registered one; `instrumentRack`, `drumRack`; null: an audio track; its other instruments'
+settings are kept) · `setTrackInstrument {lane, changes}` (setTrack of the instrument fields:
+`instrument`, `instrumentKind`, each instrument's field, `drums`; the instrument card of a
+track's own instrument, Instrument track / audio track) · `setPad {lane, pad, changes}` (one of
+the 16 pads, `amp` merged; the Drum Rack's chain follows) · `slicesToDrumRack {lane}` ·
+`addMidiFx {lane, key, index?}` · `applyPreset {lane, preset: {kind, settings}}` (an instrument
+preset or a kit becomes what the track plays, a VST3 instrument there making way; an Instrument
+or Drum Rack too, a MIDI Effect Rack with the MIDI effects; a device preset at the end of the
+chain) · `addModMap {lane, id}` (modulator `id` moves the first parameter it doesn't move yet,
+over its whole range) · `setModMap {lane, id, index, device, field}` (another parameter, its
+whole range) or `{lane, id, index, min?, max?}` · `removeModMap {lane, id, index}`.
+`insertTrack {midi: true}` makes the track and its synth in one command. Pd patch reloads and
+renames are `setDevice` commands (one step for all).
+
+The view's question: `songLib.deviceQuery({what: 'modTargets', devices, id})` → `[{device, field,
+min, max}]`, what a modulator can move (the Map list draws them; `song_device_query` in the wasm).
+The registry's schema says which kinds are modulators (`modulator`) and which instruments play
+a sample of their own (`media`: a preset without one keeps the one playing).
+
+**Checked** by `core/tests/song-inst.test.js`: random sequences of every command above (and
+Insert MIDI track) on three songs (one of each instrument, pads, slices, a VST3 instrument and
+modulators; the same with a group, a Drum Rack device and a return's modulator; a fuzzed rich
+song), with undo and redo, against lite.js's `setInstrument`, `setTrack`, `setPad`,
+`slicesToDrumRack`, `addMidiFx`, `insertTrack`, presets.js's `applyPreset` and the Map list's
+edits (kept as the oracle, off the page's path): byte-identical after every step
+(`SONG_RS_RUNS=8` ran 48 sequences of 120 steps clean). `tests/inst.rs` checks exact undo in
+Rust; `scripts/check-lite-songinst.cjs` the page.
+
+**Where it differs from lite.js:** an instrument command on a return or the master returns null
+(lite.js wrote a track's instrument fields through setReturn or setMaster). Importing a MIDI
+file still marks its tracks instrument tracks in JS (`midifile.js`, the import family's).
+
+A saved track's mixer fields are now written as setTrack writes them by every device command too
+(a name or colour that is the lane's own left out), where M29 kept them as saved.
 
 ## Undo
 
@@ -350,6 +389,12 @@ Clip and time edits in that song (12,000 audio and 2,000 MIDI clips, `--example 
 shared machine under load): a split 30-60 µs, a copy or a resize about 25 µs, a warp marker 13 µs,
 a MIDI split about 100 µs; Insert, Duplicate or Delete Time across all 16,000 clips 130-260 ms
 (in the wasm from Node, 2,000 splits 60 ms and Insert Time 127 ms: `song-clips.test.js`).
+
+Instrument edits (`--example bench`, the small registry, 64 instrument tracks): Insert MIDI
+track 60 µs, switching what a track plays 170-190 µs, a pad 420-450 µs (its Drum Rack's chains
+follow), an instrument preset 620-670 µs, a modulator mapping 130 µs. M30 also made every
+device command's write cheaper (only the track it changes is copied): a device set 55 → 26-30
+µs, a move 56 → 28-31 µs.
 
 Undo of 200 steps takes under 0.1 ms. Opening and saving the 12,000-clip song (4 MB) take about
 80 and 45 ms.

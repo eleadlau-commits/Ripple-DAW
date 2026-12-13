@@ -99,6 +99,12 @@ export function capture(track, kind, name, files = {}, id = null) {
   return makePreset(kind, name, settings, files);
 }
 
+// Loading a preset onto a track or return, as the song command that does it (ripple-song
+// devices/inst.rs applyPreset, docs/song.md "Instruments"): one undo step. The preset's samples
+// must already be in the song.
+export const presetCommand = (lane, p) => ({ cmd: 'applyPreset', lane, preset: { kind: p.kind, settings: p.settings ?? null } });
+
+// The JS applyPreset (M30: only core/tests/song-inst.test.js's oracle for Rust's applyPreset).
 // Loads a preset onto a track (one undo step's worth of changes): an instrument becomes what
 // the track plays (a VST3 instrument there makes way); a device preset adds a new device with
 // its settings (any kind can be there more than once). Returns the track, or null (no such track, or a
