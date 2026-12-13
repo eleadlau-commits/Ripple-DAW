@@ -4616,6 +4616,9 @@ const shot = process.argv[3];
     // "⋯" menu, the Bin hidden while empty, the folded Plug-ins card.
     await require('./check-layout.cjs')(browser, url, errors);
 
+    // The Live user's first song (M26): the referee's task from the startup song and from Empty.
+    await require('./check-firstsong.cjs')(browser, url, errors);
+
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
     await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
