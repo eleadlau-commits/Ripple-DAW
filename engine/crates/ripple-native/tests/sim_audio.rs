@@ -185,14 +185,15 @@ fn monitor_in_is_heard_the_round_trip_later_and_no_more() {
 /// The referee's load: 32 FM tracks of 8 voices, Spectral Time on 8 of them, Hybrid Reverb on
 /// 4 returns that every track sends to, playing.
 fn heavy_engine(block: usize) -> (ripple_engine::Engine, ripple_engine::Controller) {
-    use ripple_engine::{bench, fx2, MidiClip, Note, Notes, RETURN_LANE};
+    use ripple_engine::kinds::hybrid;
+    use ripple_engine::{bench, MidiClip, Note, Notes, RETURN_LANE};
     let (mut engine, mut ctl) = ripple_engine::new(config(block));
     let len = SAMPLE_RATE as u64 * 600;
     let (_, st_code, st_floats) = bench::fx3_rows()
         .into_iter()
         .find(|r| r.0.starts_with("Spectral Time"))
         .expect("Spectral Time");
-    let hybrid = fx2::hybrid_floats(&ripple_engine::hybrid::HybridSettings {
+    let hybrid = hybrid::hybrid_floats(&ripple_engine::hybrid::HybridSettings {
         on: true,
         decay: 2.5,
         mix: 1.0,
@@ -268,7 +269,7 @@ fn heavy_engine(block: usize) -> (ripple_engine::Engine, ripple_engine::Controll
     }
     for ret in 0..4 {
         let track = RETURN_LANE + ret;
-        let device = ctl.device(fx2::HYBRID, true, &hybrid);
+        let device = ctl.device(hybrid::CODE, true, &hybrid);
         ctl.send(Command::SetDevice {
             track,
             slot: 0,

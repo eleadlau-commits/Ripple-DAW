@@ -69,8 +69,7 @@ golden tests confirm.
 **Still at the standard rate** (M28, or retired with the legacy kinds):
 
 - the 53 legacy kinds and the shared modules they and the built-in synths use: `fx.rs`
-  (Eq, Comp, Delay, Reverb), `effects.rs`, `units.rs`, `fx2`/`fx3`/`fx4`, `shifter`, `vocoder`,
-  `spectral` (Stft), and the built-in instruments (`synth.rs`, `sampler.rs`, `wavetable.rs`,
+  (Eq, Comp, Delay, Reverb), `effects.rs`, `units.rs`, and the built-in instruments (`synth.rs`, `sampler.rs`, `wavetable.rs`,
   `fm.rs`, `corpus.rs`);
 - Pd devices run at Pd's own rate (libpd is opened at 48 kHz);
 - frame counts fixed in a few devices: Transient Shaper's 96-frame lookahead, External FX's
@@ -78,6 +77,18 @@ golden tests confirm.
   lowest notes clamp above 48 kHz);
 - per-sample constants inside Drum Synth's models (one-pole coefficients such as 0.1, 0.002) and
   Tension's hammer and pick in frames: their explicit times are converted, these are not.
+- effects rounds two to four (M28, legacy-b: Echo, Drum Buss, Roar, Shifter, Vocoder, Hybrid
+  Reverb, Beat Repeat, Grain Delay, Amp, Cabinet, Corpus, Spectral Resonator, Spectral Time,
+  Pedal, Erosion, Vinyl Distortion, Resonators, Spectrum, Tuner) are each a file in `src/kinds/`
+  on the context's rate (`tests/legacy_rates.rs` plays each at 44.1 and 96 kHz against 48 kHz).
+  What stays in frames: the spectral devices' 2048-frame transform and hop (`spectral.rs`;
+  their frequencies, times and decays follow the rate), Shifter's 48-frame match window and the
+  Hilbert transformer's coefficients (its band is a share of the rate), Roar's oversampler and
+  96-frame shortest feedback, Beat Repeat's and Shifter's 32/56-frame minimums. Hybrid
+  Reverb's buffers are made by `Memory::make`, which takes no rate, so the engine makes them at
+  its own (`HybridMemory::new_at` makes them at any other); its algorithmic part is still
+  `fx::Reverb` at the standard rate, and a user response is expected at the engine's rate. The
+  Tuner's `pitch_of_at` looks down to 30 Hz up to 48 kHz (57 Hz at 96 kHz).
 
 The engine itself still runs at `SAMPLE_RATE` and passes it everywhere; nothing is heard at
 another rate until a host (the plug-in shell first) passes its own.

@@ -14,14 +14,120 @@
 //!   Sciences 2017, for their character);
 //! * the bands are split by [`crate::effects::Crossover`] (4th-order Linkwitz-Riley).
 
-use crate::devices::{dc_block, fast_tanh};
-use crate::effects::{svf_g, svf_k, Clock, Crossover, FilterKind, Svf, SvfCoefs};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
+use crate::devices::fast_tanh;
+use crate::effects::{svf_k, Clock, Crossover, FilterKind, Svf, SvfCoefs};
 use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction};
 use crate::fx2::{flush, read_ring};
 use crate::inserts::{Oversampler, OS_BLOCK};
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::interp::ring_for;
+use ripple_dsp::smooth::{one_pole_at, rescale_pole};
+use ripple_dsp::svf::svf_g_at;
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 18;
+/// How many numbers its settings take.
+pub const FLOATS: usize = ROAR_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "roar", FLOATS, Role::Audio, |m| {
+    roar_unit_at(m.sample_rate)
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// Roar: its feedback lines made with it.
+pub struct RoarUnit(Roar);
+
+/// A new Roar at the standard rate (control side: allocates).
+pub fn roar_unit() -> Box<dyn Unit> {
+    roar_unit_at(SAMPLE_RATE as f32)
+}
+
+/// A new Roar at sample rate `fs` (control side: allocates).
+pub fn roar_unit_at(fs: f32) -> Box<dyn Unit> {
+    let mut r = Roar::at_rate(fs);
+    let _ = r.give(Box::new(RoarLines::at_rate(fs)));
+    Box::new(RoarUnit(r))
+}
+
+impl Unit for RoarUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = RoarSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        self.0.process(l, r, &ctx.clock);
+    }
+    fn tail(&self, frames_per_beat: f64) -> u64 {
+        self.0.tail(frames_per_beat)
+    }
+    fn latency(&self) -> usize {
+        self.0.latency()
+    }
+}
+
+/// The numbers the kind reads for these settings (the inverse of `from_floats`).
+pub fn roar_floats(s: &RoarSettings) -> [f32; FLOATS] {
+    let b = |x: bool| x as u32 as f32;
+    let mut v = [0.0; FLOATS];
+    v[..4].copy_from_slice(&[
+        b(s.on),
+        s.routing as u32 as f32,
+        s.input_db,
+        s.oversample as f32,
+    ]);
+    for (i, st) in s.stages.iter().enumerate() {
+        let o = 4 + 8 * i;
+        v[o..o + 8].copy_from_slice(&[
+            b(st.on),
+            st.shape as u32 as f32,
+            st.drive_db,
+            st.bias,
+            st.filter as f32,
+            st.freq,
+            st.res,
+            st.level_db,
+        ]);
+    }
+    v[28..].copy_from_slice(&[
+        s.fb_amount,
+        s.fb_ms,
+        b(s.fb_sync),
+        s.fb_beats,
+        s.fb_freq,
+        s.low,
+        s.high,
+        s.comp,
+        s.output_db,
+        s.mix,
+    ]);
+    v
+}
+
+// ---- The DSP ----
+
+/// The standard rate, for the tests.
+#[cfg(test)]
 const FS: f32 = SAMPLE_RATE as f32;
+
+/// The stages' DC blockers' pole at the standard rate (about 5 Hz, as
+/// [`crate::devices::dc_block`]'s).
+const DC_POLE: f32 = 1.0 - std::f32::consts::TAU * 5.0 / 48_000.0;
+
+/// A DC blocker with pole `pole` (`y = x - x1 + pole * y1`).
+#[inline]
+fn dc_block(z: &mut [f32; 2], pole: f32, x: f32) -> f32 {
+    let y = x - z[0] + pole * z[1];
+    *z = [x, y];
+    y
+}
+
 pub const ROAR_FLOATS: usize = 38;
 pub const STAGES: usize = 3;
 /// The feedback line, a power of two (1.36 s).
@@ -257,14 +363,19 @@ impl RoarSettings {
         self.routing == Routing::Serial
     }
 
-    /// The feedback time, frames.
+    /// The feedback time, frames, at the standard rate.
     pub fn fb_frames(&self, frames_per_beat: f64) -> f32 {
+        self.fb_frames_at(frames_per_beat, SAMPLE_RATE as f32)
+    }
+
+    /// [`RoarSettings::fb_frames`] at sample rate `fs` (held inside the line made for it).
+    pub fn fb_frames_at(&self, frames_per_beat: f64, fs: f32) -> f32 {
         let f = if self.fb_sync {
             (self.fb_beats as f64 * frames_per_beat) as f32
         } else {
-            self.fb_ms * 0.001 * FS
+            self.fb_ms * 0.001 * fs
         };
-        f.clamp(FB_MIN, (LINE - 8) as f32)
+        f.clamp(FB_MIN, (ring_for(LINE, fs) - 8) as f32)
     }
 }
 
@@ -278,10 +389,12 @@ struct StageRun {
     kind: Option<FilterKind>,
     coefs: SvfCoefs,
     level: f32,
+    /// The DC blocker's pole at the rate the stage runs at.
+    dc: f32,
 }
 
 impl StageRun {
-    fn new(s: &Stage, factor: u32) -> Self {
+    fn new(s: &Stage, factor: u32, fs: f32) -> Self {
         let kind = match s.filter {
             1 => Some(FilterKind::LowPass),
             2 => Some(FilterKind::BandPass),
@@ -289,7 +402,7 @@ impl StageRun {
             4 => Some(FilterKind::Notch),
             _ => None,
         };
-        let rate = FS * factor as f32;
+        let rate = fs * factor as f32;
         let g = (std::f32::consts::PI * s.freq.clamp(10.0, 0.45 * rate) / rate).tan();
         let drive = db_to_gain(s.drive_db);
         Self {
@@ -301,6 +414,7 @@ impl StageRun {
             coefs: SvfCoefs::new(g, svf_k(s.res)),
             // A driven curve is louder: bring it back towards the input's level.
             level: db_to_gain(s.level_db) / drive.sqrt().max(1.0),
+            dc: rescale_pole(DC_POLE, fs),
         }
     }
 }
@@ -317,7 +431,7 @@ impl Lane {
     #[cfg(test)]
     fn stage(&mut self, k: usize, r: &StageRun, x: f32) -> f32 {
         let y = r.shape.at(x * r.drive + r.bias);
-        let y = dc_block(&mut self.dc[k], y);
+        let y = dc_block(&mut self.dc[k], r.dc, y);
         let y = match r.kind {
             Some(kind) => self.svf[k].tick(&r.coefs, kind, y),
             None => y,
@@ -349,9 +463,9 @@ impl Lane {
             Shape::Fractal => curve!(Shape::Fractal),
             Shape::Crush => curve!(Shape::Crush),
         }
-        let z = &mut self.dc[k];
+        let (z, pole) = (&mut self.dc[k], r.dc);
         for v in b.iter_mut() {
-            *v = dc_block(z, *v);
+            *v = dc_block(z, pole, *v);
         }
         if let Some(kind) = r.kind {
             let (f, c) = (&mut self.svf[k], &r.coefs);
@@ -392,14 +506,24 @@ pub struct RoarLines {
 
 impl Default for RoarLines {
     fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
+impl RoarLines {
+    /// The lines for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let len = ring_for(LINE, fs);
         Self {
-            line: [vec![0.0; LINE], vec![0.0; LINE]],
+            line: [vec![0.0; len], vec![0.0; len]],
         }
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Roar {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: RoarSettings,
     mem: Option<Box<RoarLines>>,
     os: [Oversampler; 6],
@@ -414,7 +538,31 @@ pub struct Roar {
     gains: [f32; 3],
 }
 
+impl Default for Roar {
+    fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
 impl Roar {
+    /// A Roar for sample rate `fs` (its lines come with [`Roar::give`]).
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            s: RoarSettings::default(),
+            mem: None,
+            os: Default::default(),
+            lanes: Default::default(),
+            xo: Crossover::default(),
+            dry: Default::default(),
+            dry_pos: 0,
+            write: 0,
+            fb_svf: Default::default(),
+            comp_env: 0.0,
+            gains: [0.0; 3],
+        }
+    }
+
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -446,7 +594,7 @@ impl Roar {
         }
         let snap = fresh || s.routing != self.s.routing;
         self.s = *s;
-        self.xo.set(s.low, s.high, snap);
+        self.xo.set_at(s.low, s.high, snap, self.fs as f64);
     }
 
     pub fn give(&mut self, mem: Box<RoarLines>) -> Option<Box<RoarLines>> {
@@ -457,9 +605,10 @@ impl Roar {
         if !self.s.on {
             return 0;
         }
-        let short = SAMPLE_RATE as u64 / 5;
+        let short = self.fs as u64 / 5;
         if self.s.fb_amount > 0.0 {
-            crate::echo::echo_tail(self.s.fb_amount, self.s.fb_frames(frames_per_beat)) + short
+            let fb = self.s.fb_frames_at(frames_per_beat, self.fs);
+            crate::echo::echo_tail_at(self.s.fb_amount, fb, self.fs) + short
         } else {
             short
         }
@@ -473,16 +622,19 @@ impl Roar {
         let n = left.len();
         let factor = self.factor();
         let late = Oversampler::latency(factor);
-        let runs: [StageRun; STAGES] = std::array::from_fn(|k| StageRun::new(&s.stages[k], factor));
+        let fs = self.fs;
+        let runs: [StageRun; STAGES] =
+            std::array::from_fn(|k| StageRun::new(&s.stages[k], factor, fs));
         let to = Self::gains(&s);
         let from = self.gains;
-        let fb_frames = s.fb_frames(clock.frames_per_beat);
-        let fb_coefs = SvfCoefs::new(svf_g(s.fb_freq), svf_k(0.5));
+        let fb_frames = s.fb_frames_at(clock.frames_per_beat, fs);
+        let fb_coefs = SvfCoefs::new(svf_g_at(s.fb_freq, fs), svf_k(0.5));
         let fb_amount = if self.mem.is_some() { s.fb_amount } else { 0.0 };
         let comp_threshold = -6.0 - 24.0 * s.comp;
         let comp_ratio = 1.0 + 7.0 * s.comp;
-        let (comp_a, comp_r) = (crate::fx2::one_pole(300.0), crate::fx2::one_pole(5.0));
+        let (comp_a, comp_r) = (one_pole_at(300.0, fs), one_pole_at(5.0, fs));
         let serial = s.serial();
+        let line_mask = ring_for(LINE, fs) - 1;
         let parallel_count = runs.iter().filter(|r| r.on).count().max(1) as f32;
         let mut i0 = 0;
         while i0 < n {
@@ -495,7 +647,7 @@ impl Roar {
                 let (l, r) = (left[i0 + i], right[i0 + i]);
                 let mut fb = [0.0f32; 2];
                 if let (Some(mem), true) = (&self.mem, fb_amount > 0.0) {
-                    let w = (self.write + i) & (LINE - 1);
+                    let w = (self.write + i) & line_mask;
                     fb = [
                         read_ring(&mem.line[0], w, fb_frames),
                         read_ring(&mem.line[1], w, fb_frames),
@@ -611,7 +763,7 @@ impl Roar {
                     r *= g;
                 }
                 if let (Some(mem), true) = (&mut self.mem, fb_amount > 0.0) {
-                    let w = (self.write + i) & (LINE - 1);
+                    let w = (self.write + i) & line_mask;
                     for (c, v) in [l, r].into_iter().enumerate() {
                         let band = self.fb_svf[c].tick(&fb_coefs, FilterKind::BandPass, v);
                         mem.line[c][w] = crate::effects::soft_clip(band * fb_amount * 1.2);
@@ -623,7 +775,7 @@ impl Roar {
                 left[i0 + i] = l * wet + dry[0][i] * dg;
                 right[i0 + i] = r * wet + dry[1][i] * dg;
             }
-            self.write = (self.write + m) & (LINE - 1);
+            self.write = (self.write + m) & line_mask;
             i0 += m;
         }
         self.gains = to;
@@ -688,7 +840,7 @@ mod tests {
                         level_db: -2.0,
                         ..Stage::default()
                     };
-                    let r = StageRun::new(&st, factor);
+                    let r = StageRun::new(&st, factor, FS);
                     let (mut a, mut b) = (Lane::default(), Lane::default());
                     let mut buf = x.clone();
                     // Twice, so the states carry over between buffers too.
@@ -799,5 +951,17 @@ mod tests {
         let mut r = Roar::default();
         r.set(&s);
         assert_eq!(r.latency(), Oversampler::latency(4));
+    }
+
+    #[test]
+    fn the_numbers_come_back_as_its_settings() {
+        let mut r = RoarSettings {
+            on: true,
+            routing: Routing::Multiband,
+            oversample: 4,
+            ..Default::default()
+        };
+        r.stages[2].filter = 3;
+        assert_eq!(RoarSettings::from_floats(&roar_floats(&r)), Some(r));
     }
 }

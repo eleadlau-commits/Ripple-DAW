@@ -1028,7 +1028,7 @@ pub enum Msg {
         key: u32,
         ping: u32,
     },
-    /// Which probes (Spectrum and Tuner devices, 0..`fx4::PROBES`) the status carries.
+    /// Which probes (Spectrum and Tuner devices, 0..`spectrum::PROBES`) the status carries.
     Probes {
         ids: Vec<usize>,
     },
@@ -2082,11 +2082,11 @@ impl Backend {
             Msg::Probes { ids } => {
                 self.probes = ids
                     .into_iter()
-                    .filter(|&i| i < ripple_engine::fx4::PROBES)
-                    .take(ripple_engine::fx4::PROBES)
+                    .filter(|&i| i < ripple_engine::kinds::spectrum::PROBES)
+                    .take(ripple_engine::kinds::spectrum::PROBES)
                     .collect();
                 if self.probe_frames.is_empty() {
-                    self.probe_frames = vec![0.0; ripple_engine::fx4::PROBE_FRAMES];
+                    self.probe_frames = vec![0.0; ripple_engine::kinds::spectrum::PROBE_FRAMES];
                 }
             }
             Msg::Synth2 {
@@ -2810,9 +2810,9 @@ impl Backend {
             self.probes
                 .iter()
                 .map(|&i| {
-                    ripple_engine::fx4::read_probe(i, frames);
+                    ripple_engine::kinds::spectrum::read_probe(i, frames);
                     an.analyse(frames, bands);
-                    let pitch = ripple_engine::fx4::pitch_of(frames);
+                    let pitch = ripple_engine::kinds::tuner::pitch_of(frames);
                     json!({
                         "id": i,
                         "bands": bands.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<f32>>(),

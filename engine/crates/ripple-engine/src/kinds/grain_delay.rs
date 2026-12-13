@@ -14,10 +14,53 @@
 //! cosine made by a two-term recurrence (no per-sample `sin`). The tape is made with the device;
 //! nothing is allocated while it runs.
 
+use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{soft_clip, Clock};
 use crate::fx2::{flush, read_ring, Noise};
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::interp::ring_for;
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 24;
+/// How many numbers its settings take.
+pub const FLOATS: usize = GRAIN_DELAY_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "grainDelay", FLOATS, Role::Audio, |m| {
+    Box::new(GrainDelayUnit(Box::new(GrainDelay::at_rate(m.sample_rate))))
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// Grain Delay: its tape made with it.
+pub struct GrainDelayUnit(Box<GrainDelay>);
+
+/// A new Grain Delay at the standard rate (control side: allocates).
+pub fn grain_delay_unit() -> Box<dyn Unit> {
+    Box::new(GrainDelayUnit(Box::default()))
+}
+
+impl Unit for GrainDelayUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = GrainDelaySettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        self.0.process(l, r, &ctx.clock);
+    }
+    fn tail(&self, frames_per_beat: f64) -> u64 {
+        self.0.tail(frames_per_beat)
+    }
+}
+
+// ---- The DSP ----
+
+/// The standard rate, for the tests.
+#[cfg(test)]
 const FS: f32 = SAMPLE_RATE as f32;
 /// How many numbers [`GrainDelaySettings::from_floats`] reads.
 pub const GRAIN_DELAY_FLOATS: usize = 10;
@@ -97,12 +140,17 @@ impl GrainDelaySettings {
         ]
     }
 
-    /// The delay in frames at this tempo.
+    /// The delay in frames at this tempo, at the standard rate.
     pub fn delay(&self, frames_per_beat: f64) -> f32 {
+        self.delay_at(frames_per_beat, SAMPLE_RATE as f32)
+    }
+
+    /// [`GrainDelaySettings::delay`] at sample rate `fs`.
+    pub fn delay_at(&self, frames_per_beat: f64, fs: f32) -> f32 {
         if self.sync {
             (self.beats as f64 * frames_per_beat) as f32
         } else {
-            self.ms * 0.001 * FS
+            self.ms * 0.001 * fs
         }
     }
 }
@@ -139,10 +187,18 @@ pub struct GrainTape {
 
 impl Default for GrainTape {
     fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
+impl GrainTape {
+    /// The tape for sample rate `fs` ([`TAPE`]'s time; allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let len = ring_for(TAPE, fs);
         Self {
             buf: [
-                vec![0.0; TAPE].into_boxed_slice(),
-                vec![0.0; TAPE].into_boxed_slice(),
+                vec![0.0; len].into_boxed_slice(),
+                vec![0.0; len].into_boxed_slice(),
             ],
         }
     }
@@ -150,6 +206,8 @@ impl Default for GrainTape {
 
 #[derive(Debug)]
 pub struct GrainDelay {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: GrainDelaySettings,
     tape: Box<GrainTape>,
     write: usize,
@@ -167,11 +225,17 @@ impl Default for GrainDelay {
 }
 
 impl GrainDelay {
-    /// A new Grain Delay with its tape (allocates: control side).
+    /// A new Grain Delay with its tape, at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+
+    /// A new Grain Delay for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
         Self {
+            fs,
             s: GrainDelaySettings::default(),
-            tape: Box::default(),
+            tape: Box::new(GrainTape::at_rate(fs)),
             write: 0,
             grains: [Grain::default(); GRAINS],
             clock: 1.0,
@@ -192,7 +256,8 @@ impl GrainDelay {
         if !self.s.on || self.s.mix <= 0.0 {
             return 0;
         }
-        let d = self.s.delay(frames_per_beat) + self.s.spray * 0.001 * FS + 2.0 * FS / self.s.freq;
+        let fs = self.fs;
+        let d = self.s.delay_at(frames_per_beat, fs) + self.s.spray * 0.001 * fs + 2.0 * fs / self.s.freq;
         // Echoes until they are 60 dB down.
         let repeats = if self.s.feedback > 0.0 {
             (-3.0 / self.s.feedback.log10()).min(200.0)
@@ -207,15 +272,17 @@ impl GrainDelay {
         let Some(g) = self.grains.iter_mut().find(|g| !g.on) else {
             return;
         };
-        let len = (2.0 * FS / s.freq).max(16.0);
+        let fs = self.fs;
+        let tape = self.tape.buf[0].len();
+        let len = (2.0 * fs / s.freq).max(16.0);
         let semis = s.pitch + 12.0 * s.random * self.noise.sample();
         let rate = (semis / 12.0).exp2();
-        let spray = s.spray * 0.001 * FS;
+        let spray = s.spray * 0.001 * fs;
         let mut back = [0.0; 2];
         for b in &mut back {
             let d = delay + spray * 0.5 * (self.noise.sample() + 1.0);
             *b =
-                grain_start(d, rate, len, 4.0).min((TAPE - 8) as f32 - len * (1.0 - rate).max(0.0));
+                grain_start(d, rate, len, 4.0).min((tape - 8) as f32 - len * (1.0 - rate).max(0.0));
         }
         let w = std::f32::consts::TAU / len;
         *g = Grain {
@@ -235,10 +302,11 @@ impl GrainDelay {
             return;
         }
         let s = self.s;
-        let delay = s.delay(clock.frames_per_beat).clamp(1.0, 2.0 * FS);
-        let step = s.freq / FS;
+        let fs = self.fs;
+        let delay = s.delay_at(clock.frames_per_beat, fs).clamp(1.0, 2.0 * fs);
+        let step = s.freq / fs;
         let (dry, wet) = (1.0 - s.mix, s.mix);
-        let mask = TAPE - 1;
+        let mask = self.tape.buf[0].len() - 1;
         for i in 0..left.len().min(right.len()) {
             self.clock += step;
             if self.clock >= 1.0 {
