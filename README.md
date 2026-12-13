@@ -87,8 +87,12 @@ sandboxes* turns it off): each VST3 plug-in in a process of its own. One that cr
 bypassed (an effect passes its sound on, an instrument is silent), a card under its slot says so
 with **Restart** (it comes back with its last settings), and the song plays on. A block crosses
 to the plug-in's process and back inside the block, so it adds no latency; one that doesn't
-answer in time (a hung plug-in) is bypassed for that block, and the callback never waits past
-its share. A sandboxed plug-in's track is still rendered ahead, so while the song plays its
+answer in time (a hung plug-in, or a busy machine) is stood in for with the plug-in's own last
+sound, mirrored from its last frame so there is no step, crossfaded back after and faded to the
+dry input (or silence) if the plug-in stays away (M26, `sandbox/conceal.rs`); the callback never
+waits past its share, never for a child still on its last block, and a worker's wait begun ahead
+gives up 10% of the block into the next callback. A plug-in late often shows a card with its
+late count; plug-ins marked **Stable** can run in the app (palette). A sandboxed plug-in's track is still rendered ahead, so while the song plays its
 round trip happens on a worker between callbacks; the sandbox's process is an audio thread as
 the app's are (MMCSS on Windows). Sandboxed plug-ins next to each other in a chain play a block
 with one round trip: each plug-in's process hands its result straight to the next one's. A

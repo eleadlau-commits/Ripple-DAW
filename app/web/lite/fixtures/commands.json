@@ -108,6 +108,7 @@
   {"id":"instrument","name":"Instrument track or audio track (selected track)","keys":["Ctrl+Alt+I"]},
   {"id":"freeze","name":"Freeze or unfreeze the selected track or group (its sound as a recording; its instrument, devices and a group's tracks bypassed)","keys":["Ctrl+Alt+Shift+F"]},
   {"id":"plugin-sandbox","name":"Run plug-ins in sandboxes on or off (on: a crashing plug-in is bypassed instead of closing the app)","keys":[]},
+  {"id":"plugin-stable-in-app","name":"Run plug-ins marked stable in the app, or sandbox every plug-in","keys":[]},
   {"id":"pd-isolate","name":"Isolate patches on or off (each Pd patch in a process of its own: a crashing patch is bypassed)","keys":[]},
   {"id":"flatten","name":"Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)","keys":[]},
   {"id":"deactivate","name":"Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)","keys":["Ctrl+Alt+0"]},
