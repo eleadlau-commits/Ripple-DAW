@@ -177,6 +177,7 @@ mod tests {
         let mut u = (info.make)(&MakeCtx {
             max_block: 256,
             lookahead: false,
+            sample_rate: crate::SAMPLE_RATE as f32,
         });
         let v = floats(1.0);
         u.set(&v);
@@ -186,6 +187,7 @@ mod tests {
             lookahead: false,
             cpu: None,
             io: crate::external::Io::NONE,
+            sample_rate: crate::SAMPLE_RATE as f32,
         };
         // Without its patch yet: through, 64 frames late.
         let (mut l, mut r) = (vec![0.5; 256], vec![0.5; 256]);

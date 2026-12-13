@@ -122,6 +122,7 @@ pub fn full_latency(info: &PluginInfo) -> Vec<usize> {
     let m = MakeCtx {
         max_block: 64,
         lookahead: false,
+        sample_rate: ripple_engine::SAMPLE_RATE as f32,
     };
     info.devices
         .iter()
@@ -206,6 +207,7 @@ impl Dsp {
         let m = MakeCtx {
             max_block,
             lookahead: false,
+            sample_rate: ripple_engine::SAMPLE_RATE as f32,
         };
         let full = full_latency(info);
         let mut first = Vec::with_capacity(info.devices.len());
@@ -332,6 +334,7 @@ impl Dsp {
             lookahead: false,
             cpu: None,
             io: ripple_engine::external::Io::NONE,
+            sample_rate: ripple_engine::SAMPLE_RATE as f32,
         };
         for d in 0..self.units.len() {
             self.units[d].process(l, r, &ctx);

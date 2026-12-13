@@ -53,7 +53,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "collision",
     floats: COLLISION_FLOATS,
-    make: |voices| Box::new(Collision::new(voices.min(VOICES))),
+    make: |m| Box::new(Collision::new(m.voices.min(VOICES))),
 }];
 
 impl Instrument for Collision {

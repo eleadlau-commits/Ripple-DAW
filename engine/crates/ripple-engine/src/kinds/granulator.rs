@@ -48,7 +48,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "granulator",
     floats: GRANULATOR_FLOATS,
-    make: |voices| Box::new(Granulator::new(voices.min(VOICES))),
+    make: |m| Box::new(Granulator::new(m.voices.min(VOICES))),
 }];
 
 impl crate::instrument::Instrument for Granulator {

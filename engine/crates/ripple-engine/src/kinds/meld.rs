@@ -83,7 +83,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "meld",
     floats: MELD_FLOATS,
-    make: |voices| Box::new(Meld::new(voices.min(VOICES))),
+    make: |m| Box::new(Meld::new(m.voices.min(VOICES))),
 }];
 
 impl Instrument for Meld {

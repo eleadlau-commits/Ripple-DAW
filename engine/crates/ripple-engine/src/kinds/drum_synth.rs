@@ -60,7 +60,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     name: "drumSynth",
     floats: DRUM_FLOATS,
     // A few hits ringing over each other is all a drum needs.
-    make: |voices| Box::new(DrumSynth::new(voices.clamp(2, 6))),
+    make: |m| Box::new(DrumSynth::new(m.voices.clamp(2, 6))),
 }];
 
 impl Instrument for DrumSynth {

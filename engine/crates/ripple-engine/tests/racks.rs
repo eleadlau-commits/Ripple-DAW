@@ -689,6 +689,7 @@ fn thirty_two_macros_with_curves_move_parameters_and_each_other() {
     let m = MakeCtx {
         max_block: 64,
         lookahead: false,
+        sample_rate: ripple_engine::SAMPLE_RATE as f32,
     };
     let utility = [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let mut ch = FreeChain::new(8);

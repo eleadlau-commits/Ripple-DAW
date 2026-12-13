@@ -648,7 +648,7 @@ pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
         code: 6,
         name: "analog",
         floats: ANALOG_FLOATS,
-        make: |voices| Box::new(Analog::new(voices)),
+        make: |m| Box::new(Analog::new(m.voices)),
     }];
 
 impl crate::instrument::Instrument for Analog {

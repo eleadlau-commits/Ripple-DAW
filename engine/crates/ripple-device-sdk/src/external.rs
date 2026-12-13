@@ -7,11 +7,10 @@
 //!
 //! # For a device (the API the External and CV devices use)
 //!
-//! Each block a device runs, [`crate::chain::Ctx::io`] (an instrument: [`crate::instrument::
-//! Instrument::block`]) says where that block falls on the interface's clock: [`Io::frame`] is
-//! the engine frame of its first sample, and [`Io::on`] whether this engine plays on an
-//! interface at all (false in the browser, in offline renders, exports and tests without one).
-//! Then:
+//! Each block a device runs, [`crate::Ctx::io`] (an instrument: [`crate::Instrument::block`])
+//! says where that block falls on the interface's clock: [`Io::frame`] is the engine frame
+//! of its first sample, and [`Io::on`] whether this engine plays on an interface at all
+//! (false in the browser, in offline renders, exports and tests without one). Then:
 //!
 //! - [`Io::write`]`(channel, samples)` **adds** a block to an output channel (0-based: 0 and 1
 //!   are outputs 1/2, 2 and 3 are 3/4, ...), on the frames of the block. A CV device writing
@@ -26,8 +25,8 @@
 //!   a key of the device's id ([`key_of`]).
 //!
 //! A device that **reads** inputs must run inside the callback, never a block ahead
-//! ([`crate::ahead`]): its [`crate::chain::Unit::live_only`] (or
-//! [`crate::instrument::Instrument::live_only`]) says so. One that only writes may run ahead:
+//! (the engine's `ahead`): its [`crate::Unit::live_only`] (or
+//! [`crate::Instrument::live_only`]) says so. One that only writes may run ahead:
 //! its frames are simply the next callback's, and they are kept until that callback takes them.
 //!
 //! # Real time
@@ -516,7 +515,7 @@ impl Bus {
         {
             return Some(m);
         }
-        let stale = 10 * crate::SAMPLE_RATE as u64;
+        let stale = 10 * crate::STANDARD_RATE as u64;
         for m in self.meters.iter() {
             let k = m.key.load(Ordering::Relaxed);
             let old = frame.saturating_sub(m.seen.load(Ordering::Relaxed)) > stale;
@@ -701,10 +700,17 @@ mod tests {
         }
         // A one-pole low-pass (a converter's smear), and a little noise.
         let mut y = 0.0;
-        let mut r = crate::clock::Rng::new(7);
+        // The engine's clock::Rng (xorshift, seed 7).
+        let mut r = 7u64;
+        let mut unit = || {
+            r ^= r >> 12;
+            r ^= r << 25;
+            r ^= r >> 27;
+            (r.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+        };
         for h in heard.iter_mut() {
             y += 0.7 * (*h - y);
-            *h = y + 0.001 * (r.unit() as f32 * 2.0 - 1.0);
+            *h = y + 0.001 * (unit() as f32 * 2.0 - 1.0);
         }
         let (lag, peak) = best_lag(&heard, &p, 0..3000, (0, 0.0));
         assert!((lag as i64 - delay as i64).abs() <= 1, "{lag}");

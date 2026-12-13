@@ -499,6 +499,7 @@ mod tests {
             lookahead: false,
             cpu: None,
             io: crate::external::Io::NONE,
+            sample_rate: crate::SAMPLE_RATE as f32,
         }
     }
 

@@ -412,7 +412,7 @@ pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
         code: 7,
         name: "electric",
         floats: ELECTRIC_FLOATS,
-        make: |voices| Box::new(Electric::new(voices)),
+        make: |m| Box::new(Electric::new(m.voices)),
     }];
 
 impl crate::instrument::Instrument for Electric {

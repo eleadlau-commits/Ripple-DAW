@@ -436,6 +436,7 @@ mod tests {
         ExternalFx::new(&MakeCtx {
             max_block: 128,
             lookahead: false,
+            sample_rate: crate::SAMPLE_RATE as f32,
         })
     }
 
@@ -494,6 +495,7 @@ mod tests {
             lookahead: false,
             cpu: None,
             io: external::Io::NONE,
+            sample_rate: crate::SAMPLE_RATE as f32,
         };
         let mut l = vec![0.0f32; 300];
         let mut r = vec![0.0f32; 300];

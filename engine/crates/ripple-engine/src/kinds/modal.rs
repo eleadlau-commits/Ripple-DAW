@@ -80,7 +80,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     name: "mallet",
     floats: MALLET_FLOATS,
     // Eight ringing bars of up to 64 modes each is a full vibraphone.
-    make: |voices| Box::new(Mallet::new(voices.min(8))),
+    make: |m| Box::new(Mallet::new(m.voices.min(8))),
 }];
 
 impl Unit for ModalFx {

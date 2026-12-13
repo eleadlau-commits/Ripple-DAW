@@ -48,7 +48,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "poli",
     floats: POLI_FLOATS,
-    make: |voices| Box::new(Poli::new(voices.min(VOICES))),
+    make: |m| Box::new(Poli::new(m.voices.min(VOICES))),
 }];
 
 impl Instrument for Poli {

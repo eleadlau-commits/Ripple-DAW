@@ -51,7 +51,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "looplet",
     floats: LOOPLET_FLOATS,
-    make: |voices| Box::new(Looplet::new(voices.min(VOICES))),
+    make: |m| Box::new(Looplet::new(m.voices.min(VOICES))),
 }];
 
 impl Instrument for Looplet {

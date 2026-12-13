@@ -1204,7 +1204,7 @@ pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
         code: CODE,
         name: "tension",
         floats: TENSION_FLOATS,
-        make: |voices| Box::new(Tension::new(voices)),
+        make: |m| Box::new(Tension::new(m.voices)),
     }];
 
 impl crate::instrument::Instrument for Tension {
