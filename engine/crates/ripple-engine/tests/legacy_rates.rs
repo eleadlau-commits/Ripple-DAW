@@ -374,3 +374,57 @@ fn erosion_holds_the_sound_back_the_same_time() {
         assert_eq!(u.latency(), want, "{fs}");
     }
 }
+
+/// Counts the allocator calls a thread makes while it is watching (other tests' threads,
+/// which run alongside, aren't counted).
+struct Counting;
+
+thread_local! {
+    static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_call() {
+    // `try_with`: the allocator may be called while thread-locals are torn down.
+    let _ = WATCHING.try_with(|w| {
+        if w.get() {
+            let _ = CALLS.try_with(|c| c.set(c.get() + 1));
+        }
+    });
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        note_call();
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        note_call();
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        note_call();
+        unsafe { std::alloc::System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+#[test]
+fn every_ported_kind_plays_at_other_rates_without_allocating() {
+    for (name, code, v) in rows() {
+        for fs in RATES {
+            let mut u = unit(code, &v, fs);
+            let mut l = sound(fs, 1.0);
+            let mut r = l.clone();
+            WATCHING.with(|w| w.set(true));
+            CALLS.with(|c| c.set(0));
+            run(&mut *u, fs, &mut l, &mut r);
+            u.set(&v);
+            WATCHING.with(|w| w.set(false));
+            let calls = CALLS.with(|c| c.get());
+            assert_eq!(calls, 0, "{name} at {fs}: {calls} allocator calls");
+        }
+    }
+}
