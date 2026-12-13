@@ -8,6 +8,8 @@ import { knob, dbText, panText } from './knob.js';
 import { meterPos } from './fader.js';
 import * as L from '../../../core/lite.js';
 import { impactMeter } from './cpumeter.js';
+import { mixView, sectionShown, openMixMenu, anySolo, unsoloAll } from './mixview.js';
+import { sendSlider } from './mixer.js';
 
 export const SES_MIXER_KEY = 'ripple.sessionMixer';
 
@@ -59,17 +61,19 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     cell.onpointerdown = (e) => { if (e.button === 0) { if (t.ret) actions.selectReturn?.(t.index); else actions.selectLane?.(t.lane); } };
     const set = (label, c) => change(t.ret ? `Return ${label.toLowerCase()}` : label, (w, r) => (t.ret ? L.setReturn(w, r, t.index, c) : L.setTrack(w, r, t.lane, c)));
     // Sends, a row per return (a return's only to the returns after it).
+    const view = mixView();
     const sends = h('div', 'sm-sends');
-    for (const r of returns) {
+    sends.dataset.section = 'sends';
+    sends.oncontextmenu = (e) => openMixMenu(e, { section: 'sends', sends: true });
+    for (const r of sectionShown(view, 'sends') ? returns : []) {
       if (t.ret && r.index <= t.index) continue;
       const k = h('span', 'knob sm-send');
       const i = r.index;
       const value = () => (t.sends[i] > 0 ? Math.max(-70, L.toDb(t.sends[i])) : -70);
       const next = (db) => t.sends.map((v, j) => (j === i ? L.fromDb(db) : v));
-      knob(k, {
-        get: value, set: (db) => engine.fx(t.lane, { ...t, sends: next(db) }), commit: (db) => set('Send', { sends: next(db) }),
-        min: -70, max: 0, step: 0.25, reset: -70, show: sendShort, toParam: gainOf,
-      });
+      const live = (db) => engine.fx(t.lane, { ...t, sends: next(db) });
+      if (view.sendsSliders) sendSlider(k, { get: value, set: live, commit: (db) => set('Send', { sends: next(db) }) });
+      else knob(k, { get: value, set: live, commit: (db) => set('Send', { sends: next(db) }), min: -70, max: 0, step: 0.25, reset: -70, show: sendShort, toParam: gainOf });
       k.title = `Send to ${r.key} ${r.name}`;
       const a = L.AUTOMATABLE.find((x) => x.send === i);
       if (a) k.dataset.map = `track:${t.lane}:${a.key}`;
@@ -109,7 +113,9 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     }
     const impact = impactMeter();
     impacts.push({ set: impact.set, cpu: t.ret ? (st) => st.cpu?.returns?.[t.index] || 0 : (st) => st.cpu?.tracks?.[t.lane] || 0 });
-    cell.append(sends, pan, vol.el, impact.el, btns);
+    cell.oncontextmenu = (e) => openMixMenu(e);
+    if (sectionShown(view, 'impact')) impact.el.dataset.section = 'impact';
+    cell.append(...[sends, pan, vol.el, sectionShown(view, 'impact') ? impact.el : null, btns].filter(Boolean));
     return cell;
   }
 
@@ -122,7 +128,15 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     meters.push({ covers: vol.covers, peak: (st, ch) => st.master?.[ch] || 0 });
     const impact = impactMeter();
     impacts.push({ set: impact.set, cpu: (st) => st.cpu?.master || 0 });
-    cell.append(vol.el, impact.el);
+    // Unsolo all (Live 13's button in the Main track), lit while something is soloed.
+    const soloed = anySolo(song.tracks?.() || [], L.returnsOf(song.room));
+    const un = h('button', `sm-unsolo${soloed ? ' on' : ''}`, 'Unsolo');
+    un.title = soloed ? 'Unsolo all: take every track’s and return’s solo off (one undo step)' : 'Unsolo all: nothing is soloed';
+    un.disabled = !soloed;
+    un.onpointerdown = stop;
+    un.onclick = () => change('Unsolo all', (w, r) => unsoloAll(w, r));
+    cell.oncontextmenu = (e) => openMixMenu(e);
+    cell.append(...[vol.el, sectionShown(mixView(), 'impact') ? impact.el : null, un].filter(Boolean));
     return cell;
   }
 

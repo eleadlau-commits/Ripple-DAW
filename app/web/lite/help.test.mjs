@@ -249,6 +249,8 @@ const MERGED = {
     ['W8 Docs and lessons', /lesson, Beat from Empty/],
   ],
   M28: [
+    ['W5 The mixer as Live 13', /Unsolo on the master/],
+    ['legacy-b Effects rounds two to four on any rate', /Nineteen effects \(Echo to Tuner\)/],
     ['legacy-a Legacy kinds in files of their own', /MIDI effects, racks and modulators each live in a file of their own/],
   ],
 };

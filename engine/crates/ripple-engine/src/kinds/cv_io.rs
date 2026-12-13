@@ -111,7 +111,7 @@ struct Slot([AtomicU32; BOARD_WORDS]);
 #[allow(clippy::declare_interior_mutable_const)]
 const SLOT: Slot = Slot([const { AtomicU32::new(0) }; BOARD_WORDS]);
 
-/// Shared by every engine in the process (as the Spectrum's probes, `fx4.rs`): the page gives
+/// Shared by every engine in the process (as the Spectrum's probes, `kinds/spectrum.rs`): the page gives
 /// each device that shows something a slot (1..=[`BOARD_SLOTS`]) in its numbers and reads it
 /// back. Relaxed stores from the audio thread; a reader may see one half-written update, which
 /// a display doesn't mind (the MIDI Monitor's count is written last).

@@ -4,7 +4,8 @@
 //! analyser instance, next to `rl_spectrum`).
 
 use super::{ready, send, with, with_spectrum};
-use ripple_engine::{fx4, Command};
+use ripple_engine::kinds::{spectrum, tuner};
+use ripple_engine::Command;
 
 /// Where to write the settings for `rl_synth3` (in the order each kind's `from_floats` reads).
 #[no_mangle]
@@ -43,12 +44,12 @@ pub extern "C" fn rl_device_ir(track: u32, slot: u32, sample: i32) -> i32 {
     })
 }
 
-/// Copies probe `probe` (0..`fx4::PROBES`, a Spectrum's or Tuner's) out and returns where its
-/// last `fx4::PROBE_FRAMES` frames are, oldest first.
+/// Copies probe `probe` (0..`spectrum::PROBES`, a Spectrum's or Tuner's) out and returns where its
+/// last `spectrum::PROBE_FRAMES` frames are, oldest first.
 #[no_mangle]
 pub extern "C" fn rl_probe_ptr(probe: u32) -> usize {
     with(|st| {
-        fx4::read_probe(probe as usize, &mut st.probe);
+        spectrum::read_probe(probe as usize, &mut st.probe);
         st.probe.as_ptr() as usize
     })
 }
@@ -61,7 +62,7 @@ thread_local! {
 /// where two numbers are, the frequency (Hz, 0 for none) and how clear it is (0..1).
 #[no_mangle]
 pub extern "C" fn rl_pitch() -> usize {
-    let found = with_spectrum(|(_, frames, _)| fx4::pitch_of(frames));
+    let found = with_spectrum(|(_, frames, _)| tuner::pitch_of(frames));
     PITCH.with(|p| {
         p.set(found.map_or([0.0, 0.0], |(hz, c)| [hz, c]));
         p.as_ptr() as usize

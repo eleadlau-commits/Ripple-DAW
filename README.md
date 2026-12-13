@@ -455,7 +455,7 @@ Auto Filter, Chorus, Phaser, Reverb, Delay (each with dry/wet) or Multiband Dyna
   responses are made from a space (hall, room, plate, chamber, cathedral, gated), decay, size and
   damping, blended with the algorithmic reverb.
 
-Each is a free-chain kind (codes 16 to 21, `ripple_engine::fx2`): any number of them, in racks,
+Each is a free-chain kind (codes 16 to 21, each a file in `ripple_engine::kinds`): any number of them, in racks,
 with factory presets in the browser, and its main knobs automated and mapped by instance.
 
 **Return tracks** sit under the arrangement, as in Ableton: up to eight (Ctrl+Alt+T adds one; a
@@ -684,11 +684,11 @@ engine (`ripple-native/src/devices.rs`) turn into those commands, sending only w
 1. **Engine.** Write a `Unit` (`ripple_engine::chain::Unit`: `set` reads its numbers, `process`
    runs a block in place, and `tail`, `latency`, `reduction` where it has them; nothing in them
    may allocate, free, lock or block) and add a `KindInfo { code, name, floats, role, make }` to
-   `chain::KINDS`. Codes 16 to 21 are effects round two, 22 to 29 effects round three (`fx3`),
+   `chain::KINDS`. Codes 16 to 21 are effects round two, 22 to 29 effects round three (each a file in `src/kinds/`),
    30 and 31 are free for audio kinds, 38 to 63 for MIDI kinds. Add the kind to the free-chain block of `tests/realtime_safety.rs`. Big
    buffers are made with the unit (`make` runs on the control side); buffers that follow the
-   settings (the Hybrid Reverb's impulse response) are made by `fx2::memory` when
-   `fx2::memory_key` changes and arrive by `Command::SetDeviceMemory` (`Unit::give`). A unit
+   settings (the Hybrid Reverb's impulse response) are made by `chain::memory` when
+   `chain::memory_key` changes and arrive by `Command::SetDeviceMemory` (`Unit::give`). A unit
    that hears other tracks (compressor, gate, Vocoder) names one of its track's sidechains in
    a number (`chain::key_at`) and reads it with `Ctx::key`; the page gives it a `sidechain`
    (`KEYED_KINDS` in core/lite.js) and `routeOf` sends the sources.

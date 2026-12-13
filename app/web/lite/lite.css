@@ -576,6 +576,15 @@ button.send-pre.on { background: #ffb547; border-color: #ffb547; color: #1a1205;
 .strip-btns button.solo.on { background: #f5e663; border-color: #f5e663; color: #1a1700; }
 .strip-btns button.arm { color: #ff4d5e; }
 .strip-btns button.arm.on { background: #ff4d5e; border-color: #ff4d5e; color: #1f0306; }
+/* Live 13's mixer additions (mixview.js): Unsolo on the master, sends as sliders, Configure Mixer. */
+.strip-btns button.unsolo { flex: 1 1 auto; font-weight: 600; }
+.strip-btns button.unsolo.on { background: #f5e663; border-color: #f5e663; color: #1a1700; }
+.knob.slider { text-align: center; padding: 1px 3px; cursor: ew-resize; background: linear-gradient(to right, color-mix(in srgb, var(--c, #46d1e0) 30%, transparent) var(--fill, 0%), #0d0f14 var(--fill, 0%)); }
+.mixer.mix-scroll { overflow-y: auto; }
+.mixer.mix-scroll .strip { min-height: var(--strip-h, auto); }
+.mix-menu .mix-menu-head { padding: 6px 8px 2px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--line); }
+.mix-menu .mix-menu-head:first-child { border-top: 0; }
+.sm-send.slider { display: block; min-width: 0; }
 button.mix-add { align-self: flex-start; width: 34px; height: 34px; padding: 0; font-size: 18px; color: var(--muted); }
 /* ---- Auto Filter, Chorus, Phaser, Reverb, Delay, Multiband ---- */
 .device.autofilter { width: 790px; }
@@ -874,6 +883,8 @@ button.br-tag.on { color: #031316; background: var(--accent); border-color: var(
 .ses-mix .sm-btns button { min-width: 24px; height: 20px; padding: 0 5px; font-size: 11px; border-radius: 4px; }
 .ses-mix .sm-act.on { background: #ffb547; border-color: #ffb547; color: #1a1205; }
 .ses-mix .sm-solo.on { background: #46b3ff; border-color: #46b3ff; color: #06131f; }
+.ses-mix .sm-unsolo { height: 20px; padding: 0 6px; font-size: 11px; border-radius: 4px; }
+.ses-mix .sm-unsolo.on { background: #46b3ff; border-color: #46b3ff; color: #06131f; }
 .ses-mix .sm-arm.on { background: #ff4d5e; border-color: #ff4d5e; color: #fff; }
 button.ses-mixer-btn.on { border-color: var(--accent); color: var(--text); }
 /* Round four (devices4.js): modulators' maps, the Tuner, the Sampler's modes, Hybrid's own IR. */
