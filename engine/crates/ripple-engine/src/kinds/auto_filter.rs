@@ -4,6 +4,7 @@
 //! follower times are worked out at the device's sample rate. The track's built-in chain runs
 //! the same [`AutoFilter`] (`crate::effects::AutoFilter`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::{
@@ -23,12 +24,48 @@ pub const CODE: u16 = 8;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 15;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/autoFilter.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 8,
+    key: "autoFilter",
+    name: "Auto Filter",
+    role: Role::Audio,
+    about: "A resonant filter (low pass, high pass, band pass or notch) that can move by itself. An LFO sweeps it, free or on the beat, and an envelope follower opens it as the sound gets louder. Drive adds grit.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("type", "Type", &["lowpass", "highpass", "bandpass", "notch"], 0),
+        Field::log("cutoff", "Cutoff", 20.0, 20000.0, 2000.0, "Hz")
+            .param("Auto Filter cutoff"),
+        Field::linear("resonance", "Resonance", 0.0, 1.0, 0.3, "")
+            .param("Auto Filter resonance"),
+        Field::linear("drive", "Drive", 0.0, 24.0, 0.0, "dB")
+            .param("Auto Filter drive"),
+        Field::linear("lfoAmount", "LFO amount", 0.0, 1.0, 0.0, "")
+            .param("Auto Filter LFO amount"),
+        Field::choice("lfoShape", "Lfo shape", &["sine", "triangle", "sawUp", "sawDown", "square", "random"], 0),
+        Field::flag("lfoSync", "Lfo sync", false),
+        Field::log("lfoRate", "LFO rate", 0.01, 40.0, 1.0, "Hz")
+            .param("Auto Filter LFO rate"),
+        Field::linear("lfoBeats", "Lfo beats", 0.0625, 16.0, 1.0, ""),
+        Field::linear("lfoStereo", "Lfo stereo", 0.0, 360.0, 0.0, ""),
+        Field::linear("envAmount", "Envelope", -1.0, 1.0, 0.0, "")
+            .param("Auto Filter envelope"),
+        Field::linear("envAttack", "Env attack", 0.1, 1000.0, 5.0, ""),
+        Field::linear("envRelease", "Env release", 1.0, 3000.0, 200.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Auto Filter dry/wet"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoFilter", FLOATS, Role::Audio, |m| {
     Box::new(AutoFilterUnit {
         dev: AutoFilter::at_rate(m.sample_rate),
         on: false,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

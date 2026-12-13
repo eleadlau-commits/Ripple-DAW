@@ -2,6 +2,7 @@
 //! against the device's sample rate) and a uniform quantiser, with dry/wet. The track's built-in
 //! chain runs the same [`Redux`] (`crate::inserts::Redux`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::{effect_of, Effect};
@@ -14,12 +15,30 @@ pub const CODE: u16 = 15;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 4;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/redux.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 15,
+    key: "redux",
+    name: "Redux",
+    role: Role::Audio,
+    about: "Lo-fi by numbers: fewer bits and a lower sample rate. Bits goes from 16 down to 1, and Rate sets how often the sound is sampled. Dry/Wet blends in the clean sound.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("bits", "Bits", 1.0, 16.0, 8.0, ""),
+        Field::linear("rate", "Rate", 100.0, 48000.0, 8000.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, ""),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "redux", FLOATS, Role::Audio, |m| {
     Box::new(ReduxUnit {
         dev: Redux::at_rate(m.sample_rate),
         on: false,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

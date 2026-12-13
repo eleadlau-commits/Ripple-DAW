@@ -17,6 +17,7 @@
 //! The frame and hop are the same number of frames at any rate ([`N`], [`HOP`]); the delay's
 //! ring holds the same time ([`HISTORY`] hops at the standard rate).
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::Clock;
 use crate::fx2::frames_at;
@@ -31,10 +32,58 @@ pub const CODE: u16 = 29;
 /// How many numbers its settings take.
 pub const FLOATS: usize = SPECTRAL_TIME_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/spectralTime.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 29,
+    key: "spectralTime",
+    name: "Spectral Time",
+    role: Role::Audio,
+    about: "Freezes and delays the sound in the frequency domain. Freeze holds a moment, by hand or on the beat; the delay spreads, tilts and shifts the frequencies with each echo, for shimmering trails.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("freeze", "Freeze", false).param("Spectral Time freeze"),
+        Field::flag("retrigger", "Retrigger", false),
+        Field::linear("freezeBeats", "Freeze Beats", 0.25, 16.0, 1.0, "beats"),
+        Field::linear("fade", "Fade", 0.0, 2000.0, 100.0, "ms"),
+        Field::flag("delay", "Delay On", true),
+        Field::flag("sync", "Sync", false),
+        Field::linear("beats", "Delay Beats", 0.125, 4.0, 0.5, "beats"),
+        Field::log("time", "Delay Time", 20.0, 2000.0, 300.0, "ms")
+            .param("Spectral Time delay"),
+        Field::linear("feedback", "Feedback", 0.0, 0.95, 0.5, "%")
+            .param("Spectral Time feedback"),
+        Field::linear("tilt", "Tilt", -1.0, 1.0, 0.0, "")
+            .param("Spectral Time tilt"),
+        Field::linear("spray", "Spray", 0.0, 1.0, 0.0, "%")
+            .param("Spectral Time spray"),
+        Field::linear("mask", "Mask", -1.0, 1.0, 0.0, ""),
+        Field::linear("shift", "Frequency Shift", -1000.0, 1000.0, 0.0, "Hz")
+            .param("Spectral Time shift"),
+        Field::linear("stereo", "Stereo", 0.0, 1.0, 0.0, "%"),
+        Field::linear("delayMix", "Delay Mix", 0.0, 1.0, 0.5, "%"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.5, "%")
+            .param("Spectral Time dry/wet"),
+    ],
+    presets: &[
+        ("Frozen Pad", &[("freeze", Value::Flag(true)), ("delay", Value::Flag(false)), ("fade", Value::Num(400.0)), ("mix", Value::Num(1.0))]),
+        ("Spectral Echoes", &[("time", Value::Num(375.0)), ("feedback", Value::Num(0.6)), ("tilt", Value::Num(0.4)), ("delayMix", Value::Num(0.6))]),
+        ("Smeared Shimmer", &[("spray", Value::Num(0.7)), ("shift", Value::Num(120.0)), ("feedback", Value::Num(0.7)), ("mix", Value::Num(0.4))]),
+        ("Beat Freeze", &[("freeze", Value::Flag(true)), ("retrigger", Value::Flag(true)), ("freezeBeats", Value::Num(1.0)), ("fade", Value::Num(30.0)), ("delay", Value::Flag(false)), ("mix", Value::Num(1.0))]),
+    ],
+    round_trip: Some(|v| {
+        SpectralTimeSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "spectralTime", FLOATS, Role::Audio, |m| {
     Box::new(SpectralTimeUnit(Box::new(SpectralTime::at_rate(m.sample_rate))))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

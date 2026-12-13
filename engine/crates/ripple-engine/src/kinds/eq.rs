@@ -2,6 +2,7 @@
 //! Robert Bristow-Johnson cookbook biquads ([`ripple_dsp::biquad`]) worked out at the device's
 //! sample rate. The track's built-in chain runs the same [`Eq`] (`crate::fx::Eq`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{Biquad, Coefs};
 use crate::instrument::InstrumentInfo;
@@ -13,9 +14,40 @@ pub const CODE: u16 = 1;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 9;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/eq.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 1,
+    key: "eq",
+    name: "EQ",
+    role: Role::Audio,
+    about: "The track’s quick EQ: a low cut, a low shelf, a bell and a high shelf, drawn as a curve you can drag. Use it to clear mud, add air or tame a harsh band. Every track has one ready to switch on.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("cut", "Low cut", 0.0, 1000.0, 0.0, "Hz")
+            .param("EQ low cut").param_log(true),
+        Field::log("lowFreq", "Low frequency", 20.0, 1000.0, 120.0, "Hz")
+            .param("EQ low frequency"),
+        Field::linear("low", "Low", -24.0, 24.0, 0.0, "dB")
+            .param("EQ low"),
+        Field::log("midFreq", "Mid frequency", 50.0, 18000.0, 1000.0, "Hz")
+            .param("EQ mid frequency"),
+        Field::linear("mid", "Mid", -24.0, 24.0, 0.0, "dB")
+            .param("EQ mid"),
+        Field::log("midQ", "Mid Q", 0.1, 18.0, 0.9, "")
+            .param("EQ mid Q"),
+        Field::log("highFreq", "High frequency", 1000.0, 20000.0, 8000.0, "Hz")
+            .param("EQ high frequency"),
+        Field::linear("high", "High", -24.0, 24.0, 0.0, "dB")
+            .param("EQ high"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "eq", FLOATS, Role::Audio, |m| {
     Box::new(EqUnit(Eq::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
