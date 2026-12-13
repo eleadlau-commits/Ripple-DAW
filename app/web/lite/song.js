@@ -1452,7 +1452,9 @@ export class Song {
   keepQuiet({ lists = true } = {}) {
     if (!this.store) return false;
     this.settle();
-    const done = this.store.push({ quiet: true, lists, stepIfMoved: QUIET_STEP });
+    // (With no history yet, nothing can stop applying: it stays out of the history.)
+    const history = this.undos.length > 0 || this.redos.length > 0;
+    const done = this.store.push({ quiet: true, lists, stepIfMoved: history ? QUIET_STEP : null });
     if (done === 'step') this.keepStep({ label: QUIET_STEP });
     return !!done;
   }

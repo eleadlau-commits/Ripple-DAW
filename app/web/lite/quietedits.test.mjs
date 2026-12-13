@@ -42,6 +42,15 @@ test('an edit outside any step that moves a list keeps the history, as a step of
   assert.deepEqual(song.world.items.map((i) => i.text), ['two']);
 });
 
+test('with no history yet, an edit outside any step that moves a list makes no step', async () => {
+  const song = new Song(quiet());
+  song.newSong('Quiet');
+  M.makeItem(song.world, song.roomId, { kind: 'words', text: 'one' });
+  assert.equal(song.keepQuiet(), true);
+  assert.equal(song.undos.length, 0);
+  inStep(song, 'no history');
+});
+
 test('an edit outside any step that only sets a field stays out of the history', async () => {
   const song = new Song(quiet());
   song.newSong('Quiet');
