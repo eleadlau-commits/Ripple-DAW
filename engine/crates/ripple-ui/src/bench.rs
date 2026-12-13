@@ -413,7 +413,7 @@ pub fn run_headless_frames(render: bool, frames: usize) -> Result<Report, String
             ..Default::default()
         };
         let a = Instant::now();
-        let out = ctx.run_ui(input, |ui| ws.ui(ui));
+        let mut out = ctx.run_ui(input, |ui| ws.ui(ui));
         let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
         let w = a.elapsed().as_secs_f64() * 1e3;
         if i >= WARMUP {
@@ -429,6 +429,8 @@ pub fn run_headless_frames(render: bool, frames: usize) -> Result<Report, String
         if let Some(g) = gpu.as_mut() {
             g.render(&prims, &out.textures_delta)?;
         }
+        // Applied (or, with nothing to draw on, let go of on purpose).
+        out.textures_delta.clear();
         let r = b.elapsed().as_secs_f64() * 1e3;
         if i >= WARMUP {
             work.push(w);
