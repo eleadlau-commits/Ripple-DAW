@@ -46,6 +46,9 @@ function readable(world, roomId) {
 const LIVE_EMIT_MS = 50;
 
 const UNDO_LIMIT = 200;
+// The undo step an edit made outside any step becomes when it moved entries of a list
+// (keepQuiet): a plug-in's settings read back, a render setting.
+export const QUIET_STEP = 'Settings read back';
 
 // How long the page may spend redrawing in one turn before a burst's redraws wait (Song.emit).
 const EMIT_BUDGET_MS = 50;
@@ -1444,17 +1447,24 @@ export class Song {
   // Edits made on the page's copy outside any step (a plug-in's settings read back, a render
   // setting) handed to Rust without making one.
   // Only the room's fields when `lists` is false (a quick look before a Rust command). An edit
-  // that moved entries of a list makes the undo history no longer apply: it is dropped.
+  // that moved entries of a list would make the steps before it no longer apply where they
+  // did, so it becomes an undo step of its own (QUIET_STEP): the history is kept.
   keepQuiet({ lists = true } = {}) {
     if (!this.store) return false;
     this.settle();
-    const done = this.store.push({ quiet: true, lists });
-    if (done === 'moved') {
-      this.store.clearHistory();
-      this.undos = [];
-      this.redos = [];
-    }
+    const done = this.store.push({ quiet: true, lists, stepIfMoved: QUIET_STEP });
+    if (done === 'step') this.keepStep({ label: QUIET_STEP });
     return !!done;
+  }
+
+  // Rust found the history no longer applies to the song and dropped it (an undo or redo it
+  // couldn't make): none here either, and the person is told (onHistoryReset) and the count
+  // goes in Report a problem.
+  historyLost() {
+    this.undos = [];
+    this.redos = [];
+    this.historyResets = (this.historyResets || 0) + 1;
+    this.onHistoryReset?.();
   }
 
   // A tempo from outside (MIDI clock in, Ableton Link), as Live follows one: applied live and
@@ -1640,9 +1650,7 @@ export class Song {
     if (!s || !this.store) return null;
     const was = this.roomId ? this.tempo() : null;
     if ((undo ? this.store.undo() : this.store.redo()) == null) {
-      // The history no longer applies to the song (Rust dropped it): none here either.
-      this.undos = [];
-      this.redos = [];
+      this.historyLost();
       this.emit();
       return null;
     }
