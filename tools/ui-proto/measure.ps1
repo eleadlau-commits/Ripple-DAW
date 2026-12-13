@@ -24,7 +24,12 @@ function Tree-Ids([int]$root) {
 function Measure-One([string]$name, [string]$exe, [string[]]$arguments, [hashtable]$envs, [string]$report) {
   Remove-Item $report -ErrorAction SilentlyContinue
   foreach ($k in $envs.Keys) { Set-Item -Path "Env:$k" -Value $envs[$k] }
-  $p = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -WorkingDirectory (Split-Path -Parent $exe)
+  # Windows PowerShell 5.1 refuses an empty -ArgumentList, so it is passed only when there are
+  # arguments, each quoted (paths may hold spaces).
+  $start = @{ FilePath = $exe; PassThru = $true; WorkingDirectory = (Split-Path -Parent $exe) }
+  $list = @($arguments | Where-Object { $_ }) | ForEach-Object { '"' + $_ + '"' }
+  if ($list.Count -gt 0) { $start.ArgumentList = $list }
+  $p = Start-Process @start
   foreach ($k in $envs.Keys) { Remove-Item -Path "Env:$k" }
   $peakWs = 0.0; $peakPriv = 0.0; $deadline = (Get-Date).AddMinutes(5); $ids = @($p.Id); $tick = 0
   while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
