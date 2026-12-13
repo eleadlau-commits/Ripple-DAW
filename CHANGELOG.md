@@ -3,6 +3,11 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M29 · December 2026
+
+- Track Delay, as in Live: each track can be heard up to a second later or earlier, set in ms or samples under the mixer's In/Out.
+- Configure Mixer's ticked sections can be read, a focused automation lane no longer types into the next song, and undo history is kept.
+
 ## M28 · December 2026
 
 - The mixer as Live 13: Unsolo on the master clears every solo, sends can be sliders, and Configure Mixer hides sections.
