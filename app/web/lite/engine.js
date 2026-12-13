@@ -34,10 +34,19 @@ export class EngineLink {
     this.waiting = new Map();
     this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), pads: new Uint32Array(tracks), padsAt: 0, returns: new Float32Array(RETURNS), master: [0, 0], masterReductions: [0, 0], loudness: [-Infinity, -Infinity, -Infinity] };
     this.listeners = new Set();
+    // What was sent, as the engine will hold it (send holds what comes before it runs).
+    this.generation = 1; // the engine song.js syncs (one per page)
+    this.trackSentMap = new Map();
+    this.sendsSentMap = new Map();
+    this.devicesMemoMap = new Map();
   }
 
-  async start(base = '') {
-    if (this.ctx) return;
+  // Starts the engine once; every caller (and one that comes while it starts) waits for it.
+  start(base = '') {
+    this.starting ||= this.startNow(base);
+    return this.starting;
+  }
+  async startNow(base) {
     // The context's rate is the standard 48 kHz, so decodeAudioData converts everything to it.
     this.ctx = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' });
     const [wasm, threads] = await Promise.all([
@@ -52,10 +61,6 @@ export class EngineLink {
     this.spawn = spawner(base, threads);
     this.wasm = wasm; // kept for offline renders (exports)
     this.base = base; // where ripple_pd.wasm is, when a song needs it (sendPatches)
-    this.trackSentMap = new Map(); // a new engine has heard nothing yet
-    this.generation = (this.generation || 0) + 1; // what song.js synced before was for another
-    this.sendsSentMap = new Map();
-    this.devicesMemoMap = new Map();
     this.node = new AudioWorkletNode(this.ctx, 'ripple-engine', {
       numberOfInputs: 1,
       outputChannelCount: [2],
@@ -63,6 +68,17 @@ export class EngineLink {
     });
     this.node.connect(this.ctx.destination);
     this.node.port.onmessage = (e) => this.receive(e.data);
+    this.sendHeld();
+  }
+  // What the page sent before the engine ran (the startup song, Alt+N, edits before the first
+  // Space) goes to it now, in order, so what this side remembers sending is what it holds (M25
+  // referee bug 1: an instrument chosen before the first Space never reached it). Pd's patches
+  // first, ahead of the devices that play them.
+  sendHeld() {
+    const held = this.held || [];
+    this.held = null;
+    if (this.pdWaiting) { const texts = [...this.pdWaiting]; this.pdWaiting = null; this.sendPatches(texts); }
+    for (const [m, transfer] of held) this.send(m, transfer);
   }
 
   receive(m) {
@@ -117,8 +133,10 @@ export class EngineLink {
   // Messages go together, as soon as the page's task (and the awaits a sync makes between its
   // tracks) is done, as one (a sync of a big song sends thousands; each postMessage costs more
   // than the message). Order is kept: one that carries buffers goes after those waiting.
+  // Before the engine runs (start), messages are held for it: the song the app opens with is
+  // synced long before a first Space or click makes the audio context.
   send(m, transfer) {
-    if (!this.node) return;
+    if (!this.node) { (this.held ||= []).push([m, transfer]); return; }
     if (transfer?.length && !this.pdHold) {
       this.flush();
       this.node.port.postMessage(m, transfer);
@@ -438,8 +456,8 @@ export class EngineLink {
     if (!!was?.only !== only) this.send({ type: 'sendsOnly', track: lane, on: only });
     if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo, on, only });
   }
-  // Whether what is sent reaches an engine (the worklet once made; the desktop app's always).
-  ready() { return !!this.node; }
+  // Whether what is sent reaches an engine: always (before the worklet is made, send holds it).
+  ready() { return true; }
   get trackSent() { return (this.trackSentMap ||= new Map()); }
   get sendsSent() { return (this.sendsSentMap ||= new Map()); }
   get devicesMemo() { return (this.devicesMemoMap ||= new Map()); }

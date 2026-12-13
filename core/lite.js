@@ -192,6 +192,7 @@ import { seqOf } from './steps.js';
 export * from './steps.js';
 export { GRAIN_MODES, GRANULATOR_FLOATS, GRANULATOR_PRESETS, granulatorOf, granulatorFloats, granulatorPreset, grainWindow } from './granular.js';
 import { granulatorOf } from './granular.js';
+import { noteName, parseNote } from './notes.js';
 export * from './tension.js';
 // Control surface Custom Layouts (room.surfaceLayouts): see core/surface.js.
 export * from './surface.js';
@@ -1864,8 +1865,8 @@ export function padOf(x) {
 
 export const drumsOf = (x) => ({ pads: Array.from({ length: PADS }, (_, i) => padOf(Array.isArray(x?.pads) ? x.pads[i] : null)) });
 
-// A pad's note name, as Ableton names them (36 is C1).
-export const noteName = (n) => `${['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'][n % 12]}${Math.floor(n / 12) - 2}`;
+// A note's name, as Live names them (60 is C3, 36 is C1): the one convention (core/notes.js).
+export { noteName, parseNote };
 
 // Makes a track play `kind` ('synth', 'sampler' or 'drums'), or an audio track (null). Its
 // sampler and pads are kept either way, so switching back finds them.
@@ -4407,8 +4408,7 @@ const tracksOfRoom = (room) => {
 // The message a mapping listens to, for people: "CC 7", "Note C3", "Pitch bend", with its
 // channel.
 export function messageName(m) {
-  const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-  const what = m.type === 'cc' ? `CC ${m.number}` : m.type === 'bend' ? 'Pitch bend' : `Note ${names[m.number % 12]}${Math.floor(m.number / 12) - 1}`;
+  const what = m.type === 'cc' ? `CC ${m.number}` : m.type === 'bend' ? 'Pitch bend' : `Note ${noteName(m.number)}`;
   return m.channel < 0 ? what : `${what} · Ch ${m.channel + 1}`;
 }
 
