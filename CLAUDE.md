@@ -24,6 +24,8 @@ export WAV, FLAC, MP3.
   (a bowed string first) outside the engine until devices sit behind one interface;
   `ripple-desktop` is the Windows app (`ripple-workspace.exe`: the
   page in WebView2 on the native engine; `app/web/lite/native.js` is its side in the page).
+  `ripple-bridge` drives the engine from a `ripple-song` song for a native UI (`EngineBridge`:
+  `NativeBridge` on ripple-native, `WebBridge` on the worklet; the page's sync in Rust; `docs/bridge.md`).
 - `app/web/` the Workspace app (`index.html`, `lite/`: song state, WebGL2 timeline, commands) and the
   engine's AudioWorklet. Served from the repo root so it can import `core/`.
 - `core/` the song format shared with Flowstate (the `DAW` repo). Never rename a field.

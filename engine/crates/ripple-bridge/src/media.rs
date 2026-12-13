@@ -217,3 +217,70 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav16(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+        let data = samples.len() as u32 * 2;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&channels.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2 * channels as u32).to_le_bytes());
+        b.extend_from_slice(&(2 * channels).to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        for s in samples {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn base64_reads_the_songs_files() {
+        assert_eq!(base64("UklGRg==").unwrap(), b"RIFF");
+        assert_eq!(base64("UklGRmE").unwrap(), b"RIFFa");
+        assert!(base64("not base64!").is_none());
+    }
+
+    #[test]
+    fn a_wav_at_the_standard_rate_comes_through_as_it_is() {
+        let a = decode(&wav16(48_000, 2, &[16384, -16384, 0, 32767]), "audio/wav").unwrap();
+        assert_eq!(a.left, vec![0.5, 0.0]);
+        assert_eq!(a.right, vec![-0.5, 32767.0 / 32768.0]);
+    }
+
+    #[test]
+    fn a_wav_at_another_rate_is_converted_and_mono_doubled() {
+        // A second of a 441 Hz sine at 11025 Hz (the demo song's rate).
+        let s: Vec<i16> = (0..11_025)
+            .map(|i| ((2.0 * PI * 441.0 * i as f64 / 11_025.0).sin() * 16000.0) as i16)
+            .collect();
+        let a = decode(&wav16(11_025, 1, &s), "audio/wav").unwrap();
+        assert_eq!(a.frames(), 48_000);
+        assert_eq!(a.left, a.right);
+        // Still a 441 Hz sine of the same level, away from the edges.
+        let mid = &a.left[4_800..43_200];
+        let rms = (mid.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / mid.len() as f64).sqrt();
+        assert!(
+            (rms - 16000.0 / 32768.0 / 2f64.sqrt()).abs() < 0.01,
+            "{rms}"
+        );
+        let crossings = mid.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        assert!((crossings as i64 - 353).abs() <= 1, "{crossings}");
+    }
+
+    #[test]
+    fn other_formats_are_left_to_the_client() {
+        assert!(decode(b"ID3...", "audio/mpeg")
+            .unwrap_err()
+            .contains("add_media"));
+    }
+}

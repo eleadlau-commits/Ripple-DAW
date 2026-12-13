@@ -1925,3 +1925,64 @@ fn items_only(song: &Song, ops: &[Op]) -> Option<HashSet<String>> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ripple_song::json::parse;
+
+    #[test]
+    fn renumberings_make_one_table() {
+        // A track inserted at 0 (4 tracks → 5): every track one down, the new one at 0.
+        let a = parse(r#"{"n":4,"map":[1,2,3,4]}"#).unwrap();
+        assert_eq!(
+            relane_table(std::slice::from_ref(&a), 5),
+            Some(vec![1, 2, 3, 4, 0])
+        );
+        let b = parse(r#"{"n":5,"map":[0,1,2,3,-1]}"#).unwrap();
+        // Then the last track deleted: the lanes no track stays on fill the free ones in order.
+        assert_eq!(relane_table(&[a.clone(), b], 5), Some(vec![1, 2, 3, 0, 4]));
+        let same = parse(r#"{"n":3,"map":[0,1,2]}"#).unwrap();
+        assert_eq!(relane_table(&[same], 3), None);
+        let clash = parse(r#"{"n":2,"map":[1,1]}"#).unwrap();
+        assert_eq!(relane_table(&[clash], 2), None);
+    }
+
+    #[test]
+    fn lanes_follow_a_renumbering() {
+        let to = [2, 0, 1];
+        assert_eq!(relane_lane(&to, 0), 2);
+        assert_eq!(relane_lane(&to, 5), 5);
+        assert_eq!(relane_lane(&to, RETURN_LANE), RETURN_LANE);
+        assert_eq!(relane_lane(&to, MASTER_TRACK), MASTER_TRACK);
+        assert_eq!(relane_lane(&to, 0x2000 + 16 + 3), 0x2000 + 3);
+    }
+
+    #[test]
+    fn a_synth_reads_as_lite_reads_it() {
+        let s = synth_of(Some(
+            &parse(r#"{"osc1":"sine","cutoff":99999,"amp":{"attack":0}}"#).unwrap(),
+        ));
+        assert_eq!(s.osc1, "sine");
+        assert_eq!(s.osc2, "saw");
+        assert_eq!(s.cutoff, 20000.0);
+        assert_eq!(s.amp, [0.1, 300.0, 0.7, 250.0]);
+        assert_eq!(s.gain, -12.0);
+    }
+
+    #[test]
+    fn controller_lanes_step_through_their_lines() {
+        let cc = parse(r#"{"cc1":[[0,0],[1,127]],"bend":[[2,8191]]}"#).unwrap();
+        let steps = control_steps(Some(&cc), 0.0, 4.0, 0.5);
+        // CC 1 rises in steps of one value (127), every 5 ms at most: 100 of them over 0.5 s.
+        let cc1: Vec<_> = steps.iter().filter(|s| s[1] == 0.0).collect();
+        assert_eq!(cc1.len(), 101);
+        assert_eq!(cc1[0][3], 0.0);
+        assert_eq!(cc1[100], &[0.5, 0.0, 1.0, 1.0]);
+        let bend: Vec<_> = steps.iter().filter(|s| s[1] == 1.0).collect();
+        assert_eq!(bend.len(), 1);
+        assert_eq!(bend[0][0], 1.0);
+        assert!((bend[0][3] - 8191.0 / 8192.0).abs() < 1e-12);
+        assert!(steps.windows(2).all(|w| w[0][0] <= w[1][0]));
+    }
+}
