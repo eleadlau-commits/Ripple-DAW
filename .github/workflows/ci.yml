@@ -180,8 +180,12 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-linux.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Clip painting gate (500 tracks x 24 clips, release)
+        run: cargo test --release --test clips -- --nocapture
       - name: Screenshots
-        run: cargo run --example screenshot -- shots
+        run: |
+          cargo run --example screenshot -- shots
+          cargo run --example clip_shots -- shots
       - name: Browser build (wasm32, wasm-bindgen)
         working-directory: .
         run: scripts/build-native-web.sh
@@ -199,6 +203,7 @@ jobs:
           path: |
             engine/crates/ripple-ui/bench-linux.json
             engine/crates/ripple-ui/shots/
+            engine/crates/ripple-ui/tests/snapshots/
       - uses: actions/upload-artifact@v4
         with:
           name: ripple-workspace-native-web
