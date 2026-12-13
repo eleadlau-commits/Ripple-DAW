@@ -246,10 +246,10 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
       const ids = [];
       // Bottom track first, so inserting below one track doesn't move the ones still to do.
       for (const lane of [...lanes].sort((a, b) => b - a)) {
-        const at = L.insertTracks(w, roomId, lane, rows.length);
+        const at = song.rust({ cmd: 'insertTracks', lane, count: rows.length });
         if (at == null) continue;
         const name = L.tracksOf(w, roomId)[lane].name;
-        rows.forEach(([, l], k) => L.setTrack(w, roomId, at + k, { name: `${name} ${l}`.slice(0, 40) }));
+        song.rust(rows.map(([, l], k) => ({ cmd: 'setTrack', lane: at + k, changes: { name: `${name} ${l}`.slice(0, 40) } })));
         const here = parts.filter((x) => x.c.lane === lane);
         for (const { c, part } of here) {
           const item = M.itemOf(w, c.id);
@@ -264,7 +264,7 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
         }
         // The original stops playing what the stems now play: the whole track muted (Live mutes
         // the clip), or for a time selection only its part, split off and silenced.
-        if (!range) L.setTrack(w, roomId, lane, { mute: true });
+        if (!range) song.rust({ cmd: 'setTrack', lane, changes: { mute: true } });
         else for (const { c, part } of here) silencePart(w, c, part);
       }
       return ids;
@@ -312,9 +312,9 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
     const preset = k.preset();
     if (kind === 'drums') for (const key of Object.keys(SOUND_NAMES)) if (!song.files[mediaId(key)]) await song.addFileAs(mediaId(key), soundWav(key), 'audio/wav');
     const made = await change(`Convert ${k.name.toLowerCase()} to MIDI`, (w, roomId) => {
-      const lane = L.insertTracks(w, roomId, c.lane, 1);
+      const lane = song.rust({ cmd: 'insertTracks', lane: c.lane, count: 1 });
       if (lane == null) return null;
-      L.setTrack(w, roomId, lane, { name: `${c.name} ${k.name}`.slice(0, 40) });
+      song.rust({ cmd: 'setTrack', lane, changes: { name: `${c.name} ${k.name}`.slice(0, 40) } });
       applyPreset(w, roomId, lane, preset);
       return L.addMidiClip(w, roomId, { lane, at: c.at, len: c.len, name: `${c.name} (${k.name})`.slice(0, 60), notes });
     });

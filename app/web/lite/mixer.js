@@ -430,7 +430,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const audioFroms = t.group || t.instrument ? null : [[null, 'Audio in'], ...pick(named, 'input'), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling'], ...(engine.native || t.input.from === 'link' ? [['link', 'Link Audio']] : [])];
     const midiFroms = t.instrument ? [[null, 'All ins'], ...pick(instruments, 'midiFrom')] : null;
     const midiTos = t.instrument ? [[null, 'Own instrument'], ...pick(instruments, 'midiTo')] : null;
-    const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
+    const set = (label, c) => song.setTrack(label, t.lane, c);
     const s = strip(t.group ? 'group' : 'track', {
       name: t.name, color: t.color, lane: t.lane, number: t.lane + 1, owner: t,
       input: 'Its tracks',
@@ -449,16 +449,16 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, the master (Resampling), or Link Audio (the channel chosen in Sync); heard when armed',
       outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name]), ...extChoices()], output: t.extOut && t.output == null ? `ext:${t.extOut}` : t.output,
       outputTitle: 'Where its sound goes: the master, a group, or another output of the audio interface (Ext. Out)',
-      setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, extOf(v) ? { output: null, extOut: extOf(v) } : { output: v, extOut: 0 })),
+      setOutput: (v) => song.setTrack('Audio to', t.lane, extOf(v) ? { output: null, extOut: extOf(v) } : { output: v, extOut: 0 }),
       returns, sends: t.sends, sendsPre: t.sendsPre,
       liveSends: (sends) => engine.fx(t.lane, { ...t, sends }),
-      setSends: (sends) => change('Send', (w, r) => L.setTrack(w, r, t.lane, { sends })),
-      setSendsPre: (sendsPre) => change('Send pre/post', (w, r) => L.setTrack(w, r, t.lane, { sendsPre })),
+      setSends: (sends) => song.setTrack('Send', t.lane, { sends }),
+      setSendsPre: (sendsPre) => song.setTrack('Send pre/post', t.lane, { sendsPre }),
       autoSend: (i) => { const a = L.AUTOMATABLE.find((x) => x.send === i); return a && t.automation[a.key]; },
       gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, autoGain: !!t.automation.gain, autoPan: !!t.automation.pan,
       gainAuto: t.automation.gain || null,
       live: (c) => engine.track(t.lane, { ...t, ...c }),
-      set: (c) => change(c.gain != null ? 'Volume' : c.pan != null ? 'Pan' : c.mute != null ? 'Mute' : 'Solo', (w, r) => L.setTrack(w, r, t.lane, c)),
+      set: (c) => song.setTrack(c.gain != null ? 'Volume' : c.pan != null ? 'Pan' : c.mute != null ? 'Mute' : 'Solo', t.lane, c),
       arm: t.group ? null : () => actions.toggleArm(t.lane),
       select: () => actions.selectLane(t.lane), selKey: `t${t.lane}`,
       peak: (st) => st.peaks[t.lane] || 0,
@@ -502,7 +502,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       set: (c) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: c.gain })),
       crossfader: m.crossfader, liveCrossfader: (v) => engine.crossfader(v),
       setCrossfader: (crossfader) => change('Crossfader', (w, r) => L.setMaster(w, r, { crossfader })),
-      unsolo: () => change('Unsolo all', (w, r) => unsoloAll(w, r)), soloed: anySolo(ui.tracks, returns),
+      unsolo: () => change('Unsolo all', (w, r) => unsoloAll(w, r, (c) => song.rust(c))), soloed: anySolo(ui.tracks, returns),
       select: () => actions.showMaster(), selKey: 'm',
       peak: (st, ch) => st.master?.[ch] || 0,
       cpu: (st) => st.cpu?.master || 0,
@@ -625,7 +625,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
 // Unsolo all (Live 13's button in the Main track), one undo step; false when nothing was soloed.
 export function unsoloCommand(song, change) {
   if (!song.room || !anySolo(song.tracks(), L.returnsOf(song.room))) return false;
-  change('Unsolo all', (w, r) => unsoloAll(w, r));
+  change('Unsolo all', (w, r) => unsoloAll(w, r, (c) => song.rust?.(c)));
   return true;
 }
 

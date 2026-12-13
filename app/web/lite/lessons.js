@@ -170,7 +170,7 @@ export const LESSONS = [
         show: (r) => {
           const lane = laneNamed(r, 'Chords');
           const t = r.song.tracks().find((x) => x.lane === lane);
-          r.song.change('Volume', (w, room) => r.L.setTrack(w, room, lane, { gain: (t?.gain ?? 1) * 0.7 }));
+          r.song.setTrack('Volume', lane, { gain: (t?.gain ?? 1) * 0.7 });
         },
       },
       {

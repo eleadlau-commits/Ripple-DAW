@@ -1,8 +1,11 @@
 // Renders and encodes an export off the page's thread, so Workspace stays responsive.
-import { renderTo, encode, peakOf, normalize } from './render.js';
-import { renderStems } from './stems.js';
+// The renderers are imported once the message handler is set: their imports load the song's
+// Rust module first (core/song-lib.js, a top-level await), and a message that came meanwhile
+// would find no handler.
+const ready = Promise.all([import('./render.js'), import('./stems.js')]);
 
 self.onmessage = async (e) => {
+  const [{ renderTo, encode, peakOf, normalize }, { renderStems }] = await ready;
   // A job to render here (the master, or stems: { lanes, withFx, normalise }), or audio already
   // rendered (by the desktop engine) to encode.
   const { wasm, job, format, target, rendered, stems, raw } = e.data;
