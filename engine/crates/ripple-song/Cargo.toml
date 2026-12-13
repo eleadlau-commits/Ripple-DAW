@@ -1,0 +1,11 @@
+[package]
+name = "ripple-song"
+description = "The song: the ripple/2 format (read and written as core/model.js, core/bundle.js and core/lite.js do), commands and exact undo. No I/O, no dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[[example]]
+name = "bench"

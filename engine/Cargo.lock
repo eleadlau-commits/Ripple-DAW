@@ -2259,6 +2259,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripple-song"
+version = "0.1.0"
+
+[[package]]
+name = "ripple-song-wasm"
+version = "0.1.0"
+dependencies = [
+ "ripple-song",
+]
+
+[[package]]
 name = "ripple-testara"
 version = "0.1.0"
 dependencies = [
