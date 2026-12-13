@@ -1137,8 +1137,7 @@ function selectReturn(i) {
   if (document.body.classList.contains('no-devices')) toggleDevices();
 }
 async function addReturn(kind = 'reverb') {
-  let made = null;
-  await change('Add return track', (w, r) => { made = L.addReturn(w, r, kind); });
+  const made = await song.addReturn(kind);
   if (made == null) { toast(`${L.MAX_RETURNS} return tracks is the most`); return; }
   selectReturn(made);
   toast(`Return ${L.RETURN_KEYS[made]} added: turn up its send on a track`);
@@ -1151,7 +1150,7 @@ $('master').title = 'The master chain: EQ, glue compressor, limiter and loudness
 
 knob($('master-vol'), {
   get: () => L.toDb(L.masterOf(song.room).gain), set: (db) => engine.master(L.fromDb(db)),
-  commit: (db) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: L.fromDb(db) })),
+  commit: (db) => song.setMaster('Master volume', { gain: L.fromDb(db) }),
   min: -70, max: 12, step: 0.25, reset: 0, show: dbText,
 });
 
@@ -2529,7 +2528,7 @@ add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s s
 add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });
 add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
-add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
+add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; song.removeReturn(i); } });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan, sends and device settings (right-click a device knob to automate it)', keys: ['Shift+A'], run: toggleAutomation });
 // The lane the automation commands act on: the master or the return shown, else the selected
 // track.

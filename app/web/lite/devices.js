@@ -551,7 +551,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       name.append(h('small', 'dev-note', `Return ${t.key}: what the tracks send it, then to the master`));
       const x = h('button', 'dev-btn remove-return', 'Remove');
       x.title = `Take return ${t.key} away (the sends to it go too; Ctrl+Z brings it back)`;
-      x.onclick = (e) => { e.stopPropagation(); ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, t.index)); };
+      x.onclick = (e) => { e.stopPropagation(); ui.ret = null; song.removeReturn(t.index); };
       name.append(x);
       out.push(name);
     }
@@ -2642,7 +2642,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           : `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track rests.`)
         : `❄ ${t.name} is frozen: it plays its recording; its instrument and devices${t.group ? ' and its tracks' : ''} are bypassed.`));
       const un = h('button', 'frozen-unfreeze', g ? `Unfreeze ${g.name}` : 'Unfreeze');
-      un.onclick = () => change('Unfreeze track', (w, r) => L.setFrozen(w, r, g ? inside : t.lane, null));
+      un.onclick = () => song.setFrozen('Unfreeze track', g ? inside : t.lane, null);
       banner.append(un);
       root.append(banner);
       const chain = h('div', 'frozen-chain');

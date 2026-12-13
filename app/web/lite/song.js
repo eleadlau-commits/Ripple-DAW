@@ -49,6 +49,10 @@ function readable(world, roomId) {
 const LIVE_EMIT_MS = 50;
 
 const UNDO_LIMIT = 200;
+// The fields ripple-song's setReturn and setMaster take (cmd/returns.rs RETURN_KEYS,
+// MASTER_KEYS); a return's or the master's devices go through the device commands.
+const RETURN_KEYS = new Set(['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'xfade', 'extOut', 'trackDelay', 'automation']);
+const MASTER_KEYS = new Set(['gain', 'crossfader', 'automation']);
 // The undo step an edit made outside any step becomes when it moved entries of a list
 // (keepQuiet): a plug-in's settings read back, a render setting.
 export const QUIET_STEP = 'Settings read back';
@@ -1565,10 +1569,10 @@ export class Song {
     });
   }
 
-  // Track Delay (M29 W1): track `lane` heard `ms` later (negative: earlier), as one undo step
+  // Track Delay (M29 W1; a return's too, M30): track `lane` heard `ms` later (negative: earlier), as one undo step
   // through Rust's setTrackDelay (nothing when it already has that delay).
   async setTrackDelay(lane, ms) {
-    const t = this.tracks()[lane];
+    const t = L.isReturnLane(lane) ? this.returns()[lane - L.RETURN_LANE] : this.tracks()[lane];
     const v = L.trackDelayOf(ms);
     if (!t || v === L.trackDelayOf(t.trackDelay)) return null;
     return this.command('Track Delay', { cmd: 'setTrackDelay', lane, ms: v });
@@ -1593,14 +1597,52 @@ export class Song {
   }
 
   // Mixer and routing fields of tracks (`list`: [[lane, changes], ...]) as one step: Rust's
-  // setTrack; a return, the master or other fields through lite.js's setTrack.
+  // setTrack, setReturn (a return's lane) and setMaster (the master's); other fields through
+  // lite.js's setTrack.
   async setTracks(label, list) {
-    if (!this.store || !list.every(([lane, c]) => L.isTrackLane(lane) && Object.keys(c).every((k) => L.MIXER_KEYS.has(k)))) {
+    const cmd = ([lane, changes]) => {
+      const fits = (keys) => Object.keys(changes).every((k) => keys.has(k));
+      if (L.isTrackLane(lane)) return fits(L.MIXER_KEYS) ? { cmd: 'setTrack', lane, changes } : null;
+      if (L.isReturnLane(lane)) return fits(RETURN_KEYS) ? { cmd: 'setReturn', index: lane - L.RETURN_LANE, changes } : null;
+      if (L.isMasterLane(lane)) return fits(MASTER_KEYS) ? { cmd: 'setMaster', changes } : null;
+      return null;
+    };
+    const cmds = list.map(cmd);
+    if (!this.store || cmds.some((c) => !c)) {
       return this.change(label, (w, r) => { let out = null; for (const [lane, c] of list) out = L.setTrack(w, r, lane, c); return out; });
     }
-    return this.command(label, list.map(([lane, changes]) => ({ cmd: 'setTrack', lane, changes })));
+    return this.command(label, cmds);
   }
   setTrack(label, lane, changes) { return this.setTracks(label, [[lane, changes]]); }
+
+  // M30 (ripple-song cmd/returns.rs): a return's mixer fields, the master's, a return added
+  // (`kind` 'reverb' or 'delay'; resolves with its index, or null at the most) or taken away.
+  setReturn(label, index, changes) { return this.setTracks(label, [[L.RETURN_LANE + index, changes]]); }
+  setMaster(label, changes) { return this.setTracks(label, [[L.MASTER_LANE, changes]]); }
+  addReturn(kind = 'reverb') {
+    if (!this.store) return this.change('Add return track', (w, r) => L.addReturn(w, r, kind));
+    return this.command('Add return track', { cmd: 'addReturn', kind });
+  }
+  removeReturn(index) {
+    if (!this.store) return this.change('Remove return', (w, r) => L.removeReturn(w, r, index));
+    return this.command('Remove return', { cmd: 'removeReturn', index });
+  }
+
+  // Freeze and Flatten (M30, ripple-song cmd/freeze.rs): track `lane` frozen with its render
+  // (`frozen`; `members`: a group's tracks' renders) or unfrozen (null); a frozen track
+  // flattened (`seconds`: its recording's length), resolving with its new clip (or true).
+  // Inside a change() (bounce.js) the same commands go through song.rust.
+  setFrozen(label, lane, frozen, members = {}) {
+    if (!this.store) return this.change(label, (w, r) => L.setFrozen(w, r, lane, frozen, members));
+    this.keepQuiet({ lists: true }); // the clips the freeze was made from, as the copy has them
+    return this.command(label, { cmd: 'setFrozen', lane, frozen, members });
+  }
+  flattenTrack(label, lane, seconds) {
+    const c = { cmd: 'flattenTrack', lane, ...(seconds != null ? { seconds } : {}) };
+    if (!this.store) return this.change(label, (w, r) => L.flattenTrack(w, r, lane, seconds != null ? { seconds } : {}));
+    this.keepQuiet({ lists: true }); // its clips (to the bin), as the copy has them
+    return this.command(label, c);
+  }
 
   // A Rust command (docs/song.md; or a list of them) as one undoable step, the page's copy
   // following what it changed. Returns what the command returns. `then(result)`: the page's own
@@ -1640,13 +1682,11 @@ export class Song {
 
   // Envelopes written ([[lane, key, points], ...], core/lite.js setAutomation) as one undoable
   // step, after `fn` (an edit in JS, or null) and the Rust commands `cmds` (e.g. the clips'
-  // moves the envelopes follow). A track's is ripple-song's setAutomation (M29); a return's or the
-  // master's still edits the page's copy (not ported yet).
+  // moves the envelopes follow): ripple-song's setAutomation, a track's (M29), a return's or the
+  // master's (M30).
   async writeAutomation(label, writes, fn = null, cmds = []) {
-    const track = (l) => Number.isInteger(l) && l >= 0 && l < L.MAX_TRACKS;
-    const page = writes.filter(([l]) => !track(l));
-    const both = page.length ? (w, r) => { const out = fn?.(w, r); for (const [l, k, p] of page) L.setAutomation(w, r, l, k, p); return out; } : fn;
-    return this.edit(label, both, [...cmds, ...writes.filter(([l]) => track(l)).map(([lane, key, points]) => ({ cmd: 'setAutomation', lane, key, points }))]);
+    if (!this.store) return this.change(label, (w, r) => { const out = fn?.(w, r); for (const [l, k, p] of writes) L.setAutomation(w, r, l, k, p); return out; });
+    return this.edit(label, fn, [...cmds, ...writes.map(([lane, key, points]) => ({ cmd: 'setAutomation', lane, key, points }))]);
   }
 
   // One step: `run` makes it (in Rust, the copy in step) → { result, changed }. Refused (a
