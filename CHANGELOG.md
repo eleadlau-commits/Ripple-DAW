@@ -15,6 +15,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Export Tempo and Time Signatures: Export adds `<name> tempo.mid` with the range's tempo map and meters, so the audio lines up in another DAW.
 - Separate to Stems takes only what a clip plays; Separate Stems for Time Selection only what the selection covers.
 - Pick which stems to make; Merge to Single Track sums two or three of them into one track.
+- Bounce as in Live 12: Bounce Track in Place, Bounce to New Track (Ctrl+B), group bounces and Paste Bounced Audio. Bounces sound exactly as the song did.
 
 ## M26 · December 2026
 

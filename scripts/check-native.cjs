@@ -24,21 +24,26 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     samples += 1;
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ id: samples }) });
   });
-  // An export rendered by the stand-in engine: a quiet tone of the frames asked for.
+  // An export rendered by the stand-in engine: a quiet tone of the frames asked for, silent for
+  // its last 200 ms as a song that has rung out is (a freeze renders again, with a longer tail,
+  // while its render still sounds at the end: freeze.js ringsOut).
   await page.route('**/render', async (route) => {
     const n = await page.evaluate(() => window.__render.frames);
     const b = Buffer.alloc(4 + 8 * n);
     b.writeUInt32LE(n, 0);
-    for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(((i % n) * 2 * Math.PI * 440) / 48000), 4 + 4 * i);
+    const quiet = n > 48000 ? n - 9600 : n;
+    for (let i = 0; i < 2 * n; i++) b.writeFloatLE((i % n) < quiet ? 0.1 * Math.sin(((i % n) * 2 * Math.PI * 440) / 48000) : 0, 4 + 4 * i);
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
-  // A stem of the kept render (stems in one pass): stem i a tone at 0.1 * (i + 1).
+  // A stem of the kept render (stems in one pass): stem i a tone at 0.1 * (i + 1), silent for
+  // its last 200 ms too (a freeze's render is its track's stem).
   await page.route('**/stem?*', async (route) => {
     const i = Number(new URL(route.request().url()).searchParams.get('i'));
     const n = await page.evaluate(() => window.__render.frames);
     const b = Buffer.alloc(4 + 8 * n);
     b.writeUInt32LE(n, 0);
-    for (let k = 0; k < 2 * n; k++) b.writeFloatLE(0.1 * (i + 1) * Math.sin(((k % n) * 2 * Math.PI * 220) / 48000), 4 + 4 * k);
+    const quiet = n > 48000 ? n - 9600 : n;
+    for (let k = 0; k < 2 * n; k++) b.writeFloatLE((k % n) < quiet ? 0.1 * (i + 1) * Math.sin(((k % n) * 2 * Math.PI * 220) / 48000) : 0, 4 + 4 * k);
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
   // An export's file, written by the app into the song's Exports folder.

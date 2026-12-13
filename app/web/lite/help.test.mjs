@@ -257,6 +257,7 @@ const MERGED = {
     ['W6 Automation from the keyboard', /Automation from the keyboard/],
     ['W6 Export Tempo and Time Signatures', /Export Tempo and Time Signatures/],
     ['W3 Stem separation as in Live 12.4', /Separate Stems for Time Selection/],
+    ['W2 The bounce family', /Bounce Track in Place/],
   ],
 };
 
