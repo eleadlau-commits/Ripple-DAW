@@ -215,6 +215,64 @@ pub struct DrumBuss {
     ex: [f32; 2],
     res: [f32; 2],
     gains: [f32; 2],
+    /// Everything the settings and the rate fix, worked out when either changes.
+    k: Coefs,
+}
+
+/// What [`DrumBuss::process`] reads per frame that only the settings and the rate decide:
+/// worked out in `set`, not per block. (Worked out per block they cost 13% at 64 tracks: the
+/// compiler sank the `exp` of the envelopes' coefficients into the per-frame branches that
+/// choose between them, so it ran per frame; M28 performance referee.)
+#[derive(Debug, Clone, Copy)]
+struct Coefs {
+    trim: f32,
+    drive: f32,
+    makeup: f32,
+    damp: SvfCoefs,
+    a_split: f32,
+    a_crunch: f32,
+    fa: f32,
+    fr: f32,
+    sa: f32,
+    sr: f32,
+    comp_a: f32,
+    comp_r: f32,
+    b1: f32,
+    b2: f32,
+    b_in: f32,
+    a_ex: f32,
+    gains: [f32; 2],
+}
+
+impl Coefs {
+    fn new(s: &DrumBussSettings, fs: f32) -> Self {
+        let one_pole = |f: f32| one_pole_at(f, fs);
+        let (drive, makeup) = drive_gains(s.curve(), s.drive);
+        let w = std::f32::consts::TAU * s.boom_freq / fs;
+        let r = boom_radius_at(s.boom_decay, fs);
+        Self {
+            trim: db_to_gain(s.trim_db),
+            drive,
+            makeup,
+            damp: SvfCoefs::new(svf_g_at(s.damp, fs), svf_k(0.3)),
+            a_split: one_pole(100.0),
+            a_crunch: one_pole(1500.0),
+            fa: one_pole(1000.0),
+            fr: one_pole(40.0),
+            sa: one_pole(60.0),
+            sr: one_pole(8.0),
+            comp_a: one_pole(400.0),
+            comp_r: one_pole(6.0),
+            b1: 2.0 * r * w.cos(),
+            b2: -r * r,
+            // A hit's low end (its area, frames x level) sets the ring's level: an impulse of
+            // area A rings at about A b_in / sin w, so scaling by w² makes a kick ring at about
+            // its own level whatever the note.
+            b_in: 3.0 * w * w * s.boom,
+            a_ex: one_pole(s.boom_freq * 1.5),
+            gains: DrumBuss::gains(s),
+        }
+    }
 }
 
 impl Default for DrumBuss {
@@ -239,6 +297,7 @@ impl DrumBuss {
             ex: [0.0; 2],
             res: [0.0; 2],
             gains: [0.0; 2],
+            k: Coefs::new(&DrumBussSettings::default(), fs),
         }
     }
 
@@ -257,6 +316,7 @@ impl DrumBuss {
             self.gains = Self::gains(s);
         }
         self.s = *s;
+        self.k = Coefs::new(s, self.fs);
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -265,28 +325,27 @@ impl DrumBuss {
         }
         let s = self.s;
         let n = left.len();
-        let trim = db_to_gain(s.trim_db);
+        let Coefs {
+            trim,
+            drive,
+            makeup,
+            damp,
+            a_split,
+            a_crunch,
+            fa,
+            fr,
+            sa,
+            sr,
+            comp_a,
+            comp_r,
+            b1,
+            b2,
+            b_in,
+            a_ex,
+            gains: to,
+        } = self.k;
         let curve = s.curve();
-        let (drive, makeup) = drive_gains(curve, s.drive);
-        let fs = self.fs;
-        let one_pole = |f: f32| one_pole_at(f, fs);
-        let damp = SvfCoefs::new(svf_g_at(s.damp, fs), svf_k(0.3));
         let damp_on = s.damp < 19_900.0;
-        let a_split = one_pole(100.0);
-        let a_crunch = one_pole(1500.0);
-        let (fa, fr) = (one_pole(1000.0), one_pole(40.0));
-        let (sa, sr) = (one_pole(60.0), one_pole(8.0));
-        let comp_a = one_pole(400.0);
-        let comp_r = one_pole(6.0);
-        let w = std::f32::consts::TAU * s.boom_freq / fs;
-        let r = boom_radius_at(s.boom_decay, fs);
-        let (b1, b2) = (2.0 * r * w.cos(), -r * r);
-        // A hit's low end (its area, frames x level) sets the ring's level: an impulse of area A
-        // rings at about A b_in / sin w, so scaling by w² makes a kick ring at about its own
-        // level whatever the note.
-        let b_in = 3.0 * w * w * s.boom;
-        let a_ex = one_pole(s.boom_freq * 1.5);
-        let to = Self::gains(&s);
         let from = self.gains;
         for i in 0..n {
             let t = (i + 1) as f32 / n as f32;
@@ -512,6 +571,51 @@ mod tests {
         v[0] = 1.0;
         v[9] = 500.0;
         assert_eq!(DrumBussSettings::from_floats(&v).unwrap().boom_freq, 120.0);
+    }
+
+    #[test]
+    fn a_change_while_it_plays_is_heard_in_the_next_block() {
+        // Its coefficients are worked out in `set` (not per block): every setting that moves
+        // one must reach the next block. Clicks over a quiet tone.
+        let x: Vec<f32> = clicks()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c + 0.1 * (i as f32 * 0.05).sin())
+            .collect();
+        let block = |d: &mut DrumBuss, from: usize| {
+            let (mut l, mut r) = (x[from..from + 128].to_vec(), x[from..from + 128].to_vec());
+            d.process(&mut l, &mut r);
+            l
+        };
+        let base = DrumBussSettings {
+            transients: 0.5,
+            crunch: 0.3,
+            boom: 0.5,
+            damp: 9000.0,
+            ..plain()
+        };
+        let moved = [
+            DrumBussSettings { trim_db: -6.0, ..base },
+            DrumBussSettings { drive: 0.8, ..base },
+            DrumBussSettings { drive_type: 2, drive: 0.5, ..base },
+            DrumBussSettings { damp: 1000.0, ..base },
+            DrumBussSettings { boom_freq: 100.0, ..base },
+            DrumBussSettings { boom_decay: 1.0, ..base },
+            DrumBussSettings { boom: 1.0, ..base },
+            DrumBussSettings { mix: 0.5, ..base },
+            DrumBussSettings { output_db: -6.0, ..base },
+        ];
+        for s in moved {
+            let mut kept = DrumBuss::default();
+            kept.set(&base);
+            let mut changed = kept;
+            // Past the first click, so Boom rings and the envelopes have moved.
+            for i in 0..20 {
+                assert_eq!(block(&mut kept, i * 128), block(&mut changed, i * 128));
+            }
+            changed.set(&s);
+            assert_ne!(block(&mut kept, 20 * 128), block(&mut changed, 20 * 128), "{s:?}");
+        }
     }
 
     #[test]

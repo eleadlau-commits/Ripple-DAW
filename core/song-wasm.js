@@ -8,8 +8,20 @@
 //   s.apply({ cmd: 'addClip', lane: 0, at: 2, media: 'm-1', seconds: 3 });
 //   s.undo(); s.redo(); s.save(); s.snapshot(); s.read({ target: 'room', path: ['tempo'] });
 
+// A Response is compiled as it downloads (the page waits on this module at startup: M28
+// performance referee); served without the wasm MIME type it is read whole first.
+async function instantiate(source) {
+  if (!(source instanceof Response)) return WebAssembly.instantiate(source, {});
+  if (WebAssembly.instantiateStreaming && /application\/wasm/.test(source.headers.get('content-type') || '')) {
+    try {
+      return await WebAssembly.instantiateStreaming(source.clone(), {});
+    } catch { /* read whole below */ }
+  }
+  return WebAssembly.instantiate(await source.arrayBuffer(), {});
+}
+
 export async function loadSong(source) {
-  const { instance } = await WebAssembly.instantiate(source instanceof Response ? await source.arrayBuffer() : source, {});
+  const { instance } = await instantiate(source);
   const x = instance.exports;
   const enc = new TextEncoder(), dec = new TextDecoder();
   const put = (text) => {

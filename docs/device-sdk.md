@@ -59,6 +59,11 @@ rate from their context:
   ring's mask comes from its length;
 - per-frame constants tuned at 48 kHz (a DC blocker's 0.995) go through `rescale_pole` /
   `dc_pole`, which return them unchanged at 48 kHz;
+- coefficients are worked out when the settings change (`set`), not per block: per block, from
+  a runtime `fs`, the compiler can sink a library `exp` into the per-frame branches that pick
+  between two coefficients (Drum Buss ran 13% slower so; M28 performance referee). A ring sized
+  for the rate is indexed as a slice of exactly its length (`&mut ring[..=mask]`, every index
+  masked), so its reads need no bounds checks, as a fixed-size array's didn't;
 - `X::new()` and `Default` stay at the standard rate, and every rate-dependent helper keeps its
   old name (standard rate) beside an `_at(.., fs)` twin, so the tests did not change.
 

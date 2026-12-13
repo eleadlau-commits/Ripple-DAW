@@ -182,7 +182,7 @@ pub struct Resonators {
     fs: f32,
     s: ResonatorsSettings,
     /// The delay lines, each a power of two (as long in time as [`LINE`] at the standard rate).
-    lines: Vec<Vec<f32>>,
+    lines: [Vec<f32>; RESONATOR_COUNT],
     at: usize,
     /// Per resonator: its period (frames), loop gain, input level, damping state, pan side.
     period: [f32; RESONATOR_COUNT],
@@ -208,7 +208,7 @@ impl Resonators {
         let mut r = Self {
             fs,
             s: ResonatorsSettings::default(),
-            lines: vec![vec![0.0; ring_for(LINE, fs)]; RESONATOR_COUNT],
+            lines: std::array::from_fn(|_| vec![0.0; ring_for(LINE, fs)]),
             at: 0,
             period: [100.0; RESONATOR_COUNT],
             fb: [0.0; RESONATOR_COUNT],
@@ -287,6 +287,7 @@ impl Resonators {
         let len = self.lines[0].len();
         let mask = len - 1;
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let at = self.at & mask;
             let mut x = 0.5 * (*l + *r);
             if let Some(k) = kind {
                 x = self.filter.tick(&self.filter_c, k, x);
@@ -296,21 +297,23 @@ impl Resonators {
                 if self.level[k] == 0.0 {
                     continue;
                 }
-                let line = &mut self.lines[k];
+                // Exactly the ring, every index masked: no bounds checks per read (its length
+                // follows the rate since M28; M28 performance referee).
+                let line = &mut self.lines[k][..=mask];
                 // The sound a period ago, read between frames.
                 let p = self.period[k];
                 let i = p as usize;
                 let t = p - i as f32;
-                let a = line[(self.at + len - i) & mask];
-                let b = line[(self.at + len - i - 1) & mask];
+                let a = line[(at + len - i) & mask];
+                let b = line[(at + len - i - 1) & mask];
                 let back = a + (b - a) * t;
                 self.damp[k] += self.damp_a * (back - self.damp[k]);
                 let y = x * self.level[k] + self.fb[k] * self.damp[k];
-                line[self.at] = y;
+                line[at] = y;
                 ol += y * self.side[k][0];
                 or += y * self.side[k][1];
             }
-            self.at = (self.at + 1) & mask;
+            self.at = (at + 1) & mask;
             *l = *l * dry + ol * wet;
             *r = *r * dry + or * wet;
         }
