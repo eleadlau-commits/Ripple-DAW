@@ -1167,8 +1167,6 @@ impl SandboxControl {
         }
     }
 
-    /// Whether the plug-in has a window of its own that its sandbox can show (on Windows;
-    /// elsewhere only the test plug-in's headless one).
     /// Its sidechain input and extra outputs (W1), as its sandbox read them.
     pub fn buses(&self) -> crate::Buses {
         self.ask("buses")
@@ -1176,6 +1174,8 @@ impl SandboxControl {
             .unwrap_or_default()
     }
 
+    /// Whether the plug-in has a window of its own that its sandbox can show (on Windows;
+    /// elsewhere only the test plug-in's headless one).
     pub fn has_editor(&self) -> bool {
         self.ask("haseditor").as_deref() == Some("1")
     }

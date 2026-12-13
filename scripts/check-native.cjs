@@ -872,14 +872,14 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(() => { ripple.mixer.setOpen(false); window.__outputs = 2; localStorage.removeItem('ripple.cueOut'); });
 
     // W1: a multi-output instrument (Organ: outs 3-4 and 5) on track 6 lists its outputs on its
-    // plug-in row; track 7's Audio From picks track 6, then "Organ 3-4" beside the taps: the
+    // plug-in row; track 7 (an audio track for this) in its Audio From picks track 6, then "Organ 3-4" beside the taps: the
     // route tells the engine (out 0), the song keeps it, the row names the track that plays
     // it. A plug-in with a sidechain input (Verb) on track 2 picks track 1 as its key: the
     // devices message names the sidechain its slot hears, the route its source. Undone, both go.
     {
       const mark = await page.evaluate(() => ripple.song.undos.length);
       await page.evaluate(() => { window.__sent.length = 0; if (ripple.ui.playing) ripple.commands.run('play'); });
-      await page.evaluate(() => ripple.song.change('Organ', (w, r) => { ripple.L.setInstrument(w, r, 5, 'synth'); return ripple.L.setPlugin(w, r, 5, -1, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', instrument: true }); }));
+      await page.evaluate(() => ripple.song.change('Organ', (w, r) => { ripple.L.setInstrument(w, r, 5, 'synth'); ripple.L.setInstrument(w, r, 6, null); return ripple.L.setPlugin(w, r, 5, -1, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', instrument: true }); }));
       await page.waitForFunction(() => ripple.song.pluginBuses.get('5:-1')?.outs.length === 2, null, { timeout: 5000 });
       await page.evaluate(() => { ripple.ui.lane = 5; ripple.ui.sel = new Set(); ripple.ui.master = false; ripple.ui.ret = null; });
       await page.waitForSelector('#devices .plug-outs[data-slot="-1"] .plug-out[data-out="0"]');
