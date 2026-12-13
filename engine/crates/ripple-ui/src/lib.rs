@@ -10,6 +10,7 @@ pub mod app;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 pub mod bridge;
+pub mod clips;
 pub mod commands;
 pub mod mirror;
 pub mod open;
