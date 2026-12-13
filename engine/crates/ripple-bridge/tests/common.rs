@@ -91,7 +91,10 @@ pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
     let pick = |rng: &mut Rng, l: &[String]| l.get(rng.below(l.len() as u64) as usize).cloned();
     let media = ["m-kick", "m-bass", "m-pad", "m-idea"][rng.below(4) as usize];
     let r = rng.unit();
-    let k = rng.below(30);
+    let k = rng.below(44);
+    if k >= 30 {
+        return device_edit(song, rng, k - 30, lane, r);
+    }
     let cmd = match k {
         0 => format!(
             r#"{{"cmd":"setTrack","lane":{lane},"changes":{{"gain":{:.3}}}}}"#,
@@ -215,6 +218,9 @@ pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
             if r < 0.5 { "A" } else { "B" }
         ),
         27 | 28 => {
+            if std::env::var("BRIDGE_PRINT").is_ok() {
+                eprintln!("{}", if k == 27 { "undo" } else { "redo" });
+            }
             if k == 27 {
                 song.undo();
             } else {
@@ -227,12 +233,155 @@ pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
             r * 20.0 - 10.0
         ),
     };
+    applied(song, &cmd)
+}
+
+fn applied(song: &mut Song, cmd: &str) -> SongChange {
+    if std::env::var("BRIDGE_PRINT").is_ok() {
+        eprintln!("{cmd}");
+    }
     let mut change = SongChange::default();
-    if let Ok(answer) = song.apply(&json::parse(&cmd).expect(&cmd)) {
+    if let Ok(answer) = song.apply(&json::parse(cmd).expect(cmd)) {
         change.note_answer(&answer);
     }
     change.ops = song.take_log();
     change
+}
+
+/// Effects and racks the device edits insert: those whose sound depends only on what they were
+/// told and heard. (Not the ones with a free-running LFO or noise, such as Chorus, Phaser,
+/// Auto Filter, Redux, Erosion, the Vocoder's noise or MIDI Random, nor Gate, which a new one opens from where one that heard silence holds shut: they run on while the engine is stopped, so an engine that
+/// ran longer holds another phase and the two renders differ by it, as two page engines do.)
+const EFFECTS: [&str; 14] = [
+    "eq", "comp", "saturator", "reverb", "delay", "eqThree", "channelEq", "rack", "eq8",
+    "utility", "limiter", "overdrive", "glue", "cabinet",
+];
+/// Instruments `setInstrument` puts on a track.
+const INSTRUMENTS: [&str; 9] = [
+    "synth", "sampler", "drums", "wavetable", "drift", "fm", "analog", "mallet", "electric",
+];
+
+/// The devices (ids, kinds) of the owner on `lane` (a track, a return, the master).
+fn devices_of(song: &Song, lane: f64) -> Vec<(String, String)> {
+    ripple_bridge::registry::install();
+    let Ok(o) = ripple_song::devices::song_owners(song) else {
+        return vec![];
+    };
+    let owner = if lane == 65535.0 {
+        Some(&o.master)
+    } else if lane >= 4096.0 {
+        o.returns.get(lane as usize - 4096)
+    } else {
+        o.tracks.iter().find(|t| t.lane == lane)
+    };
+    fn walk(list: &[Value], out: &mut Vec<(String, String)>) {
+        for d in list {
+            let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            out.push((s("id"), s("kind")));
+            for c in d.get("chains").and_then(Value::as_arr).into_iter().flatten() {
+                walk(c.get("devices").and_then(Value::as_arr).map_or(&[], |v| v), out);
+            }
+        }
+    }
+    let mut out = vec![];
+    if let Some(o) = owner {
+        walk(&o.devices, &mut out);
+    }
+    out
+}
+
+/// One random device edit (M29-M31's families): devices inserted, set, moved, removed and
+/// grouped on tracks, returns and the master; racks with chains, macros mapped and turned;
+/// instruments chosen and set; MIDI effects; device automation.
+fn device_edit(song: &mut Song, rng: &mut Rng, k: u64, lane: u64, r: f64) -> SongChange {
+    ripple_bridge::registry::install();
+    let owner = match rng.below(6) {
+        0 => 4096.0 + rng.below(2) as f64,
+        1 => 65535.0,
+        _ => lane as f64,
+    };
+    let have = devices_of(song, owner);
+    let pick = |rng: &mut Rng| have.get(rng.below(have.len().max(1) as u64) as usize).cloned();
+    let rack = have.iter().find(|(_, kind)| kind == "rack").map(|(id, _)| id.clone());
+    let effect = EFFECTS[rng.below(EFFECTS.len() as u64) as usize];
+    // (Not Dry/Wet: a change of it ramps over the next block the device hears, and a device
+    // nothing reaches isn't run, so it ramps when sound comes, where a fresh engine's device
+    // starts at the value.)
+    let field = ["drive", "size", "threshold", "time", "mid"][rng.below(5) as usize];
+    let n = rng.below(4);
+    let cmd = match k {
+        0 | 1 => format!(r#"{{"cmd":"insertDevice","lane":{owner},"kind":"{effect}","index":{n}}}"#),
+        2 => match pick(rng) {
+            Some((id, _)) => format!(
+                r#"{{"cmd":"setDevice","lane":{owner},"id":"{id}","changes":{{"on":{},"drive":{:.1},"mid":{:.1},"size":{:.2},"time":{:.2},"threshold":{:.1}}}}}"#,
+                r > 0.2,
+                r * 20.0,
+                r * 12.0 - 6.0,
+                r,
+                r,
+                -r * 30.0
+            ),
+            None => return SongChange::default(),
+        },
+        3 => match pick(rng) {
+            Some((id, _)) => format!(r#"{{"cmd":"deleteDevice","lane":{owner},"id":"{id}"}}"#),
+            None => return SongChange::default(),
+        },
+        4 => match pick(rng) {
+            Some((id, _)) => format!(r#"{{"cmd":"placeDevice","lane":{owner},"id":"{id}","index":{n}}}"#),
+            None => return SongChange::default(),
+        },
+        5 => match pick(rng) {
+            Some((id, _)) => format!(r#"{{"cmd":"groupDevices","lane":{owner},"ids":["{id}"]}}"#),
+            None => return SongChange::default(),
+        },
+        6 => match &rack {
+            Some(rk) => format!(
+                r#"{{"cmd":"insertDevice","lane":{owner},"kind":"{effect}","into":{{"rack":"{rk}","chain":0}}}}"#
+            ),
+            None => format!(r#"{{"cmd":"insertDevice","lane":{owner},"kind":"rack"}}"#),
+        },
+        7 => match (&rack, pick(rng)) {
+            (Some(rk), Some((id, _))) if &id != rk => format!(
+                r#"{{"cmd":"mapMacro","lane":{owner},"rack":"{rk}","macro":{n},"device":"{id}","field":"{field}"}}"#
+            ),
+            _ => return SongChange::default(),
+        },
+        8 => match &rack {
+            Some(rk) => format!(
+                r#"{{"cmd":"setMacro","lane":{owner},"rack":"{rk}","macro":{n},"changes":{{"value":{r:.2}}}}}"#
+            ),
+            None => return SongChange::default(),
+        },
+        9 => format!(
+            r#"{{"cmd":"setInstrument","lane":{lane},"kind":"{}"}}"#,
+            INSTRUMENTS[rng.below(INSTRUMENTS.len() as u64) as usize]
+        ),
+        10 => format!(
+            r#"{{"cmd":"setTrackInstrument","lane":{lane},"changes":{{"instrument":{{"cutoff":{},"attack":{:.3},"gain":{:.2}}}}}}}"#,
+            (200.0 + r * 8000.0).round(),
+            r * 0.2,
+            0.3 + r
+        ),
+        11 => format!(
+            r#"{{"cmd":"addMidiFx","lane":{lane},"key":"{}"}}"#,
+            ["midiArp", "midiChord", "midiScale", "midiLength", "midiPitch", "midiVelocity"]
+                [rng.below(6) as usize]
+        ),
+        12 => match pick(rng) {
+            Some((id, _)) => format!(
+                r#"{{"cmd":"setAutomation","lane":{owner},"key":"dev:{id}:{field}","points":[[0,{:.2}],[2,{:.2}]]}}"#,
+                r,
+                1.0 - r
+            ),
+            None => return SongChange::default(),
+        },
+        _ => match pick(rng) {
+            Some((id, _)) => format!(r#"{{"cmd":"duplicateDevice","lane":{owner},"id":"{id}"}}"#),
+            None => return SongChange::default(),
+        },
+    };
+    applied(song, &cmd)
 }
 
 /// Plays a bridge's engine from the start for `frames` (a manual one).

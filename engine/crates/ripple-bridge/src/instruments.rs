@@ -5,7 +5,7 @@
 //! Wavetable, Drift, FM) and every registered one (rl_synth3: Analog, Electric, ...), on the
 //! track's lane or, under an Instrument or Drum Rack, on each chain's lane.
 
-use crate::devices::{chain_instrument, chain_lane, top_instrument, CHAIN_LANE};
+use crate::devices::{chain_instrument, chain_lane, top_instrument, CHAINS_PER_TRACK, CHAIN_LANE};
 use crate::msg::Synth;
 use crate::registry::{data, merged};
 use crate::sync::synth_of;
@@ -362,8 +362,11 @@ impl InstMemory {
         if self.instruments.get(&lane) == Some(&key) {
             return None;
         }
-        self.instruments.insert(lane, key);
-        if synth.is_none() && lane >= CHAIN_LANE {
+        let was = self.instruments.insert(lane, key);
+        let other_kind = was.is_some_and(|w| w.rsplit_once('|').map(|x| x.1) != Some(kind));
+        // A chain lane let go of, or another instrument on the lane: what the last one was
+        // told is forgotten (sent again if it comes back; a fresh engine's memory).
+        if (synth.is_none() && lane >= CHAIN_LANE) || other_kind {
             self.sampled.retain(|k, _| sampled_lane(k) != Some(lane));
             self.wavetables.remove(&lane);
             self.synth2s.remove(&lane);
@@ -506,7 +509,12 @@ impl InstMemory {
 
     /// Lanes at or past `count` (below the returns) forgotten, as a fresh engine's.
     pub fn forget_from(&mut self, count: usize) {
-        let gone = |l: usize| l >= count && l < 0x1000;
+        // A track's lane, or one of its chains' (chainLane).
+        let gone = |l: usize| {
+            (l >= count && l < 0x1000)
+                || (l >= CHAIN_LANE && (l - CHAIN_LANE) / CHAINS_PER_TRACK >= count)
+        };
+        self.chain_lanes.retain(|l, _| !gone(*l));
         self.instruments.retain(|l, _| !gone(*l));
         self.sampled.retain(|k, _| !sampled_lane(k).is_some_and(gone));
         self.wavetables.retain(|l, _| !gone(*l));

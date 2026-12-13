@@ -33,12 +33,13 @@ fn an_incremental_sync_equals_a_fresh_one() {
         let mut rng = Rng::new(seed + run);
         let mut live = manual();
         live.open_song(&song);
-        for step in 0..STEPS {
+        let steps = std::env::var("BRIDGE_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEPS);
+        for step in 0..steps {
             let change = random_edit(&mut song, &mut rng);
             relanes += change.relanes.len();
             live.song_changed(&song, &change);
             live.process(128); // the engine takes what was sent (stopped: silent)
-            if step % 20 == 19 || step == STEPS - 1 {
+            if step % 20 == 19 || step == steps - 1 {
                 let mut fresh = manual();
                 fresh.open_song(&song);
                 let (a, b) = (live.sync_state().memory(), fresh.sync_state().memory());
@@ -53,13 +54,17 @@ fn an_incremental_sync_equals_a_fresh_one() {
             }
         }
         let mut fresh = manual();
+        if std::env::var("BRIDGE_PRINT").is_ok() {
+            eprintln!("FRESH");
+        }
         fresh.open_song(&song);
         let a = play_from_start(&mut live, 48_000 * 4);
         let b = play_from_start(&mut fresh, 48_000 * 4);
         assert!(rms(&b.left) + rms(&b.right) >= 0.0);
         if let Some(i) = first_difference(&a, &b) {
+            let most = a.left.iter().zip(&b.left).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
             panic!(
-                "seed {}: the engines differ from frame {i} ({} / {} vs {} / {})",
+                "seed {}: the engines differ from frame {i} ({} / {} vs {} / {}; at most {most})",
                 seed + run,
                 a.left[i],
                 a.right[i],

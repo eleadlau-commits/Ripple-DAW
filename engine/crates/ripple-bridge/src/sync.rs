@@ -225,7 +225,9 @@ pub struct SongSync {
     inst: InstMemory,
     /// Each owner's device slots and its devices message as sent (engine.js devicesKey).
     slots: HashMap<usize, DeviceSlots>,
-    devices_sent: HashMap<usize, String>,
+    /// Per lane: the devices message as sent, and as a fresh engine's slots would number it
+    /// (what [`SongSync::memory`] compares: slots are kept per device, so they depend on history).
+    devices_sent: HashMap<usize, (String, String)>,
     probes: Probes,
     /// The master's fixed chain as sent (engine.js masterKey).
     master_fx: Option<String>,
@@ -1077,12 +1079,19 @@ impl SongSync {
             ids.iter()
                 .filter_map(|id| self.placed.get(id).map(|p| p.lane)),
         );
-        // A crossfade changes its neighbour: such tracks are compared whole.
-        let faded: HashSet<usize> = all
+        // A crossfade changes its neighbour: such tracks are compared whole (those with one
+        // now, and those the engine plays one on: its clip may have gone).
+        let mut faded: HashSet<usize> = all
             .iter()
             .filter(|c| c.xfade > 0.0)
             .map(|c| c.lane)
             .collect();
+        faded.extend(
+            self.placed
+                .values()
+                .filter(|p| p.key.power_in || p.key.power_out)
+                .map(|p| p.lane),
+        );
         let whole: HashSet<usize> = lanes.intersection(&faded).copied().collect();
         // Crossfades are worked out per track, so each track's clips go together.
         let clips: Vec<AudioClip> = all
@@ -1271,7 +1280,7 @@ impl SongSync {
         auto: &[(usize, Vec<[f64; 3]>)],
     ) {
         // Mixer envelopes and devices' are brought in line apart (devices' after the devices).
-        self.send_envelopes(sink, lane, auto, false);
+        let _ = self.send_envelopes(sink, lane, auto, false);
     }
 
     /// The envelopes of one owner's mixer (`units` false) or devices (true) brought in line.
@@ -1281,7 +1290,8 @@ impl SongSync {
         lane: usize,
         auto: &[(usize, Vec<[f64; 3]>)],
         units: bool,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         let mut params: Vec<usize> = self
             .auto_placed
             .keys()
@@ -1306,6 +1316,17 @@ impl SongSync {
             } else {
                 self.auto_placed.insert((lane, param), points.clone());
             }
+            changed = true;
+            if units {
+                // The devices' numbers go again (the caller sends them after).
+                self.devices_sent.remove(&lane);
+                sink.send(EngineMsg::Automation {
+                    track: lane,
+                    param,
+                    points,
+                });
+                continue;
+            }
             self.track_sent.remove(&lane);
             self.sends_sent.remove(&lane);
             if lane == MASTER_TRACK {
@@ -1324,6 +1345,7 @@ impl SongSync {
                 points,
             });
         }
+        changed
     }
 
     /// engine.js devices: an owner's device chain, sent when its message changed.
@@ -1331,10 +1353,17 @@ impl SongSync {
         let slots = self.slots.entry(lane).or_default();
         let body = dev::devices_message(devices, slots, &mut self.probes, ctx);
         let key = body.to_string();
-        if self.devices_sent.get(&lane) == Some(&key) {
+        if self.devices_sent.get(&lane).map(|k| &k.0) == Some(&key) {
             return;
         }
-        self.devices_sent.insert(lane, key);
+        let fresh = dev::devices_message(
+            devices,
+            &mut DeviceSlots::default(),
+            &mut Probes::default(),
+            ctx,
+        );
+        self.devices_sent.insert(lane, (key, fresh.to_string()));
+        if std::env::var("BRIDGE_DBG").is_ok_and(|v| v == lane.to_string()) { eprintln!("DEV {lane} {}", self.devices_sent[&lane].0); }
         let mut m = serde_json::json!({ "type": "devices", "track": lane });
         if let (Some(o), serde_json::Value::Object(b)) = (m.as_object_mut(), body) {
             o.extend(b);
@@ -1344,12 +1373,15 @@ impl SongSync {
 
     /// The devices' parameters' envelopes of an owner (song.js autoTargets' device keys, by
     /// their engine slots): after its devices are in the engine; those whose device or slot
-    /// went are taken off (dropStaleUnits).
+    /// went are taken off (dropStaleUnits). One that changed leaves its parameter where the
+    /// envelope had it, so the devices' numbers go again right after.
     fn send_unit_automation(
         &mut self,
         sink: &mut dyn Sink,
         lane: usize,
         auto: &[(String, Vec<[f64; 3]>)],
+        devices: &[Value],
+        ctx: &DevCtx,
     ) {
         let slots = self.slots.get(&lane);
         let list: Vec<(usize, Vec<[f64; 3]>)> = auto
@@ -1361,7 +1393,9 @@ impl SongSync {
                 Some((p, pts.clone()))
             })
             .collect();
-        self.send_envelopes(sink, lane, &list, true);
+        if self.send_envelopes(sink, lane, &list, true) {
+            self.send_devices(sink, lane, devices, ctx);
+        }
     }
 
     /// song.js syncInstruments and syncTarget: a track's instruments, each on its lane, with
@@ -1555,7 +1589,7 @@ impl SongSync {
         let auto = ripple_song::automation::automation_of(saved.get("automation"));
         let ctx = DevCtx::of(&auto, None);
         self.send_devices(sink, MASTER_TRACK, devices, &ctx);
-        self.send_unit_automation(sink, MASTER_TRACK, &device_automation(&auto));
+        self.send_unit_automation(sink, MASTER_TRACK, &device_automation(&auto), devices, &ctx);
     }
 
     fn send_route(sink: &mut dyn Sink, lane: usize, r: Option<&RouteKey>) {
@@ -1720,7 +1754,7 @@ impl SongSync {
             self.send_sends(sink, t.lane, &t.sends, &t.sends_pre);
             self.send_devices(sink, t.lane, &t.devices, &t.ctx);
             self.sync_instruments(song, sink, t);
-            self.send_unit_automation(sink, t.lane, &t.dev_automation);
+            self.send_unit_automation(sink, t.lane, &t.dev_automation, &t.devices, &t.ctx);
         }
         // The lanes past the song are as a new track's now: forgotten, as a fresh engine's.
         if was > count {
@@ -1868,7 +1902,7 @@ impl SongSync {
             if let Some(o) = owners.get(i) {
                 let ctx = DevCtx::of(&o.automation, None);
                 self.send_devices(sink, r.lane, &o.devices, &ctx);
-                self.send_unit_automation(sink, r.lane, &device_automation(&o.automation));
+                self.send_unit_automation(sink, r.lane, &device_automation(&o.automation), &o.devices, &ctx);
                 for k in dev::skipped_kinds(&o.devices) {
                     self.skipped.push(format!("the {k} on return {}", i + 1));
                 }
@@ -2053,6 +2087,17 @@ impl SongSync {
 
     /// Everything the sync remembers, as text (tests: an incremental sync's memory must equal a
     /// fresh sync's).
+    /// An envelope's parameter as memory() writes it: a device's by its id (its slot depends on
+    /// history), the mixer's by number.
+    fn param_name(&self, lane: usize, p: usize) -> String {
+        if p < dev::UNIT_PARAMS_AT {
+            return p.to_string();
+        }
+        let (slot, i) = ((p - dev::UNIT_PARAMS_AT) / dev::DEVICE_FLOATS, (p - dev::UNIT_PARAMS_AT) % dev::DEVICE_FLOATS);
+        let id = self.slots.get(&lane).and_then(|s| s.sorted().into_iter().find(|x| x.1 == slot)).map_or_else(|| format!("slot {slot}"), |x| x.0);
+        format!("{id}.{i}")
+    }
+
     pub fn memory(&self) -> String {
         let mut placed: Vec<_> = self
             .placed
@@ -2086,11 +2131,11 @@ impl SongSync {
             sorted(self.monitor_placed.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
             [
                 self.inst.memory(),
-                sorted(self.slots.iter().filter(|(_, v)| !v.sorted().is_empty()).map(|(l, t)| format!("{l}:{:?}", t.sorted())).collect()),
-                sorted(self.devices_sent.iter().map(|(l, t)| format!("{l}:{t}")).collect()),
+                sorted(self.slots.iter().filter(|(_, v)| !v.sorted().is_empty()).map(|(l, t)| format!("{l}:{:?}", t.sorted().into_iter().map(|x| x.0).collect::<Vec<_>>())).collect()),
+                sorted(self.devices_sent.iter().map(|(l, t)| format!("{l}:{}", t.1)).collect()),
                 vec![format!("{:?}", self.master_fx)],
             ],
-            sorted(self.auto_placed.iter().map(|(l, t)| format!("{l:?}:{t:?}")).collect()),
+            sorted(self.auto_placed.iter().map(|((l, p), t)| format!("{l}:{}:{t:?}", self.param_name(*l, *p))).collect()),
             self.return_sent,
             self.lanes_synced,
             self.timing,
