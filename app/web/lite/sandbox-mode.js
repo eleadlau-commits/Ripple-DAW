@@ -49,5 +49,5 @@ export const LATE_SHOWN = 16;
 export function lateText(late, blocks) {
   const share = blocks > 0 ? (100 * late) / blocks : 0;
   const pct = share >= 10 ? Math.round(share) : share >= 0.1 ? share.toFixed(1) : '<0.1';
-  return `Late ${late.toLocaleString('en')} times (${pct}% of blocks), filled in from its own sound.`;
+  return `Late ${late.toLocaleString('en')}× (${pct}%)`;
 }

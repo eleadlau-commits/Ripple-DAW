@@ -226,7 +226,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         card = h('div', 'plug-crash plug-late');
         card.dataset.slot = slot;
         card.dataset.key = key;
-        card.title = `${p.name}'s sandbox didn't answer in time ${n} times in ${of} blocks. Each was filled in from its own last sound, so it is rarely heard. In the app it costs nothing to reach`;
+        card.title = `${p.name}'s sandbox didn't answer in time for ${n} of ${of} blocks. Each was filled in from its own last sound, so it is rarely heard. In the app it costs nothing to reach`;
         card.append(h('span', null, lateText(n, of)));
         const stable = sandboxMode() === 'stable';
         const go = h('button', 'dev-btn plug-late-go', stable ? 'Mark stable' : 'Run in the app');
