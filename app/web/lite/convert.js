@@ -28,7 +28,7 @@
 import * as L from '../../../core/lite.js';
 import { fromBase64 } from '../../../core/bundle.js';
 import { FILES, NEEDS, missing, megabytes, modelBase, agreed, agree } from './ml.js';
-import { FACTORY, FACTORY_KIT, applyPreset } from './presets.js';
+import { FACTORY, FACTORY_KIT, presetCommand } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId } from './kit.js';
 import { nativeMissing, separateNative } from './stems-native.js';
 import { contextRange, mergeStems } from './demucs.js';
@@ -291,11 +291,9 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
     }
     const preset = k.preset();
     if (kind === 'drums') for (const key of Object.keys(SOUND_NAMES)) if (!song.files[mediaId(key)]) await song.addFileAs(mediaId(key), soundWav(key), 'audio/wav');
-    // The track, its name and the clip in Rust (convertToMidi); the instrument preset loaded in
-    // the same step (a track's own instrument isn't a Rust command yet).
-    const made = await song.commandAnd(`Convert ${k.name.toLowerCase()} to MIDI`, { cmd: 'convertToMidi', id: c.id, kind: k.name, notes }, (w, roomId, clip) => {
-      if (clip) applyPreset(w, roomId, clip.lane, preset);
-    });
+    // The track, its name and the clip in Rust (convertToMidi), then the instrument preset
+    // (presetCommand: devices/inst.rs applyPreset) in the same step.
+    const made = await song.commandThen(`Convert ${k.name.toLowerCase()} to MIDI`, { cmd: 'convertToMidi', id: c.id, kind: k.name, notes }, (clip) => (clip ? [presetCommand(clip.lane, preset)] : []));
     if (made) {
       ui.sel = new Set([made.id]);
       selectLane?.(made.lane);

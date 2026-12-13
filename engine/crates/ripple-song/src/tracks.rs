@@ -151,7 +151,7 @@ pub fn input_of(x: Option<&Value>) -> Obj {
 
 /// One mixer or routing field of a track on `lane` as lite.js normTrackFields reads it from
 /// `x` (the saved track with the changes made).
-fn norm(k: &str, x: &Obj, lane: usize) -> Value {
+pub(crate) fn norm(k: &str, x: &Obj, lane: usize) -> Value {
     let g = |k: &str| x.get(k);
     match k {
         "name" => match g("name") {
@@ -285,6 +285,18 @@ fn put_tracks(tx: &mut Tx, list: Vec<Value>) -> Result<(), Error> {
 /// changes made, the track written as setTrack writes it. Returns the saved track (just its lane
 /// when it is a new track's).
 pub fn set_track(tx: &mut Tx, lane: usize, changes: &Obj, now: f64) -> Result<Value, Error> {
+    set_track_unset(tx, lane, changes, &[], now)
+}
+
+/// [`set_track`], and the fields `unset` taken off (setTrack's `{ [k]: null }` for a field
+/// a new track doesn't have: `frozen`, `automation`...).
+pub fn set_track_unset(
+    tx: &mut Tx,
+    lane: usize,
+    changes: &Obj,
+    unset: &[&str],
+    now: f64,
+) -> Result<Value, Error> {
     let here = Value::Num(lane as f64);
     let empty = Vec::new();
     let list = saved_list(tx).unwrap_or(&empty);
@@ -312,6 +324,9 @@ pub fn set_track(tx: &mut Tx, lane: usize, changes: &Obj, now: f64) -> Result<Va
         } else {
             merged.insert(k.clone(), v.clone());
         }
+    }
+    for k in unset {
+        merged.remove(k);
     }
     let stored = stored_of(&merged, lane);
     let keep = stored.len() > 1;
@@ -890,6 +905,10 @@ pub fn insert_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         fresh.insert("output", if g >= at { g + 1 } else { g } as f64);
     }
     set_track(tx, at, &fresh, now)?;
+    // A MIDI track plays the synth (lite.js setInstrument; the device commands' own).
+    if truthy(c.get("midi")) {
+        crate::devices::set_instrument(tx, at as f64, "synth", now)?;
+    }
     Ok(answer(Value::Num(at as f64), vec![relane]))
 }
 
@@ -1304,6 +1323,16 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Option<Result<Value, 
         "ungroup" => ungroup(tx, c, now),
         _ => return None,
     })
+}
+
+/// A saved track's field `k` as setTrack stores it (the mixer's and the routes' made valid), or
+/// None where a new track has the same (setTrack leaves it out). Other fields as saved.
+pub fn stored_field(k: &str, saved: &Obj, lane: usize) -> Option<Value> {
+    if !is_norm_key(k) {
+        return saved.get(k).cloned();
+    }
+    let v = norm(k, saved, lane);
+    (v != norm(k, &Obj::new(), lane)).then_some(v)
 }
 
 /// Track `lane`'s mixer or routing field `k` (one of [`MIXER_KEYS`]) as lite.js tracksOf reads

@@ -65,6 +65,9 @@ pub fn label_of(cmd: &str) -> &str {
         "ungroup" => "Ungroup",
         c => crate::cmd::clips::label(c)
             .or_else(|| crate::cmd::time::label(c))
+            .or_else(|| crate::cmd::returns::label(c))
+            .or_else(|| crate::cmd::freeze::label(c))
+            .or_else(|| crate::cmd::rec::label(c))
             .or_else(|| crate::cmd::place::label(c))
             .or_else(|| crate::cmd::steps::label(c))
             .unwrap_or(c),
@@ -333,6 +336,10 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         n if crate::time::NAMES.contains(&n) => crate::time::exec(tx, n, c, now)?,
         n if crate::session::NAMES.contains(&n) => crate::session::exec(tx, n, c, now)?,
         n if crate::automation::NAMES.contains(&n) => crate::automation::exec(tx, n, c, now)?,
+        // M30: returns and the master (cmd/returns.rs), freeze and flatten (cmd/freeze.rs).
+        n if crate::cmd::returns::NAMES.contains(&n) => crate::cmd::returns::exec(tx, n, c, now)?,
+        n if crate::cmd::freeze::NAMES.contains(&n) => crate::cmd::freeze::exec(tx, n, c, now)?,
+        n if crate::cmd::rec::NAMES.contains(&n) => crate::cmd::rec::exec(tx, n, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;

@@ -551,7 +551,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       name.append(h('small', 'dev-note', `Return ${t.key}: what the tracks send it, then to the master`));
       const x = h('button', 'dev-btn remove-return', 'Remove');
       x.title = `Take return ${t.key} away (the sends to it go too; Ctrl+Z brings it back)`;
-      x.onclick = (e) => { e.stopPropagation(); ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, t.index)); };
+      x.onclick = (e) => { e.stopPropagation(); ui.ret = null; song.removeReturn(t.index); };
       name.append(x);
       out.push(name);
     }
@@ -1258,7 +1258,8 @@ export function createDevices({ root, song, engine, change, ui }) {
   // An instrument card edits the track's own instrument, or (a proxy track from racks-ui.js,
   // with __dev and engineLane) one in a rack's chain: changes go to that device, and what you
   // hear while dragging to the chain's engine lane.
-  const setInst = (w, r, t, changes) => (t.__dev ? L.setInstrumentDevice(w, r, t.lane, t.__dev, changes) : L.setTrack(w, r, t.lane, changes));
+  // (Inside a change: the Rust command runs in its step.)
+  const setInst = (w, r, t, changes) => song.rust(t.__dev ? { cmd: 'setInstrumentDevice', lane: t.lane, id: t.__dev, changes } : { cmd: 'setTrackInstrument', lane: t.lane, changes });
   const laneOf = (t) => t.engineLane ?? t.lane;
   // Round two's cards (devices2.js), from this panel's pieces.
   const kit2 = () => ({ h, device, fxKit, param, scope, grid, line, sidechainSelect, xOfFreq, engine, change, saveButton, setInst, laneOf, song });
@@ -1283,7 +1284,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     };
     const on = (s, a, b = '#5b6070') => (s.on ? a : b);
     // A modulator's Map list (devices4.js), for a module that is one (core/devices/midi-shaper.js).
-    const mapList = mapLister({ h, param });
+    const mapList = mapLister({ h, param, song });
     // The notes a device follows (Auto Shift's MIDI sidechain, M22): its track's MIDI From, one
     // of the instrument tracks that can play into it (null on a return or the master).
     const midiFromSelect = (t, label = 'Notes from') => {
@@ -2035,15 +2036,15 @@ export function createDevices({ root, song, engine, change, ui }) {
         if (k === 'vst3') {
           // An instrument track with its instrument slot open for a plug-in.
           picking = `${t.lane}:-1`;
-          if (!t.instrument) change('Instrument track', (w, r) => L.setInstrument(w, r, t.lane, 'synth'));
+          if (!t.instrument) song.command('Instrument track', { cmd: 'setInstrument', lane: t.lane, kind: 'synth' });
           else render();
           return;
         }
         const label = { audio: 'Audio track', instrumentRack: 'Instrument Rack' }[k] || L.INSTRUMENTS[k].name;
-        change(label, (w, r) => {
-          if (vst) L.setPlugin(w, r, t.lane, -1, null);
-          return L.setInstrument(w, r, t.lane, k === 'audio' ? null : k);
-        });
+        song.command(label, [
+          ...(vst ? [{ cmd: 'setPlugin', lane: t.lane, slot: -1, plugin: null }] : []),
+          { cmd: 'setInstrument', lane: t.lane, kind: k === 'audio' ? null : k },
+        ]);
       };
       box.append(b);
     }
@@ -2363,7 +2364,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     rack.dataset.zoneRack = '';
     rack.title = 'Slice to Drum Rack: the zones on the pads, one-shot';
     rack.disabled = !zones.length;
-    rack.onclick = (e) => { e.stopPropagation(); change('Slice to Drum Rack', (w, r) => L.slicesToDrumRack(w, r, t.lane)); };
+    rack.onclick = (e) => { e.stopPropagation(); song.command('Slice to Drum Rack', { cmd: 'slicesToDrumRack', lane: t.lane }); };
     const clear = h('button', 'dev-btn', 'Clear');
     clear.dataset.zoneClear = '';
     clear.title = 'Take the zones away (the Sampler plays its sample again)';
@@ -2408,7 +2409,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const p = pads[sel];
     const loadPad = (i) => (m) => {
       selPads.set(t.lane, i);
-      change('Load pad', (w, r) => L.setPad(w, r, t.lane, i, { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 }));
+      song.command('Load pad', { cmd: 'setPad', lane: t.lane, pad: i, changes: { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 } });
     };
     const d = device('Drum Rack', 'drums');
     d.querySelector('.dev-head').append(saveButton('drums', t.lane));
@@ -2442,7 +2443,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       return b ? { ...p, [a]: { ...p[a], [b]: v } } : { ...p, [a]: v };
     };
     const live = async (next) => engine.pad(t.lane, sel, await sampleId(next), L.padOf(next));
-    const commit = (label, changes) => change(label, (w, r) => L.setPad(w, r, t.lane, sel, changes));
+    const commit = (label, changes) => song.command(label, { cmd: 'setPad', lane: t.lane, pad: sel, changes });
     const pp = (label, path, o) => param(label, {
       get: () => path.split('.').reduce((o2, k) => o2[k], p), set: (v) => live(withValue(path, v)),
       commit: (v) => { const [a, b] = path.split('.'); commit('Pad', b ? { [a]: { [b]: v } } : { [a]: v }); }, ...o,
@@ -2461,7 +2462,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (p.media) {
       const x = h('button', 'dev-btn', '×');
       x.title = 'Empty this pad';
-      x.onclick = (e) => { e.stopPropagation(); change('Clear pad', (w, r) => L.setPad(w, r, t.lane, sel, { media: null, name: '' })); };
+      x.onclick = (e) => { e.stopPropagation(); commit('Clear pad', { media: null, name: '' }); };
       head.append(x);
     }
     side.append(head);
@@ -2642,7 +2643,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           : `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track rests.`)
         : `❄ ${t.name} is frozen: it plays its recording; its instrument and devices${t.group ? ' and its tracks' : ''} are bypassed.`));
       const un = h('button', 'frozen-unfreeze', g ? `Unfreeze ${g.name}` : 'Unfreeze');
-      un.onclick = () => change('Unfreeze track', (w, r) => L.setFrozen(w, r, g ? inside : t.lane, null));
+      un.onclick = () => song.setFrozen('Unfreeze track', g ? inside : t.lane, null);
       banner.append(un);
       root.append(banner);
       const chain = h('div', 'frozen-chain');

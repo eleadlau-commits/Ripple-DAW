@@ -1390,6 +1390,19 @@ pub(crate) fn take_groups(tx: &Tx) -> Vec<Group> {
     out
 }
 
+/// lite.js takeGroupOf's parts the recording commands need (M30 songrec, additive): the
+/// group's origin (s), stretch, its takes' ids and its segments' ids.
+pub(crate) fn take_group_parts(tx: &Tx, id: &Value) -> Option<(f64, f64, Vec<Value>, Vec<Value>)> {
+    let g = take_groups(tx).into_iter().find(|g| &g.id == id)?;
+    let takes = g
+        .takes
+        .iter()
+        .map(|t| t.get("id").cloned().unwrap_or_default())
+        .collect();
+    let segs = g.segments.iter().map(|c| c.id.clone()).collect();
+    Some((g.origin, g.stretch, takes, segs))
+}
+
 /// lite.js compRange: from..to (s) of take group `group` plays take `take` in the main lane.
 /// Returns the segment that now plays the range, or null when nothing changed.
 pub fn comp_range(

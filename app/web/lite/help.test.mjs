@@ -271,6 +271,13 @@ const MERGED = {
     ['groove Groove Pool depth', /Extract a groove from any MIDI or audio clip/],
     ['linksync Link to the test plan, Follow Only', /Link Follow Only/],
   ],
+  M30: [
+    ['songinst A track\'s own instrument in Rust', /A track's own instrument in Rust/],
+    ['songreturns Returns, the master, freeze and flatten', /Returns and the master in Rust/],
+    ['songreturns + songimport Bounce in Place', /Bounce in Place keeps the track's effects/],
+    ['songrec Recording and capture', /Recording and capture in Rust/],
+    ['songimport Stems, bounces, imports', /Import MIDI, Convert to MIDI/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {

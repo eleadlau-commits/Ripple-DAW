@@ -121,6 +121,45 @@ a new track's (a sidechain let go) keeps them in Rust (it doesn't know the devic
 the devices family's); lite.js leaves them out. The song reads the same either way
 (`core/tests/lanes.test.js` compares those songs as tracksOf reads them, the rest byte for byte).
 
+Returns, the master, Freeze and Flatten (M30 songreturns: `src/cmd/returns.rs`,
+`src/cmd/freeze.rs`; differential test `core/tests/song-returns.test.js`, random sequences of all
+of them with undo and redo, byte-identical to lite.js; `SONG_RS_RUNS=15` ran 135 sequences of 150
+steps clean):
+
+- `setReturn {index, changes}`: a return's mixer fields (name, color, gain, pan, mute, solo,
+  sends, sendsPre, xfade, extOut, trackDelay, automation; anything else is refused: its devices
+  are the device commands'). Every return is written again from its normal form, as lite.js
+  writeReturns does (the device commands' `returns`/`ret_of`/`write_returns`, one writer), field
+  by field. Fields of a saved return that no app here knows are kept (lite.js drops them).
+- `addReturn {kind?}` (`'reverb'`, `'delay'`; returns its index, or null at eight) ·
+  `removeReturn {index}`: the tracks' and later returns' sends to it go and those to later
+  returns move up a letter, with their send automation; a track's Audio From it is let go and
+  from a later return moves up (new in M30, in lite.js too); its envelope slots go and later
+  returns' move up a lane. The tracks are written through tracks.rs setTrack.
+- `setMaster {changes}`: gain, crossfader, automation (its devices: the device commands);
+  every other field of the master kept, its devices list written again when it has one.
+- `setAutomation` and `setTrackDelay` take a return's lane and the master's (Track Delay on a
+  return is new in M30: `trackDelay` on its entry in `room.returns`, not stored at 0, shown in
+  the return's mixer strip, played by the engine and by renders).
+- `setFrozen {lane, frozen, members?}` (frozenOf: recording, warp, hits, slots; a group's tracks
+  in `members` frozen with it for their sends; null unfreezes) · `flattenTrack {lane, seconds?}`
+  (its clips to the bin or away, its frozen slots its slots, the recording its clip, its
+  instrument, MIDI effects, devices and plug-ins dropped; a frozen group's tracks deleted
+  through tracks.rs deleteTracks, answering `{value, relanes}`). `bypass: true` (Bounce in
+  Place, M30 integration) keeps its audio effects, switched off, with their plug-in slots, as
+  bounce.js bypassedChain picked them (not the instrument, MIDI effects, MIDI Effect Racks or a
+  VST3 instrument). Where it differs from lite.js on purpose: the MIDI effects' own old fields
+  (`midiArp`...) go with the instrument (lite.js left them saved, and they came back switched on
+  when the track was given an instrument again). Frozen slot keys are lite.js
+  frozenSlotKey's hash, to the bit.
+
+The page calls `song.setReturn`, `setMaster`, `addReturn`, `removeReturn`, `setFrozen`,
+`flattenTrack` (and `song.rust` inside Bounce in Place's change: `setFrozen`, `flattenTrack
+{bypass}`, `layoutBounce`); `song.setTrack` sends a
+return's or the master's mixer fields to these too. Not ported: a MIDI controller's glide on the
+master's fader or the crossfader (a live step, still lite.js setMaster on the copy until it
+settles).
+
 ### Lanes, groups and routing: one place (`lite.rs` `Lanes`)
 
 Every lane, group and routing rule lives in `ripple-song/src/lite.rs` (`Lanes`, `Route`): the
@@ -182,9 +221,8 @@ From `core/lite.js` (M29: the song's time, Session View and automation; `ripple-
   `node scripts/gen-song-params.mjs`; a test fails when it is out of date). Only the track's
   `automation` is written, in place: a track saved in setTrack's normal form (any the page has
   written) comes out byte for byte as lite.js writes it; one saved otherwise keeps its other
-  fields as saved (the same track to tracksOf; tested). Return tracks' and the master's lanes
-  are refused: lite.js rebuilds their whole settings on every edit, which isn't ported yet, so
-  the page edits those in JS (`song.writeAutomation` picks).
+  fields as saved (the same track to tracksOf; tested). A return's (`RETURN_LANE + r`) and the
+  master's (`MASTER_LANE`) are written as setReturn and setMaster write them (M30, below).
 
 Placing what the page made elsewhere (M30 songimport, `src/cmd/place.rs` and `src/cmd/steps.rs`;
 the page renders, separates, transcribes and parses, Rust decides where it all lands; differential
@@ -203,16 +241,20 @@ test `core/tests/song-place.test.js`, the JS kept there as its oracle):
 - `placeBounce {lane, media, mime?, seconds, rendered?, start, segments, shift?}` (Paste Bounced
   Audio onto a track) · `addBounceTake {group, media, mime?, seconds}` (onto a take lane: a take on
   each of its segments) · `layoutBounce {id, from, seconds, segments}` (Bounce in Place: the clip
-  the flatten made cut to the layout; the freeze and flatten themselves are still the page's).
+  the flatten made cut to the layout, after `setFrozen` and `flattenTrack {bypass}`). Pasting
+  onto an empty MIDI track first makes it an audio track (`setTrackInstrument {instrument:
+  null}`), one step.
 - `importMidi {lane, tempo?, parts: [{name, first, last, notes, cc}]}` (a MIDI file, smf.js read
   it): its tempo map and meters (`setTempo`), each part on the next free track from `lane` (no
   clips, not a group) named after it, a clip over its bars (smf.js partClip) with its controllers.
   `{ value: {placed, lanes}, relanes: [] }`; the page gives each lane the synth if it has no
-  instrument (a track's own instrument isn't a command yet), in the same step (`commandAnd`).
+  instrument (`setTrackInstrument`, presets.js `synthCommands`), in the same step
+  (`song.commandThen`: a command, then those made from its answer).
 - `convertToMidi {id, kind, notes}` (Convert Harmony / Melody / Drums): notes heard at seconds of
   the clip's recording, put on the song's beats through its warp and the tempo map (noteInClip),
   in a MIDI clip over the same span on a new track below ("<clip> <kind>"). `{ value: clip,
-  relanes }`; the page loads the kind's instrument preset in the same step.
+  relanes }`; the page loads the kind's instrument preset in the same step (`applyPreset`,
+  through `song.commandThen`).
 - `stepPress {lane, open?, t, pitch, step, v}` (Push's step sequencer: the clip open in the piano
   roll if it is that track's, else the one under the playhead `t`, else a new one-bar "Steps"
   clip; surface-steps.js pressStep, steps.js applySeq) · `quantizeNotes {id | lane + scene, grid?,
@@ -240,6 +282,37 @@ of its recording and their levels 0..1) · `renameGroove {groove, name}` ·
 `removeGroove {groove}` (its clips and slots play straight) · `setClipGroove {id, groove}` (a
 MIDI or audio clip; `''` none) · `commitGroove {id, hits?}` (MIDI: the notes move; audio: warp
 markers at the transients).
+
+Recording and capture (M30 songrec, `src/cmd/rec.rs`; the JavaScript it replaced is the oracle of
+`core/tests/song-rs-rec.test.js`, kept in `core/tests/rec-oracle.js`). The page keeps what
+belongs to the live input (the note events as played, loop passes, punch, MPE expression:
+`capture.js`; Capture's tempo found from the playing; which tracks are armed); what becomes of
+them in the song is Rust's, one undo step a take, a pass or a capture:
+
+`recordMidi {lanes, from, to, notes, grid?, merge?, name?, cc?}` (Record MIDI, loop record
+MIDI and Capture MIDI while playing: notes in song seconds into a clip per instrument track, or,
+with `merge` (overdub, loop passes), into the clip under them, which grows; answers each lane's
+clip) · `captureLoop {lanes, at, bars, notes, bpm?}` (Capture while stopped: the tempo found,
+the clips from the bar the playhead is in, a loop over them) · `captureSlots {lanes, notes,
+beats | at, to, grid, from?}` (Capture in Session View: into each lane's first empty slot from
+scene `from`, a new scene when there is none) · `recordSlot {lane, scene, at, end, rate, notes,
+name?, passes?, pass?, take?}` (a MIDI Session Record landing: frames as the engine counts;
+loop recording's passes as takes) · `clipToSlot {id, lane, scene}` (Copy clip to slot) ·
+`slotToArrangement {lane, slot, at, base?, end, mime?}` (Record Session into Arrangement, one
+per stretch, the list one step) · `compToArrangement {lane, scene, at}` ·
+`setSlotEnvelope {lane, scene, key, points}` (a slot's clip envelope from the clip editor,
+Session Record's automation and Capture Automation) · `endFollow {bpm}` (following an outside
+tempo ended: each followed tempo is a quiet `setTempo`; this makes one step from the song at
+`bpm` to the song as it is, every edit made meanwhile kept).
+
+A recorded automation pass written while a controller's glide has a live step open joins that
+step (`song.settle(cmds)`, `song.commandLive`): still one undo step. Giving a track without an
+instrument the synth before a recording or capture is `setTrackInstrument` in the same step
+(app.js withInstruments; New MIDI clip and the browser's Add MIDI clip likewise, with
+`addMidiClip` / `copyClip`). Where Rust and the JS differ: Comp to
+Arrangement's take lanes are set by Rust's setTrack (only `takeLanes` written; lite.js wrote the
+whole track in its normal form: the same track to tracksOf), and a note's unknown fields are
+kept.
 
 Saved: `room.groove {amount, grooves: {[id]: {timing, random, velocity, base?, quantize?}},
 custom?: [{id, name, len, hits, base}]}` and a clip's `groove` (MIDI clips, MIDI slots, and memo
@@ -324,10 +397,48 @@ byte-identical after every step (`SONG_RS_RUNS=40` ran 480 sequences of 150 step
 - `moveMacro` renumbers the session's and the MIDI map's macro keys without normalising the rest
   of them (lite.js rewrote both whole).
 - Plug-in commands on the master return null (the master has no plug-in slots).
-- Not ported (still JS edits that go over as generic ones): `setInstrument` and `setPad` (a
-  track's own instrument, the legacy 16 pads), `slicesToDrumRack`, `addMidiFx`, instrument
-  presets (`presets.js applyPreset`'s instrument branch, Load a kit), a track's own instrument
-  card (`setTrack` of its settings), Pd patch reloads (`setPatch`).
+- A track's own instrument, its pads, presets, MIDI effects and modulators' targets: M30, below.
+
+### Instruments (M30)
+
+From `core/lite.js` and `app/web/lite/presets.js` (`engine/crates/ripple-song/src/devices/inst.rs`,
+through the device registry as every device command). Each returns `{lane}`, or null when it
+changes nothing or can't (as the JS returned null):
+
+`setInstrument {lane, kind}` (an instrument the track plays: `synth`, `sampler`, `drums`, each
+registered one; `instrumentRack`, `drumRack`; null: an audio track; its other instruments'
+settings are kept) · `setTrackInstrument {lane, changes}` (setTrack of the instrument fields:
+`instrument`, `instrumentKind`, each instrument's field, `drums`; the instrument card of a
+track's own instrument, Instrument track / audio track) · `setPad {lane, pad, changes}` (one of
+the 16 pads, `amp` merged; the Drum Rack's chain follows) · `slicesToDrumRack {lane}` ·
+`addMidiFx {lane, key, index?}` · `applyPreset {lane, preset: {kind, settings}}` (an instrument
+preset or a kit becomes what the track plays, a VST3 instrument there making way; an Instrument
+or Drum Rack too, a MIDI Effect Rack with the MIDI effects; a device preset at the end of the
+chain) · `addModMap {lane, id}` (modulator `id` moves the first parameter it doesn't move yet,
+over its whole range) · `setModMap {lane, id, index, device, field}` (another parameter, its
+whole range) or `{lane, id, index, min?, max?}` · `removeModMap {lane, id, index}`.
+`insertTrack {midi: true}` makes the track and its synth in one command. Pd patch reloads and
+renames are `setDevice` commands (one step for all).
+
+The view's question: `songLib.deviceQuery({what: 'modTargets', devices, id})` → `[{device, field,
+min, max}]`, what a modulator can move (the Map list draws them; `song_device_query` in the wasm).
+The registry's schema says which kinds are modulators (`modulator`) and which instruments play
+a sample of their own (`media`: a preset without one keeps the one playing).
+
+**Checked** by `core/tests/song-inst.test.js`: random sequences of every command above (and
+Insert MIDI track) on three songs (one of each instrument, pads, slices, a VST3 instrument and
+modulators; the same with a group, a Drum Rack device and a return's modulator; a fuzzed rich
+song), with undo and redo, against lite.js's `setInstrument`, `setTrack`, `setPad`,
+`slicesToDrumRack`, `addMidiFx`, `insertTrack`, presets.js's `applyPreset` and the Map list's
+edits (kept as the oracle, off the page's path): byte-identical after every step
+(`SONG_RS_RUNS=8` ran 48 sequences of 120 steps clean). `tests/inst.rs` checks exact undo in
+Rust; `scripts/check-lite-songinst.cjs` the page.
+
+**Where it differs from lite.js:** an instrument command on a return or the master returns null
+(lite.js wrote a track's instrument fields through setReturn or setMaster).
+
+A saved track's mixer fields are now written as setTrack writes them by every device command too
+(a name or colour that is the lane's own left out), where M29 kept them as saved.
 
 ## Undo
 
@@ -361,6 +472,12 @@ Clip and time edits in that song (12,000 audio and 2,000 MIDI clips, `--example 
 shared machine under load): a split 30-60 µs, a copy or a resize about 25 µs, a warp marker 13 µs,
 a MIDI split about 100 µs; Insert, Duplicate or Delete Time across all 16,000 clips 130-260 ms
 (in the wasm from Node, 2,000 splits 60 ms and Insert Time 127 ms: `song-clips.test.js`).
+
+Instrument edits (`--example bench`, the small registry, 64 instrument tracks): Insert MIDI
+track 60 µs, switching what a track plays 170-190 µs, a pad 420-450 µs (its Drum Rack's chains
+follow), an instrument preset 620-670 µs, a modulator mapping 130 µs. M30 also made every
+device command's write cheaper (only the track it changes is copied): a device set 55 → 26-30
+µs, a move 56 → 28-31 µs.
 
 Undo of 200 steps takes under 0.1 ms. Opening and saving the 12,000-clip song (4 MB) take about
 80 and 45 ms.
@@ -467,29 +584,26 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
 
 ### Phase 2: what is left
 
-1. Port lite.js's edits to commands, most used first (tracks: done in M29 for the mixer,
-   routing, insert/move/delete/group; still in JS: returns and the master's fields, sidechain
-   choices (they live on the devices), freeze and flatten, a track's devices; then devices,
-   automation, tempo, session), each with its differential test in `song-rs.test.js`. Until then they go over as
-1. Port lite.js's edits to commands, most used first (tracks, devices; M29 did tempo, sections,
-   the loop, session and track automation), each with its differential test in
-   `song-rs.test.js`. Of M29's family these still edit the page's copy: the automation of
-   return tracks and the master, recording automation during a controller's glide (a live
-   step), clip-envelope writes made through a clip editor's write function, Capture MIDI (a
-   tempo, a track, clips and the loop at once) and Capture into slots, Copy clip to slot (from
-   the arrangement), Record Session into Arrangement and Comp to Arrangement, a tempo followed
-   from MIDI clock or Link (no undo step), and the control surface's scene and slot edits other
-   than Duplicate and Quantize (M30). Until then they go over as
-   generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
-   fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
-   drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.
-   The arrangement's clip edits are done (M29): move, nudge, copy, paste, duplicate, split,
-   trim, fade, crossfade, delete, warp and warp markers, clip envelopes, crop, reverse,
-   consolidate, comping and the time edits call the commands above. M30 (songimport) did stem
-   placement, bounce placement, MIDI file import with its tempo map, Convert to MIDI and the
-   control surface's step, quantise and duplicate edits (the instruments they give a track, and
-   Bounce in Place's freeze and flatten, still go over as generic edits). Still in JS: MIDI
-   recording and capture (with the track edits they make) and Commit groove.
+1. Every family of lite.js's edits is a command now (M29: tracks, devices, clips, tempo,
+   sections, the loop, Session View, track automation, groove; M30: returns and the master,
+   freeze and flatten, a track's own instrument, recording and capture, stems, bounces, MIDI
+   import, Convert to MIDI, the control surface's step, quantise and duplicate edits; their
+   steps across families, checked together by `core/tests/song-m30-steps.test.js`). What still
+   edits the page's copy in JS (and goes over as generic exact edits through `song.change` /
+   `song.live`):
+   - a MIDI controller's glide on the master's fader or the crossfader and on a mapped
+     parameter's static value (`song.live` of lite.js setMaster / setStaticValue, one command
+     when it settles would need a live command);
+   - a track's old fixed devices switched by their own fields (the device panel's `eq`/`comp`...
+     card and the command palette's toggle: lite.js setTrack of `{[part]: ...}`; the same
+     devices through the device list are `setDevice`);
+   - MIDI mappings (midimap.js: addMapping, updateMapping, unmapTarget) and the control
+     surface's Custom Layouts (surface-ui.js);
+   - the song's title (`updateRoom` exists; the page still calls model.js), Make the draft
+     (lite.js setDraft) and Restore version.
+   Each goes over exactly and undoably; a JS normaliser that rebuilds an object from the fields
+   it knows still drops what it doesn't know in what it rebuilds, and the comparison costs a
+   pass over the song.
 2. The engine sync reads the primitive edits for everything (tracks, devices, automation, MIDI
    clips), not only audio clips; the page's redraw likewise.
 3. Flowstate loads the same `ripple_song.wasm` (one module per pinned version) in place of its

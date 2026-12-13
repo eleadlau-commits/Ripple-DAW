@@ -19,7 +19,6 @@ import { createAutoKeys } from './autokeys.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom, EXPR_CODE } from './midi-input.js';
-import { exprInBeats } from './mpe.js';
 import { detectTempo, barsOf, passesOf, takeNotes, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
 import { createSurfaces } from './surfaces/index.js';
@@ -46,6 +45,7 @@ import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced, lostSends } from './bounce.js';
 import { createConvert } from './convert.js';
+import { synthCommands } from './presets.js';
 import { createFirstRun } from './firstrun.js';
 import { createReporter, captureConsole, log as pageLog } from './report.js';
 import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
@@ -135,8 +135,9 @@ async function captureAutomation() {
     const pts = writePasses(ownerOfLane(g.lane)?.automation?.[g.key] || [], g.passes, g.key, g.before);
     return { g, auto: [g.lane, g.key, pts] };
   }).filter(Boolean);
-  const done = await song.writeAutomation('Capture automation', writes.filter((x) => x.auto).map((x) => x.auto), (w, r) => writes.filter((x) => x.write).map((x) => x.write(w, r)));
-  if (!done) return;
+  // Clip envelopes through Rust's setSlotEnvelope, with the automation, as one step.
+  const done = await song.writeAutomation('Capture automation', writes.filter((x) => x.auto).map((x) => x.auto), null, writes.filter((x) => x.write).map((x) => x.write));
+  if (done == null) return;
   for (const { g } of writes) if (!g.clip) { autorec.release(g.lane, g.key); ui.autoKeys.set(g.lane, g.key); }
   const clips = writes.filter((x) => x.g.clip).length, lanes = writes.length - clips;
   const what = [lanes ? 'as automation' : '', clips ? `into ${clips === 1 ? 'a Session clip' : `${clips} Session clips`} as envelopes` : ''].filter(Boolean).join(' and ');
@@ -671,10 +672,7 @@ async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   const tempo = song.tempo();
   const at = snap(t, tempo, view.pps, ui.gridPx);
   const len = L.barLength(L.tempoMap(tempo), Math.max(0, at));
-  const made = await change('New MIDI clip', (w, r) => {
-    if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-    return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
-  });
+  const made = (await command('New MIDI clip', [...synthCommands(ui.tracks, [lane]), { cmd: 'addMidiClip', lane, at: Math.max(0, at), len }]))?.at(-1);
   if (made) { selectOnly(made.id); openRoll(made.id); }
 }
 
@@ -797,7 +795,7 @@ async function toggleActive(lane = ui.lane) {
 async function toggleInstrument(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  await change(t.instrument ? 'Audio track' : 'Instrument track', (w, r) => L.setTrack(w, r, lane, { instrument: t.instrument ? null : L.synthOf(null) }));
+  await song.command(t.instrument ? 'Audio track' : 'Instrument track', { cmd: 'setTrackInstrument', lane, changes: { instrument: t.instrument ? null : L.synthOf(null) } });
 }
 
 // ---- Layout ----
@@ -1137,8 +1135,7 @@ function selectReturn(i) {
   if (document.body.classList.contains('no-devices')) toggleDevices();
 }
 async function addReturn(kind = 'reverb') {
-  let made = null;
-  await change('Add return track', (w, r) => { made = L.addReturn(w, r, kind); });
+  const made = await song.addReturn(kind);
   if (made == null) { toast(`${L.MAX_RETURNS} return tracks is the most`); return; }
   selectReturn(made);
   toast(`Return ${L.RETURN_KEYS[made]} added: turn up its send on a track`);
@@ -1151,7 +1148,7 @@ $('master').title = 'The master chain: EQ, glue compressor, limiter and loudness
 
 knob($('master-vol'), {
   get: () => L.toDb(L.masterOf(song.room).gain), set: (db) => engine.master(L.fromDb(db)),
-  commit: (db) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: L.fromDb(db) })),
+  commit: (db) => song.setMaster('Master volume', { gain: L.fromDb(db) }),
   min: -70, max: 12, step: 0.25, reset: 0, show: dbText,
 });
 
@@ -2221,12 +2218,11 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
   const cc = looped ? {} : midi.recordedLanes(range[0], (t) => L.beatAt(tm, t) - b0);
   if (!notes.length && !Object.keys(cc).length) return;
   if (!(range[1] > range[0])) return;
-  const made = await change(looped ? 'Loop record MIDI' : 'Record MIDI', (w, r) => lanes.map((lane) => {
-    const under = (ui.overdub || looped) && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
-    if (under) return mergeIntoClip(w, under, notes, range, tm, grid, cc);
-    const c = L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Recorded', notes: clipNotes(notes, range[0], tm, grid) });
-    return c && L.updateMidi(w, c.id, { cc });
-  }));
+  // Rust's recordMidi (ripple-song cmd/rec.rs): the notes in beats on the grid, into a clip on
+  // each lane or (overdub, or loop passes) into the clip under them; one undo step.
+  const made = await command(looped ? 'Loop record MIDI' : 'Record MIDI', {
+    cmd: 'recordMidi', lanes, from: range[0], to: range[1], notes, grid, merge: ui.overdub || looped, name: 'Recorded', cc,
+  });
   if (made?.length) {
     ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
     toast(looped ? `Recorded ${passes.length} passes, ${notes.length} notes, into one clip` : ui.overdub && made.some((c) => c && c.name !== 'Recorded') ? `Overdubbed ${notes.length} notes` : `Recorded ${notes.length} notes`);
@@ -2236,31 +2232,12 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
 // The record quantisation's grid in beats (0: as played).
 const recGrid = () => L.REC_QUANTS.find(([n]) => n === ui.recQuant)?.[1] || 0;
 
-// Notes in song seconds ({ p, t, d, v }) as a clip starting at `at` has them: beats from its
-// start, starts on the record quantisation's grid of the song.
-function clipNotes(list, at, tm, grid = 0) {
-  const b0 = L.beatAt(tm, at);
-  const out = list.map((n) => {
-    const b = L.beatAt(tm, n.t);
-    return { p: n.p, t: b - b0, d: Math.max(1 / 64, L.beatAt(tm, n.t + n.d) - b), v: n.v, ...exprInBeats(n, (s) => L.beatAt(tm, n.t + s) - b) };
-  });
-  return quantizeBeats(out, grid, b0).filter((n) => n.t >= -1e-6);
-}
-
-// Overdub: notes (song seconds) played over `range` go into clip `c`, which grows to hold them.
-function mergeIntoClip(w, c, notes, range, tm, grid, cc = {}) {
-  let { at, len } = c;
-  let old = c.notes;
-  if (range[0] < at - 1e-6) {
-    const shift = L.beatAt(tm, at) - L.beatAt(tm, range[0]);
-    old = old.map((n) => ({ ...n, t: n.t + shift }));
-    len += at - range[0];
-    at = range[0];
-  }
-  if (range[1] > at + len) len = range[1] - at;
-  const add = clipNotes(notes, at, tm, grid).map((n) => ({ ...n, t: n.t + c.offset }));
-  const lanes = Object.keys(cc).length ? L.mergeLanes(c.cc || {}, cc) : undefined;
-  return L.updateMidi(w, c.id, { at, len, notes: L.mergeNotes(old, add), cc: lanes });
+// A step that gives the lanes without an instrument the synth (ripple-song's setTrackInstrument)
+// and then runs Rust's `cmd`: one undo step. Resolves with what `cmd` returns.
+function withInstruments(label, lanes, cmd) {
+  const bare = lanes.filter((l) => !ui.tracks[l]?.instrument);
+  if (!bare.length) return command(label, cmd);
+  return command(label, [...synthCommands(ui.tracks, bare), cmd]).then((out) => out?.at(-1));
 }
 
 // Capture MIDI (Ctrl+Shift+C): what was just played on the armed tracks becomes a clip, without
@@ -2291,18 +2268,12 @@ async function captureMidi() {
     const grid = recGrid();
     // Session View: into the armed tracks' selected slots (Live's Capture there), launched.
     if (session.open) {
-      const beats = L.beatAt(tm, range[1]) - L.beatAt(tm, range[0]);
-      const slots = await session.captureInto(lanes, clipNotes(notes, range[0], tm, grid), Math.max(0.25, beats));
+      const slots = await session.captureInto(lanes, { notes, at: range[0], to: range[1], grid });
       if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}`);
       else toast('Capture into a slot needs an instrument track');
       return;
     }
-    made = await change('Capture MIDI', (w, r) => lanes.map((lane) => {
-      if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-      const under = ui.overdub && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
-      if (under) return mergeIntoClip(w, under, notes, range, tm, grid);
-      return L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Captured', notes: clipNotes(notes, range[0], tm, grid) });
-    }));
+    made = await withInstruments('Capture MIDI', lanes, { cmd: 'recordMidi', lanes, from: range[0], to: range[1], notes, grid, merge: ui.overdub, name: 'Captured' });
     if (made?.length) toast(`Captured ${notes.length} notes`);
   } else {
     // Stopped: the phrase's own timing (a steady clock), its tempo found from it.
@@ -2320,25 +2291,13 @@ async function captureMidi() {
     const bars = found && empty ? found.bars : barsOf((lastOn + iois) * beat, bpm, L.barQuarters(tempo));
     if (session.open) {
       if (empty && found) await command('Capture tempo', { cmd: 'setTempo', changes: { bpm } });
-      const slots = await session.captureInto(lanes, notes, bars * L.barQuarters(tempo));
+      const slots = await session.captureInto(lanes, { notes, beats: bars * L.barQuarters(tempo) });
       if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}, ${bars} bar${bars > 1 ? 's' : ''}`);
       return;
     }
-    made = await change('Capture MIDI', (w, r) => {
-      if (empty && found) L.setTempo(w, r, { bpm });
-      const tm = L.tempoMapOf(M.roomOf(w, r));
-      const b = L.beatAt(tm, engine.position() / RATE);
-      const bar = L.barAt(tm, b + 1e-6);
-      const at = L.timeAt(tm, bar.b0);
-      const end = L.timeAt(tm, bar.b0 + bars * bar.beats);
-      const list = lanes.map((lane) => {
-        if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-        return L.addMidiClip(w, r, { lane, at, len: end - at, name: 'Captured', notes });
-      });
-      // A new loop over it, as Live makes one.
-      L.setLoop(w, r, { start: at, end, on: true });
-      return list;
-    });
+    // Rust's captureLoop: the tempo (when found), a clip of `bars` bars from the bar the
+    // playhead is in on each lane, and a new loop over it, as Live makes one.
+    made = await withInstruments('Capture MIDI', lanes, { cmd: 'captureLoop', lanes, at: engine.position() / RATE, bars, notes, ...(empty && found ? { bpm } : {}) });
     if (made?.length) toast(empty && found ? `Captured ${notes.length} notes at ${bpm} bpm, ${bars} bar${bars > 1 ? 's' : ''}` : `Captured ${notes.length} notes, ${bars} bar${bars > 1 ? 's' : ''}`);
   }
   if (made?.length) ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
@@ -2532,7 +2491,7 @@ add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s s
 add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });
 add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
-add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
+add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; song.removeReturn(i); } });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan, sends and device settings (right-click a device knob to automate it)', keys: ['Shift+A'], run: toggleAutomation });
 // The lane the automation commands act on: the master or the return shown, else the selected
 // track.
@@ -2670,8 +2629,8 @@ add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', ke
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
 add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });
-add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => change('Sampler', (w, r) => L.setInstrument(w, r, ui.lane, 'sampler')) });
-add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => change('Drum Rack', (w, r) => L.setInstrument(w, r, ui.lane, 'drums')) });
+add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => song.command('Sampler', { cmd: 'setInstrument', lane: ui.lane, kind: 'sampler' }) });
+add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => song.command('Drum Rack', { cmd: 'setInstrument', lane: ui.lane, kind: 'drums' }) });
 add({ id: 'mpe-input', name: 'MPE input on or off (MIDI keyboards play each note\'s own bend, slide and pressure)', run: () => {
   const on = !midi.state.mpe;
   try { localStorage.setItem('ripple-lite:mpe', on ? '1' : '0'); } catch { /* private mode */ }

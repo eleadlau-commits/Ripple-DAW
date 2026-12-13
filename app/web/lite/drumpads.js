@@ -11,7 +11,7 @@
 //   empty Drum Rack; kits and samples for one with pads.
 
 import * as L from '../../../core/lite.js';
-import { FACTORY_KIT, FACTORY_DRUM_SYNTH_KIT, applyPreset, mediaOf } from './presets.js';
+import { FACTORY_KIT, FACTORY_DRUM_SYNTH_KIT, presetCommand, mediaOf } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId } from './kit.js';
 
 // The Drum Rack a track plays (its top instrument), or null (another instrument, a plug-in in
@@ -80,5 +80,5 @@ export async function kitSamples(song, p) {
 // Loads kit `p` into track `lane`'s rack, one undo step.
 export async function loadKit(song, change, lane, p) {
   await kitSamples(song, p);
-  return change(`Load ${p.name}`, (w, r) => applyPreset(w, r, lane, p));
+  return song.command(`Load ${p.name}`, presetCommand(lane, p));
 }

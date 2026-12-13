@@ -3027,6 +3027,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     const imp = await page.evaluate(() => ripple.lastMidiImport);
     assert.ok(imp.tracks >= 1 && imp.notes > 0 && imp.tempo, JSON.stringify(imp));
     assert.equal(await page.evaluate(() => ripple.song.undos.length), midiBefore.undo + 1, 'one undo step');
+    // Each imported part's track plays an instrument (Rust's setTrackInstrument in the same step).
+    assert.ok(await page.evaluate((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).slice(n).every((c) => ripple.song.tracks()[c.lane]?.instrument), midiBefore.midi), 'imported tracks are instrument tracks');
     await page.keyboard.press('Control+z');
     await page.waitForFunction((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).length === n, midiBefore.midi);
     await page.evaluate(() => ripple.song.undo()); // the MIDI clip
@@ -3271,7 +3273,34 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.deepEqual([looped[0].at, looped[0].len], [0, 2], 'over the loop');
       assert.deepEqual(looped[0].notes.map((n) => n.p).sort(), [60, 67], 'a note from each pass');
       assert.ok(looped[0].notes.every((n) => Math.abs(n.t * 2 - Math.round(n.t * 2)) < 1e-6), 'on the eighths (record quantisation)');
+      // The take is one undo step, ripple-song's recordMidi (M30 songrec).
+      assert.equal(await m.evaluate(() => ripple.song.undos.at(-1).label), 'Loop record MIDI');
       await barSelect(m, '#rec-quant', 'none');
+
+      // A tempo followed from outside (MIDI clock, Link): no undo step while it follows (quiet
+      // setTempo commands); when following ends, one step (ripple-song's endFollow) whose undo is
+      // the tempo following began at, and its redo the tempo followed to.
+      const follow = await m.evaluate(async () => {
+        const s = ripple.song;
+        const bpm = s.tempo().bpm, n = s.undos.length;
+        for (const b of [bpm + 3, bpm + 5.5, bpm + 7.25]) s.followTempo(b, 'Tempo (sync)');
+        const during = s.undos.length, now = s.tempo().bpm;
+        s.endFollow();
+        const after = s.undos.length, label = s.undos.at(-1)?.label;
+        await s.step(true);
+        const undone = s.tempo().bpm;
+        await s.step(false);
+        const redone = s.tempo().bpm;
+        await s.step(true); // the song goes on at its own tempo
+        return { bpm, n, during, now, after, label, undone, redone };
+      });
+      assert.equal(follow.during, follow.n, `following makes no undo step (${JSON.stringify(follow)})`);
+      assert.equal(follow.now, follow.bpm + 7.25);
+      assert.equal(follow.after, follow.n + 1, 'ending it makes one');
+      assert.equal(follow.label, 'Tempo (sync)');
+      assert.equal(follow.undone, follow.bpm, 'undone: the tempo it began at');
+      assert.equal(follow.redone, follow.now, 'redone: the tempo followed to');
+      console.log(`  a followed tempo: ${follow.bpm} → ${follow.now} bpm with no undo step, one when it ends`);
 
       // An arpeggiator on a synth track plays a held chord at its rate: its meter pulses at
       // each sixteenth (a short, plucked synth, gate 30%).
@@ -5031,6 +5060,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const mainPlayed = await page.evaluate(() => { const p = !!ripple.ui.playing; if (p) ripple.commands.run('play'); return p; });
       const tries = {
         insert: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-track').run(); }),
+        // M30 songinst: Insert MIDI track, the track and its synth one Rust command.
+        insertMidi: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-midi-track').run(); }),
         move: await timed((r) => r.tracks.moveTo([2], 20)),
         // (Ctrl+G and Audio To as the page makes them: Rust's groupTracks and setTrack, M29.)
         group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.command('Group', { cmd: 'groupTracks', lanes: [...r.ui.lanes] }); }),
@@ -5064,6 +5095,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // M29 songtime: tempo, sections, the loop, Session View and automation as Rust commands.
     await require('./check-lite-songtime.cjs')(browser, url, errors);
 
+    // M30 songinst: a track's own instrument, pads, presets and modulator maps as Rust commands.
+    await require('./check-lite-songinst.cjs')(browser, url, errors);
+
     // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
     // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
     await require('./check-firstrun.cjs')(browser, url, errors);
@@ -5077,6 +5111,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // Track Delay in the mixer (M29 W1) and the keyboard-automation focus across songs (M28 bug 2).
     await require('./check-trackdelay.cjs')(browser, url, errors);
+
+    // Returns, the master, Freeze and Flatten as ripple-song commands (M30 songreturns).
+    await require('./check-lite-returns.cjs')(browser, url, errors);
 
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);

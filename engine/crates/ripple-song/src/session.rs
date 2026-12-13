@@ -517,6 +517,63 @@ pub fn session_of(room: &Obj) -> Obj {
     ]
 }
 
+/// What sessionOf says of one lane, without reading the whole session (M30 songrec, additive):
+/// the scenes' ids in order, and for each whether lane `lane` has a clip there. A capture into
+/// a 500-slot session reads one row, not every slot's notes.
+pub(crate) fn scenes_and_row(room: &Obj, lane: f64) -> (Vec<Value>, Vec<bool>) {
+    let saved = room.get("session");
+    let list = match at(saved, "scenes") {
+        Some(Value::Arr(a)) => a.clone(),
+        _ => default_scenes(),
+    };
+    let mut ids: Vec<Value> = Vec::new();
+    for sc in &list {
+        if ids.len() >= MAX_SCENES {
+            break;
+        }
+        let Some(Value::Str(id)) = sc.get("id") else {
+            continue;
+        };
+        if id.is_empty() || ids.iter().any(|x| x.as_str() == Some(id)) {
+            continue;
+        }
+        ids.push(Value::Str(id.clone()));
+    }
+    if ids.is_empty() {
+        ids.push(
+            default_scenes()
+                .swap_remove(0)
+                .get("id")
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    let mut full = vec![false; ids.len()];
+    if !slot_lane(lane) {
+        return (ids, full);
+    }
+    let ret = is_return_lane(Some(&Value::Num(lane)));
+    let rows = at(saved, "slots").filter(|v| matches!(v, Value::Obj(_) | Value::Arr(_)));
+    for_each(rows, |key, row| {
+        if crate::js::str_to_number(key) != lane || !matches!(row, Value::Obj(_) | Value::Arr(_)) {
+            return;
+        }
+        for_each(Some(row), |id, x| {
+            let Some(k) = ids.iter().position(|i| i.as_str() == Some(id)) else {
+                return;
+            };
+            if slot_of(Some(x)).is_some_and(|s| (s.get("kind") == Some(&s_env())) == ret) {
+                full[k] = true;
+            }
+        });
+    });
+    (ids, full)
+}
+
+fn s_env() -> Value {
+    Value::Str("env".into())
+}
+
 /// lite.js sessionSlot.
 pub fn session_slot(room: &Obj, lane: &Value, scene: &Value) -> Option<Obj> {
     let ses = session_of(room);
@@ -696,7 +753,7 @@ pub fn clear_slot(tx: &mut Tx, lane: &Value, scene: &Value, now: f64) -> Result<
 }
 
 /// lite.js fitsTrack of the track or return on `lane`.
-fn fits(tx: &Tx, lane: &Value, slot: &Obj) -> bool {
+pub(crate) fn fits(tx: &Tx, lane: &Value, slot: &Obj) -> bool {
     let Value::Num(l) = lane else { return false };
     let Some((ret, group, instrument)) = lane_kind(tx, *l) else {
         return false;

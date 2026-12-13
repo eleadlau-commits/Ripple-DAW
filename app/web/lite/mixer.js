@@ -476,15 +476,17 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       input: 'Sends', inputTitle: 'What the tracks (and earlier returns) send it', outputText: 'Master',
       outputs: extChoices().length ? [[null, 'Master'], ...extChoices()] : null, output: r.extOut ? `ext:${r.extOut}` : null,
       outputTitle: 'Where its sound goes: the master, or another output of the audio interface (Ext. Out)',
-      setOutput: (v) => change('Audio to', (w, room) => L.setReturn(w, room, r.index, { extOut: extOf(v) })),
+      setOutput: (v) => song.setReturn('Audio to', r.index, { extOut: extOf(v) }),
       returns, sends: r.sends, sendsPre: r.sendsPre,
       liveSends: (sends) => engine.fx(r.lane, { ...r, sends }),
-      setSends: (sends) => change('Send', (w, room) => L.setReturn(w, room, r.index, { sends })),
-      setSendsPre: (sendsPre) => change('Send pre/post', (w, room) => L.setReturn(w, room, r.index, { sendsPre })),
+      setSends: (sends) => song.setReturn('Send', r.index, { sends }),
+      setSendsPre: (sendsPre) => song.setReturn('Send pre/post', r.index, { sendsPre }),
       gain: r.gain, pan: r.pan, mute: r.mute, solo: r.solo,
       live: (c) => engine.track(r.lane, { ...r, ...c }),
-      set: (c) => change(c.gain != null ? 'Return volume' : c.pan != null ? 'Return pan' : c.mute != null ? 'Mute return' : 'Solo return', (w, room) => L.setReturn(w, room, r.index, c)),
-      side: r.xfade, setSide: (xfade) => change('Crossfade assign', (w, room) => L.setReturn(w, room, r.index, { xfade })),
+      set: (c) => song.setReturn(c.gain != null ? 'Return volume' : c.pan != null ? 'Return pan' : c.mute != null ? 'Mute return' : 'Solo return', r.index, c),
+      side: r.xfade, setSide: (xfade) => song.setReturn('Crossfade assign', r.index, { xfade }),
+      // Track Delay, as a track's (M30: Rust's setTrackDelay on the return's lane).
+      delay: r.trackDelay, setDelay: (ms) => (ms == null ? render() : song.setTrackDelay(r.lane, ms)),
       select: () => actions.selectReturn(r.index), selKey: `r${r.index}`,
       peak: (st) => st.returns?.[r.index] || 0,
       cpu: (st) => st.cpu?.returns?.[r.index] || 0,
@@ -499,9 +501,9 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       cue: cueOut(), setCue: (k) => { setCueOut(k); engine.cueOut?.(k); render(); },
       gain: m.gain, pan: null, mute: null,
       live: (c) => engine.master(c.gain),
-      set: (c) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: c.gain })),
+      set: (c) => song.setMaster('Master volume', { gain: c.gain }),
       crossfader: m.crossfader, liveCrossfader: (v) => engine.crossfader(v),
-      setCrossfader: (crossfader) => change('Crossfader', (w, r) => L.setMaster(w, r, { crossfader })),
+      setCrossfader: (crossfader) => song.setMaster('Crossfader', { crossfader }),
       unsolo: () => change('Unsolo all', (w, r) => unsoloAll(w, r, (c) => song.rust(c))), soloed: anySolo(ui.tracks, returns),
       select: () => actions.showMaster(), selKey: 'm',
       peak: (st, ch) => st.master?.[ch] || 0,
@@ -688,13 +690,13 @@ export function createReturnRows({ root, song, engine, change, ui, actions, lane
         input.select();
         const done = (keep) => {
           input.onblur = null;
-          if (keep && input.value.trim() && input.value.trim() !== r.name) change('Rename return', (w, room) => L.setReturn(w, room, r.index, { name: input.value.trim() }));
+          if (keep && input.value.trim() && input.value.trim() !== r.name) song.setReturn('Rename return', r.index, { name: input.value.trim() });
           else render();
         };
         input.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') done(true); if (ev.key === 'Escape') done(false); };
         input.onblur = () => done(true);
       };
-      const set = (label, c) => change(label, (w, room) => L.setReturn(w, room, r.index, c));
+      const set = (label, c) => song.setReturn(label, r.index, c);
       const mute = h('button', `mute${r.mute ? ' on' : ''}`, 'M');
       mute.title = `Mute return ${r.key}`;
       mute.onpointerdown = stop;
@@ -750,7 +752,7 @@ export function createReturnRows({ root, song, engine, change, ui, actions, lane
     const vol = h('span', 'knob vol');
     knob(vol, {
       get: () => Math.max(-70, L.toDb(m.gain)), set: (db) => engine.master(L.fromDb(db)),
-      commit: (db) => change('Master volume', (w, room) => L.setMaster(w, room, { gain: L.fromDb(db) })), min: -70, max: 6, step: 0.25, reset: 0, show: dbText, toParam: gainOf,
+      commit: (db) => song.setMaster('Master volume', { gain: L.fromDb(db) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText, toParam: gainOf,
     });
     vol.title = 'Master volume: drag up or down, double-click for 0 dB';
     vol.dataset.map = 'master:gain';

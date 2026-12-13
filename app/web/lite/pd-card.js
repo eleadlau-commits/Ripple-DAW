@@ -141,7 +141,9 @@ export async function readPatches(folder, list) {
   return out;
 }
 
-// Sets one patch entry's settings in the world.
+// One patch entry's settings set, as the song command that does it (ripple-song setDevice).
+export const patchCommand = (e, settings) => ({ cmd: 'setDevice', lane: e.lane, id: e.id, changes: settings });
+// The same in a JS world (pd-card.test.mjs's songs, which have no Rust song).
 export function setPatch(world, roomId, e, settings) {
   return L.setDevice(world, roomId, e.lane, e.id, settings);
 }
@@ -155,9 +157,7 @@ export async function syncPatchFolder(song) {
   if (!list.length) return;
   const renamed = await writePatches(projectFolder(song.room?.title, PATCH_FOLDER), list);
   if (renamed.length) {
-    await song.change('Name patches', (w, r) => {
-      for (const { entry, name } of renamed) setPatch(w, r, entry, { ...entry.settings, patch: { ...entry.settings.patch, name } });
-    });
+    await song.command('Name patches', renamed.map(({ entry, name }) => patchCommand(entry, { ...entry.settings, patch: { ...entry.settings.patch, name } })));
   }
 }
 
@@ -168,9 +168,7 @@ export async function reloadPatchFolder(song) {
   if (!list.length) return 0;
   const changed = await readPatches(projectFolder(song.room?.title, PATCH_FOLDER), list);
   if (changed.length) {
-    await song.change(changed.length > 1 ? 'Reload patches' : 'Reload patch', (w, r) => {
-      for (const { entry, settings } of changed) setPatch(w, r, entry, settings);
-    });
+    await song.command(changed.length > 1 ? 'Reload patches' : 'Reload patch', changed.map(({ entry, settings }) => patchCommand(entry, settings)));
   }
   return changed.length;
 }

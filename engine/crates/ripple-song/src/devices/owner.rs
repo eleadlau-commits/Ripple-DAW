@@ -82,7 +82,7 @@ pub fn default_settings(reg: &Reg, kind: &str, wet: bool) -> Result<Value, Error
 fn default_pad(reg: &Reg) -> Result<Value, Error> {
     cached("pad".into(), || reg.pad(None).map(Value::Obj))
 }
-fn default_instrument(reg: &Reg, kind: &str) -> Result<Value, Error> {
+pub(super) fn default_instrument(reg: &Reg, kind: &str) -> Result<Value, Error> {
     if kind == "drums" {
         return cached("drums".into(), || {
             let p = default_pad(reg)?;
@@ -272,7 +272,10 @@ fn drums_from_rack(reg: &Reg, rack: &Value) -> Result<Value, Error> {
 }
 
 /// lite.js instrumentFields.
-fn instrument_fields(reg: &Reg, d: Option<&Value>) -> Result<Vec<(String, Value)>, Error> {
+pub(super) fn instrument_fields(
+    reg: &Reg,
+    d: Option<&Value>,
+) -> Result<Vec<(String, Value)>, Error> {
     let Some(d) = d else { return Ok(Vec::new()) };
     match kind_of(d) {
         "drumRack" => Ok(vec![
@@ -302,60 +305,7 @@ fn drum_rack_from_pads(
     pads: &[Value],
     used: &mut HashSet<String>,
 ) -> Result<Value, Error> {
-    let mut fresh = |kind: &str| {
-        let id = fresh_id(used, kind);
-        used.insert(id.clone());
-        id
-    };
-    let mut chains = Vec::new();
-    for (i, p) in pads.iter().enumerate() {
-        if !truthy(p.get("media")) {
-            continue;
-        }
-        let note = FIRST_PAD + i as f64;
-        let mut sampler = Obj::new();
-        sampler.insert("id", fresh("drumSampler"));
-        sampler.insert("kind", "drumSampler");
-        sampler.insert("on", true);
-        let pad = reg.pad(Some(p))?;
-        for (k, v) in pad.iter() {
-            if k != "choke" {
-                sampler.insert(k.clone(), v.clone());
-            }
-        }
-        let mut c = Obj::new();
-        c.insert("id", fresh("pad"));
-        let named = matches!(p.get("name"), Some(Value::Str(n)) if !n.is_empty());
-        c.insert(
-            "name",
-            if named {
-                p.get("name").cloned().unwrap_or_default()
-            } else {
-                s(&note_name(note))
-            },
-        );
-        c.insert("note", note);
-        c.insert("volume", 1.0);
-        c.insert("pan", 0.0);
-        c.insert("mute", false);
-        c.insert("solo", false);
-        c.insert("sends", Value::Arr(vec![Value::Num(0.0); DRUM_RETURNS]));
-        c.insert("devices", Value::Arr(vec![Value::Obj(sampler)]));
-        c.insert("choke", p.get("choke").cloned().unwrap_or_default());
-        chains.push(Value::Obj(c));
-    }
-    chains.truncate(DRUM_CHAINS);
-    let mut o = Obj::new();
-    o.insert("id", fresh("drumRack"));
-    o.insert("kind", "drumRack");
-    o.insert("on", true);
-    o.insert("name", "Drum Rack");
-    o.insert("macros", Value::Arr(Vec::new()));
-    o.insert("returns", Value::Arr(Vec::new()));
-    o.insert("selector", 0.0);
-    o.insert("variations", Value::Arr(Vec::new()));
-    o.insert("chains", Value::Arr(chains));
-    Ok(Value::Obj(o))
+    super::inst::drum_rack(reg, pads, None, used)
 }
 
 /// lite.js instrumentFix's first half: an instrument track's devices with its instrument in
@@ -559,16 +509,26 @@ pub fn automation_of(reg: &Reg, saved: &Obj, devices: &[Value]) -> Obj {
 // ---- Reading ----
 
 /// The song's tracks' stored entries by lane (the first of each).
-fn stored_tracks(tx: &Tx) -> Vec<(usize, f64, Obj)> {
-    let mut out = Vec::new();
+fn stored_tracks<'t>(tx: &'t Tx) -> Vec<(usize, f64, &'t Obj)> {
+    let mut out: Vec<(usize, f64, &Obj)> = Vec::new();
     for (i, t) in arr(tx.room().get("tracks")).iter().enumerate() {
         if let (Some(l), Value::Obj(o)) = (is_int(t.get("lane")), t) {
-            if !out.iter().any(|x: &(usize, f64, Obj)| x.1 == l) {
-                out.push((i, l, o.clone()));
+            if !out.iter().any(|x| x.1 == l) {
+                out.push((i, l, o));
             }
         }
     }
     out
+}
+/// One lane's stored entry and its place in room.tracks (the first for that lane).
+fn stored_track(tx: &Tx, lane: usize) -> Option<(usize, Obj)> {
+    arr(tx.room().get("tracks"))
+        .iter()
+        .enumerate()
+        .find_map(|(i, t)| match (is_int(t.get("lane")), t) {
+            (Some(l), Value::Obj(o)) if l == lane as f64 => Some((i, o.clone())),
+            _ => None,
+        })
 }
 
 /// What a lane names.
@@ -635,7 +595,7 @@ fn read_track(tx: &Tx, reg: &Reg, lane: usize) -> Result<Option<Owner>, Error> {
 
 /// tracksOf's devices for one track.
 /// A saved track's devices as normTrack reads them (before tracksOf's routes and uids).
-fn saved_devices(reg: &Reg, saved: &Obj) -> Result<(Vec<Value>, Obj), Error> {
+pub(super) fn saved_devices(reg: &Reg, saved: &Obj) -> Result<(Vec<Value>, Obj), Error> {
     let midi = truthy(saved.get("instrument")) && !truthy(saved.get("group"));
     let plugins = plugins_of(saved.get("plugins"));
     let mut devices = match saved.get("devices") {
@@ -658,13 +618,13 @@ fn track_devices(
     lane: usize,
     count: usize,
     saved: &Obj,
-    stored: &[(usize, f64, Obj)],
+    stored: &[(usize, f64, &Obj)],
 ) -> Result<Vec<Value>, Error> {
     let (devices, mut sc) = saved_devices(reg, saved)?;
     let mut devices = fix_keys(reg, &devices, lane as f64, count);
     sync_sidechains(&mut devices, &mut sc);
     // Song-unique uids (uidsFix over the tracks, in lane order).
-    let mut sorted: Vec<&(usize, f64, Obj)> =
+    let mut sorted: Vec<&(usize, f64, &Obj)> =
         stored.iter().filter(|x| x.1 < count as f64).collect();
     sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut seen = HashSet::new();
@@ -729,9 +689,28 @@ fn write_track(
     e: Edit,
     now: f64,
 ) -> Result<(), Error> {
-    let stored = stored_tracks(tx);
-    let at = stored.iter().find(|x| x.1 == lane as f64);
-    let saved = at.map(|x| x.2.clone()).unwrap_or_default();
+    write_track_as(tx, reg, lane, None, e, o.devices.clone(), now)
+}
+
+/// A track's saved entry (nothing saved: an empty one).
+pub(super) fn saved_track(tx: &Tx, lane: usize) -> Obj {
+    stored_track(tx, lane).map(|x| x.1).unwrap_or_default()
+}
+
+/// setTrack: the track written from `saved` (its saved entry when None; the instrument
+/// commands' merged one) and the edit, with `trusted` the devices the edit's were made from.
+pub(super) fn write_track_as(
+    tx: &mut Tx,
+    reg: &Reg,
+    lane: usize,
+    saved: Option<Obj>,
+    e: Edit,
+    trusted: Vec<Value>,
+    now: f64,
+) -> Result<(), Error> {
+    let at = stored_track(tx, lane);
+    let saved = saved.unwrap_or_else(|| at.as_ref().map(|x| x.1.clone()).unwrap_or_default());
+    let at = at.map(|x| x.0);
     let sch = reg.s();
     let plugins = match &e.plugins {
         Some(p) => plugins_of(Some(&Value::Arr(p.clone()))),
@@ -740,7 +719,7 @@ fn write_track(
     let midi = truthy(saved.get("instrument")) && !truthy(saved.get("group"));
     // setTrack without new devices keeps the saved ones (normCached's: no uids filled in).
     let (list, trusted) = match e.devices.clone() {
-        Some(d) => (d, o.devices.clone()),
+        Some(d) => (d, trusted),
         None => {
             let d = saved_devices(reg, &saved)?.0;
             (d.clone(), d)
@@ -807,8 +786,8 @@ fn write_track(
             if *v != base(k)? {
                 next.insert(k.clone(), v.clone());
             }
-        } else if let Some(v) = saved.get(k) {
-            next.insert(k.clone(), v.clone());
+        } else if let Some(v) = crate::tracks::stored_field(k, &saved, lane) {
+            next.insert(k.clone(), v);
         }
     }
     // Fields a track doesn't know (a newer app's) are kept.
@@ -817,7 +796,7 @@ fn write_track(
             next.insert(k.clone(), v.clone());
         }
     }
-    put_track(tx, lane, at.map(|x| x.0), next)?;
+    put_track(tx, lane, at, next)?;
     tx.touch(now)
 }
 
@@ -825,7 +804,6 @@ fn write_track(
 /// holds nothing but its lane.
 fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(), Error> {
     let empty = next.len() <= 1;
-    let tracks = arr(tx.room().get("tracks")).to_vec();
     let path: Vec<Seg> = vec!["tracks".into()];
     if !matches!(tx.room().get("tracks"), Some(Value::Arr(_))) {
         if !empty {
@@ -840,6 +818,7 @@ fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(
         }
         return Ok(());
     }
+    let tracks = arr(tx.room().get("tracks"));
     let dup = tracks
         .iter()
         .filter(|t| t.get("lane") == Some(&Value::Num(lane as f64)))
@@ -848,28 +827,35 @@ fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(
         .windows(2)
         .all(|w| num(w[0].get("lane"), f64::NAN) <= num(w[1].get("lane"), f64::NAN));
     if dup <= 1 && sorted {
+        // Only the entry that changes is read (the list may be long).
+        let was = at.and_then(|i| tracks.get(i).cloned());
+        let ins = tracks
+            .iter()
+            .position(|t| num(t.get("lane"), f64::NAN) > lane as f64)
+            .unwrap_or(tracks.len());
         match (at, empty) {
             (Some(i), true) => tx.arr_del(Root::Room, &path, i)?,
             (Some(i), false) => {
                 let mut p = path.clone();
                 p.push(Seg::Idx(i));
-                sync_value(tx, Root::Room, &p, &tracks[i], &Value::Obj(next))?;
+                sync_value(
+                    tx,
+                    Root::Room,
+                    &p,
+                    &was.unwrap_or_default(),
+                    &Value::Obj(next),
+                )?;
             }
             (None, true) => {}
-            (None, false) => {
-                let i = tracks
-                    .iter()
-                    .position(|t| num(t.get("lane"), f64::NAN) > lane as f64)
-                    .unwrap_or(tracks.len());
-                tx.arr_ins(Root::Room, &path, i, Value::Obj(next))?;
-            }
+            (None, false) => tx.arr_ins(Root::Room, &path, ins, Value::Obj(next))?,
         }
         return Ok(());
     }
     // As setTrack writes it: the others, this one, sorted by lane.
     let mut list: Vec<Value> = tracks
-        .into_iter()
+        .iter()
         .filter(|t| t.get("lane") != Some(&Value::Num(lane as f64)))
+        .cloned()
         .collect();
     if !empty {
         list.push(Value::Obj(next));
@@ -977,110 +963,9 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
         Some(Value::Arr(r)) => r.iter().take(MAX_RETURNS).cloned().collect(),
         _ => vec![Value::Obj(Obj::new()), Value::Obj(Obj::new())],
     };
-    let keys = &reg.s().return_keys;
     let mut out = Vec::new();
     for (i, x) in saved.iter().enumerate() {
-        let xo = x.as_obj().cloned().unwrap_or_default();
-        let chain = chain_of(reg, xo.get("chain"), Some(i));
-        let mut f = Obj::new();
-        let fx = chain.iter().find_map(|k| match k.as_str() {
-            "reverb" => Some("Reverb"),
-            "delay" => Some("Delay"),
-            _ => None,
-        });
-        f.insert(
-            "name",
-            trimmed(xo.get("name")).unwrap_or_else(|| fx.unwrap_or("Return").into()),
-        );
-        f.insert(
-            "color",
-            match xo.get("color") {
-                Some(Value::Str(c)) if !c.is_empty() => s(c),
-                _ => s(RETURN_COLORS[i % RETURN_COLORS.len()]),
-            },
-        );
-        f.insert("gain", clamp(num(xo.get("gain"), 1.0), 0.0, 4.0));
-        f.insert("pan", clamp(num(xo.get("pan"), 0.0), -1.0, 1.0));
-        f.insert("mute", truthy(xo.get("mute")));
-        f.insert("solo", truthy(xo.get("solo")));
-        let sends = xo.get("sends").and_then(Value::as_arr);
-        f.insert(
-            "sends",
-            Value::Arr(
-                (0..keys.len())
-                    .map(|j| {
-                        let v = clamp(
-                            num(
-                                Some(sends.and_then(|a| a.get(j)).unwrap_or(&Value::Num(0.0))),
-                                0.0,
-                            ),
-                            0.0,
-                            1.0,
-                        );
-                        Value::Num(if j > i { v } else { 0.0 })
-                    })
-                    .collect(),
-            ),
-        );
-        let pres = xo.get("sendsPre").and_then(Value::as_arr);
-        f.insert(
-            "sendsPre",
-            Value::Arr(
-                (0..keys.len())
-                    .map(|j| Value::Bool(truthy(pres.and_then(|a| a.get(j)))))
-                    .collect(),
-            ),
-        );
-        for k in RETURN_FIELDS {
-            let v = match xo.get(k) {
-                Some(x) if !x.is_null() => Value::Obj(reg.settings(k, Some(x), true)?),
-                _ => default_settings(reg, k, true)?,
-            };
-            f.insert(k, v);
-        }
-        f.insert("chain", strs(&chain));
-        let plugins = plugins_of(xo.get("plugins"));
-        f.insert("plugins", Value::Arr(plugins.clone()));
-        let xfade = match xo.get("xfade") {
-            Some(Value::Str(x)) if x == "A" || x == "B" => s(x),
-            _ => Value::Null,
-        };
-        f.insert("xfade", xfade);
-        f.insert(
-            "extOut",
-            is_int(xo.get("extOut"))
-                .filter(|v| *v >= 1.0 && *v <= 8.0)
-                .unwrap_or(0.0),
-        );
-        let devices = match xo.get("devices") {
-            Some(Value::Arr(d)) => d.clone(),
-            _ => legacy_devices(reg, &xo, true, false, Some(i), &plugins)?,
-        };
-        for (k, v) in legacy_of(reg, &devices, &xo, true)? {
-            if f.has(&k) {
-                f.insert(k, v);
-            }
-        }
-        let automation = automation_of(
-            reg,
-            &xo.get("automation")
-                .and_then(Value::as_obj)
-                .cloned()
-                .unwrap_or_default(),
-            &devices,
-        );
-        out.push(Ret {
-            owner: Owner {
-                who: Who::Return(i),
-                lane: RETURN_LANE + i as f64,
-                devices,
-                plugins,
-                automation,
-                instrument: Value::Null,
-                group: false,
-            },
-            fields: f,
-        });
+        out.push(ret_of(reg, i, x)?);
     }
     let mut seen = HashSet::new();
     let ks: Vec<Vec<bool>> = out
@@ -1093,13 +978,125 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
     Ok(out)
 }
 
+/// lite.js normReturn: return `i` as saved in `x` (without returnsOf's uids).
+pub(crate) fn ret_of(reg: &Reg, i: usize, x: &Value) -> Result<Ret, Error> {
+    let keys = &reg.s().return_keys;
+    let xo = x.as_obj().cloned().unwrap_or_default();
+    let chain = chain_of(reg, xo.get("chain"), Some(i));
+    let mut f = Obj::new();
+    let fx = chain.iter().find_map(|k| match k.as_str() {
+        "reverb" => Some("Reverb"),
+        "delay" => Some("Delay"),
+        _ => None,
+    });
+    f.insert(
+        "name",
+        trimmed(xo.get("name")).unwrap_or_else(|| fx.unwrap_or("Return").into()),
+    );
+    f.insert(
+        "color",
+        match xo.get("color") {
+            Some(Value::Str(c)) if !c.is_empty() => s(c),
+            _ => s(RETURN_COLORS[i % RETURN_COLORS.len()]),
+        },
+    );
+    f.insert("gain", clamp(num(xo.get("gain"), 1.0), 0.0, 4.0));
+    f.insert("pan", clamp(num(xo.get("pan"), 0.0), -1.0, 1.0));
+    f.insert("mute", truthy(xo.get("mute")));
+    f.insert("solo", truthy(xo.get("solo")));
+    let sends = xo.get("sends").and_then(Value::as_arr);
+    f.insert(
+        "sends",
+        Value::Arr(
+            (0..keys.len())
+                .map(|j| {
+                    let v = clamp(
+                        num(
+                            Some(sends.and_then(|a| a.get(j)).unwrap_or(&Value::Num(0.0))),
+                            0.0,
+                        ),
+                        0.0,
+                        1.0,
+                    );
+                    Value::Num(if j > i { v } else { 0.0 })
+                })
+                .collect(),
+        ),
+    );
+    let pres = xo.get("sendsPre").and_then(Value::as_arr);
+    f.insert(
+        "sendsPre",
+        Value::Arr(
+            (0..keys.len())
+                .map(|j| Value::Bool(truthy(pres.and_then(|a| a.get(j)))))
+                .collect(),
+        ),
+    );
+    for k in RETURN_FIELDS {
+        let v = match xo.get(k) {
+            Some(x) if !x.is_null() => Value::Obj(reg.settings(k, Some(x), true)?),
+            _ => default_settings(reg, k, true)?,
+        };
+        f.insert(k, v);
+    }
+    f.insert("chain", strs(&chain));
+    let plugins = plugins_of(xo.get("plugins"));
+    f.insert("plugins", Value::Arr(plugins.clone()));
+    let xfade = match xo.get("xfade") {
+        Some(Value::Str(x)) if x == "A" || x == "B" => s(x),
+        _ => Value::Null,
+    };
+    f.insert("xfade", xfade);
+    f.insert(
+        "extOut",
+        is_int(xo.get("extOut"))
+            .filter(|v| *v >= 1.0 && *v <= 8.0)
+            .unwrap_or(0.0),
+    );
+    // Track Delay, as a track's (M30: lite.js normReturnFields).
+    f.insert(
+        "trackDelay",
+        crate::cmd::trackdelay::delay_of(xo.get("trackDelay")),
+    );
+    let devices = match xo.get("devices") {
+        Some(Value::Arr(d)) => d.clone(),
+        _ => legacy_devices(reg, &xo, true, false, Some(i), &plugins)?,
+    };
+    for (k, v) in legacy_of(reg, &devices, &xo, true)? {
+        if f.has(&k) {
+            f.insert(k, v);
+        }
+    }
+    let automation = automation_of(
+        reg,
+        &xo.get("automation")
+            .and_then(Value::as_obj)
+            .cloned()
+            .unwrap_or_default(),
+        &devices,
+    );
+    Ok(Ret {
+        owner: Owner {
+            who: Who::Return(i),
+            lane: RETURN_LANE + i as f64,
+            devices,
+            plugins,
+            automation,
+            instrument: Value::Null,
+            group: false,
+        },
+        fields: f,
+    })
+}
+
 /// lite.js storedReturn.
-fn stored_return(reg: &Reg, r: &Ret) -> Result<Value, Error> {
+pub(crate) fn stored_return(reg: &Reg, r: &Ret) -> Result<Value, Error> {
     let mut o = Obj::new();
     for (k, v) in r.fields.iter() {
         match k.as_str() {
             "xfade" if v.is_null() => {}
             "extOut" if !truthy(Some(v)) => {}
+            "trackDelay" if !truthy(Some(v)) => {}
             "autoFilter" | "chorus" | "phaser" | "multiband" | "glue" | "limiter" | "eq8"
             | "redux"
                 if *v == default_settings(reg, k, false)? => {}
@@ -1147,10 +1144,57 @@ fn write_return(
         .unwrap_or_else(|| r.owner.automation.clone());
     r.owner.automation = automation_of(reg, &auto, &devices);
     r.owner.devices = devices;
-    let out: Vec<Value> = list
-        .iter()
-        .map(|r| stored_return(reg, r))
-        .collect::<Result<_, _>>()?;
+    let from: Vec<Option<usize>> = (0..list.len()).map(Some).collect();
+    write_returns(tx, reg, &list, &from, now)
+}
+
+/// Fields of a saved return that lite.js works out from its place or drops (normReturn): not
+/// kept as fields no app here knows.
+const RETURN_WORKED_OUT: [&str; 14] = [
+    "devices",
+    "automation",
+    "index",
+    "key",
+    "lane",
+    "ret",
+    "output",
+    "sidechain",
+    "instrument",
+    "group",
+    "input",
+    "midiFrom",
+    "midiTo",
+    "midiChain",
+];
+
+/// lite.js writeReturns: the returns `list` saved (storedReturn each). `from[j]`: which saved
+/// return the j-th was (None: a new one), whose fields no app here knows are kept after the
+/// rest (lite.js drops them).
+pub(crate) fn write_returns(
+    tx: &mut Tx,
+    reg: &Reg,
+    list: &[Ret],
+    from: &[Option<usize>],
+    now: f64,
+) -> Result<(), Error> {
+    let saved = arr(tx.room().get("returns")).to_vec();
+    let mut out = Vec::new();
+    for (j, r) in list.iter().enumerate() {
+        let Value::Obj(mut o) = stored_return(reg, r)? else {
+            unreachable!("storedReturn is an object")
+        };
+        if let Some(Value::Obj(x)) = from.get(j).copied().flatten().and_then(|i| saved.get(i)) {
+            for (k, v) in x.iter() {
+                let known = r.fields.has(k)
+                    || RETURN_WORKED_OUT.contains(&k.as_str())
+                    || reg.s().midi_fx.contains(k);
+                if !known && !o.has(k) {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out.push(Value::Obj(o));
+    }
     let new = Value::Arr(out);
     match tx.room().get("returns").cloned() {
         Some(old) => sync_value(tx, Root::Room, &["returns".into()], &old, &new)?,
@@ -1243,6 +1287,13 @@ fn write_master(tx: &mut Tx, reg: &Reg, o: &Owner, e: Edit, now: f64) -> Result<
     let mut next = m.saved.clone();
     let list = e.devices.clone().unwrap_or_else(|| o.devices.clone());
     let devices = norm_devices(reg, &list, false, false, &[], &o.devices)?;
+    master_devices(&mut next, devices);
+    put_master(tx, next, now)
+}
+
+/// setMaster's devices written into the saved master `next`, with the fixed chain's fields
+/// (`eq`, `comp`, `limiter`) from the first device of each kind.
+pub(crate) fn master_devices(next: &mut Obj, devices: Vec<Value>) {
     next.insert("devices", Value::Arr(devices.clone()));
     for k in ["eq", "comp", "limiter"] {
         if let Some(d) = devices.iter().find(|d| kind_of(d) == k) {
@@ -1254,6 +1305,10 @@ fn write_master(tx: &mut Tx, reg: &Reg, o: &Owner, e: Edit, now: f64) -> Result<
             next.insert(k, v);
         }
     }
+}
+
+/// The saved master made `next` (updateRoom's `{ master }`), field by field.
+pub(crate) fn put_master(tx: &mut Tx, next: Obj, now: f64) -> Result<(), Error> {
     let new = Value::Obj(next);
     match tx.room().get("master").cloned() {
         Some(old) => sync_value(tx, Root::Room, &["master".into()], &old, &new)?,

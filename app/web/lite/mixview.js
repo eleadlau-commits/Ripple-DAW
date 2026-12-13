@@ -67,12 +67,13 @@ export function unsoloPlan(tracks = [], returns = []) {
 export const anySolo = (tracks, returns) => { const p = unsoloPlan(tracks, returns); return p.lanes.length + p.returns.length > 0; };
 
 // Takes every solo off in `world` (inside one change, so one undo step). Returns how many.
-// `rust`: runs a Rust command in the change (song.rust), for the tracks' (Rust's setTrack).
+// `rust`: runs a Rust command in the change (song.rust): the tracks' (Rust's setTrack) and the
+// returns' (setReturn, M30).
 export function unsoloAll(world, roomId, rust = null) {
   const room = world.rooms.find((r) => r.id === roomId);
   const plan = unsoloPlan(L.tracksOf(world, roomId), L.returnsOf(room));
   for (const lane of plan.lanes) { if (rust) rust({ cmd: 'setTrack', lane, changes: { solo: false } }); else L.setTrack(world, roomId, lane, { solo: false }); }
-  for (const i of plan.returns) L.setReturn(world, roomId, i, { solo: false });
+  for (const i of plan.returns) { if (rust) rust({ cmd: 'setReturn', index: i, changes: { solo: false } }); else L.setReturn(world, roomId, i, { solo: false }); }
   return plan.lanes.length + plan.returns.length;
 }
 

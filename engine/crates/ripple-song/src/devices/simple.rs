@@ -20,14 +20,15 @@ const SCHEMA: &str = r#"{
   "midiArp": {"role": "midi", "params": [["rate", 0, 1]]},
   "synth": {"role": "instrument", "params": [["cutoff", 20, 20000, true]]},
   "drumSampler": {"role": "instrument", "params": [["gain", -60, 12]]},
-  "plugin": {"role": "plugin", "params": []}
+  "plugin": {"role": "plugin", "params": []},
+  "lfo": {"role": "audio", "modulator": true, "params": [["rate", 0, 1]]}
  },
  "plain": ["synth", "drumSampler"],
  "legacy": ["eq", "comp", "saturator", "reverb"],
  "deviceKeys": ["eq", "comp", "saturator", "reverb"],
  "midiFx": ["midiArp"],
  "effectKeys": ["reverb"],
- "instruments": [{"key": "synth", "field": "instrument", "deep": [], "rack": false}, {"key": "drumRack", "field": "drums", "deep": [], "rack": true}],
+ "instruments": [{"key": "synth", "field": "instrument", "deep": [], "rack": false}, {"key": "drums", "field": "drums", "deep": [], "rack": true}],
  "trackKeys": ["name", "color", "gain", "pan", "mute", "solo", "active", "sends", "sendsPre", "eq", "comp", "saturator", "reverb", "chain", "group", "folded", "output", "extOut", "sidechain", "input", "midiFrom", "midiTo", "xfade", "monitor", "instrument", "instrumentKind", "drums", "plugins", "automation", "takeLanes", "frozen", "midiChain", "midiArp", "devices"],
  "automatable": [["eqMid", "eq", "mid"]],
  "autoKeys": ["gain", "pan", "eqMid"],
@@ -42,6 +43,7 @@ const DEFAULTS: &str = r#"{
  "midiArp": {"on": true, "rate": 0.25},
  "synth": {"cutoff": 2400, "gain": -12},
  "drumSampler": {"media": null, "name": "", "gain": 0},
+ "lfo": {"on": true, "rate": 0.5, "maps": []},
  "pad": {"media": null, "name": "", "gain": 0, "choke": 0}
 }"#;
 
@@ -69,6 +71,7 @@ fn same_type(a: &Value, b: &Value) -> bool {
         (Value::Num(_), Value::Num(_))
             | (Value::Bool(_), Value::Bool(_))
             | (Value::Str(_), Value::Str(_))
+            | (Value::Arr(_), Value::Arr(_))
     ) || (a.is_null() && (b.is_null() || matches!(b, Value::Str(_))))
 }
 

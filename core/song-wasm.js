@@ -102,6 +102,12 @@ export async function loadSong(source) {
       if (!x.song_devices(...put(JSON.stringify(schema)))) throw new Error(out());
       hook = ask;
     },
+    // The device questions a view asks (ripple-song devices/inst.rs query): { what: 'modTargets',
+    // devices, id } → [{ device, field, min, max }], what a modulator can move.
+    deviceQuery(q) {
+      if (!x.song_device_query(...put(JSON.stringify(q)))) throw new Error(out());
+      return json();
+    },
     // The groove pool's questions (ripple-song cmd/groove.rs query; core/groove.js asks them).
     groove(q) {
       if (!x.song_groove(...put(JSON.stringify(q)))) throw new Error(out());
