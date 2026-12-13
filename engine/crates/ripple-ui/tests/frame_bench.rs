@@ -4,7 +4,8 @@
 //!
 //! The limits are for a shared 4-core CI machine drawing on the CPU (llvmpipe), so they catch
 //! a UI that does per-track work every frame, not a slow GPU: a frame's work (egui's pass and
-//! tessellation) at most 2 ms at p95 (0.25 ms on the machine it was written on), and work and render together under 100 ms at p95 (llvmpipe draws 1600 x 900 in 7-27 ms here, by load).
+//! tessellation) at most 2 ms at p95 (0.25 ms on the machine it was written on), and work and
+//! render together under 100 ms at p95 (llvmpipe draws 1600 x 900 in 7-27 ms here, by load).
 //! `RIPPLE_UI_BENCH_RENDER=0` measures the work only (no GPU or software rasteriser there).
 
 use ripple_ui::bench;
@@ -33,8 +34,8 @@ fn five_hundred_tracks_scroll_and_zoom_within_budget() {
     assert!(r.work.p95 <= 2.0, "work p95 {:.3} ms > 2 ms", r.work.p95);
     if render {
         assert!(
-            r.frame.p95 <= 50.0,
-            "frame p95 {:.3} ms > 50 ms",
+            r.frame.p95 <= 100.0,
+            "frame p95 {:.3} ms > 100 ms",
             r.frame.p95
         );
     }
