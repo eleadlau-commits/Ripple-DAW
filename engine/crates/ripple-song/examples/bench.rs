@@ -585,10 +585,17 @@ fn groove_rows() {
 // 500-track song with 4,000 audio and 1,000 MIDI clips: each a step, then undone.
 fn place_family() {
     let mut s = Song::new_song("Bench", NOW, 1);
-    s.apply(&parse(r#"{"cmd":"insertTracks","lane":0,"count":1}"#).unwrap()).ok();
+    s.apply(&parse(r#"{"cmd":"insertTracks","lane":0,"count":1}"#).unwrap())
+        .ok();
     s.apply(&parse(r#"{"cmd":"setTempo","changes":{"bpm":97,"points":[{"b":16,"bpm":131,"ramp":true},{"b":64,"bpm":88}]}}"#).unwrap()).unwrap();
     for l in 0..500 {
-        s.apply(&parse(&format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}","gain":0.8}}}}"#)).unwrap()).unwrap();
+        s.apply(
+            &parse(&format!(
+                r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}","gain":0.8}}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
     }
     for i in 0..4000 {
         s.apply(&parse(&format!(r#"{{"cmd":"addClip","lane":{},"at":{},"media":"m-{}","seconds":4,"warp":{{"on":true,"bpm":120}}}}"#, i % 400, (i / 400) * 4, i % 32)).unwrap()).unwrap();
@@ -596,10 +603,28 @@ fn place_family() {
     for i in 0..1000 {
         s.apply(&parse(&format!(r#"{{"cmd":"addMidiClip","lane":{},"at":{},"len":2,"notes":[{{"p":60,"t":0,"d":1}}]}}"#, 400 + i % 90, (i / 90) * 2)).unwrap()).unwrap();
     }
-    let ids: Vec<String> = s.items().iter().take(4).map(|i| i.get("id").unwrap().as_str().unwrap().to_string()).collect();
-    let midi = s.room().get("midi").unwrap().as_arr().unwrap()[0].get("id").unwrap().as_str().unwrap().to_string();
+    let ids: Vec<String> = s
+        .items()
+        .iter()
+        .take(4)
+        .map(|i| i.get("id").unwrap().as_str().unwrap().to_string())
+        .collect();
+    let midi = s.room().get("midi").unwrap().as_arr().unwrap()[0]
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
     let parts: Vec<String> = ids.iter().map(|id| format!(r#"{{"id":"{id}","stems":[{{"media":"a","seconds":3}},{{"media":"b","seconds":3}},{{"media":"c","seconds":3}},{{"media":"d","seconds":3}}]}}"#)).collect();
-    let notes: Vec<String> = (0..64).map(|k| format!(r#"{{"p":{},"t":{},"d":0.25,"v":100}}"#, 36 + k % 12, k as f64 * 0.25)).collect();
+    let notes: Vec<String> = (0..64)
+        .map(|k| {
+            format!(
+                r#"{{"p":{},"t":{},"d":0.25,"v":100}}"#,
+                36 + k % 12,
+                k as f64 * 0.25
+            )
+        })
+        .collect();
     let rows = [
         ("separate 4 clips to 4 stems (16 tracks), undo", format!(r#"{{"cmd":"separateStems","rows":["Vocals","Drums","Bass","Other"],"parts":[{}]}}"#, parts.join(","))),
         ("stems for a time selection, undo", format!(r#"{{"cmd":"separateStems","rows":["Drums"],"range":{{"start":1,"end":3}},"parts":[{}]}}"#, parts.join(","))),

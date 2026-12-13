@@ -7,9 +7,16 @@
 //! commands (crate::tracks). The JS each stands for is the oracle of the differential test
 //! (core/tests/song-place.test.js).
 
+// NaN-safe comparisons as the JS writes them (`!(a > b)`), and the commands' many inputs.
+#![allow(
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+
 use crate::cmd::clips::{
-    bpm_at, clip_of, midi_clips_of, set_clip_envelope, set_crossfade, split_clip,
-    take_groups, Clip, Warp,
+    bpm_at, clip_of, midi_clips_of, set_clip_envelope, set_crossfade, split_clip, take_groups,
+    Clip, Warp,
 };
 use crate::cmd::time::value_at;
 use crate::js::{clamp, finite, is_space, max, min, round, slice16, to_number, truthy};
@@ -109,8 +116,18 @@ fn unwrap(r: Value, relanes: &mut Vec<Value>) -> Value {
         v => v,
     }
 }
-fn insert_below(tx: &mut Tx, lane: usize, count: usize, relanes: &mut Vec<Value>, now: f64) -> Result<Option<usize>, Error> {
-    let r = insert_tracks(tx, &obj![("lane", lane as f64), ("count", count as f64)], now)?;
+fn insert_below(
+    tx: &mut Tx,
+    lane: usize,
+    count: usize,
+    relanes: &mut Vec<Value>,
+    now: f64,
+) -> Result<Option<usize>, Error> {
+    let r = insert_tracks(
+        tx,
+        &obj![("lane", lane as f64), ("count", count as f64)],
+        now,
+    )?;
     Ok(match unwrap(r, relanes) {
         Value::Num(l) => Some(l as usize),
         _ => None,
@@ -188,7 +205,9 @@ pub fn crop_points(pts: &[Value], a: f64, b: f64) -> Vec<Value> {
     };
     let next_t = |i: usize| if i < pts.len() { p(i, 0) } else { b };
     let ia = seg(a);
-    let inside: Vec<usize> = (0..pts.len()).filter(|&i| p(i, 0) > a && p(i, 0) < b).collect();
+    let inside: Vec<usize> = (0..pts.len())
+        .filter(|&i| p(i, 0) > a && p(i, 0) < b)
+        .collect();
     let first_end = inside.first().map_or(b, |&i| p(i, 0));
     let mut out = Vec::new();
     let c0 = if ia >= 0 {
@@ -200,7 +219,11 @@ pub fn crop_points(pts: &[Value], a: f64, b: f64) -> Vec<Value> {
     out.push(point(a, Value::Num(value_at(pts, a)), c0));
     for &i in &inside {
         let next = min(b, next_t(i + 1));
-        let v = pts[i].as_arr().and_then(|x| x.get(1)).cloned().unwrap_or_default();
+        let v = pts[i]
+            .as_arr()
+            .and_then(|x| x.get(1))
+            .cloned()
+            .unwrap_or_default();
         out.push(point(p(i, 0), v, bend(i, p(i, 0), next)));
     }
     out.push(point(b, Value::Num(value_at(pts, b)), 0.0));
@@ -221,7 +244,16 @@ fn shift_markers(w: &Warp, s0: f64, len: f64) -> Vec<Value> {
 }
 
 /// lite.js stemItem: a copy of recording `src` playing other audio, on `lane`, named `text`.
-fn stem_item(tx: &mut Tx, src: &Value, lane: f64, media: &Value, mime: &Value, seconds: f64, text: &str, now: f64) -> Result<Value, Error> {
+fn stem_item(
+    tx: &mut Tx,
+    src: &Value,
+    lane: f64,
+    media: &Value,
+    mime: &Value,
+    seconds: f64,
+    text: &str,
+    now: f64,
+) -> Result<Value, Error> {
     let Value::Obj(mut copy) = src.clone() else {
         return Ok(Value::Null);
     };
@@ -246,7 +278,11 @@ fn stem_item(tx: &mut Tx, src: &Value, lane: f64, media: &Value, mime: &Value, s
     if !text.is_empty() {
         copy.insert("text", slice16(text, 80));
     }
-    let l = if lane.is_finite() { lane } else { num(src.get("lane"), f64::NAN) };
+    let l = if lane.is_finite() {
+        lane
+    } else {
+        num(src.get("lane"), f64::NAN)
+    };
     copy.insert("lane", clamp(round(l), 0.0, MAX_TRACKS - 1.0));
     let v = Value::Obj(copy);
     tx.push(List::Items, v.clone())?;
@@ -255,7 +291,14 @@ fn stem_item(tx: &mut Tx, src: &Value, lane: f64, media: &Value, mime: &Value, s
 
 /// stemrange.js stemFields then placeStem: stem `id` (a copy of `item`, clip `c`) moved onto
 /// the part's recording (`part` from [`stem_part`]).
-fn place_stem(tx: &mut Tx, id: &Value, item: &Value, c: &Clip, part: (f64, f64, f64, f64), now: f64) -> Result<(), Error> {
+fn place_stem(
+    tx: &mut Tx,
+    id: &Value,
+    item: &Value,
+    c: &Clip,
+    part: (f64, f64, f64, f64),
+    now: f64,
+) -> Result<(), Error> {
     let (at, end, from, to) = part;
     let s0 = from / RATE;
     let len = (to - from) / RATE;
@@ -281,8 +324,16 @@ fn place_stem(tx: &mut Tx, id: &Value, item: &Value, c: &Clip, part: (f64, f64, 
                 Value::Num(0.0)
             }
         };
-        let fi = if cut_start { Value::Num(0.0) } else { side("in") };
-        let fo = if cut_end { Value::Num(0.0) } else { side("out") };
+        let fi = if cut_start {
+            Value::Num(0.0)
+        } else {
+            side("in")
+        };
+        let fo = if cut_end {
+            Value::Num(0.0)
+        } else {
+            side("out")
+        };
         fade_clip(tx, id, Some(&fi), Some(&fo), now)?;
     }
     if cut_start && item.get("xfade").is_some_and(|x| !x.is_null()) {
@@ -292,7 +343,11 @@ fn place_stem(tx: &mut Tx, id: &Value, item: &Value, c: &Clip, part: (f64, f64, 
     if !w.markers.is_empty() {
         set_warp(tx, id, &obj![("markers", shift_markers(&w, s0, len))], now)?;
     }
-    if item.get("envelopes").and_then(Value::as_obj).is_some_and(|e| !e.is_empty()) {
+    if item
+        .get("envelopes")
+        .and_then(Value::as_obj)
+        .is_some_and(|e| !e.is_empty())
+    {
         let mut env = Obj::new();
         for (key, pts) in clip_envelopes_of(item.get("envelopes")).iter() {
             let p = crop_points(arr(Some(pts)), s0, s0 + len);
@@ -301,7 +356,12 @@ fn place_stem(tx: &mut Tx, id: &Value, item: &Value, c: &Clip, part: (f64, f64, 
             }
         }
         let had: Vec<String> = match tx.find(id) {
-            Some(i) => tx.item(i).get("envelopes").and_then(Value::as_obj).map(|o| o.keys().cloned().collect()).unwrap_or_default(),
+            Some(i) => tx
+                .item(i)
+                .get("envelopes")
+                .and_then(Value::as_obj)
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default(),
             None => Vec::new(),
         };
         for key in had {
@@ -346,16 +406,26 @@ fn silence_part(tx: &mut Tx, c: &Clip, part: (f64, f64, f64, f64), now: f64) -> 
 /// silenced. `rows`: the stems' labels, in track order; each part's `stems` one per row.
 /// Returns `{ value: [the stems' ids], relanes }`.
 pub fn separate_stems(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
-    let rows: Vec<String> = arr(c.get("rows")).iter().map(|r| crate::js::to_string(Some(r))).collect();
+    let rows: Vec<String> = arr(c.get("rows"))
+        .iter()
+        .map(|r| crate::js::to_string(Some(r)))
+        .collect();
     if rows.is_empty() {
         return err("separateStems: no rows");
     }
-    let range = c.get("range").filter(|r| truthy(Some(r))).map(|r| (to_number(r.get("start")), to_number(r.get("end"))));
+    let range = c
+        .get("range")
+        .filter(|r| truthy(Some(r)))
+        .map(|r| (to_number(r.get("start")), to_number(r.get("end"))));
     let mut parts: Vec<(Clip, (f64, f64, f64, f64), Vec<Value>)> = Vec::new();
     for p in arr(c.get("parts")) {
         let id = p.get("id").cloned().unwrap_or_default();
-        let Some(clip) = clip_now(tx, &id) else { continue };
-        let Some(part) = stem_part(&clip, range) else { continue };
+        let Some(clip) = clip_now(tx, &id) else {
+            continue;
+        };
+        let Some(part) = stem_part(&clip, range) else {
+            continue;
+        };
         parts.push((clip, part, arr(p.get("stems")).to_vec()));
     }
     let mut lanes: Vec<f64> = Vec::new();
@@ -368,12 +438,20 @@ pub fn separate_stems(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let mut relanes = Vec::new();
     let mut ids = Vec::new();
     for lane in lanes {
-        let Some(at) = insert_below(tx, lane as usize, rows.len(), &mut relanes, now)? else { continue };
+        let Some(at) = insert_below(tx, lane as usize, rows.len(), &mut relanes, now)? else {
+            continue;
+        };
         let name = crate::js::to_string(Some(&mixer_field(tx, lane as usize, "name")));
         for (k, l) in rows.iter().enumerate() {
-            set_track(tx, at + k, &obj![("name", slice16(&format!("{name} {l}"), 40))], now)?;
+            set_track(
+                tx,
+                at + k,
+                &obj![("name", slice16(&format!("{name} {l}"), 40))],
+                now,
+            )?;
         }
-        let here: Vec<&(Clip, (f64, f64, f64, f64), Vec<Value>)> = parts.iter().filter(|x| x.0.lane == lane).collect();
+        let here: Vec<&(Clip, (f64, f64, f64, f64), Vec<Value>)> =
+            parts.iter().filter(|x| x.0.lane == lane).collect();
         for (clip, part, stems) in &here {
             let Some(i) = tx.find(&clip.id) else { continue };
             let item = tx.item(i).clone();
@@ -383,9 +461,24 @@ pub fn separate_stems(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
             let cname = clip_name(&item);
             for (k, l) in rows.iter().enumerate() {
                 let Some(st) = stems.get(k) else { continue };
-                let mime = st.get("mime").filter(|m| truthy(Some(m))).cloned().unwrap_or(s("audio/wav"));
-                let stem = stem_item(tx, &item, (at + k) as f64, &st.get("media").cloned().unwrap_or_default(), &mime, num(st.get("seconds"), 0.0), &format!("{cname} ({l})"), now)?;
-                let Some(sid) = stem.get("id").cloned() else { continue };
+                let mime = st
+                    .get("mime")
+                    .filter(|m| truthy(Some(m)))
+                    .cloned()
+                    .unwrap_or(s("audio/wav"));
+                let stem = stem_item(
+                    tx,
+                    &item,
+                    (at + k) as f64,
+                    &st.get("media").cloned().unwrap_or_default(),
+                    &mime,
+                    num(st.get("seconds"), 0.0),
+                    &format!("{cname} ({l})"),
+                    now,
+                )?;
+                let Some(sid) = stem.get("id").cloned() else {
+                    continue;
+                };
                 place_stem(tx, &sid, &item, clip, *part, now)?;
                 ids.push(sid);
             }
@@ -424,7 +517,7 @@ fn frozen_marks(tm: &TempoMap, seconds: f64) -> Vec<f64> {
     let end = tm.beat_at(max(0.0, seconds));
     let mut bs: Vec<f64> = vec![b0];
     let add = |b: f64, bs: &mut Vec<f64>| {
-        if !bs.iter().any(|x| *x == b) {
+        if !bs.contains(&b) {
             bs.push(b);
         }
     };
@@ -451,7 +544,11 @@ fn frozen_marks(tm: &TempoMap, seconds: f64) -> Vec<f64> {
         .collect();
     let w = warp_of(Some(&Value::Obj(obj![(
         "warp",
-        obj![("on", true), ("bpm", bpm_at(tm, max(0.0, seconds))), ("markers", markers)]
+        obj![
+            ("on", true),
+            ("bpm", bpm_at(tm, max(0.0, seconds))),
+            ("markers", markers)
+        ]
     )])));
     Warp::of(&w).markers.iter().map(|m| m.0).collect()
 }
@@ -465,8 +562,12 @@ pub fn span_warp(room: &Obj, start: f64, seconds: f64) -> (f64, Option<Vec<Value
     }
     let end = start + max(0.0, seconds);
     let mut times: Vec<f64> = Vec::new();
-    for t in [start, end].into_iter().chain(frozen_marks(&tm, end).into_iter().filter(|s| *s > start && *s < end)) {
-        if !times.iter().any(|x| *x == t) {
+    for t in [start, end].into_iter().chain(
+        frozen_marks(&tm, end)
+            .into_iter()
+            .filter(|s| *s > start && *s < end),
+    ) {
+        if !times.contains(&t) {
             times.push(t);
         }
     }
@@ -481,13 +582,27 @@ pub fn span_warp(room: &Obj, start: f64, seconds: f64) -> (f64, Option<Vec<Value
 
 /// bounce.js placeSegments: a clip on `lane` of recording `media` (rendered from `start`) for
 /// each segment ({at, end, name}, shifted by `shift`), warped as `warp`. Returns the items.
-#[allow(clippy::too_many_arguments)]
-fn place_segments(tx: &mut Tx, lane: f64, media: &Value, mime: &Value, seconds: f64, start: f64, segments: &[Value], warp: &(f64, Option<Vec<Value>>), shift: f64, now: f64) -> Result<Vec<Value>, Error> {
+fn place_segments(
+    tx: &mut Tx,
+    lane: f64,
+    media: &Value,
+    mime: &Value,
+    seconds: f64,
+    start: f64,
+    segments: &[Value],
+    warp: &(f64, Option<Vec<Value>>),
+    shift: f64,
+    now: f64,
+) -> Result<Vec<Value>, Error> {
     let mut out = Vec::new();
     for sg in segments {
         let at = to_number(sg.get("at"));
         let end = to_number(sg.get("end"));
-        let mime = if truthy(Some(mime)) { mime.clone() } else { s("audio/wav") };
+        let mime = if truthy(Some(mime)) {
+            mime.clone()
+        } else {
+            s("audio/wav")
+        };
         let fields = obj![
             ("kind", "memo"),
             ("media", media.clone()),
@@ -500,7 +615,10 @@ fn place_segments(tx: &mut Tx, lane: f64, media: &Value, mime: &Value, seconds: 
         ];
         let item = make_item(tx, &fields, now)?;
         let id = item.get("id").cloned().unwrap_or_default();
-        let trim = obj![("start", max(0.0, at - start)), ("end", min(seconds, end - start))];
+        let trim = obj![
+            ("start", max(0.0, at - start)),
+            ("end", min(seconds, end - start))
+        ];
         update_item(tx, &id, &obj![("trim", trim)], &[], now)?;
         let mut w = obj![("on", true), ("mode", FROZEN_WARP_MODE), ("bpm", warp.0)];
         if let Some(m) = &warp.1 {
@@ -525,13 +643,18 @@ pub fn bounce_to_new_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Erro
     let mut lanes: Vec<f64> = Vec::new();
     for d in list {
         let src = num(d.get("lane"), -1.0);
-        if !(src >= 0.0) || src.fract() != 0.0 || src as usize >= crate::lite::track_count(tx.song()) {
+        if !(src >= 0.0)
+            || src.fract() != 0.0
+            || src as usize >= crate::lite::track_count(tx.song())
+        {
             continue;
         }
         let src = src as usize;
         let members = Lanes::of_song(tx.song()).group_members(src);
         let last = members.iter().copied().max().unwrap_or(src);
-        let Some(at) = insert_below(tx, last, 1, &mut relanes, now)? else { continue };
+        let Some(at) = insert_below(tx, last, 1, &mut relanes, now)? else {
+            continue;
+        };
         let f = |k: &str, tx: &Tx| mixer_field(tx, src, k);
         let mut mix = obj![
             ("name", bounce_name(Some(&f("name", tx)))),
@@ -549,14 +672,29 @@ pub fn bounce_to_new_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Erro
         mix.insert("output", f("output", tx));
         let auto = {
             let here = Value::Num(src as f64);
-            let saved = tx.room().get("tracks").and_then(Value::as_arr).and_then(|l| l.iter().find(|t| t.get("lane") == Some(&here))).and_then(|t| t.get("automation")).cloned();
+            let saved = tx
+                .room()
+                .get("tracks")
+                .and_then(Value::as_arr)
+                .and_then(|l| l.iter().find(|t| t.get("lane") == Some(&here)))
+                .and_then(|t| t.get("automation"))
+                .cloned();
             crate::automation::automation_of(saved.as_ref())
         };
         set_track(tx, at, &mix, now)?;
         for (k, pts) in auto.iter() {
-            let send = k.strip_prefix("send").and_then(|r| r.chars().next()).is_some_and(|ch| ch.is_ascii_uppercase());
+            let send = k
+                .strip_prefix("send")
+                .and_then(|r| r.chars().next())
+                .is_some_and(|ch| ch.is_ascii_uppercase());
             if k == "gain" || k == "pan" || send {
-                crate::automation::set_automation(tx, &Value::Num(at as f64), &s(k), Some(pts), now)?;
+                crate::automation::set_automation(
+                    tx,
+                    &Value::Num(at as f64),
+                    &s(k),
+                    Some(pts),
+                    now,
+                )?;
             }
         }
         let start = num(d.get("start"), 0.0);
@@ -564,7 +702,18 @@ pub fn bounce_to_new_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Erro
         let warp = span_warp(tx.room(), start, num(d.get("rendered"), seconds));
         let media = d.get("media").cloned().unwrap_or_default();
         let mime = d.get("mime").cloned().unwrap_or_default();
-        place_segments(tx, at as f64, &media, &mime, seconds, start, arr(d.get("segments")), &warp, 0.0, now)?;
+        place_segments(
+            tx,
+            at as f64,
+            &media,
+            &mime,
+            seconds,
+            start,
+            arr(d.get("segments")),
+            &warp,
+            0.0,
+            now,
+        )?;
         set_track(tx, src, &obj![("active", false)], now)?;
         for l in lanes.iter_mut() {
             if *l >= at as f64 {
@@ -574,7 +723,10 @@ pub fn bounce_to_new_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Erro
         lanes.push(at as f64);
     }
     lanes.sort_by(|a, b| cmp(*a, *b));
-    Ok(answer(Value::Arr(lanes.into_iter().map(Value::Num).collect()), relanes))
+    Ok(answer(
+        Value::Arr(lanes.into_iter().map(Value::Num).collect()),
+        relanes,
+    ))
 }
 
 /// `placeBounce {lane, media, mime?, seconds, start, segments, shift?, rendered?}` (bounce.js
@@ -582,7 +734,7 @@ pub fn bounce_to_new_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Erro
 /// tempo map over what was rendered. Returns the items.
 pub fn place_bounce(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let lane = num(c.get("lane"), f64::NAN);
-    if !(lane >= 0.0 && lane < MAX_TRACKS) {
+    if !(0.0..MAX_TRACKS).contains(&lane) {
         return Ok(Value::Null);
     }
     let start = num(c.get("start"), 0.0);
@@ -590,7 +742,18 @@ pub fn place_bounce(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let warp = span_warp(tx.room(), start, num(c.get("rendered"), seconds));
     let media = c.get("media").cloned().unwrap_or_default();
     let mime = c.get("mime").cloned().unwrap_or_default();
-    let out = place_segments(tx, lane, &media, &mime, seconds, start, arr(c.get("segments")), &warp, num(c.get("shift"), 0.0), now)?;
+    let out = place_segments(
+        tx,
+        lane,
+        &media,
+        &mime,
+        seconds,
+        start,
+        arr(c.get("segments")),
+        &warp,
+        num(c.get("shift"), 0.0),
+        now,
+    )?;
     Ok(Value::Arr(out))
 }
 
@@ -611,7 +774,9 @@ pub fn layout_bounce(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         let mut item_id = id.clone();
         if k > 0 {
             let i = tx.find(&id).expect("the clip");
-            let Value::Obj(mut copy) = tx.item(i).clone() else { continue };
+            let Value::Obj(mut copy) = tx.item(i).clone() else {
+                continue;
+            };
             item_id = Value::from(tx.new_id("i", now));
             copy.insert("id", item_id.clone());
             tx.push(List::Items, Value::Obj(copy))?;
@@ -621,7 +786,10 @@ pub fn layout_bounce(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         let ch = obj![
             ("at", at),
             ("text", bounce_name(sg.get("name"))),
-            ("trim", obj![("start", at - from), ("end", min(seconds, end - from))]),
+            (
+                "trim",
+                obj![("start", at - from), ("end", min(seconds, end - from))]
+            ),
         ];
         out.push(update_item(tx, &item_id, &ch, &[], now)?);
     }
@@ -644,14 +812,22 @@ pub fn add_bounce_take(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         ("media", c.get("media").cloned().unwrap_or_default()),
         ("mime", c.get("mime").cloned().unwrap_or_default()),
         ("seconds", c.get("seconds").cloned().unwrap_or_default()),
-        ("name", bounce_name(Some(&Value::from(format!("Take {}", g.takes.len() + 1))))),
+        (
+            "name",
+            bounce_name(Some(&Value::from(format!("Take {}", g.takes.len() + 1))))
+        ),
         ("created", now),
     ];
     let ids: Vec<Value> = g.segments.iter().map(|sg| sg.id.clone()).collect();
     for id in ids {
         let Some(i) = tx.find(&id) else { continue };
         let n = arr(tx.item(i).get("takes")).len();
-        tx.arr_ins(Root::Item(i), &[Seg::from("takes")], n, Value::Obj(take.clone()))?;
+        tx.arr_ins(
+            Root::Item(i),
+            &[Seg::from("takes")],
+            n,
+            Value::Obj(take.clone()),
+        )?;
         update_item(tx, &id, &Obj::new(), &[], now)?;
     }
     Ok(Value::Obj(take))
@@ -692,7 +868,10 @@ fn part_clip(part: &Value, tm: &TempoMap) -> (f64, f64, Vec<Value>, Obj) {
                 .map(|p| {
                     let a = p.as_arr();
                     let t = round6(to_number(a.and_then(|a| a.first())) - from);
-                    Value::Arr(vec![Value::Num(t), a.and_then(|a| a.get(1)).cloned().unwrap_or_default()])
+                    Value::Arr(vec![
+                        Value::Num(t),
+                        a.and_then(|a| a.get(1)).cloned().unwrap_or_default(),
+                    ])
                 })
                 .filter(|p| {
                     let t = to_number(p.as_arr().and_then(|a| a.first()));
@@ -723,7 +902,11 @@ fn clip_lanes(tx: &Tx) -> Vec<f64> {
     tx.in_room()
         .into_iter()
         .map(|i| tx.item(i))
-        .filter(|it| !truthy(it.get("binned")) && it.get("kind") == Some(&s("memo")) && it.get("at").is_some_and(|a| !a.is_null()))
+        .filter(|it| {
+            !truthy(it.get("binned"))
+                && it.get("kind") == Some(&s("memo"))
+                && it.get("at").is_some_and(|a| !a.is_null())
+        })
         .filter(|it| crate::cmd::clips::active_take(it).is_some_and(|t| truthy(t.get("media"))))
         .map(|it| max(0.0, round(num(it.get("lane"), 0.0))))
         .collect()
@@ -757,7 +940,12 @@ pub fn import_midi(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let mut made = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let Some(&l) = lanes.get(i) else { continue };
-        set_track(tx, l as usize, &obj![("name", part.get("name").cloned().unwrap_or_default())], now)?;
+        set_track(
+            tx,
+            l as usize,
+            &obj![("name", part.get("name").cloned().unwrap_or_default())],
+            now,
+        )?;
         made.push(Value::Num(l));
         let (at, len, notes, cc) = part_clip(part, &tm);
         let f = obj![
@@ -775,7 +963,10 @@ pub fn import_midi(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
             placed += 1.0;
         }
     }
-    Ok(answer(Value::Obj(obj![("placed", placed), ("lanes", made)]), Vec::new()))
+    Ok(answer(
+        Value::Obj(obj![("placed", placed), ("lanes", made)]),
+        Vec::new(),
+    ))
 }
 
 // ---- Convert to MIDI (convert.js) ----
@@ -813,7 +1004,10 @@ pub fn convert_to_midi(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         return Ok(answer(Value::Null, Vec::new()));
     };
     let tm = TempoMap::of_room(tx.room());
-    let notes: Vec<Value> = arr(c.get("notes")).iter().filter_map(|n| note_in_clip(&clip, &tm, n)).collect();
+    let notes: Vec<Value> = arr(c.get("notes"))
+        .iter()
+        .filter_map(|n| note_in_clip(&clip, &tm, n))
+        .collect();
     let i = tx.find(&id).expect("the clip");
     let name = clip_name(tx.item(i));
     let kind = crate::js::to_string(c.get("kind"));
@@ -821,7 +1015,12 @@ pub fn convert_to_midi(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let Some(lane) = insert_below(tx, clip.lane as usize, 1, &mut relanes, now)? else {
         return Ok(answer(Value::Null, relanes));
     };
-    set_track(tx, lane, &obj![("name", slice16(&format!("{name} {kind}"), 40))], now)?;
+    set_track(
+        tx,
+        lane,
+        &obj![("name", slice16(&format!("{name} {kind}"), 40))],
+        now,
+    )?;
     let f = obj![
         ("lane", lane as f64),
         ("at", clip.at),
@@ -851,16 +1050,26 @@ pub fn ask(song: &crate::Song, q: &Obj) -> Option<Result<Value, Error>> {
             if span.is_some_and(|(a, b)| !(b > a)) {
                 return Some(Ok(Value::Arr(Vec::new())));
             }
-            let lanes: Option<Vec<f64>> = range.and_then(|r| r.get("lanes")).and_then(Value::as_arr).map(|a| a.iter().map(|x| to_number(Some(x))).collect());
+            let lanes: Option<Vec<f64>> = range
+                .and_then(|r| r.get("lanes"))
+                .and_then(Value::as_arr)
+                .map(|a| a.iter().map(|x| to_number(Some(x))).collect());
             let mut out = Vec::new();
             for id in arr(q.get("ids")) {
                 let Some(item) = find(id) else { continue };
-                let Some(c) = clip_of(item, room) else { continue };
+                let Some(c) = clip_of(item, room) else {
+                    continue;
+                };
                 if lanes.as_ref().is_some_and(|l| !l.contains(&c.lane)) {
                     continue;
                 }
-                let Some((at, end, from, to)) = stem_part(&c, span) else { continue };
-                let media = crate::cmd::clips::active_take(item).and_then(|t| t.get("media")).cloned().unwrap_or_default();
+                let Some((at, end, from, to)) = stem_part(&c, span) else {
+                    continue;
+                };
+                let media = crate::cmd::clips::active_take(item)
+                    .and_then(|t| t.get("media"))
+                    .cloned()
+                    .unwrap_or_default();
                 out.push(Value::Obj(obj![
                     ("id", c.id.clone()),
                     ("lane", c.lane),
@@ -880,7 +1089,11 @@ pub fn ask(song: &crate::Song, q: &Obj) -> Option<Result<Value, Error>> {
             };
             Ok(warp_drag(item, room, q))
         }
-        "warpMove" => Ok(warp_move(q.get("item").unwrap_or(&Value::Null), num(q.get("i"), -1.0), q.get("b"))),
+        "warpMove" => Ok(warp_move(
+            q.get("item").unwrap_or(&Value::Null),
+            num(q.get("i"), -1.0),
+            q.get("b"),
+        )),
         _ => return None,
     })
 }
@@ -901,7 +1114,10 @@ fn with_marker(item: &Value, room: &Obj, sec: f64) -> (Value, f64) {
     }
     markers.push((r5(max(0.0, sec)), r5(w.beat(sec))));
     markers.sort_by(|a, b| cmp(a.0, b.0));
-    let list: Vec<Value> = markers.iter().map(|m| Value::Obj(obj![("s", m.0), ("b", m.1)])).collect();
+    let list: Vec<Value> = markers
+        .iter()
+        .map(|m| Value::Obj(obj![("s", m.0), ("b", m.1)]))
+        .collect();
     let mut next = wo.clone();
     next.insert("on", true);
     next.insert("bpm", w.bpm);
@@ -909,7 +1125,10 @@ fn with_marker(item: &Value, room: &Obj, sec: f64) -> (Value, f64) {
     let next = warp_of(Some(&Value::Obj(obj![("warp", next)])));
     let mut copy = item.as_obj().cloned().unwrap_or_default();
     copy.insert("warp", next);
-    let i = markers.iter().position(|m| (m.0 - sec).abs() < 1e-4).map_or(-1.0, |p| p as f64);
+    let i = markers
+        .iter()
+        .position(|m| (m.0 - sec).abs() < 1e-4)
+        .map_or(-1.0, |p| p as f64);
     (Value::Obj(copy), i)
 }
 
@@ -924,15 +1143,31 @@ fn warp_drag(item: &Value, room: &Obj, q: &Obj) -> Value {
     }
     let k = i as usize;
     let gap = 1.0 / 64.0;
-    let lo = if k > 0 { Value::Num(m[k - 1].1 + gap) } else { Value::Null };
-    let hi = if k + 1 < m.len() { Value::Num(m[k + 1].1 - gap) } else { Value::Null };
-    Value::Obj(obj![("i", i), ("b", m[k].1), ("lo", lo), ("hi", hi), ("item", pre)])
+    let lo = if k > 0 {
+        Value::Num(m[k - 1].1 + gap)
+    } else {
+        Value::Null
+    };
+    let hi = if k + 1 < m.len() {
+        Value::Num(m[k + 1].1 - gap)
+    } else {
+        Value::Null
+    };
+    Value::Obj(obj![
+        ("i", i),
+        ("b", m[k].1),
+        ("lo", lo),
+        ("hi", hi),
+        ("item", pre)
+    ])
 }
 
 /// The item as moving its warp marker `i` to beat `b` makes it (lite.js rewarp of
 /// movedMarkers): what the drag shows before it lets go.
 fn warp_move(item: &Value, i: f64, b: Option<&Value>) -> Value {
-    let Some(o) = item.as_obj() else { return Value::Null };
+    let Some(o) = item.as_obj() else {
+        return Value::Null;
+    };
     let ch = crate::cmd::clips::moved_marker_changes(item, i, b);
     let mut out = o.clone();
     for (k, v) in ch.iter() {
@@ -956,18 +1191,53 @@ mod tests {
     #[test]
     fn each_command_undoes_and_redoes_exactly() {
         let mut s = Song::new_song("Place", NOW, 1);
-        run(&mut s, r#"{"cmd":"setTempo","changes":{"bpm":100,"points":[{"b":8,"bpm":140,"ramp":true},{"b":16,"bpm":90}]}}"#);
+        run(
+            &mut s,
+            r#"{"cmd":"setTempo","changes":{"bpm":100,"points":[{"b":8,"bpm":140,"ramp":true},{"b":16,"bpm":90}]}}"#,
+        );
         for l in 0..6 {
-            run(&mut s, &format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}"}}}}"#));
+            run(
+                &mut s,
+                &format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}"}}}}"#),
+            );
         }
         for i in 0..6 {
-            run(&mut s, &format!(r#"{{"cmd":"addClip","lane":{},"at":{},"media":"m-{i}","seconds":6,"text":"A{i}","warp":{{"on":true,"bpm":120}}}}"#, i % 3, i));
+            run(
+                &mut s,
+                &format!(
+                    r#"{{"cmd":"addClip","lane":{},"at":{},"media":"m-{i}","seconds":6,"text":"A{i}","warp":{{"on":true,"bpm":120}}}}"#,
+                    i % 3,
+                    i
+                ),
+            );
         }
-        run(&mut s, r#"{"cmd":"addMidiClip","lane":4,"at":0,"len":2,"notes":[{"p":60,"t":0.1,"d":0.3}]}"#);
-        run(&mut s, r#"{"cmd":"addTakeGroup","lane":5,"at":2,"takes":[{"media":"t1","seconds":4},{"media":"t2","seconds":4}]}"#);
-        let ids: Vec<String> = s.items().iter().map(|i| i.get("id").unwrap().as_str().unwrap().to_string()).collect();
-        let midi = s.room().get("midi").unwrap().as_arr().unwrap()[0].get("id").unwrap().as_str().unwrap().to_string();
-        let group = s.items().iter().find_map(|i| i.get("takeGroup")).unwrap().as_str().unwrap().to_string();
+        run(
+            &mut s,
+            r#"{"cmd":"addMidiClip","lane":4,"at":0,"len":2,"notes":[{"p":60,"t":0.1,"d":0.3}]}"#,
+        );
+        run(
+            &mut s,
+            r#"{"cmd":"addTakeGroup","lane":5,"at":2,"takes":[{"media":"t1","seconds":4},{"media":"t2","seconds":4}]}"#,
+        );
+        let ids: Vec<String> = s
+            .items()
+            .iter()
+            .map(|i| i.get("id").unwrap().as_str().unwrap().to_string())
+            .collect();
+        let midi = s.room().get("midi").unwrap().as_arr().unwrap()[0]
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let group = s
+            .items()
+            .iter()
+            .find_map(|i| i.get("takeGroup"))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
         let a = &ids[0];
         let b = &ids[1];
         let cmds = [
@@ -998,7 +1268,10 @@ mod tests {
 
     #[test]
     fn bounce_names_and_span_warps() {
-        assert_eq!(super::bounce_name(Some(&crate::Value::from("  Bass "))), "Bass (Bounce)");
+        assert_eq!(
+            super::bounce_name(Some(&crate::Value::from("  Bass "))),
+            "Bass (Bounce)"
+        );
         assert_eq!(super::bounce_name(None), "(Bounce)");
         let room = crate::obj![("tempo", crate::obj![("bpm", 120.0)])];
         assert_eq!(super::span_warp(&room, 1.0, 4.0), (120.0, None));

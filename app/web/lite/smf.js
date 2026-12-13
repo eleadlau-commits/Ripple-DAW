@@ -238,6 +238,7 @@ export function smfToSong(smf, fileName = 'MIDI') {
 
 // Where a part goes on the song's bars: its clip from the bar its first note is in to the end
 // of the bar its last note ends in, with its notes and controllers from the clip's start.
+// (The oracle of ripple-song's importMidi, core/tests/song-place.test.js; the page asks Rust.)
 // `map` the song's tempo map (core/lite.js tempoMap): { at, len (seconds), notes, cc }.
 export function partClip(part, map) {
   const from = L.barAt(map, part.first).b0;

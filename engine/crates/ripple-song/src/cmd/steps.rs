@@ -91,8 +91,14 @@ fn add_seq_lane(seq: Value, p: f64) -> Value {
     let mut l = ls.to_vec();
     l.push(Value::Obj(obj![
         ("p", q),
-        ("steps", like.get("steps").cloned().unwrap_or(Value::Num(16.0))),
-        ("rate", like.get("rate").cloned().unwrap_or(Value::Num(0.25))),
+        (
+            "steps",
+            like.get("steps").cloned().unwrap_or(Value::Num(16.0))
+        ),
+        (
+            "rate",
+            like.get("rate").cloned().unwrap_or(Value::Num(0.25))
+        ),
         ("hits", Vec::<Value>::new())
     ]));
     with_lanes(&seq, l).unwrap_or(seq)
@@ -128,7 +134,11 @@ pub fn press_step(seq: Option<Value>, pitch: f64, s: f64, v: f64) -> Option<Valu
     if s >= n(&lane, "steps") {
         return None;
     }
-    let hits = lane.get("hits").and_then(Value::as_arr).cloned().unwrap_or_default();
+    let hits = lane
+        .get("hits")
+        .and_then(Value::as_arr)
+        .cloned()
+        .unwrap_or_default();
     let has = hits.iter().any(|h| n(h, "s") == s);
     let hits: Vec<Value> = if has {
         hits.into_iter().filter(|h| n(h, "s") != s).collect()
@@ -163,7 +173,11 @@ pub fn render_seq(seq: Option<&Value>, from: f64, len: f64) -> Vec<Obj> {
     let Some(seq) = seq else { return out };
     let end = from + len;
     for lane in lanes(seq) {
-        let hits = lane.get("hits").and_then(Value::as_arr).cloned().unwrap_or_default();
+        let hits = lane
+            .get("hits")
+            .and_then(Value::as_arr)
+            .cloned()
+            .unwrap_or_default();
         if hits.is_empty() {
             continue;
         }
@@ -176,19 +190,42 @@ pub fn render_seq(seq: Option<&Value>, from: f64, len: f64) -> Vec<Obj> {
             if let Some(h) = hits.iter().find(|h| n(h, "s") == idx) {
                 let r = h.get("r").map_or(1.0, |x| to_number(Some(x)));
                 let r = if r == 0.0 || r.is_nan() { 1.0 } else { r };
-                let g = h.get("g").filter(|x| !x.is_null()).map_or(1.0, |x| to_number(Some(x)));
-                let swing = if j % 2.0 != 0.0 { (swing_amt * rate) / 2.0 } else { 0.0 };
+                let g = h
+                    .get("g")
+                    .filter(|x| !x.is_null())
+                    .map_or(1.0, |x| to_number(Some(x)));
+                let swing = if j % 2.0 != 0.0 {
+                    (swing_amt * rate) / 2.0
+                } else {
+                    0.0
+                };
                 let o = h.get("o").map_or(0.0, |x| finite(Some(x), 0.0));
                 let t0 = from + (j + o) * rate + swing;
-                let d = fine(max(MIN_D, if r > 1.0 { (g.min(1.0) * rate) / r } else { g * rate }));
+                let d = fine(max(
+                    MIN_D,
+                    if r > 1.0 {
+                        (g.min(1.0) * rate) / r
+                    } else {
+                        g * rate
+                    },
+                ));
                 let mut i = 0.0;
                 while i < r {
                     let t = fine(max(from, t0 + (i * rate) / r));
                     if t >= end - EPS {
                         break;
                     }
-                    let p = h.get("p").filter(|x| !x.is_null()).cloned().unwrap_or_else(|| lane.get("p").cloned().unwrap_or_default());
-                    let mut nn = obj![("p", p), ("t", t), ("d", d), ("v", h.get("v").cloned().unwrap_or_default())];
+                    let p = h
+                        .get("p")
+                        .filter(|x| !x.is_null())
+                        .cloned()
+                        .unwrap_or_else(|| lane.get("p").cloned().unwrap_or_default());
+                    let mut nn = obj![
+                        ("p", p),
+                        ("t", t),
+                        ("d", d),
+                        ("v", h.get("v").cloned().unwrap_or_default())
+                    ];
                     if let Some(c) = h.get("c").filter(|c| !c.is_null()) {
                         if to_number(Some(c)) < 1.0 {
                             nn.insert("chance", c.clone());
@@ -211,7 +248,11 @@ pub fn render_seq(seq: Option<&Value>, from: f64, len: f64) -> Vec<Obj> {
 fn sort_notes(v: &mut [Obj]) {
     v.sort_by(|a, b| {
         let d = to_number(a.get("t")) - to_number(b.get("t"));
-        let d = if d != 0.0 && !d.is_nan() { d } else { to_number(a.get("p")) - to_number(b.get("p")) };
+        let d = if d != 0.0 && !d.is_nan() {
+            d
+        } else {
+            to_number(a.get("p")) - to_number(b.get("p"))
+        };
         d.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
     });
 }
@@ -223,7 +264,13 @@ fn same(a: &Obj, b: &Obj) -> bool {
 }
 
 /// steps.js applySeq: a clip's notes after its pattern changes from `before` to `after`.
-pub fn apply_seq(notes: &[Value], before: Option<&Value>, after: Option<&Value>, from: f64, len: f64) -> Vec<Value> {
+pub fn apply_seq(
+    notes: &[Value],
+    before: Option<&Value>,
+    after: Option<&Value>,
+    from: f64,
+    len: f64,
+) -> Vec<Value> {
     let mut left = render_seq(before, from, len);
     let mut kept: Vec<Obj> = Vec::new();
     let mut taken: Vec<Obj> = Vec::new();
@@ -238,7 +285,9 @@ pub fn apply_seq(notes: &[Value], before: Option<&Value>, after: Option<&Value>,
         }
     }
     let made = render_seq(after, from, len).into_iter().map(|nn| {
-        let Some(old) = taken.iter().find(|m| same(m, &nn)) else { return nn };
+        let Some(old) = taken.iter().find(|m| same(m, &nn)) else {
+            return nn;
+        };
         let mut x = nn.clone();
         for k in EXPR {
             if truthy(old.get(k)) {
@@ -255,10 +304,18 @@ pub fn apply_seq(notes: &[Value], before: Option<&Value>, after: Option<&Value>,
 /// lite.js midiClipsOf on one lane: its MIDI clips, normalised (only those: a song's other
 /// clips aren't read).
 fn lane_clips(tx: &Tx, lane: f64) -> Vec<Obj> {
-    let Some(Value::Arr(a)) = tx.room().get("midi") else { return Vec::new() };
+    let Some(Value::Arr(a)) = tx.room().get("midi") else {
+        return Vec::new();
+    };
     a.iter()
         .filter(|c| truthy(c.get("id")))
-        .filter(|c| clamp(round(finite(c.get("lane"), 0.0)), 0.0, crate::lite::MAX_TRACKS - 1.0) == lane)
+        .filter(|c| {
+            clamp(
+                round(finite(c.get("lane"), 0.0)),
+                0.0,
+                crate::lite::MAX_TRACKS - 1.0,
+            ) == lane
+        })
         .map(norm_midi_keep)
         .collect()
 }
@@ -274,16 +331,23 @@ pub fn step_press(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let clips = lane_clips(tx, lane);
     let mut clip = open
         .and_then(|o| clips.iter().find(|m| m.get("id") == Some(o)))
-        .or_else(|| clips.iter().find(|m| {
-            let (at, len) = (to_number(m.get("at")), to_number(m.get("len")));
-            at <= t + 1e-6 && t < at + len
-        }))
+        .or_else(|| {
+            clips.iter().find(|m| {
+                let (at, len) = (to_number(m.get("at")), to_number(m.get("len")));
+                at <= t + 1e-6 && t < at + len
+            })
+        })
         .cloned();
     if clip.is_none() {
         let map = TempoMap::of_room(tx.room());
         let (b0, beats) = bar_at(&map, map.beat_at(max(0.0, t)));
         let at = map.time_at(b0);
-        let f = obj![("lane", lane), ("at", at), ("len", map.time_at(b0 + beats) - at), ("name", "Steps")];
+        let f = obj![
+            ("lane", lane),
+            ("at", at),
+            ("len", map.time_at(b0 + beats) - at),
+            ("name", "Steps")
+        ];
         match add_midi_clip(tx, &f, now)? {
             Value::Obj(o) => clip = Some(o),
             _ => return Ok(Value::Null),
@@ -291,17 +355,30 @@ pub fn step_press(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     }
     let clip = clip.expect("a clip");
     let before = clip.get("seq").and_then(seq_of);
-    let Some(next) = press_step(before.clone(), to_number(c.get("pitch")), to_number(c.get("step")), to_number(c.get("v"))) else {
+    let Some(next) = press_step(
+        before.clone(),
+        to_number(c.get("pitch")),
+        to_number(c.get("step")),
+        to_number(c.get("v")),
+    ) else {
         return Ok(Value::Null);
     };
     let map = TempoMap::of_room(tx.room());
     let (at, len) = (to_number(clip.get("at")), to_number(clip.get("len")));
     let from = {
         let o = to_number(clip.get("offset"));
-        if o != 0.0 && !o.is_nan() { o } else { 0.0 }
+        if o != 0.0 && !o.is_nan() {
+            o
+        } else {
+            0.0
+        }
     };
     let span = map.beat_at(at + len) - map.beat_at(at);
-    let notes = clip.get("notes").and_then(Value::as_arr).cloned().unwrap_or_default();
+    let notes = clip
+        .get("notes")
+        .and_then(Value::as_arr)
+        .cloned()
+        .unwrap_or_default();
     let notes = apply_seq(&notes, before.as_ref(), Some(&next), from, span);
     let id = clip.get("id").cloned().unwrap_or_default();
     update_midi(tx, &id, &obj![("seq", next), ("notes", notes)], now)
@@ -316,7 +393,11 @@ pub fn quantize(notes: &[Value], grid: f64, amount: f64, start: bool, end: bool)
         .map(|nv| {
             let mut o = nv.as_obj().cloned().unwrap_or_default();
             let (nt, nd) = (to_number(o.get("t")), to_number(o.get("d")));
-            let t = if start { max(0.0, nt + a * (snap(nt) - nt)) } else { nt };
+            let t = if start {
+                max(0.0, nt + a * (snap(nt) - nt))
+            } else {
+                nt
+            };
             o.insert("t", t);
             if end {
                 let old_end = nt + nd;
@@ -341,7 +422,9 @@ pub fn quantize_notes(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let lane = c.get("lane").cloned().unwrap_or_default();
     let notes: Vec<Value> = match &slot {
         Some(scene) => {
-            let Some(x) = session_slot(tx.room(), &lane, scene) else { return Ok(Value::Null) };
+            let Some(x) = session_slot(tx.room(), &lane, scene) else {
+                return Ok(Value::Null);
+            };
             if x.get("kind").and_then(Value::as_str) != Some("midi") {
                 return Ok(Value::Null);
             }
@@ -352,17 +435,29 @@ pub fn quantize_notes(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         }
         None => {
             let id = c.get("id").cloned().unwrap_or_default();
-            let one = midi_index(tx, &id).and_then(|j| tx.room().get("midi")?.as_arr()?.get(j).map(norm_midi_keep));
+            let one = midi_index(tx, &id)
+                .and_then(|j| tx.room().get("midi")?.as_arr()?.get(j).map(norm_midi_keep));
             match one {
-                Some(m) => m.get("notes").and_then(Value::as_arr).cloned().unwrap_or_default(),
+                Some(m) => m
+                    .get("notes")
+                    .and_then(Value::as_arr)
+                    .cloned()
+                    .unwrap_or_default(),
                 None => return Ok(Value::Null),
             }
         }
     };
     let g = to_number(c.get("grid"));
     let grid = if g > 0.0 { g } else { 0.25 };
-    let amount = c.get("amount").filter(|x| !x.is_null()).map_or(100.0, |x| to_number(Some(x))) / 100.0;
-    let start = c.get("start").filter(|x| !x.is_null()).is_none_or(|x| truthy(Some(x)));
+    let amount = c
+        .get("amount")
+        .filter(|x| !x.is_null())
+        .map_or(100.0, |x| to_number(Some(x)))
+        / 100.0;
+    let start = c
+        .get("start")
+        .filter(|x| !x.is_null())
+        .is_none_or(|x| truthy(Some(x)));
     let end = truthy(c.get("end"));
     let next = quantize(&notes, grid, amount, start, end);
     let unchanged = next.len() == notes.len()
