@@ -80,7 +80,7 @@ export function createAutoKeys({ ui, song, view, change, toast, autoKey, selectL
     changed();
     if (JSON.stringify(points) === JSON.stringify(base)) return null;
     lastCommit = { lane, key, i: from, label };
-    return change(label, (w, r) => L.setAutomation(w, r, lane, key, points));
+    return song.writeAutomation(label, [[lane, key, points]]);
   }
   function cancel() {
     const x = f();

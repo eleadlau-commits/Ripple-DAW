@@ -124,7 +124,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
   const setLoop = (beats) => {
     const ref = slotRef(st.id);
     if (!ref) return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w) => A.setClipEnvLoop(w, st.id, beats || 0));
-    return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w, r) => L.updateSlot(w, r, ref.lane, ref.scene, { envLoop: beats || 0 }));
+    return song.command(beats ? 'Unlinked envelopes' : 'Linked envelopes', { cmd: 'updateSlot', lane: ref.lane, scene: ref.scene, changes: { envLoop: beats || 0 } });
   };
   linkSel.onchange = () => {
     const c = clip();

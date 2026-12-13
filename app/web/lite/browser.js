@@ -747,7 +747,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       const seconds = a?.seconds || 0;
       // It loops its whole length (in beats of the song's tempo).
       const loop = seconds / (60 / song.tempo().bpm);
-      await change('Add clip to slot', (w, r) => L.setSlot(w, r, target.lane, target.scene, { kind: 'audio', media: m.media, name: m.name, seconds, loop }));
+      await song.command('Add clip to slot', { cmd: 'setSlot', lane: target.lane, scene: target.scene, slot: { kind: 'audio', media: m.media, name: m.name, seconds, loop } });
       return true;
     }
     // A track (or the chain): an instrument track loads it into what it plays (a synth track
@@ -784,7 +784,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       if (n.user && c.kind === 'midi') {
         const x = { kind: 'midi', name: c.name, notes: c.notes, loop: c.loop };
         if (!L.fitsTrack(t, x)) { toast('An instrument track takes MIDI clips'); return false; }
-        await change('Add clip to slot', (w, r) => L.setSlot(w, r, target.lane, target.scene, x));
+        await song.command('Add clip to slot', { cmd: 'setSlot', lane: target.lane, scene: target.scene, slot: x });
         return true;
       }
       if (n.user) return loadSample({ name: n.name, src: { file: new File([fromBase64(c.data)], `${n.name}.wav`, { type: c.mime }) } }, target);
