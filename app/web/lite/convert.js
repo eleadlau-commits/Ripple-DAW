@@ -28,7 +28,7 @@
 import * as L from '../../../core/lite.js';
 import { fromBase64 } from '../../../core/bundle.js';
 import { FILES, NEEDS, missing, megabytes, modelBase, agreed, agree } from './ml.js';
-import { FACTORY, FACTORY_KIT, applyPreset } from './presets.js';
+import { FACTORY, FACTORY_KIT, presetCommand } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId } from './kit.js';
 import { nativeMissing, separateNative } from './stems-native.js';
 import { contextRange, mergeStems } from './demucs.js';
@@ -315,7 +315,7 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
       const lane = song.rust({ cmd: 'insertTracks', lane: c.lane, count: 1 });
       if (lane == null) return null;
       song.rust({ cmd: 'setTrack', lane, changes: { name: `${c.name} ${k.name}`.slice(0, 40) } });
-      applyPreset(w, roomId, lane, preset);
+      song.rust(presetCommand(lane, preset));
       return L.addMidiClip(w, roomId, { lane, at: c.at, len: c.len, name: `${c.name} (${k.name})`.slice(0, 60), notes });
     });
     if (made) {
