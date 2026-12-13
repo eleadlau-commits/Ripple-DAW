@@ -16,6 +16,7 @@
 //!
 //! Nothing is allocated: the sections and the bands' block buffers live in the device.
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::instrument::InstrumentInfo;
@@ -25,9 +26,50 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 88;
 pub const FLOATS: usize = EQ_THREE_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/eqThree.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 88,
+    key: "eqThree",
+    name: "EQ Three",
+    role: crate::chain::Role::Audio,
+    about: "A DJ-style EQ with three bands: low, mid and high. Each band goes from fully off (a kill) to +6 dB and has its own switch. The crossovers set where the bands meet, at 24 or 48 dB per octave.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("low", "Low", -70.0, 6.0, 0.0, "dB")
+            .param("EQ Three low"),
+        Field::linear("mid", "Mid", -70.0, 6.0, 0.0, "dB")
+            .param("EQ Three mid"),
+        Field::linear("high", "High", -70.0, 6.0, 0.0, "dB")
+            .param("EQ Three high"),
+        Field::log("freqLow", "Low freq", 50.0, 5000.0, 250.0, "Hz")
+            .param("EQ Three low freq"),
+        Field::log("freqHigh", "High freq", 200.0, 18000.0, 2500.0, "Hz")
+            .param("EQ Three high freq"),
+        Field::flag("lowOn", "Low On", true),
+        Field::flag("midOn", "Mid On", true),
+        Field::flag("highOn", "High On", true),
+        Field::choice("slope", "Slope", &["24", "48"], 0).saved(Saved::TextChoice),
+    ],
+    presets: &[
+        ("Kill Lows", &[("low", Value::Num(-70.0)), ("slope", Value::Name("48"))]),
+        ("Kill Mids", &[("mid", Value::Num(-70.0))]),
+        ("Kill Highs", &[("high", Value::Num(-70.0))]),
+        ("Bass Only", &[("mid", Value::Num(-70.0)), ("high", Value::Num(-70.0)), ("slope", Value::Name("48"))]),
+        ("Warm Lift", &[("low", Value::Num(3.0)), ("high", Value::Num(-2.0))]),
+    ],
+    check: Check {
+        card: "eq-three",
+        heard: &[("low", Value::Num(-70.0)), ("mid", Value::Num(-70.0))],
+    },
+    round_trip: Some(|v| EqThreeSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "eqThree", FLOATS, Role::Audio, |m| {
     Box::new(EqThreeUnit(EqThree::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("EQ Three (48 dB, mids killed)", || {
     EqThreeSettings {
         slope48: true,

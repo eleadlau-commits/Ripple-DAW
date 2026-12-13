@@ -12,48 +12,20 @@
 //     legato, attack, decay (ms), sustain, release (ms), calIn (input), calRun, slot,
 //     calibrated, calA (octaves a volt), calB (log2 Hz at 0 V), cal0..cal10 (cents) }
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
+import generated, { settingsOf, layout, floatsOf, params, LISTS, RANGES } from './generated/cvInstrument.js';
 import { channelOf, channelPick, volts, ms, pct, desktopNote, poll, lay, calibrationOf, claimSlot, reserveSlot, boardSlot, CAL_POINTS } from './cv-card.js';
 import { noteName } from '../notes.js';
 
-export const CV_MOD_SOURCES = ['velocity', 'modWheel', 'pressure', 'envelope', 'bend'];
+export const CV_MOD_SOURCES = LISTS.modSource;
 const MOD_NAMES = { velocity: 'Velocity', modWheel: 'Mod Wheel', pressure: 'Pressure', envelope: 'Envelope', bend: 'Pitch Bend' };
-const CAL_FIELDS = Array.from({ length: CAL_POINTS }, (_, k) => `cal${k}`);
 
-const D = {
-  transpose: 0, fine: 0, glide: 0, bendRange: 2, gateLevel: 5, modLevel: 5, voltsPerOctave: 1, zeroNote: 36,
-  attack: 5, decay: 200, sustain: 0.7, release: 300,
-};
-const RANGES = {
-  transpose: [-48, 48], fine: [-100, 100], glide: [0, 2000], bendRange: [0, 24], gateLevel: [0, 10], modLevel: [0, 10],
-  voltsPerOctave: [0.5, 1.5], zeroNote: [0, 127], attack: [0, 5000], decay: [1, 5000], sustain: [0, 1], release: [1, 10000],
-};
-
-export function cvInstrumentOf(x) {
-  const out = {
-    pitchOut: channelOf(x?.pitchOut), gateOut: channelOf(x?.gateOut), modOut: channelOf(x?.modOut),
-    modSource: pick(CV_MOD_SOURCES, x?.modSource, 'velocity'), legato: !!x?.legato,
-    calIn: channelOf(x?.calIn), calRun: Math.max(0, Math.round(num(x?.calRun, 0))), slot: clamp(Math.round(num(x?.slot, 0)), 0, 32),
-    calibrated: !!x?.calibrated, calA: clamp(num(x?.calA, 0), -4, 4), calB: clamp(num(x?.calB, 0), -10, 20),
-  };
-  for (const [k, [lo, hi]] of Object.entries(RANGES)) out[k] = clamp(num(x?.[k], D[k]), lo, hi);
-  for (const f of CAL_FIELDS) out[f] = clamp(num(x?.[f], 0), -1200, 1200);
-  return out;
-}
-
+// Its settings, numbers and parameters are its manifest's (engine src/kinds/cv_instrument.rs).
+const D = settingsOf({});
+export const cvInstrumentOf = settingsOf;
 // cv_instrument.rs CvInstrumentSettings::from_floats order, the holder's layout too.
-export const CV_INSTRUMENT_LAYOUT = [
-  'pitchOut', 'gateOut', 'modOut', ['modSource', CV_MOD_SOURCES], 'transpose', 'fine', 'glide', 'bendRange', 'gateLevel', 'modLevel',
-  'voltsPerOctave', 'zeroNote', 'legato', 'attack', 'decay', 'sustain', 'release', 'calIn', 'calRun', 'slot',
-  'calibrated', 'calA', 'calB', ...CAL_FIELDS,
-];
-export const cvInstrumentFloats = (s) => CV_INSTRUMENT_LAYOUT.map((k) => (Array.isArray(k) ? Math.max(0, k[1].indexOf(s[k[0]])) : typeof s[k] === 'boolean' ? (s[k] ? 1 : 0) : s[k]));
-export const CV_INSTRUMENT_PARAMS = [
-  kp('transpose', 'CV Instrument transpose', -48, 48, 'st'), kp('fine', 'CV Instrument fine', -100, 100, 'ct'),
-  kp('glide', 'CV Instrument glide', 0, 2000, 'ms'), kp('bendRange', 'CV Instrument bend range', 0, 24, 'st'),
-  kp('gateLevel', 'CV Instrument gate level', 0, 10, 'V'), kp('modLevel', 'CV Instrument mod level', 0, 10, 'V'),
-  kp('attack', 'CV Instrument attack', 0, 5000, 'ms'), kp('decay', 'CV Instrument decay', 1, 5000, 'ms'),
-  kp('sustain', 'CV Instrument sustain', 0, 1), kp('release', 'CV Instrument release', 1, 10000, 'ms'),
-];
+export const CV_INSTRUMENT_LAYOUT = layout;
+export const cvInstrumentFloats = floatsOf;
+export const CV_INSTRUMENT_PARAMS = params;
 
 // The volts a note plays at (cv_instrument.rs volts_for_note): by hand, or on the calibrated
 // curve (log2 Hz = a·V + b + cents/1200 on a parabola through the nearest three points).
@@ -152,18 +124,15 @@ function card(kit) {
 }
 
 export default registerInstrument({
-  key: 'cvInstrument', name: 'CV Instrument', short: 'CV', code: 19, order: 40, desktop: true,
-  about: 'Plays a modular voice from the track’s notes: a pitch CV, a gate and a modulation CV, each to an interface output. It plays one note at a time, with glide, bend range and tuning. Calibrate measures your oscillator and corrects its tuning. Desktop app only.',
-  of: (x) => cvInstrumentOf(x),
-  // Its saved board slot is held from the first sync, so no other device is handed it.
-  floats: (s) => { reserveSlot(s.slot); return cvInstrumentFloats(s); },
-  device: { code: 127, layout: CV_INSTRUMENT_LAYOUT, params: CV_INSTRUMENT_PARAMS, floats: (d, _ctx, v) => { reserveSlot(d.slot); return v; } },
+  ...generated,
+  short: 'CV',
+  order: 40,
+  desktop: true,
   card,
-  presets: [
-    ['Mono Voice', { pitchOut: 3, gateOut: 4 }],
-    ['Voice with Envelope', { pitchOut: 3, gateOut: 4, modOut: 5, modSource: 'envelope' }],
-    ['Gliding Lead', { pitchOut: 3, gateOut: 4, glide: 80, legato: true }],
-    ['Velocity to Mod', { pitchOut: 3, gateOut: 4, modOut: 5, modSource: 'velocity' }],
-  ],
-  tags: 'instrument cv modular eurorack control voltage pitch gate calibrate tools', presetId: 'fpcv', presetTags: 'cv instrument preset',
+  presetId: 'fpcv',
+  presetTags: 'cv instrument preset',
+  device: {
+    ...generated.device,
+    floats: (d, _ctx, v) => { reserveSlot(d.slot); return v; },
+  },
 });

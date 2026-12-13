@@ -253,6 +253,14 @@ pub(crate) struct Routing {
     pub key_tap: Vec<[Tap; KEYS]>,
     /// Per track: what it records and monitors in place of the interface's input (Audio From).
     pub from: Vec<Option<(Source, Tap)>>,
+    /// Per track: with an Audio From naming a track, the extra output of that track's
+    /// instrument plug-in it hears in place of the track (W1, [`crate::Command::SetPluginOut`]).
+    pub from_out: Vec<Option<u8>>,
+    /// How many tracks hear each track's plug-in outputs, and per listening track, what it
+    /// hears of them this block (written by its source as it plays) and whether it was.
+    pub plug_heard: Vec<u32>,
+    plug_out: Vec<f32>,
+    plug_ok: Vec<bool>,
     /// Per track: the track whose MIDI it plays (MIDI From), and the track its MIDI goes to in
     /// place of its own instrument (MIDI To).
     pub midi_from: Vec<Option<usize>>,
@@ -347,6 +355,10 @@ impl Routing {
             keys: vec![[None; KEYS]; all],
             key_tap: vec![[Tap::PostMixer; KEYS]; all],
             from: vec![None; all],
+            from_out: vec![None; all],
+            plug_heard: vec![0; all],
+            plug_out: vec![0.0; tracks * 2 * max_block],
+            plug_ok: vec![false; tracks],
             midi_from: vec![None; all],
             midi_to: vec![None; all],
             midi_ins: vec![[None; MIDI_INS]; all],
@@ -415,6 +427,7 @@ impl Routing {
         r.apply(&mut self.keys[..t]);
         r.apply(&mut self.key_tap[..t]);
         r.apply(&mut self.from[..t]);
+        r.apply(&mut self.from_out[..t]);
         r.apply(&mut self.midi_from[..t]);
         r.apply(&mut self.midi_to[..t]);
         r.apply(&mut self.side[..t]);
@@ -620,6 +633,7 @@ impl Routing {
         self.children.fill(0);
         self.heard.fill([0; TAPS]);
         self.midi_heard.fill(0);
+        self.plug_heard.fill(0);
         self.late_heard.fill([false; TAPS]);
         self.midi_ins.fill([None; MIDI_INS]);
         let returns = self.returns();
@@ -633,6 +647,9 @@ impl Routing {
                 }
             }
             match self.from[v] {
+                Some((Source::Lane(s), _)) if s < t && self.from_out[v].is_some() => {
+                    self.plug_heard[s] += 1
+                }
                 Some((Source::Lane(s), tap)) if s < t => self.heard[s][tap.index()] += 1,
                 Some((Source::Lane(s), tap)) if s - t < returns => {
                     self.late_heard[s - t][tap.index()] = true
@@ -725,6 +742,7 @@ impl Routing {
             t.fill(false);
         }
         self.midi_made.fill(false);
+        self.plug_ok.fill(false);
     }
 
     /// Whether track t's tap is listened to this block: by a track, or (a return's) by a
@@ -737,7 +755,19 @@ impl Routing {
 
     /// Whether anything listens to track t before its fader (it then runs while muted).
     pub fn heard_before_fader(&self, t: usize) -> bool {
-        self.heard[t][Tap::PreFx.index()] + self.heard[t][Tap::PostFx.index()] > 0
+        self.heard[t][Tap::PreFx.index()] + self.heard[t][Tap::PostFx.index()] + self.plug_heard[t]
+            > 0
+    }
+
+    /// The plug-in output track `t` hears through its Audio From (W1), if that is what it hears.
+    fn plug_from(&self, t: usize) -> Option<(usize, usize)> {
+        let k = self.from_out.get(t).copied().flatten()?;
+        match self.from[t] {
+            Some((Source::Lane(s), _)) if s < self.tracks && t < self.tracks => {
+                Some((s, k as usize))
+            }
+            _ => None,
+        }
     }
 
     /// Track t's tap, both channels, n frames; silence if it wasn't written this block.
@@ -795,6 +825,17 @@ impl Routing {
     /// the last block (a return or the master), or `None` if it has none.
     pub fn source(&self, t: usize, n: usize) -> Option<(Stereo<'_>, bool)> {
         let (src, tap) = self.from[t]?;
+        if self.plug_from(t).is_some() {
+            if !self.plug_ok[t] {
+                return Some(((&self.zeros[..n], &self.zeros[..n]), false));
+            }
+            let a = self.at(t, 0);
+            let m = self.max_block;
+            return Some((
+                (&self.plug_out[a..a + n], &self.plug_out[a + m..a + m + n]),
+                false,
+            ));
+        }
         Some(match src {
             Source::Lane(s) if s < self.tracks => (self.tap(s, n, tap), false),
             Source::Lane(s) => (self.late(s - self.tracks, tap, n), true),
@@ -854,6 +895,8 @@ pub(crate) struct RtView<'a> {
     midi_out: *mut Vec<crate::NoteEvent>,
     midi_made: *mut bool,
     bus: *mut f32,
+    plug_out: *mut f32,
+    plug_ok: *mut bool,
 }
 
 // SAFETY: the tracks of one level write only their own slots through the pointers (their own
@@ -886,6 +929,8 @@ impl<'a> RtView<'a> {
         let midi_out = r.midi_out.as_mut_ptr();
         let midi_made = r.midi_made.as_mut_ptr();
         let bus = r.bus.as_mut_ptr();
+        let plug_out = r.plug_out.as_mut_ptr();
+        let plug_ok = r.plug_ok.as_mut_ptr();
         RtView {
             r,
             taps,
@@ -895,6 +940,55 @@ impl<'a> RtView<'a> {
             midi_out,
             midi_made,
             bus,
+            plug_out,
+            plug_ok,
+        }
+    }
+
+    /// Hands track `s`'s instrument plug-in's extra outputs (W1) to the tracks whose Audio From
+    /// hears them, `n` frames: each listening track's row, written by its one source.
+    pub fn give_outs(&self, s: usize, p: &dyn crate::Plugin, n: usize) {
+        if self.r.plug_heard.get(s).copied().unwrap_or(0) == 0 {
+            return;
+        }
+        let m = self.r.max_block;
+        for t in 0..self.r.tracks {
+            let Some((src, k)) = self.r.plug_from(t) else {
+                continue;
+            };
+            if src != s || k >= p.extra_outs().min(crate::PLUGIN_OUTS) {
+                continue;
+            }
+            let Some((l, r)) = p.extra_out(k, n) else {
+                continue;
+            };
+            let n = n.min(m).min(l.len()).min(r.len());
+            // SAFETY: in bounds (t < tracks, n <= max_block); track t's row is written only by
+            // its Audio From's source (this track), and read by t, which runs at a later level.
+            unsafe {
+                let a = self.plug_out.add(self.r.at(t, 0));
+                std::slice::from_raw_parts_mut(a, n).copy_from_slice(&l[..n]);
+                std::slice::from_raw_parts_mut(a.add(m), n).copy_from_slice(&r[..n]);
+                *self.plug_ok.add(t) = true;
+            }
+        }
+    }
+
+    /// What track t hears of a plug-in's extra output through its Audio From, if that is it.
+    fn plug_source(&self, t: usize, n: usize) -> Option<Stereo<'_>> {
+        self.r.plug_from(t)?;
+        let m = self.r.max_block;
+        assert!(n <= m);
+        // SAFETY: in bounds; written by t's source, which ran at an earlier level.
+        unsafe {
+            if !*self.plug_ok.add(t) {
+                return Some((&self.r.zeros[..n], &self.r.zeros[..n]));
+            }
+            let a = self.plug_out.add(self.r.at(t, 0));
+            Some((
+                std::slice::from_raw_parts(a, n),
+                std::slice::from_raw_parts(a.add(m), n),
+            ))
         }
     }
 
@@ -1005,6 +1099,9 @@ impl<'a> RtView<'a> {
     /// What track t hears from its Audio From (see [`Routing::source`]).
     pub fn source(&self, t: usize, n: usize) -> Option<(Stereo<'_>, bool)> {
         let (src, tap) = self.r.from[t]?;
+        if let Some(x) = self.plug_source(t, n) {
+            return Some((x, false));
+        }
         Some(match src {
             Source::Lane(s) if s < self.r.tracks => (self.tap(s, n, tap), false),
             Source::Lane(s) => (self.late(s - self.r.tracks, tap, n), true),

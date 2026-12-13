@@ -37,6 +37,7 @@
 //!
 //! Its rings are made with the device (control side); nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::shifter::{ShiftMode, Shifter, ShifterLines, ShifterSettings};
@@ -46,9 +47,60 @@ use crate::shifter::{ShiftMode, Shifter, ShifterLines, ShifterSettings};
 pub const CODE: u16 = 90;
 pub const FLOATS: usize = AUTO_SHIFT_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/autoShift.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 90,
+    key: "autoShift",
+    name: "Auto Shift",
+    role: crate::chain::Role::Audio,
+    about: "Pitch correction for voices and lead lines. It follows the pitch, finds the nearest note of a scale and moves the sound there, at once for the hard stepped effect or over a retune time. It can follow the notes held on another track instead of a scale, and Formant keeps the voice’s character when it moves.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::int("root", "Root", 0.0, 11.0, 0.0),
+        Field::choice("scale", "Scale", &["chromatic", "major", "minor", "harmonicMinor", "melodicMinor", "dorian", "phrygian", "lydian", "mixolydian", "majorPentatonic", "minorPentatonic", "blues"], 0),
+        Field::linear("retune", "Retune", 0.0, 500.0, 20.0, "ms")
+            .param("Auto Shift retune"),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "%")
+            .param("Auto Shift amount"),
+        Field::int("semis", "Transpose", -12.0, 12.0, 0.0)
+            .with_unit("st")
+            .param("Auto Shift transpose"),
+        Field::linear("cents", "Cents", -50.0, 50.0, 0.0, ""),
+        Field::linear("vibrato", "Vibrato", 0.0, 1.0, 0.0, "st")
+            .param("Auto Shift vibrato"),
+        Field::linear("vibratoRate", "Vibrato Rate", 0.5, 12.0, 5.5, ""),
+        Field::linear("low", "Low", 50.0, 500.0, 70.0, ""),
+        Field::linear("high", "High", 105.0, 1500.0, 1000.0, ""),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Auto Shift dry/wet"),
+        Field::flag("midi", "Midi", false),
+        Field::linear("formant", "Formant", -12.0, 12.0, 0.0, "st")
+            .param("Auto Shift formant"),
+        Field::flag("keep", "Keep", false),
+    ],
+    param_order: &["amount", "retune", "semis", "vibrato", "mix", "formant"],
+    presets: &[
+        ("Hard Tune", &[("retune", Value::Num(0.0)), ("scale", Value::Name("major"))]),
+        ("Natural Correction", &[("retune", Value::Num(80.0)), ("amount", Value::Num(0.8)), ("scale", Value::Name("chromatic"))]),
+        ("Minor Robot", &[("retune", Value::Num(0.0)), ("scale", Value::Name("minorPentatonic")), ("root", Value::Num(9.0))]),
+        ("Octave Down Voice", &[("semis", Value::Num(-12.0)), ("amount", Value::Num(0.5))]),
+        ("Wide Vibrato", &[("retune", Value::Num(40.0)), ("vibrato", Value::Num(0.5)), ("vibratoRate", Value::Num(5.0))]),
+        ("Natural Octave Down", &[("semis", Value::Num(-12.0)), ("keep", Value::Flag(true))]),
+        ("Played Harmony", &[("midi", Value::Flag(true)), ("retune", Value::Num(0.0))]),
+    ],
+    check: Check {
+        card: "auto-shift",
+        heard: &[],
+    },
+    round_trip: Some(|v| AutoShiftSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoShift", FLOATS, Role::Audio, |m| {
     Box::new(AutoShiftUnit(AutoShift::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .notes()
 .bench("Auto Shift (C major, fast retune, vibrato)", || {
     AutoShiftSettings {
@@ -601,8 +653,8 @@ impl AutoShift {
 
     /// Makes its rings for sample rate `fs` (allocates: control side).
     pub fn at_rate(fs: f32) -> Self {
-        let mut shifter = Shifter::default();
-        drop(shifter.give(Box::new(ShifterLines::default())));
+        let mut shifter = Shifter::at_rate(fs);
+        drop(shifter.give(Box::new(ShifterLines::at_rate(fs))));
         let mut a = Self {
             fs,
             s: AutoShiftSettings::default(),

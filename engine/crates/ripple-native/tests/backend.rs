@@ -857,3 +857,72 @@ fn one_track_records_anothers_output_inside_the_punch_and_the_preview_plays_on_t
     engine.process(&mut l, &mut r);
     assert_eq!(b.status()["cue"], false);
 }
+
+/// W1: the test plug-in's multi-output instrument on track 0 says its outputs when it loads,
+/// and track 1, its Audio From set to track 0's outs 3-4 (the page's route message), plays
+/// them; the ducker on track 2 says its sidechain input and is keyed by track 0 through the
+/// devices message's plug-in keys.
+#[test]
+fn a_multi_output_instrument_feeds_another_track_and_a_plug_in_hears_its_key() {
+    let (dir, path) = test_plugin();
+    let (mut b, mut engine) = Backend::new(config(256));
+    let synth = json!({ "osc1": "saw", "osc2": "square", "semis": 0, "cents": 0, "mix": 0.5, "sub": 0, "cutoff": 2000, "resonance": 0.2, "filterEnv": 0.5, "velocityFilter": 0.3, "amp": { "attack": 5, "decay": 200, "sustain": 0.7, "release": 300 }, "filter": { "attack": 5, "decay": 300, "sustain": 0.3, "release": 300 }, "gain": -6 });
+    b.handle(msg(
+        json!({ "type": "instrument", "track": 0, "synth": synth }),
+    ));
+    let module = ripple_native::ripple_vst3::Module::load(std::path::Path::new(&path)).unwrap();
+    let cid = |name: &str| {
+        let c = module
+            .classes()
+            .into_iter()
+            .find(|c| c.name == name)
+            .expect(name);
+        c.cid.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let (multi, ducker) = (cid("Ripple Test Multi"), cid("Ripple Test Ducker"));
+    let loaded = b
+        .handle(msg(json!({ "type": "plugin", "track": 0, "slot": -1, "path": path, "cid": multi, "inApp": true })))
+        .unwrap();
+    assert_eq!(loaded["key"], serde_json::Value::Null);
+    assert_eq!(
+        loaded["outs"],
+        json!([{ "name": "Drums", "label": "3-4", "first": 3, "channels": 2 }, { "name": "Click", "label": "5", "first": 5, "channels": 1 }])
+    );
+    let loaded = b
+        .handle(msg(json!({ "type": "plugin", "track": 2, "slot": 0, "path": path, "cid": ducker, "inApp": true })))
+        .unwrap();
+    assert_eq!(loaded["key"], "Sidechain");
+    assert_eq!(loaded["outs"], json!([]));
+    let id = b.add_sample(vec![0.5; 96_000], vec![0.5; 96_000]);
+    for m in [
+        json!({ "type": "mute", "track": 0, "on": true }),
+        json!({ "type": "route", "track": 1, "from": 0, "tap": 2, "out": 0 }),
+        json!({ "type": "monitor", "track": 1, "mode": "in" }),
+        json!({ "type": "clip", "track": 2, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 96_000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+        json!({ "type": "route", "track": 2, "keys": [[0, -1, -1], [-1, -1, -1]], "keyTaps": [0] }),
+        json!({ "type": "devices", "track": 2, "units": [], "order": [ripple_engine::chain::INSERT_BASE], "plugKeys": [0, -1, -1, -1] }),
+        json!({ "type": "play" }),
+    ] {
+        b.handle(msg(m));
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..4 {
+        engine.process(&mut l, &mut r);
+    }
+    // Track 1 plays outs 3-4 (0.5, -0.5); track 2 plays 0.5 ducked by track 0's main
+    // (0.25, before its mute): 0.375. Both through the centre pan.
+    let centre = 0.5f32.sqrt();
+    assert!(
+        (l[100] - (0.5 + 0.375) * centre).abs() < 1e-4,
+        "left: {}",
+        l[100]
+    );
+    assert!(
+        (r[100] - (-0.5 + 0.375) * centre).abs() < 1e-4,
+        "right: {}",
+        r[100]
+    );
+    drop(engine);
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}

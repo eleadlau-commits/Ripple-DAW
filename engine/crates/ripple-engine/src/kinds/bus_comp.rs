@@ -17,6 +17,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction, Coefs};
 use ripple_dsp::smooth::coef_ms_at;
@@ -27,9 +28,47 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 126;
 pub const FLOATS: usize = BUS_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/busComp.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 126,
+    key: "busComp",
+    name: "Bus Compressor",
+    role: crate::chain::Role::Audio,
+    about: "A clean compressor for gluing a mix or a group together. Ratio is 2, 4 or 10, attack 0.1 to 30 ms, and release 0.1 to 1.2 s or Auto. A high pass keeps the low end from pumping it, and Dry/Wet blends in the uncompressed sound.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("threshold", "Bus threshold", -40.0, 0.0, -10.0, "dB")
+            .param("Bus threshold"),
+        Field::choice("ratio", "Ratio", &["2", "4", "10"], 0).saved(Saved::NumericChoice),
+        Field::choice("attack", "Attack", &["0.1", "0.3", "1", "3", "10", "30"], 3).saved(Saved::NumericChoice),
+        Field::choice("release", "Release", &["0.1", "0.3", "0.6", "1.2", "auto"], 4).saved(Saved::NumericChoice),
+        Field::linear("makeup", "Bus makeup", 0.0, 24.0, 0.0, "dB")
+            .param("Bus makeup"),
+        Field::log("scHpf", "Bus SC high pass", 20.0, 500.0, 20.0, "Hz")
+            .param("Bus SC high pass"),
+        Field::linear("mix", "Bus dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Bus dry/wet"),
+    ],
+    presets: &[
+        ("Mix Glue", &[("threshold", Value::Num(-18.0)), ("ratio", Value::Num(2.0)), ("attack", Value::Num(10.0)), ("release", Value::Name("auto")), ("makeup", Value::Num(2.0))]),
+        ("Drum Bus Snap", &[("threshold", Value::Num(-22.0)), ("ratio", Value::Num(4.0)), ("attack", Value::Num(3.0)), ("release", Value::Num(0.1)), ("makeup", Value::Num(4.0)), ("scHpf", Value::Num(90.0))]),
+        ("Gentle Master", &[("threshold", Value::Num(-12.0)), ("ratio", Value::Num(2.0)), ("attack", Value::Num(30.0)), ("release", Value::Name("auto")), ("makeup", Value::Num(1.0)), ("scHpf", Value::Num(60.0))]),
+        ("Pumping", &[("threshold", Value::Num(-30.0)), ("ratio", Value::Num(10.0)), ("attack", Value::Num(0.1)), ("release", Value::Num(0.3)), ("makeup", Value::Num(8.0))]),
+        ("Parallel Squash", &[("threshold", Value::Num(-35.0)), ("ratio", Value::Num(10.0)), ("attack", Value::Num(1.0)), ("release", Value::Num(0.1)), ("makeup", Value::Num(10.0)), ("mix", Value::Num(0.35))]),
+    ],
+    check: Check {
+        card: "bus-comp",
+        heard: &[("threshold", Value::Num(-40.0)), ("ratio", Value::Num(10.0)), ("attack", Value::Num(0.1))],
+    },
+    round_trip: Some(|v| BusSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "busComp", FLOATS, Role::Audio, |m| {
     Box::new(BusUnit(BusComp::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Bus Compressor (4:1, auto release, detector high pass)", || {
     BusSettings {
         threshold_db: -24.0,

@@ -22,7 +22,7 @@ pub fn key_of(v: &[f32]) -> Option<usize> {
 
 /// The sidechain number `i` of a device's numbers names (`1 +` its index; 0, or anything
 /// past the sidechains, names none). A Vocoder names its carrier this way too
-/// (`ripple_engine::fx2::VocoderUnit`).
+/// (`ripple_engine::kinds::vocoder::VocoderUnit`).
 pub fn key_at(v: &[f32], i: usize) -> Option<usize> {
     let k = f(v, i);
     (k >= 1.0 && k < SIDECHAINS as f32 + 1.0).then(|| k as usize - 1)
@@ -187,6 +187,9 @@ pub struct KindInfo {
     /// its settings (a Patch Instrument's loaded patch; [`instrument_memory`]). The holder
     /// itself never gets them.
     pub instrument_memory: Option<Memory>,
+    /// Its data, written once ([`crate::Manifest`]): the page's module and the plug-in's
+    /// fields come from it. `None` for a kind that has none yet.
+    pub manifest: Option<&'static crate::Manifest>,
 }
 
 /// A kind's bench row: what it is doing, and how to make its numbers.
@@ -222,6 +225,7 @@ impl KindInfo {
             params_for: None,
             notes: false,
             instrument_memory: None,
+            manifest: None,
         }
     }
 
@@ -258,6 +262,15 @@ impl KindInfo {
     pub const fn instrument_memory(self, memory: Memory) -> Self {
         Self {
             instrument_memory: Some(memory),
+            ..self
+        }
+    }
+
+    /// This kind's manifest (its code, name and role are the kind's; its fields are the
+    /// numbers `set` reads, no more than `floats`).
+    pub const fn manifest(self, manifest: &'static crate::Manifest) -> Self {
+        Self {
+            manifest: Some(manifest),
             ..self
         }
     }

@@ -13,6 +13,7 @@
 //! It hears the interface's inputs, so its track runs inside the audio callback
 //! ([`Instrument::live_only`]).
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::KindInfo;
 use crate::external::{self, Io, Meter, MAX_LATENCY};
 use crate::instrument::{Instrument, InstrumentInfo};
@@ -28,14 +29,46 @@ pub const PARAMS: u16 = 112;
 /// (two numbers: the page's holder gives it, from the device's id).
 pub const FLOATS: usize = 9;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/externalInstrument.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 112,
+    key: "externalInstrument",
+    name: "External Instrument",
+    role: crate::chain::Role::Params,
+    about: "Plays a hardware synth from the track: notes and controllers go out over USB MIDI, and its sound comes back through the audio interface’s inputs. Ping times a note’s round trip so delay compensation keeps it in time. It plays in the desktop app only.",
+    tags: &["instrument", "external", "hardware", "synth", "midi", "out", "outboard"],
+    fields: &[
+        Field::linear("midiTo", "Midi To", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("midiTo", "Midi To", 0.0, 1.0, 0.0, "").computed(),
+        Field::int("channel", "Channel", 0.0, 15.0, 0.0).computed(),
+        Field::linear("audioFrom", "Audio From", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("audioFrom", "Audio From", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("gain", "Gain", -70.0, 24.0, 0.0, "dB")
+            .param("External Instrument gain"),
+        Field::int("latency", "Latency", 0.0, 9600.0, 0.0),
+        Field::linear("id", "Id", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("id", "Id", 0.0, 1.0, 0.0, "").computed(),
+    ],
+    // The MIDI channel as saved, 1..16 (the engine's number is one less).
+    extra: &[Field::int("channel", "Channel", 1.0, 16.0, 1.0)],
+    presets: &[
+        ("Hardware Synth (3/4, channel 1)", &[("audioFrom", Value::Name("3/4")), ("channel", Value::Num(1.0))]),
+    ],
+    round_trip: Some(|v| ExternalInstrumentSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "externalInstrumentParams",
     CODE,
     FLOATS,
-)];
+)
+.manifest(&MANIFEST)];
 
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "externalInstrument",
     floats: FLOATS,

@@ -5,18 +5,13 @@
 // Ableton's public pages only).
 //
 //   cvIn { input (1.., 0 none), gain (-2..2), offset (V), smooth (ms), bipolar, range (V), maps }
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/cvIn.js';
 import { modMapsOf } from '../sound4.js';
-import { channelOf, channelPick, volts, ms, desktopNote, reading, boardSlot, lay } from './cv-card.js';
+import { channelPick, volts, ms, desktopNote, reading, boardSlot, lay } from './cv-card.js';
 
-export function cvInOf(x) {
-  return {
-    on: x?.on !== false, input: channelOf(x?.input),
-    gain: clamp(num(x?.gain, 1), -2, 2), offset: clamp(num(x?.offset, 0), -10, 10),
-    smooth: clamp(num(x?.smooth, 0), 0, 2000), bipolar: !!x?.bipolar, range: clamp(num(x?.range, 5), 0.1, 10),
-    maps: modMapsOf(x?.maps),
-  };
-}
+// The manifest's fields, and the modulator's mappings (the page's own list).
+export const cvInOf = (x) => ({ ...settingsOf(x), maps: modMapsOf(x?.maps) });
 
 // The value 0..1 a voltage stands for (cv_in.rs in_value).
 export function cvInValue(s, v) {
@@ -41,20 +36,11 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'cvIn',
-  about: 'Reads a control voltage from an interface input and uses it to move Ripple’s controls. Scale, offset and smoothing shape it, and its mappings carry it to any parameter on the track. The sound passes on untouched. Desktop app only.',
+  ...generated,
   kind: {
-    code: 117, name: 'CV In', role: 'audio', modulator: true, settings: (x) => cvInOf(x),
-    // CvInSettings::from_floats order; the board slot last.
-    layout: ['on', 'input', 'gain', 'offset', 'smooth', 'bipolar', 'range'],
-    params: [kp('gain', 'CV In gain', -2, 2), kp('offset', 'CV In offset', -10, 10, 'V'), kp('smooth', 'CV In smooth', 0, 2000, 'ms'), kp('range', 'CV In range', 0.1, 10, 'V')],
+    ...generated.kind,
+    settings: (x) => cvInOf(x),
     floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
-  check: { card: 'cv-in' },
-  presets: [
-    ['Unipolar 0 to 5 V', { input: 1, range: 5 }],
-    ['Bipolar ±5 V', { input: 1, range: 5, bipolar: true }],
-    ['Smoothed 0 to 10 V', { input: 1, range: 10, smooth: 50 }],
-  ],
 });
