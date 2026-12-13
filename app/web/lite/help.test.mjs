@@ -269,6 +269,7 @@ const MERGED = {
     ['songclips Clip edits in Rust', /Clip edits run in Rust/],
     ['songtime Time, Session View and automation in Rust', /Session View and track automation now edit the song in Rust/],
     ['groove Groove Pool depth', /Extract a groove from any MIDI or audio clip/],
+    ['linksync Link to the test plan, Follow Only', /Link Follow Only/],
   ],
 };
 

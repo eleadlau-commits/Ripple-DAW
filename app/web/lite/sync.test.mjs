@@ -3,11 +3,11 @@
 // arrangement is (bar 5 of a 4/4 song, or of one with a 7/8 bar on the way), before it starts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSync, syncSettings, locateTime, audioChoices, ARRANGE_NOTE, AUDIO_NAME } from './sync.js';
+import { createSync, syncSettings, locateTime, audioChoices, ARRANGE_NOTE, FOLLOW_NOTE, AUDIO_NAME } from './sync.js';
 import * as L from '../../../core/lite.js';
 
 test('the saved settings keep Arrangement Sync, off unless set', () => {
-  const rest = { audioName: AUDIO_NAME, followChannel: 0 };
+  const rest = { startStop: true, followOnly: false, audioName: AUDIO_NAME, followChannel: 0 };
   assert.deepEqual(syncSettings(''), { clockDelay: 0, quantum: 4, arrange: false, ...rest });
   assert.deepEqual(syncSettings('{"quantum":8,"arrange":true}'), { clockDelay: 0, quantum: 8, arrange: true, ...rest });
   assert.equal(syncSettings('{"arrange":"yes"}').arrange, false);
@@ -88,4 +88,97 @@ test('a track can take Audio From Link Audio, which is no track route', () => {
   assert.deepEqual(L.inputOf({ from: 'link' }), { from: 'link', tap: 'mixer' });
   assert.deepEqual(L.audioFromLane({ from: 'link' }), [-1, 2]);
   assert.equal(L.inputOf({ from: 'elsewhere' }).from, null);
+});
+
+// A pretend song for Link's tempo: followTempo as song.js's (no undo steps; flattens the tempo).
+function linkRig({ peers = 0, room = 'a' } = {}) {
+  const sent = [], linked = [], calls = [], stored = new Map();
+  const ui = { playing: false };
+  const song = {
+    room: { id: room }, t: { bpm: 120 }, held: false,
+    tempo() { return this.t; },
+    followTempo(bpm) { if (this.held) return false; this.t = { bpm: Math.round(bpm * 1000) / 1000 }; return true; },
+    endFollow() {},
+  };
+  const engine = { status: { sync: { link: { peers } } }, sync: (m) => sent.push(m), linkTempo: (b) => linked.push(b) };
+  const sync = createSync({
+    engine, song, ui,
+    playStop: () => { calls.push('play'); ui.playing = !ui.playing; },
+    seek: () => {},
+    storage: { getItem: (k) => stored.get(k), setItem: (k, v) => stored.set(k, v) },
+  });
+  return { sync, song, engine, sent, linked, calls, stored, ui };
+}
+
+test('Start Stop Sync and Follow Only: kept, and sent to the desktop app', () => {
+  assert.equal(syncSettings('{"startStop":false}').startStop, false);
+  assert.equal(syncSettings('{"startStop":0}').startStop, true, 'on unless set off');
+  assert.equal(syncSettings('{"followOnly":true}').followOnly, true);
+  assert.equal(syncSettings('{"followOnly":1}').followOnly, false);
+  const { sync, sent, stored } = linkRig();
+  sync.setStartStop(false);
+  assert.equal(sent.at(-1).startStop, false, 'Tempo Only');
+  sync.setArrange(true);
+  assert.equal(sent.at(-1).startStop, true, 'Arrangement Sync shares starts and stops too');
+  sync.setArrange(false);
+  sync.setFollowOnly(true);
+  assert.deepEqual([sent.at(-1).startStop, sent.at(-1).followOnly], [false, true]);
+  assert.deepEqual(JSON.parse(stored.get('ripple.sync')), { ...JSON.parse(stored.get('ripple.sync')), startStop: false, followOnly: true, arrange: false });
+  assert.equal(sync.following(), false, 'not while Link is off');
+  sync.setLink(true);
+  assert.equal(sync.following(), true);
+  assert.match(FOLLOW_NOTE, /never changes/);
+});
+
+test('Follow Only: the session sets the tempo; the song\'s own is never sent', () => {
+  const { sync, song, linked } = linkRig({ peers: 1 });
+  sync.setLink(true);
+  assert.deepEqual(linked, [120]);
+  sync.setFollowOnly(true);
+  sync.link({ type: 'link', bpm: 131.00007 });
+  sync.frame();
+  assert.equal(song.tempo().bpm, 131);
+  // An edit to the tempo (the field, the tempo lane) goes back to the session's, unsent.
+  song.t = { bpm: 90, points: [{ b: 4, bpm: 100 }] };
+  sync.frame();
+  assert.deepEqual(song.tempo(), { bpm: 131 });
+  assert.deepEqual(linked, [120]);
+  // Held while recording: tried again, still unsent.
+  song.held = true;
+  song.t = { bpm: 95 };
+  sync.frame();
+  sync.frame();
+  assert.deepEqual(linked, [120]);
+  song.held = false;
+  sync.frame();
+  assert.equal(song.tempo().bpm, 131);
+  // Follow Only off: the song leads again.
+  sync.setFollowOnly(false);
+  song.t = { bpm: 100 };
+  sync.frame();
+  assert.deepEqual(linked, [120, 100]);
+});
+
+test('TEMPO-3: a song opened while others are in the session takes its tempo', () => {
+  const { sync, song, linked, engine } = linkRig({ peers: 1 });
+  sync.setLink(true);
+  sync.link({ type: 'link', bpm: 128 });
+  sync.frame();
+  assert.equal(song.tempo().bpm, 128);
+  // Another song, at 90: the session keeps 128, and the song follows it.
+  song.room = { id: 'b' };
+  song.t = { bpm: 90 };
+  sync.frame();
+  assert.equal(song.tempo().bpm, 128);
+  assert.deepEqual(linked, [120]);
+  // The user's tempo change after it still goes to the session.
+  song.t = { bpm: 140 };
+  sync.frame();
+  assert.deepEqual(linked, [120, 140]);
+  // Alone in the session (TEMPO-5's side): a song opened leads with its own tempo.
+  engine.status.sync.link.peers = 0;
+  song.room = { id: 'c' };
+  song.t = { bpm: 77 };
+  sync.frame();
+  assert.deepEqual(linked, [120, 140, 77]);
 });

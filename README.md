@@ -510,7 +510,10 @@ MIDI clock with song position to the MIDI outputs (with a sync delay in the Audi
 Ableton Link (tempo, start/stop and the beat's phase at a quantum of 1, 2, 4 or 8 beats, set in
 the Audio box; with **Link Arrangement Sync** ticked there, as in Live 13, a start or a jump in one
 app plays the others from the same bar. Live 13's wire format for it isn't published, so it runs
-between Ripples, in an entry of Ripple's own that other Link apps skip). Outside tempos never add undo steps: switching following off leaves one step back
+between Ripples, in an entry of Ripple's own that other Link apps skip; **Link Start Stop Sync**
+unticked shares only tempo and beat, Live 13's Tempo Only, and **Link Follow Only** follows the
+session without ever changing it; `link_testplan.rs` runs Ableton's published Link test plan on
+pretend networks of Ripples). Outside tempos never add undo steps: switching following off leaves one step back
 to the tempo the song had. While recording the outside tempo is held (the takes keep the beat
 they were played to) and lands when recording stops. **Control surfaces** (`app/web/lite/surfaces/`,
 controllers as data): a Launchpad X, Mini MK3 or Pro MK3 is put into programmer mode by SysEx

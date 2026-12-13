@@ -14,6 +14,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Tempo, time signatures, sections, the loop, Session View and track automation now edit the song in Rust: an automation edit in a 500-track song is hundreds of times faster.
 - The groove pool as in Live: Extract a groove from any MIDI or audio clip, and grooves on warped audio clips.
 - Grooves get Base, Quantize and Velocity down to -100% (accents reversed), Import and Export as .agr files, and Commit on audio.
+- Link Follow Only, as in Live 13: follow the session's tempo and transport without changing them. Untick Link Start Stop Sync to share only the tempo.
 
 ## M28 · December 2026
 
