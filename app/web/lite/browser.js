@@ -28,6 +28,7 @@ import { CONTEXT_EVENT, contextOf, contextRows, stepGroup, sideOf, dropIndex } f
 import { SWAP_EVENT, createSwaps, swapOrder } from './swap.js';
 import { readZip, packOf } from './pack.js';
 import { knob } from './knob.js';
+import { selectionFit, fitPenalty } from './drumpads.js';
 import { toBase64, fromBase64 } from '../../../core/bundle.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
@@ -1186,7 +1187,10 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const ok = (id) => matches(marks.get(markKey(tree.get(id))), { tags });
     if (!q.text) { rows = idsMarked().filter(ok).map((id) => ({ id, depth: 0, hit: true })); return; }
     if (!index) index = buildIndex(tree);
-    rows = search(index, q.text).filter((id) => !tags.length || ok(id)).map((id) => ({ id, depth: 0, hit: true }));
+    // What fits the selected track ranks first (kits and instruments for an empty Drum Rack).
+    const fit = selectionFit(ui.tracks[ui.lane]);
+    const bias = fit ? (id) => fitPenalty(tree.get(id), fit) : null;
+    rows = search(index, q.text, 2000, bias).filter((id) => !tags.length || ok(id)).map((id) => ({ id, depth: 0, hit: true }));
   }
 
   // Rebuilds the rows (and the categories) and paints the window of them in view.
@@ -1247,6 +1251,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       tw.textContent = folder ? (open.has(r.id) ? '▾' : '▸') : '';
       if (renaming?.id !== r.id || name.firstChild !== renaming.input) name.textContent = n.name;
       hint.textContent = r.hit ? tree.path(r.id).map((p) => p.name).join(' › ') : n.hint || '';
+      // The name takes the width first (lite.css); the whole of both shows on hover.
+      el.title = hint.textContent ? `${n.name} · ${hint.textContent}` : n.name;
       const m = marks.get(markKey(n));
       const dots = el.children[4];
       dots.replaceChildren(...(m?.colors || []).map((c) => { const i = h('i', 'br-dot'); i.style.setProperty('--dot', COLLECTIONS[c - 1].color); return i; }));

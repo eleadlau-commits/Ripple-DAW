@@ -9,16 +9,16 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Live's keys: Ctrl+Shift+T inserts a MIDI track and Ctrl+N starts a new song. The old keys still work.
 - Notes are named as in Live everywhere: middle C is C3.
 - A Drum Rack's clip opens folded to its pads, named, the kick at the bottom. Euclid and the other generators start on the kick.
-- An empty Drum Rack offers Load a kit, and the browser puts kits first for it. Names take the width before paths.
+- An empty Drum Rack's card loads a kit in one click, and the browser puts kits first for it. Names take the width before paths.
 - The device panel opens tall enough for its devices, a new device scrolls into view, and the splitter shows its grip.
 - The Patch editor floats inside the window, the piano roll's toolbar has a ⋯ menu, and menus match the theme.
-- A late sandbox no longer holds up the song: its plug-ins play their last block again, and their row counts the late blocks.
-- A setting puts new plug-ins in sandboxes, or in the app when they are marked stable.
+- A late sandbox no longer holds up the song: Ripple plays the plug-in's last sound, blended, and a card under its slot shows how often.
+- Plug-ins you mark stable can run in the app, skipping the sandbox (a palette command turns this on).
 - Report a problem saves a zip of the log, your audio and MIDI settings, the plug-ins and the song, ready to send.
 - The first run names the ASIO driver and buffer size in use, and the manual has a checklist for testing on Windows.
-- Drum Synth's default level is about -6 dBFS, so single hits no longer clip.
+- Drum Synth's default level was checked and kept: one hit peaks near -12 dBFS (the clipping reported came from stacked clips).
 - A new lesson, Beat from Empty: a Drum Rack, a kit, a clip and your own hits, from nothing.
-- The manual covers Live's keys, drum clips, Load a kit, late sandboxes and Report a problem.
+- The manual covers Live's keys, drum clips, loading a kit, late sandboxes and Report a problem.
 
 ## M25 · December 2026
 

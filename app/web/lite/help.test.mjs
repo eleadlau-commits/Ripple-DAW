@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as L from '../../../core/lite.js';
 import { referenceMarkdown } from '../../../core/devices/about.js';
-import { PAGES, parseBlocks, inline, linksOf, resolveLink, anchorsOf, search, shortcutsMarkdown, plain, slug } from './manual.js';
+import { PAGES, parseBlocks, inline, linksOf, resolveLink, anchorsOf, search, shortcutsMarkdown, plain, slug, LIVE_KEYS } from './manual.js';
 import { shortcutGroup } from './help.js';
 import { keyLabel } from './keymap.js';
 import { parseChangelog } from './firstrun.js';
@@ -101,6 +101,7 @@ test('the shortcut sheet lists the commands that have keys, grouped, with their 
   assert.match(md, /## Piano roll\n\n- `Ctrl\+U`: Piano roll: Quantise/);
   assert.match(md, /- `↑`, `Shift\+↑`: Tempo up/);
   assert.ok(!md.includes('Flatten'));
+  assert.ok(md.includes(LIVE_KEYS), 'the sheet has the Live keys note');
   assert.equal(shortcutGroup({ id: 'session-full' }), 'Session View');
   assert.equal(shortcutGroup({ id: 'help' }), 'Views and panels');
   assert.equal(shortcutGroup({ id: 'save' }), 'Song and files');
@@ -171,6 +172,23 @@ test('every key the manual names in bold is a command\'s default key, or one a v
   // The check sees what it should: a key on no command is caught.
   assert.ok(!byKey.has('Ctrl+Alt+Shift+F12'));
   assert.ok(KEY.test('Ctrl+Shift+Delete') && KEY.test('?') && KEY.test('←') && !KEY.test('Mix') && !KEY.test('+'));
+});
+
+// Live's keys, from its manual's Live Keyboard Shortcuts (Windows): the command each is on here,
+// as the shortcut sheet's note says.
+const LIVE = { 'Ctrl+T': 'insert-track', 'Ctrl+Shift+T': 'insert-midi-track', 'Ctrl+Alt+T': 'add-return', 'Ctrl+N': 'new', 'Ctrl+Alt+U': 'take-lanes' };
+
+test('Live\'s keys do what they do in Live, and the sheet\'s note names only those', () => {
+  for (const [key, id] of Object.entries(LIVE)) {
+    const on = COMMANDS.filter((c) => c.keys.includes(key)).map((c) => c.id);
+    assert.deepEqual(on, [id], `${key} is ${id}, as in Live`);
+    assert.equal(COMMANDS.find((c) => c.id === id).keys[0], key, `${id} shows Live's key first`);
+  }
+  const named = inline(LIVE_KEYS).filter((r) => r.b != null && KEY.test(r.b)).map((r) => r.b);
+  assert.deepEqual(named.sort(), Object.keys(LIVE).sort());
+  // The old keys stay where they are free.
+  assert.deepEqual(COMMANDS.find((c) => c.id === 'new').keys, ['Ctrl+N', 'Alt+N']);
+  assert.deepEqual(COMMANDS.find((c) => c.id === 'insert-midi-track').keys, ['Ctrl+Shift+T', 'Ctrl+Alt+Shift+T']);
 });
 
 test('every command the manual sends you to the palette for exists', () => {
