@@ -61,7 +61,10 @@ mod native {
     /// Whether a file is a song by its name.
     pub fn is_song_file(p: &Path) -> bool {
         matches!(
-            p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
             Some("ripple" | "briktion")
         )
     }

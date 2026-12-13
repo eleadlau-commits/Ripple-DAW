@@ -80,6 +80,10 @@ struct PathPrompt {
     text: String,
 }
 
+/// The bytes of files dropped on the page, as the browser reads them (or why it couldn't).
+#[cfg(target_arch = "wasm32")]
+type Dropped = std::rc::Rc<std::cell::RefCell<Vec<Result<Vec<u8>, String>>>>;
+
 pub struct Workspace {
     song: Song,
     mirror: Mirror,
@@ -94,7 +98,7 @@ pub struct Workspace {
     prompt: Option<PathPrompt>,
     /// Files dropped on the page, as the browser read them.
     #[cfg(target_arch = "wasm32")]
-    dropped: std::rc::Rc<std::cell::RefCell<Vec<Result<Vec<u8>, String>>>>,
+    dropped: Dropped,
 }
 
 impl Workspace {
@@ -288,14 +292,15 @@ impl Workspace {
                         ("label", "Ungroup".into()),
                     ])
                 } else {
-                    let label = if r.folded { "Unfold group" } else { "Fold group" };
+                    let label = if r.folded {
+                        "Unfold group"
+                    } else {
+                        "Fold group"
+                    };
                     obj(&[
                         ("cmd", "setTrack".into()),
                         ("lane", lane),
-                        (
-                            "changes",
-                            obj(&[("folded", Value::Bool(!r.folded))]),
-                        ),
+                        ("changes", obj(&[("folded", Value::Bool(!r.folded))])),
                         ("label", label.into()),
                     ])
                 }),
@@ -560,10 +565,8 @@ impl Workspace {
             if icon_button(ui, Icon::Home, "Back to the start", false, true).clicked() {
                 self.run("home");
             }
-            if icon_button(ui, Icon::Play, "Play", tr.playing, true).clicked() {
-                if !tr.playing {
-                    self.run("play");
-                }
+            if icon_button(ui, Icon::Play, "Play", tr.playing, true).clicked() && !tr.playing {
+                self.run("play");
             }
             if icon_button(ui, Icon::Stop, "Stop", false, true).clicked() {
                 if tr.playing {
@@ -661,7 +664,14 @@ impl Workspace {
             .commands
             .search(&self.palette.query, |id| self.usable(id))
             .into_iter()
-            .map(|c| (c.id.clone(), c.name.clone(), c.keys_label(), self.usable(&c.id)))
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.name.clone(),
+                    c.keys_label(),
+                    self.usable(&c.id),
+                )
+            })
             .collect();
         let mut run = None;
         let (down, up, enter, escape) = ctx.input_mut(|i| {
@@ -740,7 +750,9 @@ impl Workspace {
                             }
                         }
                         if hits.is_empty() {
-                            ui.label(egui::RichText::new("No command has that name").color(t::QUIET));
+                            ui.label(
+                                egui::RichText::new("No command has that name").color(t::QUIET),
+                            );
                         }
                     });
             });
@@ -939,7 +951,11 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
             ));
         }
         Icon::Undo | Icon::Redo => {
-            let dir = if matches!(icon, Icon::Undo) { 1.0 } else { -1.0 };
+            let dir = if matches!(icon, Icon::Undo) {
+                1.0
+            } else {
+                -1.0
+            };
             // An arc over the top, its arrowhead at the start.
             let pts: Vec<egui::Pos2> = (0..=12)
                 .map(|i| {
@@ -1010,7 +1026,15 @@ fn track_row(ui: &mut Ui, r: &TrackRow, h: f32, selected: bool, i: usize) -> Res
     let p = ui.painter();
     let head = Rect::from_min_size(rect.min, Vec2::new(t::HEAD_W.min(w), h));
     let lane = Rect::from_min_max(egui::pos2(head.max.x, rect.min.y), rect.max);
-    p.rect_filled(lane, CornerRadius::ZERO, if i % 2 == 0 { t::BG } else { t::SUNKEN });
+    p.rect_filled(
+        lane,
+        CornerRadius::ZERO,
+        if i.is_multiple_of(2) {
+            t::BG
+        } else {
+            t::SUNKEN
+        },
+    );
     p.rect_filled(
         head,
         CornerRadius::ZERO,
@@ -1027,7 +1051,11 @@ fn track_row(ui: &mut Ui, r: &TrackRow, h: f32, selected: bool, i: usize) -> Res
         r.color,
     );
     if selected {
-        p.vline(head.max.x - 1.0, head.y_range(), Stroke::new(2.0, t::ACCENT));
+        p.vline(
+            head.max.x - 1.0,
+            head.y_range(),
+            Stroke::new(2.0, t::ACCENT),
+        );
     }
     let top = head.min.y + 14.0f32.min(h / 2.0);
     let mut x = head.min.x + indent + t::STRIP_W + 8.0;
@@ -1058,7 +1086,11 @@ fn track_row(ui: &mut Ui, r: &TrackRow, h: f32, selected: bool, i: usize) -> Res
         Align2::LEFT_CENTER,
         &r.name,
         t::body(),
-        if r.group { t::TEXT } else { t::TEXT.gamma_multiply(0.92) },
+        if r.group {
+            t::TEXT
+        } else {
+            t::TEXT.gamma_multiply(0.92)
+        },
     );
     let mut chip_x = head.max.x - 8.0;
     for (on, text, col) in [(r.solo, "S", t::SOLO), (r.mute, "M", t::MUTE)] {
@@ -1068,7 +1100,13 @@ fn track_row(ui: &mut Ui, r: &TrackRow, h: f32, selected: bool, i: usize) -> Res
                 egui::pos2(chip_x, top + 8.0),
             );
             p.rect_filled(chip, CornerRadius::same(t::RADIUS_CHIP), col);
-            p.text(chip.center(), Align2::CENTER_CENTER, text, t::small(), t::ON_ACCENT);
+            p.text(
+                chip.center(),
+                Align2::CENTER_CENTER,
+                text,
+                t::small(),
+                t::ON_ACCENT,
+            );
             chip_x -= 22.0;
         }
     }

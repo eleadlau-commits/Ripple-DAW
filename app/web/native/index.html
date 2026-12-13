@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ripple Workspace (native UI preview)</title>
+<link rel="icon" href="../brand/favicon.svg">
+<style>
+  /* The tokens' --bg and --muted (app/web/lite/lite.css), until the canvas draws. */
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0c10; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; }
+  #loading { position: absolute; inset: 0; display: grid; place-items: center; color: #8a90a0;
+    font: 13px system-ui, -apple-system, 'Segoe UI', sans-serif; }
+</style>
+</head>
+<body>
+<!-- The native UI (engine/crates/ripple-ui) built for the browser by scripts/build-native-web.sh. -->
+<canvas id="ripple"></canvas>
+<div id="loading">Loading Ripple Workspace…</div>
+<script type="module">
+  import init from './pkg/ripple_ui.js';
+  init().catch((e) => {
+    document.getElementById('loading').textContent =
+      'Ripple Workspace couldn’t start (build it with scripts/build-native-web.sh): ' + e;
+  });
+</script>
+</body>
+</html>

@@ -334,9 +334,9 @@ impl Gpu {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        let user = self
-            .renderer
-            .update_buffers(&self.device, &self.queue, &mut enc, prims, &screen);
+        let user =
+            self.renderer
+                .update_buffers(&self.device, &self.queue, &mut enc, prims, &screen);
         {
             let mut pass = enc
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -582,12 +582,22 @@ mod tests {
         let mut ws = workspace();
         let rows = ws.tracks().to_vec();
         assert_eq!(rows.len(), TRACKS);
-        assert_eq!(rows.iter().filter(|r| r.group).count(), TRACKS / GROUP_EVERY);
+        assert_eq!(
+            rows.iter().filter(|r| r.group).count(),
+            TRACKS / GROUP_EVERY
+        );
         let folded = TRACKS / GROUP_EVERY / 3;
-        assert_eq!(rows.iter().filter(|r| r.hidden).count(), folded * GROUP_SIZE);
+        assert_eq!(
+            rows.iter().filter(|r| r.hidden).count(),
+            folded * GROUP_SIZE
+        );
         assert_eq!(rows[1].depth, 1);
         assert_eq!(
-            ws.song().room().get("midi").and_then(Value::as_arr).map(Vec::len),
+            ws.song()
+                .room()
+                .get("midi")
+                .and_then(Value::as_arr)
+                .map(Vec::len),
             Some((TRACKS - TRACKS / GROUP_EVERY) * CLIPS_PER_TRACK)
         );
     }

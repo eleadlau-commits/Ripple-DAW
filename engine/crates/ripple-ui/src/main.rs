@@ -28,7 +28,9 @@ fn main() -> Result<(), String> {
     if flag("--bench") {
         return bench::run_windowed(out);
     }
-    let song = args.iter().find(|a| !a.starts_with("--") && Some(*a) != out.as_ref());
+    let song = args
+        .iter()
+        .find(|a| !a.starts_with("--") && Some(*a) != out.as_ref());
     let mut ws = ripple_ui::Workspace::demo();
     if let Some(p) = song {
         ws.open_path(std::path::Path::new(p))?;

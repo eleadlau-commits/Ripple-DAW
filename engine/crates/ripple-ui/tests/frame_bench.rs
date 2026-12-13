@@ -25,10 +25,22 @@ fn five_hundred_tracks_scroll_and_zoom_within_budget() {
         std::fs::write(&p, &json).expect("writes the report");
     }
     assert_eq!(r.frames, bench::FRAMES);
-    assert!(r.vertices > 1000, "the frames draw the tracks ({} vertices)", r.vertices);
+    assert!(
+        r.vertices > 1000,
+        "the frames draw the tracks ({} vertices)",
+        r.vertices
+    );
     assert!(r.work.p95 <= 2.0, "work p95 {:.3} ms > 2 ms", r.work.p95);
     if render {
-        assert!(r.frame.p95 <= 50.0, "frame p95 {:.3} ms > 50 ms", r.frame.p95);
+        assert!(
+            r.frame.p95 <= 50.0,
+            "frame p95 {:.3} ms > 50 ms",
+            r.frame.p95
+        );
     }
-    assert!(r.build_ms <= 10_000.0, "opening the song took {:.0} ms", r.build_ms);
+    assert!(
+        r.build_ms <= 10_000.0,
+        "opening the song took {:.0} ms",
+        r.build_ms
+    );
 }

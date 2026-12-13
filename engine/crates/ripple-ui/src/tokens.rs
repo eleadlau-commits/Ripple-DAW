@@ -88,8 +88,14 @@ pub fn apply(ctx: &egui::Context) {
             (TextStyle::Small, small()),
             (TextStyle::Body, body()),
             (TextStyle::Button, body()),
-            (TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional)),
-            (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
+            (
+                TextStyle::Heading,
+                FontId::new(17.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(12.0, FontFamily::Monospace),
+            ),
         ]
         .into();
         style.spacing.item_spacing = Vec2::new(6.0, 6.0);

@@ -27,5 +27,9 @@ fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
     std::fs::create_dir_all(&dir).expect("the folder");
     shot(Workspace::demo(), false, &dir.join("native-demo.png"));
-    shot(bench::workspace(), true, &dir.join("native-500-palette.png"));
+    shot(
+        bench::workspace(),
+        true,
+        &dir.join("native-500-palette.png"),
+    );
 }

@@ -25,7 +25,12 @@ fn demo() -> Harness<'static, Workspace> {
 fn opens_the_demo_song_and_lists_its_tracks() {
     let mut h = demo();
     assert!(h.query_by_label("Demo song").is_some(), "the song's title");
-    let names: Vec<String> = h.state_mut().tracks().iter().map(|r| r.name.clone()).collect();
+    let names: Vec<String> = h
+        .state_mut()
+        .tracks()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
     assert_eq!(names.len(), 8);
     for name in &names {
         assert!(
@@ -34,7 +39,14 @@ fn opens_the_demo_song_and_lists_its_tracks() {
         );
     }
     // The transport, every control by name.
-    for name in ["Play", "Stop", "Back to the start", "Undo", "Redo", "Commands"] {
+    for name in [
+        "Play",
+        "Stop",
+        "Back to the start",
+        "Undo",
+        "Redo",
+        "Commands",
+    ] {
         h.get_by_label(name);
     }
     assert_eq!(h.get_by_label("Tempo").value().as_deref(), Some("120.00"));
@@ -125,7 +137,9 @@ fn arrows_move_the_selection() {
     h.run_steps(2);
     assert_eq!(h.state().view.selected, 2);
     assert_eq!(
-        h.get_by_label_contains("Track 3").accesskit_node().is_selected(),
+        h.get_by_label_contains("Track 3")
+            .accesskit_node()
+            .is_selected(),
         Some(true)
     );
     h.key_press(Key::ArrowUp);
@@ -150,7 +164,11 @@ fn the_palette_finds_and_runs_a_command() {
     search(&h, "insert audio");
     h.run_steps(2);
     let hit = h.get_by_label("Insert an audio track (after the selected one)");
-    assert_eq!(hit.accesskit_node().is_selected(), Some(true), "the first hit");
+    assert_eq!(
+        hit.accesskit_node().is_selected(),
+        Some(true),
+        "the first hit"
+    );
     // Enter runs it and closes the palette.
     h.key_press(Key::Enter);
     h.run_steps(2);
@@ -194,4 +212,3 @@ fn the_palette_lists_commands_this_build_cant_run_disabled() {
     let hit = h.get_by_label("Zoom to fit the song");
     assert!(hit.accesskit_node().is_disabled());
 }
-

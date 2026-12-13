@@ -188,12 +188,20 @@ impl Commands {
         let arr = v.as_arr().ok_or("not a list")?;
         let mut list = Vec::with_capacity(arr.len());
         for c in arr {
-            let id = c.get("id").and_then(Value::as_str).ok_or("a command without an id")?;
+            let id = c
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("a command without an id")?;
             let name = c.get("name").and_then(Value::as_str).unwrap_or(id);
             let keys: Vec<String> = c
                 .get("keys")
                 .and_then(Value::as_arr)
-                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
                 .unwrap_or_default();
             list.push(Command {
                 id: id.to_string(),
@@ -302,7 +310,8 @@ mod tests {
         // The piano roll's own keys only while it is open.
         let roll = |p: Place| p == Place::PianoRoll;
         assert_eq!(
-            c.for_key(Key::ArrowUp, Modifiers::NONE, roll).map(|c| c.id.as_str()),
+            c.for_key(Key::ArrowUp, Modifiers::NONE, roll)
+                .map(|c| c.id.as_str()),
             Some("roll-up")
         );
         assert_eq!(id(Key::Z, Modifiers::ALT), None);
