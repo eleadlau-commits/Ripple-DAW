@@ -8,7 +8,7 @@
 //! As Max for Live's CV Utility (CV Tools, studied through Ableton's public pages only); the
 //! arithmetic is plain.
 
-use super::cv_io::{self, board_slot, board_write, in_channel, out_channel, slew_step};
+use super::cv_io::{self, board_slot, board_write, in_channel, out_channel, slew_step_at};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 
@@ -17,7 +17,7 @@ pub const CODE: u16 = 113;
 pub const FLOATS: usize = 15;
 
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvUtility", FLOATS, Role::Audio, |m| {
-    Box::new(CvUtilityUnit::new(m.max_block))
+    Box::new(CvUtilityUnit::at_rate(m.max_block, m.sample_rate))
 })
 .modulator()
 .bench("CV Utility (A × B, slewed)", || {
@@ -186,6 +186,8 @@ pub fn slew(level: f32, target: f32, rise: f32, fall: f32) -> f32 {
 }
 
 pub struct CvUtilityUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: CvUtilitySettings,
     a: Vec<f32>,
     b: Vec<f32>,
@@ -195,7 +197,13 @@ pub struct CvUtilityUnit {
 
 impl CvUtilityUnit {
     pub fn new(max_block: usize) -> Self {
+        Self::at_rate(max_block, crate::SAMPLE_RATE as f32)
+    }
+
+    /// The same, at sample rate `fs`.
+    pub fn at_rate(max_block: usize, fs: f32) -> Self {
         Self {
+            fs,
             s: CvUtilitySettings::default(),
             a: vec![0.0; max_block],
             b: vec![0.0; max_block],
@@ -229,7 +237,7 @@ impl Unit for CvUtilityUnit {
     fn set(&mut self, v: &[f32]) {
         if let Some(s) = CvUtilitySettings::from_floats(&clean::<FLOATS>(v)) {
             self.s = s;
-            self.steps = [slew_step(s.rise_ms), slew_step(s.fall_ms)];
+            self.steps = [slew_step_at(s.rise_ms, self.fs), slew_step_at(s.fall_ms, self.fs)];
         }
     }
     fn always(&self) -> bool {

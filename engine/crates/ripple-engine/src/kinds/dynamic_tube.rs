@@ -22,7 +22,8 @@
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::fx::db_to_gain;
-use crate::fx2::{flush, one_pole};
+use crate::fx2::flush;
+use ripple_dsp::smooth::one_pole_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/dynamic-tube.js` has the same). Never
@@ -30,8 +31,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 89;
 pub const FLOATS: usize = TUBE_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "dynamicTube", FLOATS, Role::Audio, |_| {
-    Box::<DynamicTubeUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "dynamicTube", FLOATS, Role::Audio, |m| {
+    Box::new(DynamicTubeUnit(DynamicTube::at_rate(m.sample_rate)))
 })
 .bench("Dynamic Tube (C, +18 dB, envelope)", || {
     TubeSettings {
@@ -69,8 +70,6 @@ impl Unit for DynamicTubeUnit {
 pub const TUBE_FLOATS: usize = 10;
 #[cfg(test)]
 const FS: f32 = crate::SAMPLE_RATE as f32;
-const DC_POLE: f32 = 0.999_35;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TubeKind {
     #[default]
@@ -199,8 +198,8 @@ pub fn tube_curve(kind: TubeKind, u: f32, b: f32) -> f32 {
 }
 
 /// A one-pole follower's coefficient for `ms`.
-fn follow(ms: f32) -> f32 {
-    one_pole(1000.0 / (std::f32::consts::TAU * ms.max(0.01)))
+fn follow(ms: f32, fs: f32) -> f32 {
+    one_pole_at(1000.0 / (std::f32::consts::TAU * ms.max(0.01)), fs)
 }
 
 /// The tone's two weights (low, high) for a tilt of -1..1: ±6 dB at the ends, either side of
@@ -214,6 +213,8 @@ pub fn tilt(tone: f32) -> (f32, f32) {
 
 #[derive(Debug, Clone)]
 pub struct DynamicTube {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: TubeSettings,
     drive: f32,
     out: f32,
@@ -228,7 +229,15 @@ pub struct DynamicTube {
 
 impl Default for DynamicTube {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl DynamicTube {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut t = Self {
+            fs,
             s: TubeSettings::default(),
             drive: 1.0,
             out: 1.0,
@@ -236,27 +245,27 @@ impl Default for DynamicTube {
             rel: 0.0,
             env: 0.0,
             lows: [0.0; 2],
-            split: one_pole(800.0),
+            split: one_pole_at(800.0, fs),
             dc: [[0.0; 2]; 2],
             tilt: (1.0, 1.0),
         };
         t.set(&TubeSettings::default());
         t
     }
-}
 
-impl DynamicTube {
     pub fn set(&mut self, s: &TubeSettings) {
         self.s = *s;
         self.drive = db_to_gain(s.drive_db);
         // Most of the drive is made up for, so turning it up changes colour more than level.
         self.out = db_to_gain(s.output_db) / self.drive.sqrt().max(1.0);
-        self.att = follow(s.attack_ms);
-        self.rel = follow(s.release_ms);
+        self.att = follow(s.attack_ms, self.fs);
+        self.rel = follow(s.release_ms, self.fs);
         self.tilt = tilt(s.tone);
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        // The DC blocker after the drive (about 5 Hz).
+        let dc_pole = ripple_dsp::smooth::dc_pole(self.fs);
         if !self.s.on {
             return;
         }
@@ -273,7 +282,7 @@ impl DynamicTube {
                 // DC blocker: the bias leaves an offset that moves with the envelope.
                 let [x1, y1] = &mut self.dc[c];
                 let y = {
-                    let o = y - *x1 + DC_POLE * *y1;
+                    let o = y - *x1 + dc_pole * *y1;
                     *x1 = y;
                     *y1 = o;
                     o

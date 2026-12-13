@@ -15,7 +15,8 @@
 
 use crate::chain::KindInfo;
 use crate::drift::{pick_voice, poly_blep};
-use crate::effects::{svf_g, svf_k, FilterKind, Svf, SvfCoefs};
+use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
+use ripple_dsp::svf::svf_g_at;
 use crate::fx2::Noise;
 use crate::instrument::{Instrument, InstrumentInfo};
 use crate::synth::{Adsr, Controls, Env, Rates, Stage};
@@ -48,7 +49,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "poli",
     floats: POLI_FLOATS,
-    make: |voices| Box::new(Poli::new(voices.min(VOICES))),
+    make: |m| Box::new(Poli::at_rate(m.voices.min(VOICES), m.sample_rate)),
 }];
 
 impl Instrument for Poli {
@@ -350,6 +351,7 @@ pub struct Poli {
     line: Box<[f32]>,
     at: usize,
     sweep: f32,
+    fs: f32,
 }
 
 impl Default for Poli {
@@ -360,6 +362,11 @@ impl Default for Poli {
 
 impl Poli {
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// A Poli with `voices` voices at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let mut p = Poli {
             s: PoliSettings::default(),
             rates: Rates::default(),
@@ -373,6 +380,7 @@ impl Poli {
             line: vec![0.0; LINE].into_boxed_slice(),
             at: 0,
             sweep: 0.0,
+            fs,
         };
         p.set(&PoliSettings::default());
         p
@@ -380,7 +388,7 @@ impl Poli {
 
     pub fn set(&mut self, s: &PoliSettings) {
         self.s = *s;
-        self.rates = Rates::of(&s.adsr);
+        self.rates = Rates::at(&s.adsr, self.fs);
         self.gain = crate::fx::db_to_gain(s.gain_db);
     }
 
@@ -464,21 +472,22 @@ impl Poli {
         let s = self.s;
         let rates = self.rates;
         let gain = self.gain;
+        let fs = self.fs;
         let bend = crate::dsp::bend_semitones(self.controls.bend, 0.0, 0.0);
         let vibrato = s.vibrato.max(self.controls.modulation);
         let glide = if s.glide_ms > 0.0 {
-            1.0 - (-1.0 / (s.glide_ms * 0.001 * FS / 4.0)).exp()
+            1.0 - (-1.0 / (s.glide_ms * 0.001 * fs / 4.0)).exp()
         } else {
             1.0
         };
         let lfo_rise = if s.lfo_delay_ms > 0.0 {
-            STEP as f32 / (s.lfo_delay_ms * 0.001 * FS)
+            STEP as f32 / (s.lfo_delay_ms * 0.001 * fs)
         } else {
             1.0
         };
         let hp_hz = hpf_hz(s.hpf);
         let hp_a = if hp_hz > 0.0 {
-            (-std::f32::consts::TAU * hp_hz / FS).exp()
+            (-std::f32::consts::TAU * hp_hz / fs).exp()
         } else {
             0.0
         };
@@ -489,20 +498,20 @@ impl Poli {
             let end = (i + STEP).min(n);
             let len = end - i;
             let lfo = 1.0 - 4.0 * (self.lfo - 0.5).abs();
-            self.lfo = (self.lfo + s.lfo_rate * len as f32 / FS).fract();
+            self.lfo = (self.lfo + s.lfo_rate * len as f32 / fs).fract();
             let mut mono = [0.0f32; STEP];
             for v in self.voices.iter_mut().filter(|v| v.active()) {
                 v.lfo_in = (v.lfo_in + lfo_rise).min(1.0);
                 let l = lfo * v.lfo_in;
                 let pitch = v.pitch + 12.0 * s.octave + bend + vibrato * l;
                 let f = crate::fx2::note_hz(pitch);
-                let dt = (f / FS).min(0.45);
+                let dt = (f / fs).min(0.45);
                 let dt2 = (dt * (s.detune / 1200.0).exp2()).min(0.45);
                 let w = pulse_width(s.width, s.pwm, l);
                 let key_oct = s.key * (v.note as f32 - 60.0) / 12.0;
                 let oct = key_oct + 6.0 * s.env * v.fenv.level + 3.0 * s.lfo_filter * l;
                 let fc = (s.cutoff * oct.exp2()).clamp(20.0, 20_000.0);
-                let g = svf_g(fc);
+                let g = svf_g_at(fc, fs);
                 let c1 = SvfCoefs::new(g, k1);
                 let c2 = SvfCoefs::new(g, std::f32::consts::SQRT_2);
                 let two = s.detune > 0.0;
@@ -569,9 +578,9 @@ impl Poli {
                     for (j, x) in mono.iter().take(len).enumerate() {
                         self.line[self.at] = *x;
                         let tri = 1.0 - 4.0 * (self.sweep - 0.5).abs();
-                        self.sweep = (self.sweep + rate / FS).fract();
+                        self.sweep = (self.sweep + rate / fs).fract();
                         let tap = |sign: f32| {
-                            let d = (3.5 + sign * depth * tri) * 0.001 * FS;
+                            let d = (3.5 + sign * depth * tri) * 0.001 * fs;
                             let back = d.floor();
                             let fr = d - back;
                             let r0 = (self.at + LINE - back as usize) & mask;

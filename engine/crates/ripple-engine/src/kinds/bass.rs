@@ -19,7 +19,7 @@ use crate::drift::poly_blep;
 use crate::fx2::Noise;
 use crate::instrument::{Instrument, InstrumentInfo};
 use crate::synth::{Adsr, Controls, Env, Rates, Stage};
-use crate::{EventKind, SAMPLE_RATE};
+use crate::EventKind;
 
 /// Its code (the page's `rl_instrument_kind` and `rl_synth3` kind; songs keep its name).
 pub const CODE: u8 = 17;
@@ -48,7 +48,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "bass",
     floats: BASS_FLOATS,
-    make: |_| Box::new(Bass::default()),
+    make: |m| Box::new(Bass::at_rate(m.sample_rate)),
 }];
 
 impl Instrument for Bass {
@@ -81,7 +81,8 @@ impl Instrument for Bass {
     }
 }
 
-const FS: f32 = SAMPLE_RATE as f32;
+#[cfg(test)]
+const FS: f32 = crate::SAMPLE_RATE as f32;
 /// How many numbers [`BassSettings::from_floats`] reads.
 pub const BASS_FLOATS: usize = 22;
 /// Notes it remembers held (the one played last sounds).
@@ -277,6 +278,8 @@ pub fn bass_wave(p: f32, dt: f32, wave: f32, width: f32) -> f32 {
 
 #[derive(Debug, Clone)]
 pub struct Bass {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: BassSettings,
     rates: Rates,
     f_fall: f32,
@@ -299,7 +302,15 @@ pub struct Bass {
 
 impl Default for Bass {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl Bass {
+    /// One playing at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut b = Bass {
+            fs,
             s: BassSettings::default(),
             rates: Rates::default(),
             f_fall: 0.0,
@@ -326,9 +337,9 @@ impl Default for Bass {
 impl Bass {
     pub fn set(&mut self, s: &BassSettings) {
         self.s = *s;
-        self.rates = Rates::of(&s.amp);
+        self.rates = Rates::at(&s.amp, self.fs);
         self.gain = crate::fx::db_to_gain(s.gain_db);
-        self.f_fall = (-6.9 / (s.f_decay_ms * 0.001 * FS)).exp();
+        self.f_fall = (-6.9 / (s.f_decay_ms * 0.001 * self.fs)).exp();
     }
 
     pub fn settings(&self) -> &BassSettings {
@@ -401,9 +412,10 @@ impl Bass {
         }
         let n = left.len().min(right.len());
         let s = self.s;
+        let fs = self.fs;
         let bend = crate::dsp::bend_semitones(self.controls.bend, 0.0, 0.0);
         let glide = if self.sliding && s.glide_ms > 0.0 {
-            1.0 - (-1.0 / (s.glide_ms * 0.001 * FS / 4.0)).exp()
+            1.0 - (-1.0 / (s.glide_ms * 0.001 * fs / 4.0)).exp()
         } else {
             1.0
         };
@@ -417,12 +429,12 @@ impl Bass {
             let target = self.note as f32;
             let pitch = self.pitch + 12.0 * s.octave + bend;
             let f = crate::fx2::note_hz(pitch);
-            let dt = (f / FS).min(0.45);
+            let dt = (f / fs).min(0.45);
             let dt2 = (dt * (s.detune / 1200.0).exp2()).min(0.45);
             let key_oct = s.key * (self.note as f32 - 48.0) / 12.0;
             let reach = 6.0 * s.env * (1.0 + 1.5 * self.accent);
             let fc = (s.cutoff * (key_oct + reach * self.fenv).exp2()).clamp(20.0, 18_000.0);
-            let g = (std::f32::consts::PI * fc / FS).tan();
+            let g = (std::f32::consts::PI * fc / fs).tan();
             for j in i..end {
                 self.pitch += glide * (target - self.pitch);
                 let p = self.phase[0];

@@ -16,9 +16,9 @@
 //! (`core/devices/auto-pan.js`). `docs/devices.md` walks through it.
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
-use crate::effects::{lfo_step, synced_phase, Clock, Shape};
+use crate::effects::{synced_phase, Clock, Shape};
+use ripple_dsp::lfo::lfo_step_at;
 use crate::instrument::InstrumentInfo;
-use crate::SAMPLE_RATE;
 
 // ---- The device as the registry sees it ----
 
@@ -31,8 +31,8 @@ pub const FLOATS: usize = AUTO_PAN_FLOATS;
 
 /// Its kind: code, the page's `kind` name, numbers, role, and how to make one (control side).
 /// With its row in the bench and the speed gate.
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |_| {
-    Box::<AutoPanUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |m| {
+    Box::new(AutoPanUnit(AutoPan::at_rate(m.sample_rate)))
 })
 .bench("Auto Pan (synced square, pushed)", || {
     AutoPanSettings {
@@ -66,7 +66,6 @@ impl Unit for AutoPanUnit {
 
 // ---- The DSP ----
 
-const FS: f32 = SAMPLE_RATE as f32;
 /// How many numbers [`AutoPanSettings::from_floats`] reads.
 pub const AUTO_PAN_FLOATS: usize = 10;
 /// Frames between the LFO's worked-out points.
@@ -171,6 +170,8 @@ pub fn side_gain(w: f32, amount: f32) -> f32 {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AutoPan {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: AutoPanSettings,
     /// The LFO's phase (cycles) and the random wave's held levels and generator.
     phase: f64,
@@ -186,6 +187,7 @@ pub struct AutoPan {
 impl Default for AutoPan {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: AutoPanSettings::default(),
             phase: 0.0,
             held: [1.0, -1.0],
@@ -198,6 +200,14 @@ impl Default for AutoPan {
 }
 
 impl AutoPan {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &AutoPanSettings) {
         self.s = *s;
     }
@@ -252,7 +262,7 @@ impl AutoPan {
         if s.sync && clock.playing {
             self.phase = synced_phase(clock.quarters, s.beats);
         }
-        let step = lfo_step(s.sync, s.rate, s.beats, clock.frames_per_beat);
+        let step = lfo_step_at(s.sync, s.rate, s.beats, clock.frames_per_beat, self.fs);
         if self.fresh {
             let w = self.wave();
             self.last = w;
@@ -260,7 +270,7 @@ impl AutoPan {
             self.fresh = false;
         }
         // Levels glide with a time constant of about a millisecond.
-        let glide = 1.0 - (-1.0 / (0.001 * FS)).exp();
+        let glide = 1.0 - (-1.0 / (0.001 * self.fs)).exp();
         let n = left.len().min(right.len());
         let mut i = 0;
         while i < n {

@@ -21,15 +21,15 @@
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::db_to_gain;
 use crate::instrument::InstrumentInfo;
-use crate::spectral::{bin_hz, Spectra, Stft, BINS, HOP, N};
+use crate::spectral::{bin_hz_at, Spectra, Stft, BINS, HOP, N};
 
 /// Its code: saved by the page in songs (`core/devices/spectral-blur.js` has the same). Never
 /// change it.
 pub const CODE: u16 = 71;
 pub const FLOATS: usize = BLUR_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "spectralBlur", FLOATS, Role::Audio, |_| {
-    Box::new(SpectralBlurUnit(SpectralBlur::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "spectralBlur", FLOATS, Role::Audio, |m| {
+    Box::new(SpectralBlurUnit(SpectralBlur::at_rate(m.sample_rate)))
 })
 .bench("Spectral Blur (200 Hz to 8 kHz, long halo)", || {
     BlurSettings {
@@ -62,10 +62,10 @@ impl Unit for SpectralBlurUnit {
         if !s.on {
             0
         } else if s.freeze {
-            48_000 * 60
+            self.0.fs as u64 * 60
         } else {
             // 60 dB down: about 7 time constants.
-            N as u64 + (7.0 * halo_seconds(s.halo) * FS) as u64
+            N as u64 + (7.0 * halo_seconds(s.halo) * self.0.fs) as u64
         }
     }
 }
@@ -73,7 +73,6 @@ impl Unit for SpectralBlurUnit {
 // ---- Settings ----
 
 pub const BLUR_FLOATS: usize = 8;
-const FS: f32 = crate::SAMPLE_RATE as f32;
 /// The overlap-add of random-phase frames adds in power, not in amplitude: this makes a steady
 /// sound come out about as loud as it went in (measured: `steady_sound_keeps_its_level`).
 const POWER: f32 = 1.55;
@@ -147,13 +146,18 @@ pub fn halo_seconds(halo: f32) -> f32 {
 }
 
 /// How much of a bin's held level stays from one hop to the next.
-pub fn hold_per_hop(halo: f32) -> f32 {
-    (-(HOP as f32) / (halo_seconds(halo) * FS)).exp()
+pub fn hold_per_hop(halo: f32, fs: f32) -> f32 {
+    (-(HOP as f32) / (halo_seconds(halo) * fs)).exp()
 }
 
 /// The bins of the band, `low..=high` Hz (at least one).
 pub fn band_bins(low: f32, high: f32) -> (usize, usize) {
-    let k = |hz: f32| ((hz / bin_hz(1)).round() as usize).clamp(1, BINS - 1);
+    band_bins_at(low, high, crate::SAMPLE_RATE as f32)
+}
+
+/// [`band_bins`] at sample rate `fs`.
+pub fn band_bins_at(low: f32, high: f32, fs: f32) -> (usize, usize) {
+    let k = |hz: f32| ((hz / bin_hz_at(1, fs)).round() as usize).clamp(1, BINS - 1);
     let (a, b) = (k(low), k(high));
     (a, b.max(a))
 }
@@ -180,16 +184,24 @@ struct BlurMemory {
 }
 
 pub struct SpectralBlur {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: BlurSettings,
     m: Box<BlurMemory>,
     hop: u32,
 }
 
 impl SpectralBlur {
-    /// Makes its frames (allocates: control side).
+    /// Makes its frames at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its frames for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
         let z = || vec![0.0f32; BINS].into_boxed_slice();
         Self {
+            fs,
             s: BlurSettings::default(),
             m: Box::new(BlurMemory {
                 stft: Stft::default(),
@@ -222,9 +234,9 @@ impl SpectralBlur {
         }
         let s = self.s;
         // The held power fades with the halo (its level with the square root of that).
-        let keep = if s.freeze { 1.0 } else { hold_per_hop(s.halo).powi(2) };
+        let keep = if s.freeze { 1.0 } else { hold_per_hop(s.halo, self.fs).powi(2) };
         let take = if s.freeze { 0.0 } else { 1.0 - keep };
-        let (lo, hi) = band_bins(s.low, s.high);
+        let (lo, hi) = band_bins_at(s.low, s.high, self.fs);
         let wet_gain = db_to_gain(s.wet_db);
         let n = left.len().min(right.len());
         let mut done = 0;

@@ -22,8 +22,8 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 43;
 pub const FLOATS: usize = MPE_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "mpeControl", FLOATS, Role::Midi, |_| {
-    Box::<MpeControlUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "mpeControl", FLOATS, Role::Midi, |m| {
+    Box::new(MpeControlUnit::at_rate(m.sample_rate))
 })
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
@@ -137,11 +137,35 @@ pub fn reshape(s: &MpeSettings, e: &NoteEvent) -> Option<(f32, Dimension, f32)> 
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MpeControlUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: MpeSettings,
     target: f32,
     out: ModOut,
+}
+
+impl MpeControlUnit {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
+}
+
+impl Default for MpeControlUnit {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            s: Default::default(),
+            target: Default::default(),
+            out: Default::default(),
+        }
+    }
 }
 
 impl Unit for MpeControlUnit {
@@ -168,7 +192,7 @@ impl Unit for MpeControlUnit {
                 }
             }
         }
-        self.out.glide(self.target, s.smooth_ms, clock.frames);
+        self.out.glide_at(self.target, s.smooth_ms, clock.frames, self.fs);
         self.out.send(s.cc, events);
     }
     fn midi_active(&self) -> bool {

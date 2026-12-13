@@ -256,8 +256,13 @@ pub fn body_modes(body: Body, ratio: f32) -> ([f32; MODES], [(f32, f32); MODES])
 /// A two-pole resonator's coefficients at `freq` (Hz) ringing for `t60` seconds, normalised so
 /// white noise through it comes out at unit variance: `(2R cos ω, R², gain)`.
 pub fn resonator(freq: f32, t60: f32) -> (f32, f32, f32) {
-    let w = std::f32::consts::TAU * freq / FS;
-    let r = (10f32).powf(-3.0 / (t60.max(1e-3) * FS));
+    resonator_at(freq, t60, FS)
+}
+
+/// [`resonator`] at the sample rate `fs`.
+pub fn resonator_at(freq: f32, t60: f32, fs: f32) -> (f32, f32, f32) {
+    let w = std::f32::consts::TAU * freq / fs;
+    let r = (10f32).powf(-3.0 / (t60.max(1e-3) * fs));
     let gain = (2.0 * (1.0 - r * r)).sqrt() * w.sin();
     (2.0 * r * w.cos(), r * r, gain)
 }

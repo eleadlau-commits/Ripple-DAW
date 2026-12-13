@@ -24,8 +24,8 @@ use crate::vocoder::band_q;
 pub const CODE: u16 = 30;
 pub const FLOATS: usize = FILTER_DELAY_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "filterDelay", FLOATS, Role::Audio, |_| {
-    Box::new(FilterDelayUnit(FilterDelay::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "filterDelay", FLOATS, Role::Audio, |m| {
+    Box::new(FilterDelayUnit(FilterDelay::at_rate(m.sample_rate)))
 })
 .bench("Filter Delay (three lines, synced, feedback)", || {
     let mut s = FilterDelaySettings::default();
@@ -57,7 +57,6 @@ pub const LINES: usize = 3;
 /// Numbers per line.
 pub const LINE_FLOATS: usize = 9;
 pub const FILTER_DELAY_FLOATS: usize = 2 + LINES * LINE_FLOATS;
-const FS: f32 = crate::SAMPLE_RATE as f32;
 /// Each line's ring (a power of two: over 5 s).
 const RING: usize = 1 << 18;
 
@@ -161,13 +160,13 @@ impl FilterDelaySettings {
 // ---- Pure arithmetic ----
 
 /// A line's delay in frames at a tempo of `frames_per_beat`, held inside its ring.
-pub fn delay_frames(l: &LineSettings, frames_per_beat: f64) -> f32 {
+pub fn delay_frames(l: &LineSettings, frames_per_beat: f64, fs: f32, ring: usize) -> f32 {
     let f = if l.sync {
         l.sixteenths as f64 * frames_per_beat / 4.0
     } else {
-        l.ms as f64 * 0.001 * FS as f64
+        l.ms as f64 * 0.001 * fs as f64
     };
-    (f as f32).clamp(1.0, (RING - 4) as f32)
+    (f as f32).clamp(1.0, (ring - 4) as f32)
 }
 
 /// Constant-power gains (left, right) for a pan of -1..1.
@@ -177,8 +176,8 @@ pub fn pan_gains(pan: f32) -> (f32, f32) {
 }
 
 /// The state-variable filter's coefficients (g, k) for a centre and a width in octaves.
-pub fn svf_coefs(freq: f32, octaves: f32) -> (f32, f32) {
-    let g = (std::f32::consts::PI * freq.clamp(20.0, 0.45 * FS) / FS).tan();
+pub fn svf_coefs(freq: f32, octaves: f32, fs: f32) -> (f32, f32) {
+    let g = (std::f32::consts::PI * freq.clamp(20.0, 0.45 * fs) / fs).tan();
     (g, 1.0 / band_q(octaves))
 }
 
@@ -213,6 +212,8 @@ struct Line {
 }
 
 pub struct FilterDelay {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: FilterDelaySettings,
     lines: [Line; LINES],
     write: usize,
@@ -226,16 +227,23 @@ impl Default for FilterDelay {
 }
 
 impl FilterDelay {
-    /// Makes its rings (allocates: control side).
+    /// Makes its rings at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its rings for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let ring = ripple_dsp::interp::ring_for(RING, fs);
         let line = || Line {
-            ring: vec![0.0; RING],
+            ring: vec![0.0; ring],
             filter: Svf::default(),
             delay: 0.0,
             level: 0.0,
         };
         let s = FilterDelaySettings::default();
         Self {
+            fs,
             s,
             lines: [line(), line(), line()],
             write: 0,
@@ -256,7 +264,7 @@ impl FilterDelay {
             .iter()
             .filter(|l| l.on)
             .map(|l| {
-                let d = delay_frames(l, frames_per_beat) as f64;
+                let d = delay_frames(l, frames_per_beat, self.fs, self.lines[0].ring.len()) as f64;
                 // Repeats until they fall 60 dB (each pass through the filter loses more).
                 let repeats = if l.feedback > 0.01 {
                     (-3.0 / (l.feedback as f64).log10()).min(200.0)
@@ -275,8 +283,9 @@ impl FilterDelay {
         }
         let n = left.len().min(right.len());
         let s = self.s;
-        let mask = RING - 1;
-        let glide = 1.0 - (-1.0 / (0.05 * FS)).exp(); // 50 ms
+        let (fs, ring) = (self.fs, self.lines[0].ring.len());
+        let mask = ring - 1;
+        let glide = 1.0 - (-1.0 / (0.05 * fs)).exp(); // 50 ms
         let (dry0, dry1) = (self.dry, s.dry);
         let mut out_l = [0.0f32; 64];
         let mut out_r = [0.0f32; 64];
@@ -294,11 +303,11 @@ impl FilterDelay {
                     }
                     continue;
                 }
-                let want = delay_frames(ls, frames_per_beat);
+                let want = delay_frames(ls, frames_per_beat, fs, ring);
                 if line.delay == 0.0 {
                     line.delay = want;
                 }
-                let (g, kq) = svf_coefs(ls.freq, ls.width);
+                let (g, kq) = svf_coefs(ls.freq, ls.width, fs);
                 let (pl, pr) = pan_gains(ls.pan);
                 let fb = ls.feedback;
                 let level0 = line.level;

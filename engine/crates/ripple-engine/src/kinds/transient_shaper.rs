@@ -23,7 +23,6 @@
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, fast_db, fast_gain};
 use crate::instrument::InstrumentInfo;
-use crate::SAMPLE_RATE;
 
 // ---- The device as the registry sees it ----
 
@@ -39,7 +38,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     "transientShaper",
     FLOATS,
     Role::Audio,
-    |_| Box::<TransientUnit>::default(),
+    |m| Box::new(TransientUnit(TransientShaper::at_rate(m.sample_rate), None)),
 )
 .bench("Transient Shaper (attack and sustain, lookahead)", || {
     TransientSettings {
@@ -80,7 +79,6 @@ impl Unit for TransientUnit {
 
 // ---- The DSP ----
 
-const FS: f32 = SAMPLE_RATE as f32;
 /// How many numbers [`TransientSettings::from_floats`] reads.
 pub const TRANSIENT_FLOATS: usize = 8;
 /// The lookahead, frames (2 ms).
@@ -154,7 +152,12 @@ impl TransientSettings {
 
 /// A one-pole follower's coefficient for a time constant, ms: y += c (x - y).
 pub fn follower(ms: f32) -> f32 {
-    1.0 - (-1.0 / (ms.max(0.01) * 0.001 * FS)).exp()
+    follower_at(ms, crate::SAMPLE_RATE as f32)
+}
+
+/// [`follower`] at sample rate `fs`.
+pub fn follower_at(ms: f32, fs: f32) -> f32 {
+    1.0 - (-1.0 / (ms.max(0.01) * 0.001 * fs)).exp()
 }
 
 /// One step of a peak follower that rises at `up` and falls at `down`.
@@ -175,6 +178,8 @@ pub fn shaper_db(attack: f32, sustain: f32, att: [f32; 2], sus: [f32; 2]) -> f32
 
 #[derive(Debug, Clone)]
 pub struct TransientShaper {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: TransientSettings,
     output: f32,
     /// Coefficients: the fast rise, the slow rise, the shared fall of the attack pair, the
@@ -195,7 +200,15 @@ pub struct TransientShaper {
 
 impl Default for TransientShaper {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl TransientShaper {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut t = Self {
+            fs,
             s: TransientSettings::default(),
             output: 1.0,
             fast_up: 0.0,
@@ -212,17 +225,16 @@ impl Default for TransientShaper {
         t.set(&TransientSettings::default());
         t
     }
-}
 
-impl TransientShaper {
     pub fn set(&mut self, s: &TransientSettings) {
         self.s = *s;
         self.output = db_to_gain(s.output_db);
-        self.fast_up = follower(0.2);
-        self.slow_up = follower(s.speed_ms);
-        self.att_down = follower(s.speed_ms * 4.0 + 20.0);
-        self.sus_slow = follower(s.length_ms);
-        self.sus_fast = follower(15.0);
+        let fs = self.fs;
+        self.fast_up = follower_at(0.2, fs);
+        self.slow_up = follower_at(s.speed_ms, fs);
+        self.att_down = follower_at(s.speed_ms * 4.0 + 20.0, fs);
+        self.sus_slow = follower_at(s.length_ms, fs);
+        self.sus_fast = follower_at(15.0, fs);
     }
 
     pub fn settings(&self) -> &TransientSettings {
@@ -297,6 +309,9 @@ impl TransientShaper {
         self.last_db = db;
     }
 }
+
+#[cfg(test)]
+const FS: f32 = crate::SAMPLE_RATE as f32;
 
 #[cfg(test)]
 mod tests {

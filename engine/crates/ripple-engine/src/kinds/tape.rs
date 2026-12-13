@@ -22,6 +22,7 @@
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
+#[cfg(test)]
 use crate::SAMPLE_RATE;
 
 // ---- The device as the registry sees it ----
@@ -32,8 +33,8 @@ pub const CODE: u16 = 93;
 pub const FLOATS: usize = TAPE_FLOATS;
 
 /// Its kind, with its row in the bench and the speed gate.
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "tape", FLOATS, Role::Audio, |_| {
-    Box::<TapeUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "tape", FLOATS, Role::Audio, |m| {
+    Box::new(TapeUnit(Tape::at_rate(m.sample_rate)))
 })
 .bench("Tape (slammed +6 dB, head bump)", || {
     TapeSettings {
@@ -60,7 +61,7 @@ impl Unit for TapeUnit {
     fn tail(&self, _frames_per_beat: f64) -> u64 {
         // The head bump rings a little.
         if self.0.settings().on {
-            crate::SAMPLE_RATE as u64 / 2
+            self.0.fs as u64 / 2
         } else {
             0
         }
@@ -225,6 +226,8 @@ struct Channel {
 
 #[derive(Debug, Clone)]
 pub struct Tape {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: TapeSettings,
     input: f64,
     output: f32,
@@ -238,7 +241,15 @@ pub struct Tape {
 
 impl Default for Tape {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl Tape {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut t = Self {
+            fs,
             s: TapeSettings::default(),
             input: 1.0,
             output: 1.0,
@@ -252,12 +263,10 @@ impl Default for Tape {
         t.set(&TapeSettings::default());
         t
     }
-}
 
-impl Tape {
     pub fn set(&mut self, s: &TapeSettings) {
         self.s = *s;
-        let scale = SAMPLE_RATE as f64 / 44_100.0;
+        let scale = self.fs as f64 / 44_100.0;
         self.input = 10f64.powf(s.slam_db as f64 / 20.0);
         self.output = crate::fx::db_to_gain(s.output_db);
         self.bump_freq = 0.12 / scale;

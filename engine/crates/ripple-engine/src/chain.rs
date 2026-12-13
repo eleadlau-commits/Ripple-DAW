@@ -16,18 +16,17 @@
 //! Nothing else in the engine changes: automation, macros, racks, ordering, presets and the
 //! desktop's messages all address a device by slot and float index. See `docs/devices.md`.
 
+#[cfg(test)]
 use crate::effects;
 use crate::midifx::FxClock;
-pub use crate::routing::SIDECHAINS;
 use crate::{dsp, Envelope, NoteEvent, Plugin, Transport};
+pub use ripple_device_sdk::unit::*;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 /// Device slots per track, return and the master (made with the engine; a rack's devices take
 /// slots too).
 pub const SLOTS: usize = 64;
-/// The most numbers a device's settings take.
-pub const FLOATS: usize = 96;
 /// The most entries one order (the top level, or one of a rack's chains) holds.
 pub const ORDER: usize = 32;
 /// An entry at or past this in an [`Order`] is VST3 insert slot `entry - INSERT_BASE`.
@@ -47,275 +46,6 @@ pub const SPLIT_AT: usize = MACROS + 4 * RACK_CHAINS;
 pub const UNIT_AUTOS: usize = 64;
 /// How deep racks nest (a rack in a rack's chain counts one more).
 pub const DEPTH: usize = 4;
-/// The compressor's and the gate's last number: the track sidechain it hears, `1 +` its index
-/// (below [`SIDECHAINS`]), or 0 for its own sound.
-pub const KEY_FLOAT: usize = 7;
-
-/// The sidechain a compressor's or gate's numbers name, if any.
-pub fn key_of(v: &[f32]) -> Option<usize> {
-    key_at(v, KEY_FLOAT)
-}
-
-/// The sidechain number `i` of a device's numbers names (`1 +` its index; 0, or anything
-/// past the sidechains, names none). A Vocoder names its carrier this way too
-/// ([`crate::fx2::VocoderUnit`]).
-pub fn key_at(v: &[f32], i: usize) -> Option<usize> {
-    let k = f(v, i);
-    (k >= 1.0 && k < SIDECHAINS as f32 + 1.0).then(|| k as usize - 1)
-}
-
-impl Ctx<'_> {
-    /// What sidechain `key` hears this block.
-    pub fn key(&self, key: Option<usize>) -> Option<(&[f32], &[f32])> {
-        key.and_then(|k| self.keys.get(k).copied().flatten())
-    }
-}
-
-/// What a kind of device does with sound and notes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Changes the sound passing through (after the instrument).
-    Audio,
-    /// Changes notes on their way to the instrument.
-    Midi,
-    /// An Audio Effect Rack: parallel chains of audio devices, summed.
-    Rack,
-    /// An Instrument Rack or a Drum Rack ([`crate::racks`]): plays the track's notes in place
-    /// of its instrument; its chains' instruments are the track's.
-    Instrument,
-    /// A MIDI Effect Rack: parallel chains of MIDI effects, merged.
-    MidiRack,
-    /// A built-in instrument's parameters ([`crate::instparams`]): it runs nothing; the owner
-    /// lays its numbers over the instrument it stands for. It lives in the slots past the
-    /// devices' ([`FreeChain::params_slot`]).
-    Params,
-}
-
-/// What a block gives the devices.
-#[derive(Clone, Copy)]
-pub struct Ctx<'a> {
-    pub clock: effects::Clock,
-    /// What each of the track's sidechains hears this block (`None`: no sources); a
-    /// compressor or gate names the one it hears in its number [`KEY_FLOAT`], a Vocoder its
-    /// carrier in its last number.
-    pub keys: [Option<(&'a [f32], &'a [f32])>; SIDECHAINS],
-    /// Whether the limiters may look ahead this block.
-    pub lookahead: bool,
-    /// The owner's row of CPU totals ([`crate::cpu::ROW`]), where each device's time adds up;
-    /// `None` times nothing (offline renders).
-    pub cpu: Option<&'a [AtomicU64]>,
-    /// Where the block falls on the audio interface's clock, for the devices that send to its
-    /// outputs or hear its inputs ([`crate::external`]); [`crate::external::Io::NONE`] off one.
-    pub io: crate::external::Io,
-}
-
-/// One device's processing. Made on the control side, run on the audio thread: nothing here
-/// may allocate, free, lock or block.
-pub trait Unit: Send {
-    /// New settings, as the kind's numbers (at least as many as [`KindInfo::floats`]; values are
-    /// held to their ranges here).
-    fn set(&mut self, v: &[f32]);
-    /// Runs one block in place.
-    fn process(&mut self, _left: &mut [f32], _right: &mut [f32], _ctx: &Ctx) {}
-    /// Frames it rings on once its input stops, at this tempo.
-    fn tail(&self, _frames_per_beat: f64) -> u64 {
-        0
-    }
-    /// Frames it makes the sound late (for delay compensation).
-    fn latency(&self) -> usize {
-        0
-    }
-    /// It hears the audio interface's inputs ([`crate::external`]), so its track must run
-    /// inside the callback, never a block ahead ([`crate::ahead`]).
-    fn live_only(&self) -> bool {
-        false
-    }
-    /// It sends to the interface whether or not the track sounds (a CV device's levels,
-    /// `kinds/cv_*.rs`): its track runs every block, silent or not.
-    fn always(&self) -> bool {
-        false
-    }
-    /// Its gain reduction now, dB (0 or below), for the meters.
-    fn reduction(&self) -> f32 {
-        0.0
-    }
-    /// A MIDI effect: runs the block's events in place (in time order; `spare` and `scratch`
-    /// have their capacity).
-    fn midi(
-        &mut self,
-        _events: &mut Vec<NoteEvent>,
-        _spare: &mut Vec<NoteEvent>,
-        _scratch: &mut [NoteEvent],
-        _clock: &FxClock,
-    ) {
-    }
-    /// A MIDI effect that has anything to do this block.
-    fn midi_active(&self) -> bool {
-        false
-    }
-    /// A MIDI effect that may still make notes with nothing coming in.
-    fn midi_busy(&self) -> bool {
-        false
-    }
-    /// Forgets held notes (the transport stopped or jumped).
-    fn midi_reset(&mut self) {}
-    /// Takes buffers made for it on the control side ([`memory`]), giving back the
-    /// ones they replace; buffers that aren't its kind's come straight back.
-    fn give(&mut self, m: Box<dyn std::any::Any + Send>) -> Option<Box<dyn std::any::Any + Send>> {
-        Some(m)
-    }
-    /// A modulator ([`crate::modulators`]): its value now, 0..1, which its mappings carry to
-    /// parameters as a rack's macro 0 carries its own.
-    fn modulation(&self) -> Option<f32> {
-        None
-    }
-    /// An audio effect that follows notes ([`KindInfo::notes`]: Auto Shift's MIDI sidechain):
-    /// the block's notes on its track, before its `process` (in time order, frames inside the
-    /// block). Called only for kinds marked so.
-    fn notes(&mut self, _events: &[NoteEvent]) {}
-}
-
-/// What [`make`] needs to know.
-#[derive(Debug, Clone, Copy)]
-pub struct MakeCtx {
-    pub max_block: usize,
-    /// Whether limiters may look ahead (the engine compensates their latency).
-    pub lookahead: bool,
-}
-
-/// One kind of device: its code (saved by the page), name, how many numbers its settings
-/// take, its role, and how to make one. Used on the control side only: the audio thread runs
-/// the [`Unit`] it makes, through the one call per block it always had.
-pub struct KindInfo {
-    pub code: u16,
-    pub name: &'static str,
-    pub floats: usize,
-    pub role: Role,
-    pub make: fn(&MakeCtx) -> Box<dyn Unit>,
-    /// A modulator: its unit's value drives its mappings ([`Unit::modulation`]).
-    pub modulator: bool,
-    /// Buffers that follow its settings, made on the control side ([`memory`]).
-    pub memory: Option<Memory>,
-    /// Its row in the bench and the speed gate: what it is doing, and its numbers
-    /// ([`crate::bench::device_rows`]; a registered instrument's parameters' holder:
-    /// [`crate::bench::instrument_rows`]).
-    pub bench: Option<BenchRow>,
-    /// A registered instrument's parameters' holder ([`KindInfo::instrument_params`]): that
-    /// instrument's code.
-    pub params_for: Option<u8>,
-    /// An audio effect that hears its track's notes ([`Unit::notes`]).
-    pub notes: bool,
-    /// A registered instrument's parameters' holder: buffers its instrument needs that follow
-    /// its settings (a Patch Instrument's loaded patch; [`instrument_memory`]). The holder
-    /// itself never gets them.
-    pub instrument_memory: Option<Memory>,
-}
-
-/// A kind's bench row: what it is doing, and how to make its numbers.
-pub type BenchRow = (&'static str, fn() -> Vec<f32>);
-
-/// Buffers a kind needs that follow its settings (a Hybrid Reverb's impulse response): `key`
-/// says when new settings need new buffers (`None`: none needed), `make` makes them
-/// (allocates; control side only). The unit takes them in [`Unit::give`].
-#[derive(Clone, Copy)]
-pub struct Memory {
-    pub key: fn(&[f32]) -> Option<u64>,
-    pub make: fn(&[f32]) -> Option<Box<dyn std::any::Any + Send>>,
-}
-
-impl KindInfo {
-    /// A kind with nothing special: neither a modulator nor holding buffers of its settings.
-    pub const fn new(
-        code: u16,
-        name: &'static str,
-        floats: usize,
-        role: Role,
-        make: fn(&MakeCtx) -> Box<dyn Unit>,
-    ) -> Self {
-        Self {
-            code,
-            name,
-            floats,
-            role,
-            make,
-            modulator: false,
-            memory: None,
-            bench: None,
-            params_for: None,
-            notes: false,
-            instrument_memory: None,
-        }
-    }
-
-    /// The parameters' holder of the registered instrument `instrument`
-    /// ([`crate::instrument::InstrumentInfo::code`]): its numbers are the instrument's settings
-    /// in `from_floats` order (`floats` of them, at most [`crate::instparams::MOST`]), and what
-    /// automation, macros and clip envelopes move of them is laid over the settings the page
-    /// sends ([`crate::instrument::Builtin::set_params`]). It runs nothing. A `.bench(..)` on it
-    /// gives the instrument a row (64 tracks playing hits, [`crate::bench::instrument_rows`]).
-    pub const fn instrument_params(
-        code: u16,
-        name: &'static str,
-        instrument: u8,
-        floats: usize,
-    ) -> Self {
-        Self {
-            params_for: Some(instrument),
-            ..Self::new(code, name, floats, Role::Params, |_| Box::new(Passthrough))
-        }
-    }
-
-    /// This kind (an audio effect) hearing its track's notes ([`Unit::notes`]): those an
-    /// instrument track plays, after its MIDI effects, or those another track sends an audio
-    /// track (its MIDI From).
-    pub const fn notes(self) -> Self {
-        Self {
-            notes: true,
-            ..self
-        }
-    }
-
-    /// A holder whose instrument takes buffers that follow its settings
-    /// ([`crate::instrument::Instrument::give`], sent by the controller ahead of its settings).
-    pub const fn instrument_memory(self, memory: Memory) -> Self {
-        Self {
-            instrument_memory: Some(memory),
-            ..self
-        }
-    }
-
-    /// This kind as a modulator.
-    pub const fn modulator(self) -> Self {
-        Self {
-            modulator: true,
-            ..self
-        }
-    }
-
-    /// This kind with a row in the bench and the speed gate (`examples/bench.rs`,
-    /// `tests/benchmark.rs`): 64 tracks of it (16 in the gate) over noise, with these numbers.
-    pub const fn bench(self, what: &'static str, floats: fn() -> Vec<f32>) -> Self {
-        Self {
-            bench: Some((what, floats)),
-            ..self
-        }
-    }
-
-    /// This kind with buffers that follow its settings.
-    pub const fn memory(self, memory: Memory) -> Self {
-        Self {
-            memory: Some(memory),
-            ..self
-        }
-    }
-}
-
-impl std::fmt::Debug for KindInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({})", self.name, self.code)
-    }
-}
-
 /// The racks' kinds (every other kind lives with its device and is listed in
 /// [`crate::kinds`], the device registry). Codes 1..15 are the round-one devices
 /// ([`crate::units`]); 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three
@@ -1487,28 +1217,6 @@ impl FreeChain {
     }
 }
 
-/// Reads number `i` (0 when missing or not finite).
-fn f(v: &[f32], i: usize) -> f32 {
-    v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0)
-}
-
-/// A kind's numbers, made finite (a missing or broken one reads 0): for [`Unit::set`].
-pub fn clean<const N: usize>(v: &[f32]) -> [f32; N] {
-    let mut out = [0.0; N];
-    for (o, x) in out.iter_mut().zip(v) {
-        *o = if x.is_finite() { *x } else { 0.0 };
-    }
-    out
-}
-
-/// A rack's own unit: the rack runs its chains itself (and an instrument's parameters' holder,
-/// which runs nothing).
-pub struct Passthrough;
-
-impl Unit for Passthrough {
-    fn set(&mut self, _v: &[f32]) {}
-}
-
 /// The Limiter's code.
 pub const LIMITER: u16 = 13;
 
@@ -1846,6 +1554,7 @@ mod tests {
     const M: MakeCtx = MakeCtx {
         max_block: 256,
         lookahead: false,
+        sample_rate: crate::SAMPLE_RATE as f32,
     };
 
     fn ctx() -> Ctx<'static> {
@@ -1855,6 +1564,7 @@ mod tests {
             lookahead: false,
             cpu: None,
             io: crate::external::Io::NONE,
+            sample_rate: crate::SAMPLE_RATE as f32,
         }
     }
 

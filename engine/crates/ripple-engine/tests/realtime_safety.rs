@@ -3998,7 +3998,11 @@ fn instruments_made_when_first_asked_for_never_allocate() {
         })
         .unwrap();
     }
-    let unit = |i: u8| -> Box<dyn Instrument> { (instruments().nth(i as usize).unwrap().make)(4) };
+    let unit = |i: u8| -> Box<dyn Instrument> {
+        (instruments().nth(i as usize).unwrap().make)(
+            &ripple_engine::instrument::InstrumentCtx::standard(4),
+        )
+    };
     let (mut left, mut right) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     let mut total = 0;
     let mut heard = 0;

@@ -20,14 +20,13 @@ use crate::NoteEvent;
 pub const CODE: u16 = 45;
 pub const FLOATS: usize = ENV_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "envelopeMidi", FLOATS, Role::Midi, |_| {
-    Box::<EnvelopeMidiUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "envelopeMidi", FLOATS, Role::Midi, |m| {
+    Box::new(EnvelopeMidiUnit::at_rate(m.sample_rate))
 })
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 pub const ENV_FLOATS: usize = 8;
-const FS: f32 = crate::SAMPLE_RATE as f32;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnvSettings {
@@ -105,15 +104,15 @@ pub struct Adsr {
 }
 
 impl Adsr {
-    /// Moves on `n` frames.
-    pub fn run(&mut self, s: &EnvSettings, mut n: f32) {
+    /// Moves on `n` frames at sample rate `fs`.
+    pub fn run(&mut self, s: &EnvSettings, mut n: f32, fs: f32) {
         // A fall to within 1% over `ms`: e^-4.6.
-        let fall = |ms: f32, n: f32| (-4.6 * n / (ms * 0.001 * FS)).exp();
+        let fall = |ms: f32, n: f32| (-4.6 * n / (ms * 0.001 * fs)).exp();
         while n > 0.0 {
             match self.stage {
                 Stage::Idle => return,
                 Stage::Attack => {
-                    let frames = s.attack_ms * 0.001 * FS;
+                    let frames = s.attack_ms * 0.001 * fs;
                     let need = (1.0 - self.level) * frames;
                     if frames <= 0.0 || need <= n {
                         n -= need.max(0.0);
@@ -143,6 +142,8 @@ impl Adsr {
 
 #[derive(Debug, Clone)]
 pub struct EnvelopeMidiUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: EnvSettings,
     env: Adsr,
     held: u32,
@@ -154,6 +155,7 @@ pub struct EnvelopeMidiUnit {
 impl Default for EnvelopeMidiUnit {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: EnvSettings::default(),
             env: Adsr::default(),
             held: 0,
@@ -165,6 +167,14 @@ impl Default for EnvelopeMidiUnit {
 }
 
 impl EnvelopeMidiUnit {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     /// The envelope's value now, velocity applied.
     fn value(&self) -> f32 {
         self.env.level * (1.0 - self.s.velocity + self.s.velocity * self.vel)
@@ -185,7 +195,7 @@ impl Unit for EnvelopeMidiUnit {
         let s = self.s;
         let mut pos = 0u32;
         for e in events.iter().filter(|e| e.is_note()) {
-            self.env.run(&s, e.at.saturating_sub(pos) as f32);
+            self.env.run(&s, e.at.saturating_sub(pos) as f32, self.fs);
             pos = pos.max(e.at);
             let i = e.pitch as usize & 127;
             if e.on {
@@ -208,9 +218,9 @@ impl Unit for EnvelopeMidiUnit {
                 }
             }
         }
-        self.env.run(&s, (clock.frames as u32).saturating_sub(pos) as f32);
+        self.env.run(&s, (clock.frames as u32).saturating_sub(pos) as f32, self.fs);
         // The envelope itself is the motion: no extra smoothing beyond a block.
-        self.out.glide(self.value(), 0.0, clock.frames);
+        self.out.glide_at(self.value(), 0.0, clock.frames, self.fs);
         self.out.send(s.cc, events);
     }
     fn midi_active(&self) -> bool {

@@ -75,6 +75,7 @@ fn engine(kind: &str, floats: &[f32], block: usize, l: &mut [f32], r: &mut [f32]
     let mut u = (k.make)(&MakeCtx {
         max_block: block,
         lookahead: false,
+        sample_rate: ripple_engine::SAMPLE_RATE as f32,
     });
     let mut f = [0.0; FLOATS];
     f[..floats.len()].copy_from_slice(floats);
@@ -85,6 +86,7 @@ fn engine(kind: &str, floats: &[f32], block: usize, l: &mut [f32], r: &mut [f32]
         lookahead: false,
         cpu: None,
         io: ripple_engine::external::Io::NONE,
+        sample_rate: ripple_engine::SAMPLE_RATE as f32,
     };
     for (a, b) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
         u.process(a, b, &ctx);

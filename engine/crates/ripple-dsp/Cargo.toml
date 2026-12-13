@@ -1,0 +1,8 @@
+[package]
+name = "ripple-dsp"
+description = "Ripple's pure DSP: filters, LFOs, FFT, convolution, phase vocoder, oversampling, smoothing. No engine types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

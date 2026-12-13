@@ -62,10 +62,16 @@ pub fn in_channel(v: f32) -> u8 {
 /// constant of `ms` (1: at once).
 #[inline]
 pub fn slew_step(ms: f32) -> f32 {
+    slew_step_at(ms, crate::SAMPLE_RATE as f32)
+}
+
+/// [`slew_step`] at sample rate `fs`.
+#[inline]
+pub fn slew_step_at(ms: f32, fs: f32) -> f32 {
     if ms <= 0.0 {
         1.0
     } else {
-        1.0 - (-1.0 / (ms * 0.001 * crate::SAMPLE_RATE as f32)).exp()
+        1.0 - (-1.0 / (ms * 0.001 * fs)).exp()
     }
 }
 

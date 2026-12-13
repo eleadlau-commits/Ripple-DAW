@@ -39,8 +39,8 @@ pub const CODE: u16 = 91;
 pub const FLOATS: usize = CLIPPER_FLOATS;
 
 /// Its kind, with its row in the bench and the speed gate.
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "clipper", FLOATS, Role::Audio, |_| {
-    Box::<ClipperUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "clipper", FLOATS, Role::Audio, |m| {
+    Box::new(ClipperUnit(Clipper::at_rate(m.sample_rate)))
 })
 .bench("Clipper (soft, 4x oversampled, +12 dB in)", || {
     ClipperSettings {
@@ -85,9 +85,6 @@ impl Unit for ClipperUnit {
 pub const CLIPPER_FLOATS: usize = 9;
 /// The dry delay's ring (a power of two above the longest oversampling latency).
 const DRY: usize = 64;
-/// The DC blocker's pole (about 5 Hz at 48 kHz).
-const DC_POLE: f32 = 0.999_35;
-
 /// The clipping curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClipCurve {
@@ -229,6 +226,8 @@ pub fn analog_bias(softness: f32) -> f32 {
 
 #[derive(Debug, Clone)]
 pub struct Clipper {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ClipperSettings,
     input: f32,
     ceiling: f32,
@@ -247,7 +246,15 @@ pub struct Clipper {
 
 impl Default for Clipper {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl Clipper {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut c = Self {
+            fs,
             s: ClipperSettings::default(),
             input: 1.0,
             ceiling: 1.0,
@@ -263,9 +270,7 @@ impl Default for Clipper {
         c.set(&ClipperSettings::default());
         c
     }
-}
 
-impl Clipper {
     pub fn set(&mut self, s: &ClipperSettings) {
         self.s = *s;
         self.input = crate::fx::db_to_gain(s.input_db);
@@ -295,6 +300,8 @@ impl Clipper {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        // The DC blocker after the drive (about 5 Hz).
+        let dc_pole = ripple_dsp::smooth::dc_pole(self.fs);
         if !self.s.on {
             self.reduction = 0.0;
             return;
@@ -338,7 +345,7 @@ impl Clipper {
                 if s.curve == ClipCurve::Analog {
                     let [x1, y1] = &mut self.dc[c];
                     for y in buf.iter_mut() {
-                        let out = *y - *x1 + DC_POLE * *y1;
+                        let out = *y - *x1 + dc_pole * *y1;
                         *x1 = *y;
                         *y1 = if out.abs() < 1e-20 { 0.0 } else { out };
                         *y = out;

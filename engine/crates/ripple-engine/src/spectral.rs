@@ -186,7 +186,13 @@ impl Stft {
 /// A bin's centre frequency, Hz.
 #[inline]
 pub fn bin_hz(k: usize) -> f32 {
-    k as f32 * FS / N as f32
+    bin_hz_at(k, FS)
+}
+
+/// [`bin_hz`] at sample rate `fs`.
+#[inline]
+pub fn bin_hz_at(k: usize, fs: f32) -> f32 {
+    k as f32 * fs / N as f32
 }
 
 /// The phase a bin's true frequency turns by over a hop, from its phase in two frames a hop
