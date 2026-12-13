@@ -1583,6 +1583,15 @@ export class Song {
     return this.trackAnswer(this.store.apply(cmd));
   }
 
+  // A question about the song that Rust answers (Song::read's `ask`: ripple-song cmd/place.rs,
+  // docs/song.md): the copy's edits made outside a step go over first (`fresh`), so it answers
+  // about what the page shows. Null without the Rust song.
+  ask(q, { fresh = true } = {}) {
+    if (!this.store) return null;
+    if (fresh) this.keepQuiet();
+    return this.store.rs.read(q);
+  }
+
   // A track command's answer ({ value, relanes }: ripple-song tracks.rs) as the page takes it:
   // its renumberings noted (relaneNow moves the engine's tracks with them), its value returned.
   trackAnswer(r) {

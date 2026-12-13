@@ -56,13 +56,16 @@ function jsOpen(text) {
   return { w, roomId: room.id };
 }
 const snap = (w) => JSON.stringify({ room: w.rooms[0], items: w.items, links: w.links, comments: w.comments });
-// Compared as the page reads it: everything byte for byte but the saved tracks, which are
-// compared as tracksOf reads them (Rust's setTrack keeps the fields it doesn't normalise as
+// Compared as the page reads it: everything byte for byte but the saved tracks and MIDI clips,
+// which are compared as tracksOf and midiClipsOf read them (Rust's setTrack keeps the fields it doesn't normalise as
 // saved, where lite.js's setTrack rewrote them: docs/song.md, M29 songtracks).
 const view = (text) => {
   const s = JSON.parse(text);
   const tracks = L.tracksOf({ format: 2, rooms: [s.room], items: s.items, links: [], comments: [] }, s.room.id);
-  return JSON.stringify({ ...s, room: { ...s.room, tracks: undefined }, tracks });
+  // MIDI clips as read too: lite.js rewrote every clip on any MIDI edit (normMidi), Rust the one
+  // it edits (a clip a tempo change left a hair under its 0.05 s floor stays so until then).
+  const midi = Array.isArray(s.room.midi) ? L.midiClipsOf({ format: 2, rooms: [s.room], items: [], links: [], comments: [] }, s.room.id) : s.room.midi;
+  return JSON.stringify({ ...s, room: { ...s.room, tracks: undefined, midi }, tracks });
 };
 
 // ---- Songs ----
@@ -294,10 +297,10 @@ function result(x) {
   return x.id ?? (typeof x === 'object' ? 'object' : JSON.stringify(x));
 }
 
-function settle(w, r) {
+// The JS world as the page's copy holds it: through JSON (no undefined fields).
+function settle(w) {
   const s = JSON.parse(snap(w));
   w.rooms[0] = s.room; w.items = s.items; w.links = s.links; w.comments = s.comments;
-  if (Array.isArray(w.rooms[0].midi)) w.rooms[0].midi = L.midiClipsOf(w, r);
 }
 
 function runSequence(name, text, seed, steps, counts) {
@@ -336,7 +339,7 @@ function runSequence(name, text, seed, steps, counts) {
         what = JSON.stringify(c).slice(0, 600);
         const before = snap(w);
         const jsOut = result(jsExec(w, r, c, clock.now));
-        settle(w, r);
+        settle(w);
         let rr;
         try { rr = rs.apply(c); } catch (e) { assert.ok(false, `${name} #${i}: Rust refused ${what}: ${e.message}`); }
         assert.equal(result(rr), jsOut, `${name} #${i}: ${c.cmd} returns alike (${what})`);
@@ -348,6 +351,8 @@ function runSequence(name, text, seed, steps, counts) {
       // The same as read; from here on the same as saved too, so the next step starts alike.
       const rt = JSON.parse(rsText).room.tracks;
       if (rt === undefined) delete w.rooms[0].tracks; else w.rooms[0].tracks = rt;
+      const rm = JSON.parse(rsText).room.midi;
+      if (rm === undefined) delete w.rooms[0].midi; else w.rooms[0].midi = rm;
       assert.deepEqual(rs.history(), { undo: undos.length, redo: redos.length }, `${name} #${i}: history after ${what}`);
     }
     const start = undos.length ? undos[0] : snap(w);

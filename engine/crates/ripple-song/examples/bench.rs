@@ -116,6 +116,7 @@ fn main() {
     clip_edits();
     time_family();
     groove_rows();
+    place_family();
 }
 
 /// The track family (M29 songtracks) in a 500-track song: each a step of its own.
@@ -578,4 +579,44 @@ fn groove_rows() {
         s.apply(&parse(&format!(r#"{{"cmd":"commitGroove","id":"{id}"}}"#)).unwrap())
             .unwrap();
     });
+}
+
+// Stems, bounces, MIDI files, Convert to MIDI and the surface's steps (M30 songimport) in a
+// 500-track song with 4,000 audio and 1,000 MIDI clips: each a step, then undone.
+fn place_family() {
+    let mut s = Song::new_song("Bench", NOW, 1);
+    s.apply(&parse(r#"{"cmd":"insertTracks","lane":0,"count":1}"#).unwrap()).ok();
+    s.apply(&parse(r#"{"cmd":"setTempo","changes":{"bpm":97,"points":[{"b":16,"bpm":131,"ramp":true},{"b":64,"bpm":88}]}}"#).unwrap()).unwrap();
+    for l in 0..500 {
+        s.apply(&parse(&format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}","gain":0.8}}}}"#)).unwrap()).unwrap();
+    }
+    for i in 0..4000 {
+        s.apply(&parse(&format!(r#"{{"cmd":"addClip","lane":{},"at":{},"media":"m-{}","seconds":4,"warp":{{"on":true,"bpm":120}}}}"#, i % 400, (i / 400) * 4, i % 32)).unwrap()).unwrap();
+    }
+    for i in 0..1000 {
+        s.apply(&parse(&format!(r#"{{"cmd":"addMidiClip","lane":{},"at":{},"len":2,"notes":[{{"p":60,"t":0,"d":1}}]}}"#, 400 + i % 90, (i / 90) * 2)).unwrap()).unwrap();
+    }
+    let ids: Vec<String> = s.items().iter().take(4).map(|i| i.get("id").unwrap().as_str().unwrap().to_string()).collect();
+    let midi = s.room().get("midi").unwrap().as_arr().unwrap()[0].get("id").unwrap().as_str().unwrap().to_string();
+    let parts: Vec<String> = ids.iter().map(|id| format!(r#"{{"id":"{id}","stems":[{{"media":"a","seconds":3}},{{"media":"b","seconds":3}},{{"media":"c","seconds":3}},{{"media":"d","seconds":3}}]}}"#)).collect();
+    let notes: Vec<String> = (0..64).map(|k| format!(r#"{{"p":{},"t":{},"d":0.25,"v":100}}"#, 36 + k % 12, k as f64 * 0.25)).collect();
+    let rows = [
+        ("separate 4 clips to 4 stems (16 tracks), undo", format!(r#"{{"cmd":"separateStems","rows":["Vocals","Drums","Bass","Other"],"parts":[{}]}}"#, parts.join(","))),
+        ("stems for a time selection, undo", format!(r#"{{"cmd":"separateStems","rows":["Drums"],"range":{{"start":1,"end":3}},"parts":[{}]}}"#, parts.join(","))),
+        ("bounce 2 tracks to new tracks, undo", r#"{"cmd":"bounceToNewTrack","sources":[{"lane":3,"media":"b","seconds":20,"start":0,"segments":[{"at":0,"end":4,"name":"A"},{"at":8,"end":12,"name":"B"}]},{"lane":40,"media":"c","seconds":20,"start":0,"segments":[{"at":0,"end":20,"name":"C"}]}]}"#.to_string()),
+        ("paste a bounce, undo", r#"{"cmd":"placeBounce","lane":7,"media":"b","seconds":20,"start":0,"segments":[{"at":0,"end":4,"name":"A"},{"at":8,"end":12,"name":"B"}],"shift":3}"#.to_string()),
+        ("import a 4-part MIDI file with its tempo, undo", format!(r#"{{"cmd":"importMidi","lane":0,"tempo":{{"bpm":110,"points":[{{"b":8,"bpm":90}}]}},"parts":[{p},{p},{p},{p}]}}"#, p = format!(r#"{{"name":"P","first":0,"last":16,"notes":[{}],"cc":{{"cc1":[[0,1],[4,90]]}}}}"#, notes.join(",")))),
+        ("convert 64 notes to MIDI, undo", format!(r#"{{"cmd":"convertToMidi","id":"{}","kind":"Melody","notes":[{}]}}"#, ids[0], notes.join(","))),
+        ("a step pressed, undo", r#"{"cmd":"stepPress","lane":420,"t":1,"pitch":38,"step":3,"v":100}"#.to_string()),
+        ("quantize a clip, undo", format!(r#"{{"cmd":"quantizeNotes","id":"{midi}","grid":0.3,"amount":60}}"#)),
+    ];
+    for (name, cmd) in rows {
+        let c = parse(&cmd).unwrap();
+        time(name, 10, || {
+            for _ in 0..10 {
+                s.apply(&c).unwrap();
+                s.undo();
+            }
+        });
+    }
 }

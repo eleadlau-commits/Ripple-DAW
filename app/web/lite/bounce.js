@@ -29,8 +29,10 @@
 // plug-ins, in real time when it plays hardware), so a bounce sounds as the track did live
 // (bounce.test.mjs and check-lite null-test it against the live render). The files go into the
 // song's Bounce folder in the desktop app (Live's Samples/Processed/Bounce). Each command is one
-// undo step. Nothing here adds a song field: the clips, tracks and takes are made with the
-// existing commands of core/lite.js (re-pointed when ripple-song takes them over).
+// undo step. Nothing here adds a song field. Since M30 the placing is ripple-song's
+// (src/cmd/place.rs: bounceToNewTrack, placeBounce, addBounceTake, layoutBounce); spanWarp,
+// placeSegments and mixerOf here are kept as the oracle of its differential test
+// (core/tests/song-place.test.js).
 //
 // The rules (what a bounce makes) are plain functions, tested in bounce.test.mjs; the commands
 // below them render and then make one change.
@@ -282,8 +284,7 @@ export async function bounceInPlace(song, lane, progress = () => {}) {
       if (!made) return null;
       L.setTrack(w, r, lane, chain);
       if (made === true) return true;
-      M.updateItem(w, made.id, { text: bounceName(t.name) });
-      return [M.itemOf(w, made.id)];
+      return song.rust({ cmd: 'layoutBounce', id: made.id, from: f.at, seconds: f.len, segments: [{ at: f.at, end: f.at + f.len, name: t.name }] });
     });
   }
   // A group whose tracks have Session clips: its bus has no one recording for them.
@@ -300,20 +301,9 @@ export async function bounceInPlace(song, lane, progress = () => {}) {
     if (!flat) return null;
     L.setTrack(w, r, lane, chain);
     if (flat === true) return true;
-    // The one clip flatten made, cut to the layout: each segment a copy of it, trimmed.
-    const src = M.itemOf(w, flat.id);
-    const out = segments.map((s, k) => {
-      let item = src;
-      if (k > 0) {
-        item = JSON.parse(JSON.stringify(src));
-        item.id = M.newId('i');
-        w.items.push(item);
-      }
-      M.updateItem(w, item.id, { at: s.at, text: bounceName(s.name), trim: { start: s.at - f.at, end: Math.min(made.render.seconds, s.end - f.at) } });
-      return M.itemOf(w, item.id);
-    });
-    if (!segments.length) M.removeItem(w, src.id);
-    return out;
+    // The one clip flatten made, cut to the layout: each segment a copy of it, trimmed
+    // (ripple-song's layoutBounce).
+    return song.rust({ cmd: 'layoutBounce', id: flat.id, from: f.at, seconds: made.render.seconds, segments });
   });
 }
 
@@ -327,7 +317,6 @@ export async function bounceToNewTrack(song, sources, progress = () => {}) {
     if (why) throw new Error(why);
   }
   if (tracks.length + sources.length > L.MAX_TRACKS) throw new Error('There is no room for more tracks');
-  const tempo = song.tempo();
   const done = [];
   for (let k = 0; k < sources.length; k++) {
     const s = sources[k];
@@ -340,27 +329,15 @@ export async function bounceToNewTrack(song, sources, progress = () => {}) {
     if (!segments.length) continue;
     const kept = await song.keepAudio(r.left, r.right);
     await saveToFolder(song, kept.media, BOUNCE_FOLDER, bounceFile(t.name));
-    done.push({ s, t, kept, segments, warp: spanWarp(tempo, s.start, r.seconds) });
+    done.push({ s, t, kept, segments, rendered: r.seconds });
   }
   if (!done.length) return [];
   const label = done.some((d) => d.t.group) ? 'Bounce group to new track' : 'Bounce to new track';
-  const made = await song.change(label, (w, r) => {
-    const lanes = [];
-    // From the last down, so the lanes above stay where they are.
-    for (const d of [...done].sort((a, b) => b.s.lane - a.s.lane)) {
-      const now = L.tracksOf(w, r);
-      const members = L.groupMembers(now, d.s.lane);
-      const last = members.length ? Math.max(...members) : d.s.lane;
-      const at = song.rust({ cmd: 'insertTracks', lane: last, count: 1 });
-      if (at == null) continue;
-      L.setTrack(w, r, at, { ...mixerOf(d.t), output: d.t.output ?? null });
-      placeSegments(w, r, { lane: at, kept: d.kept, start: d.s.start, segments: d.segments, warp: d.warp });
-      song.rust({ cmd: 'setTrack', lane: d.s.lane, changes: { active: false } });
-      // Lanes made earlier (further down) moved down by one.
-      for (let i = 0; i < lanes.length; i++) if (lanes[i] >= at) lanes[i]++;
-      lanes.push(at);
-    }
-    return lanes.sort((a, b) => a - b);
+  // One step in Rust (bounceToNewTrack): the new tracks below their sources with the sources'
+  // mixer, the clips warped to the tempo map, the sources switched off.
+  const made = await song.command(label, {
+    cmd: 'bounceToNewTrack',
+    sources: done.map((d) => ({ lane: d.s.lane, media: d.kept.media, mime: d.kept.mime || 'audio/wav', seconds: d.kept.seconds, rendered: d.rendered, start: d.s.start, segments: d.segments })),
   });
   return made || [];
 }
@@ -409,22 +386,15 @@ export async function pasteBounced(song, { copied, lane, at, takeGroup = null },
     const placed = placeInTake(r, off, frames);
     const kept = await song.keepAudio(placed.left, placed.right);
     await saveToFolder(song, kept.media, BOUNCE_FOLDER, bounceFile(tracks[lanes[0]]?.name));
-    return song.change('Paste bounced audio', (w) => {
-      const take = { id: M.newId('t'), media: kept.media, mime: kept.mime, seconds: kept.seconds, name: bounceName(`Take ${g.takes.length + 1}`), created: Date.now() };
-      // Every segment of the take lane holds the same takes (core/lite.js writeComp).
-      for (const sg of g.segments) {
-        const item = M.itemOf(w, sg.id);
-        if (item) { item.takes.push({ ...take }); M.updateItem(w, item.id, {}); }
-      }
-      return take;
-    });
+    // A new take on every segment of the take lane (ripple-song's addBounceTake).
+    return song.command('Paste bounced audio', { cmd: 'addBounceTake', group: g.id, media: kept.media, mime: kept.mime, seconds: kept.seconds });
   }
   const kept = await song.keepAudio(r.left, r.right);
   await saveToFolder(song, kept.media, BOUNCE_FOLDER, bounceFile(tracks[lanes[0]]?.name));
-  const warp = spanWarp(song.tempo(), start, kept.seconds);
   const shift = at - segments[0].at;
-  return song.change('Paste bounced audio', (w, roomId) => {
-    if (target.to === 'convert') L.setTrack(w, roomId, lane, { instrument: null });
-    return placeSegments(w, roomId, { lane, kept, start, segments, warp, shift });
-  });
+  // The clips in Rust (placeBounce: warped to the tempo map over what was rendered); an empty
+  // MIDI track first made an audio track (its instrument taken off: not a Rust command yet).
+  const place = { cmd: 'placeBounce', lane, media: kept.media, mime: kept.mime || 'audio/wav', seconds: kept.seconds, start, segments, shift };
+  if (target.to !== 'convert') return song.command('Paste bounced audio', place);
+  return song.commandAnd('Paste bounced audio', place, (w, roomId) => { L.setTrack(w, roomId, lane, { instrument: null }); });
 }

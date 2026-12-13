@@ -152,10 +152,13 @@ test('what isn\'t a MIDI file says so', () => {
 test('importing a file adds its parts as MIDI tracks on free lanes, with its tempo map; exporting gives it back', async () => {
   const M = await import('../../../core/model.js');
   const { importMidi, exportMidi, freeLanes } = await import('./midifile.js');
-  const world = M.emptyWorld();
-  const room = M.makeRoom(world, { title: 'Imported' }, 1000);
-  M.makeItem(world, room.id, { kind: 'memo', media: 'm1', seconds: 4, at: 0, lane: 0 });
-  const song = { world, roomId: room.id, get room() { return M.roomOf(world, room.id); }, change: async (label, fn) => fn(world, room.id) };
+  // The page's song (song.js on ripple-song: importMidi is its command).
+  const { Song } = await import('./song.js');
+  const song = new Song(new Proxy({ native: false }, { get: (t, k) => (k in t ? t[k] : () => undefined) }));
+  song.newSong('Imported');
+  await song.addClip({ lane: 0, at: 0, media: 'm1', mime: 'audio/wav', seconds: 4, takeName: 'Take 1', text: 'Audio' });
+  const { world } = song;
+  const room = { id: song.roomId };
   const tempo = L.tempoOf({ tempo: { bpm: 100, beats: 3, ramp: true, points: [{ b: 12, bpm: 130 }] } });
   const bytes = writeSmf({ tempo, tracks: [{ name: 'Bass', channel: 0, notes: [{ p: 40, t: 3, d: 1, v: 90 }], cc: { cc1: [[3, 20]] } }, { name: 'Kit', channel: 9, notes: [{ p: 36, t: 0, d: 0.5, v: 100 }] }] });
   const r = await importMidi(song, bytes, 'groove.mid', 0);

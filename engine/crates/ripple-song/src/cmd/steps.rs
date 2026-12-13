@@ -3,11 +3,10 @@
 //! Quantize on Push (notes.js quantize, the piano roll's settings). Duplicate is copyClip,
 //! copySlot and duplicateScene (M29). The JS is the oracle of core/tests/song-place.test.js.
 
-use crate::cmd::clips::midi_clips_of;
 use crate::cmd::place::bar_at;
 use crate::js::{clamp, finite, max, round, to_number, truthy};
 use crate::json::{Obj, Value};
-use crate::lite::{add_midi_clip, update_midi};
+use crate::lite::{add_midi_clip, midi_index, norm_midi_keep, update_midi};
 use crate::obj;
 use crate::session::{session_slot, update_slot};
 use crate::song::{Error, Tx};
@@ -253,6 +252,17 @@ pub fn apply_seq(notes: &[Value], before: Option<&Value>, after: Option<&Value>,
     kept.into_iter().map(Value::Obj).collect()
 }
 
+/// lite.js midiClipsOf on one lane: its MIDI clips, normalised (only those: a song's other
+/// clips aren't read).
+fn lane_clips(tx: &Tx, lane: f64) -> Vec<Obj> {
+    let Some(Value::Arr(a)) = tx.room().get("midi") else { return Vec::new() };
+    a.iter()
+        .filter(|c| truthy(c.get("id")))
+        .filter(|c| clamp(round(finite(c.get("lane"), 0.0)), 0.0, crate::lite::MAX_TRACKS - 1.0) == lane)
+        .map(norm_midi_keep)
+        .collect()
+}
+
 /// `stepPress {lane, open?, t, pitch, step, v}` (surface-app.js steps.press): step `step` of
 /// `pitch` pressed on track `lane`'s clip (the one open in the piano roll, `open`, if it is
 /// that track's; else the one under the playhead at `t` seconds; else a new one-bar clip
@@ -261,7 +271,7 @@ pub fn step_press(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let lane = to_number(c.get("lane"));
     let t = to_number(c.get("t"));
     let open = c.get("open").filter(|o| truthy(Some(o)));
-    let clips: Vec<Obj> = midi_clips_of(tx).into_iter().filter(|m| to_number(m.get("lane")) == lane).collect();
+    let clips = lane_clips(tx, lane);
     let mut clip = open
         .and_then(|o| clips.iter().find(|m| m.get("id") == Some(o)))
         .or_else(|| clips.iter().find(|m| {
@@ -342,7 +352,8 @@ pub fn quantize_notes(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         }
         None => {
             let id = c.get("id").cloned().unwrap_or_default();
-            match midi_clips_of(tx).into_iter().find(|m| m.get("id") == Some(&id)) {
+            let one = midi_index(tx, &id).and_then(|j| tx.room().get("midi")?.as_arr()?.get(j).map(norm_midi_keep));
+            match one {
                 Some(m) => m.get("notes").and_then(Value::as_arr).cloned().unwrap_or_default(),
                 None => return Ok(Value::Null),
             }

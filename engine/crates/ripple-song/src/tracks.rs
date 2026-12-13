@@ -910,13 +910,18 @@ pub fn insert_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let src = Lanes::of_song(tx.song()).t[lane].clone();
     let output = if src.group { Some(lane) } else { src.output };
     for l in at..at + count {
-        let list: Vec<Value> = saved_list(tx)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.get("lane") != Some(&Value::Num(l as f64)))
-            .collect();
-        tx.room_put("tracks", list)?;
+        // (Only when an entry is on that lane: rewriting the whole list for nothing cost a
+        // 500-track song a full copy per new track: M30 songimport.)
+        let here = Value::Num(l as f64);
+        if saved_list(tx).is_none_or(|a| a.iter().any(|t| t.get("lane") == Some(&here))) {
+            let list: Vec<Value> = saved_list(tx)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.get("lane") != Some(&here))
+                .collect();
+            tx.room_put("tracks", list)?;
+        }
         tx.touch(now)?;
         if let Some(o) = output {
             set_track(tx, l, &obj![("output", o as f64)], now)?;

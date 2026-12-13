@@ -32,8 +32,7 @@ import { FACTORY, FACTORY_KIT, applyPreset } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId } from './kit.js';
 import { nativeMissing, separateNative } from './stems-native.js';
 import { contextRange, mergeStems } from './demucs.js';
-import * as M from '../../../core/model.js';
-import { stemPart, stemFields, placeStem, silencePart, clipsInRange, canMerge, stemRows as rowsOf, RATE } from './stemrange.js';
+import { canMerge, stemRows as rowsOf, RATE } from './stemrange.js';
 
 export const STEMS = [['vocals', 'Vocals'], ['drums', 'Drums'], ['bass', 'Bass'], ['other', 'Other']]; // track order, top down
 const QUALITY_KEY = 'ripple:stems-quality';
@@ -46,7 +45,8 @@ const KINDS = {
 };
 
 // A note heard at `t` seconds of a clip's recording (for `d` seconds), in beats from the clip's
-// start on the song's time scale, or null when the clip doesn't play that moment.
+// start on the song's time scale, or null when the clip doesn't play that moment. (The oracle
+// of ripple-song's convertToMidi, core/tests/song-place.test.js; the page asks Rust.)
 export function noteInClip(c, tm, n) {
   const o0 = L.clipOffset(c, n.t), o1 = L.clipOffset(c, n.t + n.d);
   if (o0 < c.offset - 1e-6 || o0 >= c.offset + c.len) return null;
@@ -204,7 +204,8 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
   // time scale) only what of it the range covers.
   async function separateClips(list = audioClips(), { range = null } = {}) {
     if (busy) { toast('Wait for the separation or conversion that is running'); return false; }
-    const parts = list.map((c) => ({ c, part: stemPart(c, range) })).filter((x) => x.part);
+    // The parts to separate (ripple-song's stemParts: stemrange.js's rules, in Rust).
+    const parts = stemParts(list, range).map((part) => ({ c: list.find((c) => c.id === part.id), part })).filter((x) => x.c);
     if (!parts.length) { toast(range ? 'No audio clip plays in the time selection' : 'Select an audio clip to separate'); return false; }
     const lanes = [...new Set(parts.map((x) => x.c.lane))];
     const answer = await ask('separate', range ? 'Separate stems for time selection' : 'Separate to stems', { stems: true, subject: range ? 'the selected part' : 'the part of the clip that plays' });
@@ -242,32 +243,11 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
       return false;
     }
     const label = range ? 'Separate stems for time selection' : parts.length > 1 ? 'Separate clips to stems' : 'Separate to stems';
-    const made = await change(label, (w, roomId) => {
-      const ids = [];
-      // Bottom track first, so inserting below one track doesn't move the ones still to do.
-      for (const lane of [...lanes].sort((a, b) => b - a)) {
-        const at = song.rust({ cmd: 'insertTracks', lane, count: rows.length });
-        if (at == null) continue;
-        const name = L.tracksOf(w, roomId)[lane].name;
-        song.rust(rows.map(([, l], k) => ({ cmd: 'setTrack', lane: at + k, changes: { name: `${name} ${l}`.slice(0, 40) } })));
-        const here = parts.filter((x) => x.c.lane === lane);
-        for (const { c, part } of here) {
-          const item = M.itemOf(w, c.id);
-          const fields = stemFields(item, c, part);
-          rows.forEach(([key, l], k) => {
-            const s = kept.get(`${c.media}:${part.from}:${part.to}`)[key];
-            const stem = L.stemItem(w, c.id, { lane: at + k, media: s.media, seconds: s.seconds, text: `${c.name} (${l})` });
-            if (!stem) return;
-            placeStem(w, stem.id, fields);
-            ids.push(stem.id);
-          });
-        }
-        // The original stops playing what the stems now play: the whole track muted (Live mutes
-        // the clip), or for a time selection only its part, split off and silenced.
-        if (!range) song.rust({ cmd: 'setTrack', lane, changes: { mute: true } });
-        else for (const { c, part } of here) silencePart(w, c, part);
-      }
-      return ids;
+    // One step in Rust (separateStems): the new tracks, the stems placed as the original plays
+    // its part, the original muted or its part silenced.
+    const made = await song.command(label, {
+      cmd: 'separateStems', rows: rows.map(([, l]) => l), range,
+      parts: parts.map(({ c, part }) => ({ id: c.id, stems: rows.map(([key]) => kept.get(`${c.media}:${part.from}:${part.to}`)[key]) })),
     });
     if (made?.length) {
       ui.sel = new Set(made);
@@ -303,25 +283,23 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
       if (b - a < 4800) { toast('The clip is too short to convert'); return false; }
       const out = await run({ job: kind, left: left.slice(a, b), right: right.slice(a, b) }, `Converting ${k.name.toLowerCase()} to MIDI…`);
       if (!out) { toast('Conversion cancelled'); return false; }
-      const tm = L.tempoMapOf(song.room);
-      notes = out.notes.map((n) => noteInClip(c, tm, { ...n, t: n.t + a / 48000 })).filter(Boolean);
+      // Seconds of the recording; Rust's convertToMidi puts them on the song's beats.
+      notes = out.notes.map((n) => ({ ...n, t: n.t + a / 48000 }));
     } catch (err) {
       toast(`Conversion failed: ${err.message}`);
       return false;
     }
     const preset = k.preset();
     if (kind === 'drums') for (const key of Object.keys(SOUND_NAMES)) if (!song.files[mediaId(key)]) await song.addFileAs(mediaId(key), soundWav(key), 'audio/wav');
-    const made = await change(`Convert ${k.name.toLowerCase()} to MIDI`, (w, roomId) => {
-      const lane = song.rust({ cmd: 'insertTracks', lane: c.lane, count: 1 });
-      if (lane == null) return null;
-      song.rust({ cmd: 'setTrack', lane, changes: { name: `${c.name} ${k.name}`.slice(0, 40) } });
-      applyPreset(w, roomId, lane, preset);
-      return L.addMidiClip(w, roomId, { lane, at: c.at, len: c.len, name: `${c.name} (${k.name})`.slice(0, 60), notes });
+    // The track, its name and the clip in Rust (convertToMidi); the instrument preset loaded in
+    // the same step (a track's own instrument isn't a Rust command yet).
+    const made = await song.commandAnd(`Convert ${k.name.toLowerCase()} to MIDI`, { cmd: 'convertToMidi', id: c.id, kind: k.name, notes }, (w, roomId, clip) => {
+      if (clip) applyPreset(w, roomId, clip.lane, preset);
     });
     if (made) {
       ui.sel = new Set([made.id]);
       selectLane?.(made.lane);
-      toast(notes.length ? `${notes.length} note${notes.length === 1 ? '' : 's'} on a new MIDI track` : 'No notes found; the new MIDI clip is empty');
+      toast(made.notes.length ? `${made.notes.length} note${made.notes.length === 1 ? '' : 's'} on a new MIDI track` : 'No notes found; the new MIDI clip is empty');
     }
     return !!made;
   }
@@ -355,8 +333,20 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
   }
 
   const one = () => audioClips().length > 0 && !busy;
+  // The parts of `list` (view clips) a separation takes, within `range` ({ start, end, lanes? })
+  // when given: [{ id, lane, media, name, at, end, from, to }] (Rust's stemParts).
+  function stemParts(list, range = null) {
+    const ids = list.filter((c) => !c.midi && !c.frozen && c.media).map((c) => c.id);
+    if (!ids.length) return [];
+    const r = range ? { start: range.start, end: range.end, ...(range.lanes ? { lanes: [...range.lanes] } : {}) } : null;
+    return song.ask({ ask: 'stemParts', ids, range: r }) || [];
+  }
   // The audio clips the time selection covers (any, selected or not, on its tracks).
-  const rangeClips = () => clipsInRange(ui.clips, ui.range);
+  const rangeClips = () => {
+    if (!ui.range || !(ui.range.end > ui.range.start)) return [];
+    const ids = new Set(stemParts(ui.clips, ui.range).map((p) => p.id));
+    return ui.clips.filter((c) => ids.has(c.id));
+  };
   const commands = [
     { id: 'separate-stems', name: 'Separate to stems: vocals, drums, bass and other on new tracks (the audible part of the selected audio clips)', when: one, run: () => separateClips() },
     { id: 'separate-stems-selection', name: 'Separate stems for time selection: only what the time selection covers of its audio clips, on new tracks', when: () => !busy && rangeClips().length > 0, run: () => separateClips(rangeClips(), { range: { start: ui.range.start, end: ui.range.end } }) },

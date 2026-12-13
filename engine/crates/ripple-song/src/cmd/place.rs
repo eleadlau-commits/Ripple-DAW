@@ -8,7 +8,7 @@
 //! (core/tests/song-place.test.js).
 
 use crate::cmd::clips::{
-    bpm_at, clip_of, clips_of, midi_clips_of, set_clip_envelope, set_crossfade, split_clip,
+    bpm_at, clip_of, midi_clips_of, set_clip_envelope, set_crossfade, split_clip,
     take_groups, Clip, Warp,
 };
 use crate::cmd::time::value_at;
@@ -718,6 +718,17 @@ fn part_clip(part: &Value, tm: &TempoMap) -> (f64, f64, Vec<Value>, Obj) {
     (at, tm.time_at(to) - at, notes, cc)
 }
 
+/// The lanes of lite.js clipsOf's clips, without working out their warps.
+fn clip_lanes(tx: &Tx) -> Vec<f64> {
+    tx.in_room()
+        .into_iter()
+        .map(|i| tx.item(i))
+        .filter(|it| !truthy(it.get("binned")) && it.get("kind") == Some(&s("memo")) && it.get("at").is_some_and(|a| !a.is_null()))
+        .filter(|it| crate::cmd::clips::active_take(it).is_some_and(|t| truthy(t.get("media"))))
+        .map(|it| max(0.0, round(num(it.get("lane"), 0.0))))
+        .collect()
+}
+
 /// `importMidi {lane, tempo?, parts: [{name, first, last, notes, cc}]}` (midifile.js
 /// importMidi's change, the file read by smf.js): the file's tempo map and time signatures
 /// (setTempo), then each part on the next free track from `lane` on (no clips, not a group),
@@ -730,7 +741,7 @@ pub fn import_midi(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     }
     let tm = TempoMap::of_room(tx.room());
     let parts = arr(c.get("parts")).to_vec();
-    let mut used: Vec<f64> = clips_of(tx).iter().map(|c| c.lane).collect();
+    let mut used: Vec<f64> = clip_lanes(tx);
     used.extend(midi_clips_of(tx).iter().map(|c| to_number(c.get("lane"))));
     let routes = Lanes::of_song(tx.song());
     let mut lanes = Vec::new();
@@ -928,4 +939,68 @@ fn warp_move(item: &Value, i: f64, b: Option<&Value>) -> Value {
         out.insert(k.clone(), v.clone());
     }
     Value::Obj(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::json::parse;
+    use crate::Song;
+
+    const NOW: f64 = 1_765_000_000_000.0;
+
+    fn run(s: &mut Song, c: &str) -> crate::Value {
+        s.apply(&parse(c).unwrap()).unwrap()
+    }
+
+    /// Every command of the family, then undone and redone exactly (down to key order).
+    #[test]
+    fn each_command_undoes_and_redoes_exactly() {
+        let mut s = Song::new_song("Place", NOW, 1);
+        run(&mut s, r#"{"cmd":"setTempo","changes":{"bpm":100,"points":[{"b":8,"bpm":140,"ramp":true},{"b":16,"bpm":90}]}}"#);
+        for l in 0..6 {
+            run(&mut s, &format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}"}}}}"#));
+        }
+        for i in 0..6 {
+            run(&mut s, &format!(r#"{{"cmd":"addClip","lane":{},"at":{},"media":"m-{i}","seconds":6,"text":"A{i}","warp":{{"on":true,"bpm":120}}}}"#, i % 3, i));
+        }
+        run(&mut s, r#"{"cmd":"addMidiClip","lane":4,"at":0,"len":2,"notes":[{"p":60,"t":0.1,"d":0.3}]}"#);
+        run(&mut s, r#"{"cmd":"addTakeGroup","lane":5,"at":2,"takes":[{"media":"t1","seconds":4},{"media":"t2","seconds":4}]}"#);
+        let ids: Vec<String> = s.items().iter().map(|i| i.get("id").unwrap().as_str().unwrap().to_string()).collect();
+        let midi = s.room().get("midi").unwrap().as_arr().unwrap()[0].get("id").unwrap().as_str().unwrap().to_string();
+        let group = s.items().iter().find_map(|i| i.get("takeGroup")).unwrap().as_str().unwrap().to_string();
+        let a = &ids[0];
+        let b = &ids[1];
+        let cmds = [
+            format!(r#"{{"cmd":"separateStems","rows":["Drums","Bass"],"parts":[{{"id":"{a}","stems":[{{"media":"s1","seconds":4}},{{"media":"s2","seconds":4}}]}}]}}"#),
+            format!(r#"{{"cmd":"separateStems","rows":["Drums"],"range":{{"start":0.5,"end":2}},"parts":[{{"id":"{b}","stems":[{{"media":"s3","seconds":2}}]}}]}}"#),
+            r#"{"cmd":"bounceToNewTrack","sources":[{"lane":1,"media":"b","seconds":9,"start":0,"segments":[{"at":0,"end":2,"name":"X"},{"at":3,"end":5,"name":""}]}]}"#.to_string(),
+            r#"{"cmd":"placeBounce","lane":3,"media":"b","seconds":9,"start":0,"segments":[{"at":1,"end":2,"name":"X"}],"shift":2}"#.to_string(),
+            format!(r#"{{"cmd":"layoutBounce","id":"{b}","from":0,"seconds":8,"segments":[{{"at":1,"end":2,"name":"Y"}},{{"at":3,"end":4,"name":"Y"}}]}}"#),
+            format!(r#"{{"cmd":"addBounceTake","group":"{group}","media":"k","seconds":4}}"#),
+            r#"{"cmd":"importMidi","lane":0,"tempo":{"bpm":111},"parts":[{"name":"P","first":1,"last":6,"notes":[{"p":40,"t":1,"d":1,"v":90}],"cc":{"cc1":[[1,3],[2,9]]}}]}"#.to_string(),
+            format!(r#"{{"cmd":"convertToMidi","id":"{a}","kind":"Melody","notes":[{{"p":60,"t":0.5,"d":0.5,"v":100}}]}}"#),
+            r#"{"cmd":"stepPress","lane":4,"t":0.5,"pitch":38,"step":2,"v":90}"#.to_string(),
+            r#"{"cmd":"stepPress","lane":2,"t":30,"pitch":36,"step":0,"v":90}"#.to_string(),
+            format!(r#"{{"cmd":"quantizeNotes","id":"{midi}","grid":0.25,"end":true}}"#),
+        ];
+        for c in &cmds {
+            let before = s.snapshot();
+            let out = run(&mut s, c);
+            assert!(!out.is_null(), "{c} did something");
+            let after = s.snapshot();
+            assert_ne!(before, after, "{c} changed the song");
+            s.undo();
+            assert_eq!(s.snapshot(), before, "{c} undone");
+            s.redo();
+            assert_eq!(s.snapshot(), after, "{c} redone");
+        }
+    }
+
+    #[test]
+    fn bounce_names_and_span_warps() {
+        assert_eq!(super::bounce_name(Some(&crate::Value::from("  Bass "))), "Bass (Bounce)");
+        assert_eq!(super::bounce_name(None), "(Bounce)");
+        let room = crate::obj![("tempo", crate::obj![("bpm", 120.0)])];
+        assert_eq!(super::span_warp(&room, 1.0, 4.0), (120.0, None));
+    }
 }
