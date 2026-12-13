@@ -11,6 +11,7 @@ use crate::model::update_item;
 use crate::obj;
 use crate::song::{err, Error, List, Root, Tx};
 use crate::tempo::TempoMap;
+use crate::time::{beats16, meter_beats, meter_unit};
 
 pub fn label(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
@@ -39,26 +40,6 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Option<Result<Value, 
 
 // ---- The tempo (lite.js tempoOf, barAt, barBeatOf) ----
 
-const METER_UNITS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
-fn meter_unit(u: Option<&Value>) -> f64 {
-    let v = num(u, 4.0);
-    if v.is_nan() || v <= 0.0 {
-        return 4.0;
-    }
-    METER_UNITS.iter().fold(4.0, |best, &x| {
-        if (x / v).log2().abs() < (best / v).log2().abs() {
-            x
-        } else {
-            best
-        }
-    })
-}
-fn meter_beats(b: Option<&Value>) -> f64 {
-    clamp(round(num(b, 4.0)), 1.0, 32.0)
-}
-fn beats16(b: f64) -> f64 {
-    round(b * 16.0) / 16.0
-}
 fn arr(v: Option<&Value>) -> &[Value] {
     v.and_then(Value::as_arr).map(Vec::as_slice).unwrap_or(&[])
 }
