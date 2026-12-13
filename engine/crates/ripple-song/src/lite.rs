@@ -946,3 +946,25 @@ fn seq_of(x: Option<&Value>, keep: bool) -> Option<Value> {
     }
     Some(Value::Obj(seq))
 }
+
+// ---- Helpers other modules ask for (added for src/cmd/clips.rs, M29 songclips) ----
+
+/// lite.js isGroupLane for any value (a lane that isn't a whole number is no group).
+pub fn is_group(tx: &Tx, lane: f64) -> bool {
+    is_group_lane(tx, lane)
+}
+
+/// lite.js envLoopOf.
+pub fn env_loop(v: Option<&Value>) -> Option<f64> {
+    env_loop_of(v)
+}
+
+/// lite.js ccLanesOf.
+pub fn cc_lanes(cc: Option<&Value>) -> Obj {
+    cc_lanes_of(cc)
+}
+
+/// The index of MIDI clip `id` in room.midi.
+pub fn midi_index(tx: &Tx, id: &Value) -> Option<usize> {
+    midi_pos(tx, id)
+}

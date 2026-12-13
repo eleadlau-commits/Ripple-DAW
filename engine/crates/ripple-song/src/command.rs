@@ -52,7 +52,9 @@ pub fn label_of(cmd: &str) -> &str {
         "removeItem" => "Delete",
         "addMarker" => "Add section",
         "addComment" => "Comment",
-        c => c,
+        c => crate::cmd::clips::label(c)
+            .or_else(|| crate::cmd::time::label(c))
+            .unwrap_or(c),
     }
 }
 
@@ -400,7 +402,15 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
             }
             Value::Arr(out)
         }
-        other => return err(format!("unknown command {other:?}")),
+        other => {
+            if let Some(r) = crate::cmd::clips::exec(tx, other, c, now) {
+                return r;
+            }
+            if let Some(r) = crate::cmd::time::exec(tx, other, c, now) {
+                return r;
+            }
+            return err(format!("unknown command {other:?}"));
+        }
     })
 }
 
