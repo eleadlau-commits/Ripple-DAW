@@ -13,6 +13,7 @@
 //! * Boom is a two-pole resonator (J. O. Smith, "Introduction to Digital Filters", 2007, "The
 //!   Two-Pole Resonator"), its pole radius set from the decay time: r = 10^(-3 / (T60 fs)).
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::devices::Curve;
 use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
 use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction};
@@ -30,10 +31,48 @@ pub const CODE: u16 = 17;
 /// How many numbers its settings take.
 pub const FLOATS: usize = DRUM_BUSS_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/drumBuss.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 17,
+    key: "drumBuss",
+    name: "Drum Buss",
+    role: Role::Audio,
+    about: "Made for drum groups: trim, a compressor, drive (soft, medium or hard), crunch, damping and transients. Boom adds a low resonance tuned to the kick, with its own frequency and decay.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("trim", "Trim", -36.0, 12.0, 0.0, ""),
+        Field::flag("comp", "Comp", true),
+        Field::linear("drive", "Drive", 0.0, 1.0, 0.2, "")
+            .param("Drum Buss drive"),
+        Field::choice("driveType", "Drive type", &["soft", "medium", "hard"], 0),
+        Field::linear("crunch", "Crunch", 0.0, 1.0, 0.0, "")
+            .param("Drum Buss crunch"),
+        Field::log("damp", "Damp", 500.0, 20000.0, 20000.0, "Hz")
+            .param("Drum Buss damp"),
+        Field::linear("transients", "Transients", -1.0, 1.0, 0.0, "")
+            .param("Drum Buss transients"),
+        Field::linear("boom", "Boom", 0.0, 1.0, 0.0, "")
+            .param("Drum Buss boom"),
+        Field::linear("boomFreq", "Boom freq", 30.0, 120.0, 55.0, ""),
+        Field::linear("boomDecay", "Boom decay", 0.0, 1.0, 0.4, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Drum Buss dry/wet"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+    ],
+    presets: &[
+        ("Punchy Kit", &[("drive", Value::Num(0.3)), ("crunch", Value::Num(0.15)), ("transients", Value::Num(0.4)), ("boom", Value::Num(0.25)), ("boomFreq", Value::Num(55.0))]),
+        ("Crushed Room", &[("driveType", Value::Name("hard")), ("drive", Value::Num(0.8)), ("crunch", Value::Num(0.6)), ("damp", Value::Num(6000.0)), ("transients", Value::Num(-0.3)), ("mix", Value::Num(0.7))]),
+        ("808 Boom", &[("drive", Value::Num(0.15)), ("boom", Value::Num(0.6)), ("boomFreq", Value::Num(45.0)), ("boomDecay", Value::Num(0.7))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "drumBuss", FLOATS, Role::Audio, |m| {
     Box::new(DrumBussUnit(DrumBuss::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

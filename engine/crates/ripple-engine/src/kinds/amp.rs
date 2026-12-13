@@ -19,6 +19,7 @@
 //! * the power stage is a gentler clipper driven by `volume`, and `presence` is a high shelf
 //!   after it.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::fx2::flush;
@@ -33,10 +34,54 @@ pub const CODE: u16 = 25;
 /// How many numbers its settings take.
 pub const FLOATS: usize = AMP_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/amp.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 25,
+    key: "amp",
+    name: "Amp",
+    role: Role::Audio,
+    about: "A guitar amp: clean, boost, blues, rock, lead, heavy or bass, with gain, bass, middle, treble, presence and volume. Put a Cabinet after it for the speaker’s sound.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("model", "Model", &["clean", "boost", "blues", "rock", "lead", "heavy", "bass"], 0),
+        Field::linear("gain", "Gain", 0.0, 1.0, 0.5, "")
+            .param("Amp gain"),
+        Field::linear("bass", "Bass", 0.0, 1.0, 0.5, "")
+            .param("Amp bass"),
+        Field::linear("middle", "Middle", 0.0, 1.0, 0.5, "")
+            .param("Amp middle"),
+        Field::linear("treble", "Treble", 0.0, 1.0, 0.5, "")
+            .param("Amp treble"),
+        Field::linear("presence", "Presence", 0.0, 1.0, 0.5, "")
+            .param("Amp presence"),
+        Field::linear("volume", "Volume", 0.0, 1.0, 0.5, "")
+            .param("Amp volume"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Amp dry/wet"),
+    ],
+    presets: &[
+        ("Clean Sparkle", &[("model", Value::Name("clean")), ("gain", Value::Num(0.3)), ("treble", Value::Num(0.7)), ("presence", Value::Num(0.6))]),
+        ("Blues Crunch", &[("model", Value::Name("blues")), ("gain", Value::Num(0.6)), ("middle", Value::Num(0.7))]),
+        ("Rock Rhythm", &[("model", Value::Name("rock")), ("gain", Value::Num(0.65)), ("bass", Value::Num(0.6)), ("treble", Value::Num(0.6))]),
+        ("Lead Sustain", &[("model", Value::Name("lead")), ("gain", Value::Num(0.85)), ("middle", Value::Num(0.65)), ("presence", Value::Num(0.6))]),
+        ("Heavy Chug", &[("model", Value::Name("heavy")), ("gain", Value::Num(0.9)), ("bass", Value::Num(0.7)), ("middle", Value::Num(0.3))]),
+        ("Bass Grit", &[("model", Value::Name("bass")), ("gain", Value::Num(0.45)), ("bass", Value::Num(0.7))]),
+    ],
+    round_trip: Some(|v| {
+        AmpSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "amp", FLOATS, Role::Audio, |m| {
     Box::new(AmpUnit(Amp::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

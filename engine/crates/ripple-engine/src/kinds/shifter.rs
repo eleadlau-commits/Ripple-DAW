@@ -16,6 +16,7 @@
 //!   right channel the other way. Feedback sends the output back in (the barber-pole effect).
 //! * **Ring** multiplies by a sine: both sidebands.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::db_to_gain;
 use crate::fx2::flush;
@@ -30,10 +31,44 @@ pub const CODE: u16 = 19;
 /// How many numbers its settings take.
 pub const FLOATS: usize = SHIFTER_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/shifter.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 19,
+    key: "shifter",
+    name: "Shifter",
+    role: Role::Audio,
+    about: "Shifts pitch, frequency or ring modulates. Pitch mode transposes up to two octaves; Frequency mode moves every partial by the same hertz, for metallic sounds. Feedback and an LFO add motion.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("mode", "Mode", &["pitch", "frequency", "ring"], 0),
+        Field::linear("pitch", "Pitch", -24.0, 24.0, 7.0, "st")
+            .param("Shifter pitch"),
+        Field::linear("fine", "Fine", -50.0, 50.0, 0.0, ""),
+        Field::linear("window", "Window", 10.0, 100.0, 50.0, ""),
+        Field::linear("freq", "Frequency", -5000.0, 5000.0, 100.0, "Hz")
+            .param("Shifter frequency"),
+        Field::flag("wide", "Wide", false),
+        Field::linear("feedback", "Feedback", 0.0, 0.95, 0.0, ""),
+        Field::linear("lfoAmount", "Lfo amount", 0.0, 1.0, 0.0, ""),
+        Field::linear("lfoRate", "Lfo rate", 0.01, 20.0, 0.5, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Shifter dry/wet"),
+    ],
+    presets: &[
+        ("Octave Up", &[("mode", Value::Name("pitch")), ("pitch", Value::Num(12.0)), ("mix", Value::Num(0.5))]),
+        ("Fifth Below", &[("mode", Value::Name("pitch")), ("pitch", Value::Num(-7.0)), ("mix", Value::Num(0.4))]),
+        ("Barber Pole", &[("mode", Value::Name("frequency")), ("freq", Value::Num(2.0)), ("feedback", Value::Num(0.6)), ("mix", Value::Num(0.5))]),
+        ("Ring Bells", &[("mode", Value::Name("ring")), ("freq", Value::Num(440.0)), ("lfoAmount", Value::Num(0.2)), ("lfoRate", Value::Num(0.3)), ("mix", Value::Num(0.6))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "shifter", FLOATS, Role::Audio, |m| {
     shifter_unit_at(m.sample_rate)
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

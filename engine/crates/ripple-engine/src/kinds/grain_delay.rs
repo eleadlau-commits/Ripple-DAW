@@ -14,6 +14,7 @@
 //! cosine made by a two-term recurrence (no per-sample `sin`). The tape is made with the device;
 //! nothing is allocated while it runs.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{soft_clip, Clock};
 use crate::fx2::{flush, read_ring, Noise};
@@ -28,10 +29,52 @@ pub const CODE: u16 = 24;
 /// How many numbers its settings take.
 pub const FLOATS: usize = GRAIN_DELAY_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/grainDelay.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 24,
+    key: "grainDelay",
+    name: "Grain Delay",
+    role: Role::Audio,
+    about: "A delay cut into small grains, each one transposed. Pitch sets the shift, Random and Spray add chaos, and Frequency how many grains there are. Feedback builds rising or falling clouds.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("sync", "Sync", false),
+        Field::linear("beats", "Beats", 0.125, 2.0, 0.5, ""),
+        Field::log("time", "Time", 1.0, 2000.0, 100.0, "ms")
+            .param("Grain Delay time"),
+        Field::log("freq", "Frequency", 1.0, 150.0, 60.0, "Hz")
+            .param("Grain Delay frequency"),
+        Field::linear("pitch", "Pitch", -36.0, 12.0, 0.0, "st")
+            .param("Grain Delay pitch"),
+        Field::linear("random", "Random pitch", 0.0, 1.0, 0.0, "")
+            .param("Grain Delay random pitch"),
+        Field::linear("spray", "Spray", 0.0, 500.0, 20.0, "ms")
+            .param("Grain Delay spray"),
+        Field::linear("feedback", "Feedback", 0.0, 0.95, 0.3, "")
+            .param("Grain Delay feedback"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.5, "")
+            .param("Grain Delay dry/wet"),
+    ],
+    presets: &[
+        ("Shimmer", &[("pitch", Value::Num(12.0)), ("spray", Value::Num(30.0)), ("feedback", Value::Num(0.6)), ("freq", Value::Num(40.0)), ("mix", Value::Num(0.35))]),
+        ("Octave Down Cloud", &[("pitch", Value::Num(-12.0)), ("spray", Value::Num(200.0)), ("random", Value::Num(0.1)), ("freq", Value::Num(20.0)), ("feedback", Value::Num(0.4))]),
+        ("Granular Smear", &[("time", Value::Num(250.0)), ("spray", Value::Num(500.0)), ("random", Value::Num(0.4)), ("freq", Value::Num(100.0))]),
+        ("Synced Sparkle", &[("sync", Value::Flag(true)), ("beats", Value::Num(0.75)), ("pitch", Value::Num(7.0)), ("random", Value::Num(0.2)), ("feedback", Value::Num(0.5))]),
+    ],
+    round_trip: Some(|v| {
+        GrainDelaySettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "grainDelay", FLOATS, Role::Audio, |m| {
     Box::new(GrainDelayUnit(Box::new(GrainDelay::at_rate(m.sample_rate))))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

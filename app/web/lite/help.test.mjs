@@ -263,6 +263,7 @@ const MERGED = {
   M29: [
     ['fixes29 W1 Track Delay', /Track Delay, as in Live/],
     ['fixes29 M28 referee bugs', /Configure Mixer's ticked sections can be read/],
+    ['legacymf The legacy kinds\' manifests', /built-in instruments' parameters are written once/],
   ],
 };
 
