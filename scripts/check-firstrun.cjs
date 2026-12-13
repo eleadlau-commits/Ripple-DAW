@@ -122,7 +122,7 @@ module.exports = async function checkFirstRun(browser, url, errors) {
     assert.ok(over.top >= over.head && (over.mix == null || over.bottom <= over.mix + 1), `the Session's note is over the slots (${JSON.stringify(over)})`);
     await page.evaluate(() => ripple.commands.run('session'));
     await page.waitForFunction(() => !document.querySelector('[data-empty="session"]'));
-    await page.evaluate(async () => { for (const d of ripple.song.tracks()[0].devices) await ripple.song.change('Remove', (w, r) => ripple.L.deleteDevice(w, r, 0, d.id)); });
+    await page.evaluate(async () => { for (const d of ripple.song.tracks()[0].devices) await ripple.testEdit('Remove', (w, r) => ripple.L.deleteDevice(w, r, 0, d.id)); });
     await page.waitForSelector('#devices [data-empty="chain"]');
     await page.evaluate(() => ripple.song.undo());
     await page.waitForFunction(() => !document.querySelector('#devices [data-empty="chain"]'));

@@ -9,17 +9,8 @@ export function setUp(song, fn) {
   return out;
 }
 
-// A JS oracle's edit (`fn(world, roomId)`, core/lite.js's functions: random-song.js EDITS) made
-// on a copy and handed to Rust whole as one undoable step (`replace`: the fewest edits that make
-// the song the copy), for tests whose subject is undo, redo and the engine's sync, not the edit.
-// Resolves with what `fn` returned.
-export async function jsEdit(song, label, fn) {
-  const w = JSON.parse(JSON.stringify({ format: 2, rooms: song.world.rooms, items: song.world.items, links: song.world.links, comments: song.world.comments }));
-  const out = fn(w, song.roomId);
-  const plain = JSON.parse(JSON.stringify({ room: w.rooms[0], items: w.items, links: w.links, comments: w.comments }));
-  await song.command(label, { cmd: 'replace', ...plain });
-  return out;
-}
+export { jsEdit } from './testedit.js';
+import { jsEdit } from './testedit.js';
 
 // random-song.js EDITS as the page makes them: the track edits that renumber (insert, delete,
 // move, group, ungroup) as their Rust commands (whose answers renumber what the engine holds in

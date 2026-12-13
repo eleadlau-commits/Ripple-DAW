@@ -2,6 +2,7 @@
 
 import { EngineLink, RATE } from './engine.js';
 import { NativeLink, isNative } from './native.js';
+import { jsEdit } from './testedit.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, gridStep, tempoRange, tempoY, tempoAtY } from './view.js';
@@ -3159,5 +3160,5 @@ if (new URLSearchParams(location.search).has('demo')) {
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
+window.ripple = { testEdit: (label, fn) => jsEdit(song, label, fn), song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
 window.ripple.layout = barLayout;

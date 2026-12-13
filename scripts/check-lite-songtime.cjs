@@ -61,7 +61,7 @@ async function checkSongTime(browser, url, errors) {
     const slot = await p.evaluate(async () => {
       const s = ripple.song, L = ripple.L;
       const lane = 6;
-      await s.change('Instrument', (w, r) => L.setTrack(w, r, lane, { instrument: L.synthOf(null) }));
+      await ripple.testEdit('Instrument', (w, r) => L.setTrack(w, r, lane, { instrument: L.synthOf(null) }));
       const scene = L.sessionOf(s.room).scenes.at(-1).id;
       await s.command('New MIDI clip', { cmd: 'newSlot', lane, scene, kind: 'midi' });
       // Notes go on instrument tracks only (lite.rs lane_kind): a copy onto an audio track is refused.
