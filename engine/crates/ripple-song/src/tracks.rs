@@ -270,32 +270,15 @@ fn sort_by_lane(list: &mut [Value]) {
 
 /// Makes the saved tracks `list` (updateRoom's `{ tracks }`), entry by entry where it can.
 fn put_tracks(tx: &mut Tx, list: Vec<Value>) -> Result<(), Error> {
-    let was = saved_list(tx).cloned();
-    match was {
-        Some(was) => put_list(tx, "tracks", &was, list),
-        None => tx.room_put("tracks", list),
-    }
-}
-
-/// An entry of a room list made `v` from `was`: field by field when it keeps its fields in their
-/// order (a renumbering changes a lane or a route, not the track's settings: the ops stay small),
-/// else whole.
-fn put_entry(tx: &mut Tx, key: &str, i: usize, was: &Value, v: Value) -> Result<(), Error> {
-    if *was == v {
-        return Ok(());
-    }
-    if let (Value::Obj(a), Value::Obj(b)) = (was, &v) {
-        if a.keys().eq(b.keys()) {
-            let path = [Seg::Key(key.into()), Seg::Idx(i)];
-            for (k, x) in b.iter() {
-                if a.get(k) != Some(x) {
-                    tx.put(Root::Room, &path, k, x.clone())?;
-                }
+    match saved_list(tx).map(|l| l.len()) {
+        Some(n) if n == list.len() => {
+            for (i, v) in list.into_iter().enumerate() {
+                tx.arr_set(Root::Room, &tracks_path(), i, v)?;
             }
-            return Ok(());
+            Ok(())
         }
+        _ => tx.room_put("tracks", list),
     }
-    tx.arr_set(Root::Room, &[Seg::Key(key.into())], i, v)
 }
 
 /// lite.js setTrack for the mixer and routing fields (`group` too, inside this module): the
@@ -651,7 +634,9 @@ fn put_list(tx: &mut Tx, key: &str, was: &[Value], next: Vec<Value>) -> Result<(
         return tx.room_put(key, next);
     }
     for (i, v) in next.into_iter().enumerate() {
-        put_entry(tx, key, i, &was[i], v)?;
+        if was[i] != v {
+            tx.arr_set(Root::Room, &[Seg::Key(key.into())], i, v)?;
+        }
     }
     Ok(())
 }
