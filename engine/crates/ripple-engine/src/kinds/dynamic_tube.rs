@@ -19,6 +19,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::fx::db_to_gain;
@@ -31,9 +32,51 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 89;
 pub const FLOATS: usize = TUBE_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/dynamicTube.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 89,
+    key: "dynamicTube",
+    name: "Dynamic Tube",
+    role: crate::chain::Role::Audio,
+    about: "Tube-style saturation whose bias moves with the input level. Tube A stays clean until it is pushed hard, B bends sooner, C is rough. Bias pushes the curve off centre, Envelope makes the level move the bias, and Tone tilts the result brighter or darker.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("drive", "Drive", -12.0, 36.0, 6.0, "dB")
+            .param("Dynamic Tube drive"),
+        Field::choice("tube", "Tube", &["a", "b", "c"], 0),
+        Field::linear("bias", "Bias", 0.0, 1.0, 0.3, "%")
+            .param("Dynamic Tube bias"),
+        Field::linear("envelope", "Envelope", -3.0, 3.0, 0.0, "")
+            .param("Dynamic Tube envelope"),
+        Field::linear("attack", "Attack", 0.1, 1000.0, 10.0, ""),
+        Field::linear("release", "Release", 1.0, 3000.0, 200.0, ""),
+        Field::linear("tone", "Tone", -1.0, 1.0, 0.0, "")
+            .param("Dynamic Tube tone"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, "dB")
+            .param("Dynamic Tube output"),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Dynamic Tube dry/wet"),
+    ],
+    presets: &[
+        ("Warm Glow", &[("tube", Value::Name("a")), ("drive", Value::Num(9.0)), ("bias", Value::Num(0.4)), ("tone", Value::Num(-0.2))]),
+        ("Breathing Drums", &[("tube", Value::Name("b")), ("drive", Value::Num(12.0)), ("bias", Value::Num(0.1)), ("envelope", Value::Num(2.0)), ("attack", Value::Num(5.0)), ("release", Value::Num(120.0))]),
+        ("Rattle", &[("tube", Value::Name("c")), ("drive", Value::Num(18.0)), ("bias", Value::Num(0.7)), ("output", Value::Num(-6.0))]),
+        ("Clean Until Loud", &[("tube", Value::Name("a")), ("drive", Value::Num(4.0)), ("bias", Value::Num(0.0)), ("envelope", Value::Num(1.5))]),
+        ("Parallel Grit", &[("tube", Value::Name("c")), ("drive", Value::Num(24.0)), ("mix", Value::Num(0.35)), ("output", Value::Num(-6.0))]),
+    ],
+    check: Check {
+        card: "dynamic-tube",
+        heard: &[("drive", Value::Num(36.0)), ("tube", Value::Name("c")), ("output", Value::Num(-24.0))],
+    },
+    round_trip: Some(|v| TubeSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "dynamicTube", FLOATS, Role::Audio, |m| {
     Box::new(DynamicTubeUnit(DynamicTube::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Dynamic Tube (C, +18 dB, envelope)", || {
     TubeSettings {
         tube: TubeKind::C,

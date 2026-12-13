@@ -10,9 +10,10 @@ The reference is **Auto Pan**, which lives this way:
 
 | Where | File | What it holds |
 |---|---|---|
-| Engine | `engine/crates/ripple-engine/src/kinds/auto_pan.rs` | the DSP, its `Unit`, its `KINDS` entry (code, name, floats, maker, bench row) |
+| Engine | `engine/crates/ripple-engine/src/kinds/auto_pan.rs` | the DSP, its `Unit`, its `MANIFEST` (every field, parameter, preset, about) and its `KINDS` entry (code, name, floats, maker, bench row) |
 | Engine registry | `engine/crates/ripple-engine/src/kinds.rs` | `devices: [auto_pan, ...]` (one line) |
-| Page | `core/devices/auto-pan.js` | settings maker, kind (code, layout, parameters), card, factory presets, check-lite hints |
+| Page (generated) | `core/devices/generated/autoPan.js` | from the manifest: settings maker, kind (code, layout, parameters), factory presets, check-lite hints, about |
+| Page | `core/devices/auto-pan.js` | the card and its picture's arithmetic, spreading the generated module |
 | Page registry | `core/devices/index.js` | `import './auto-pan.js';` (one line) |
 
 What you get for free once those two lines are in: the device is in the "+" menu and the browser
@@ -173,7 +174,66 @@ audio thread whenever its key changes and hands it over with `Command::SetInstru
 (`Instrument::give`); what it lets go of comes back to be freed. `kinds/pd_instrument.rs` is the
 example.
 
+### Its manifest (M28)
+
+Everything about a device that is data is written once, as a `const` beside its DSP
+([`ripple_device_sdk::Manifest`], `docs/device-sdk.md`), and the kind points at it:
+
+```rust
+pub const MANIFEST: Manifest = Manifest {
+    code: 22,
+    key: "autoPan",                 // the page's saved `kind`: never change
+    name: "Auto Pan",
+    role: Role::Audio,
+    about: "Moves the sound between left and right ...",
+    fields: &[                      // from_floats order; only ever added at the end
+        Field::flag("on", "On", false),
+        Field::linear("amount", "Amount", 0.0, 1.0, 0.5, "%").param("Auto Pan amount"),
+        Field::choice("shape", "Shape", &["sine", "triangle", /* ... */], 0),
+        Field::log("rate", "Rate", 0.01, 40.0, 1.0, "Hz").param("Auto Pan rate"),
+        // ...
+    ],
+    presets: &[("Eighth Note Pan", &[("beats", Value::Num(0.5)), ("amount", Value::Num(0.8))])],
+    check: Check { card: "autopan", heard: &[("amount", Value::Num(1.0)), /* ... */] },
+    round_trip: Some(|v| AutoPanSettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |m| ..)
+    .manifest(&MANIFEST)];
+```
+
+An instrument's goes on both its `InstrumentInfo` (`InstrumentInfo::new(..).manifest(&M)` or
+`manifest: Some(&M)`) and its parameters' holder (`KindInfo::instrument_params(..).manifest(&M)`),
+with the holder's code and `Role::Params`. Then `cargo run -p ripple-engine --example manifests`
+(`scripts/build-web.sh` runs it) writes `core/devices/generated/<key>.js`;
+`tests/manifests.rs` fails if a module is out of date or the manifest disagrees with the kind
+or its settings struct (defaults round-trip, out-of-range numbers come back held to the
+field's range).
+
+A field says how the page saves it (`Saved`): `Plain` (numbers held to the range, switches,
+choice names), `Truthy` (`v == null ? d : !!v`), `StrictFlag`, `NumericChoice` (saved as its
+number, 24 not '24'), `TextChoice` (read as text: 48 finds '48'), `OneOf(&[..])` (one of these
+numbers, sent as itself), `Counter` (a press count) and `Computed` (a number the page's own
+`floats` works out: a sidechain key, a patch's hash; not saved). `extra` holds saved settings
+that are not engine numbers; `saved_order` and `param_order` keep the page's key and parameter
+order where it differs from the fields'.
+
 ## 2. The page: `core/devices/<name>.js`
+
+With a manifest, the module spreads its generated kind and adds only what isn't data:
+
+```js
+import { registerDevice } from './registry.js';
+import generated, { settingsOf } from './generated/autoPan.js';
+
+export const autoPanOf = settingsOf;     // what other modules import
+export default registerDevice({ ...generated, card });
+```
+
+What the generated module can't say stays by hand beside it: a range that follows another
+field (`autoShiftOf`: high above low), saved settings that aren't numbers (a modulator's `maps`,
+a Pd patch, a drawn shape's points, an interface channel's name), a `floats(x, ctx, v)` hook,
+`paramName`, cards and pictures. Written in full, a module is:
 
 ```js
 import { registerDevice, kp, num, clamp, pick, LFO_SHAPES } from './registry.js';
@@ -226,7 +286,10 @@ Then one line in `core/devices/index.js`: `import './your-device.js';`.
 ### An instrument on the page
 
 An instrument is a module too (`core/devices/tension.js` is the example), registered with
-`registerInstrument` and imported by one line in `core/devices/index.js`:
+`registerInstrument` and imported by one line in `core/devices/index.js`. With a manifest it is
+`registerInstrument({ ...generated, order: 9, presetId: 'fpt', presetTags: '...' })`: the
+generated entry has its key, name, code, about, tags, `of`, `floats`, `device` (holder code,
+layout, parameters), presets and check. Written in full:
 
 ```js
 import { registerInstrument, kp } from './registry.js';

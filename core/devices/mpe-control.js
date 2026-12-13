@@ -6,31 +6,17 @@
 //
 // Sources: the "MPE Control" section of Ableton's public Live 12 manual (no code).
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/mpeControl.js';
 import { modMapsOf } from '../sound4.js';
 import { cardOf, drawCurve, pct, ms, ccName, signed } from './kit6.js';
 import { expressionShape } from './expression-control.js';
 
-export const MPE_SOURCES = ['pressure', 'slide', 'bend'];
+export const MPE_SOURCES = LISTS.source;
 const SOURCE_NAMES = { pressure: 'Pressure', slide: 'Slide', bend: 'Bend' };
 
-export function mpeControlOf(x) {
-  const unit = (v, d) => clamp(num(v, d), 0, 1);
-  return {
-    on: x?.on !== false,
-    pressCurve: clamp(num(x?.pressCurve, 0), -1, 1),
-    pressMin: unit(x?.pressMin, 0),
-    pressMax: unit(x?.pressMax, 1),
-    slideCurve: clamp(num(x?.slideCurve, 0), -1, 1),
-    slideMin: unit(x?.slideMin, 0),
-    slideMax: unit(x?.slideMax, 1),
-    bend: clamp(num(x?.bend, 1), -2, 2),
-    source: pick(MPE_SOURCES, x?.source, 'slide'),
-    smooth: clamp(num(x?.smooth, 10), 0, 2000),
-    cc: Math.round(clamp(num(x?.cc, 0), 0, 127)),
-    maps: modMapsOf(x?.maps),
-  };
-}
+// The manifest's fields, and the modulator's mappings (the page's own list).
+export const mpeControlOf = (x) => ({ ...settingsOf(x), maps: modMapsOf(x?.maps) });
 
 function card(kit) {
   return cardOf(kit, 'MPE Control', 'mpe-control', (x, k, { commit, t }) => [
@@ -56,24 +42,10 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'mpeControl',
-  about: 'Reshapes each note’s own expression on its way to the instrument: a curve and a range for MPE pressure and slide, and a scale for each note’s bend. It is also a modulator: the latest note’s expression can move mapped controls or send a CC.',
+  ...generated,
   kind: {
-    code: 43, name: 'MPE Control', role: 'midi', modulator: true, settings: (x) => mpeControlOf(x),
-    // MpeSettings::from_floats order.
-    layout: ['on', 'pressCurve', 'pressMin', 'pressMax', 'slideCurve', 'slideMin', 'slideMax', 'bend', ['source', MPE_SOURCES], 'smooth', 'cc'],
-    params: [
-      kp('pressCurve', 'MPE Control pressure curve', -1, 1), kp('pressMin', 'MPE Control pressure min', 0, 1), kp('pressMax', 'MPE Control pressure max', 0, 1),
-      kp('slideCurve', 'MPE Control slide curve', -1, 1), kp('slideMin', 'MPE Control slide min', 0, 1), kp('slideMax', 'MPE Control slide max', 0, 1),
-      kp('bend', 'MPE Control bend', -2, 2),
-    ],
+    ...generated.kind,
+    settings: (x) => mpeControlOf(x),
   },
   card,
-  check: { card: 'mpe-control' },
-  presets: [
-    ['Gentle Pressure', { pressCurve: -0.5 }],
-    ['Slide Half Range', { slideMin: 0.25, slideMax: 0.75 }],
-    ['No Bend', { bend: 0 }],
-    ['Inverted Slide', { slideMin: 1, slideMax: 0 }],
-  ],
 });

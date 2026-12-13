@@ -3,6 +3,10 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- Every device's settings, ranges, parameters and presets are now written once, in the engine, and the page's device data is made from them (nothing changes in your songs).
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.

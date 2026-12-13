@@ -5,17 +5,14 @@
 //
 //   cvLfo { the LFO's fields (wave, sync, rate, beats, amount, offset (phase), jitter, smooth,
 //     invert, maps), level (V, 0..10), cvOffset (V), bipolar, out (output 1.., 0 none) }
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num } from './registry.js';
+import generated, { settingsOf } from './generated/cvLfo.js';
 import { lfoOf, modLfoAt, LFO_WAVES, MOD_BEATS } from '../sound4.js';
-import { channelOf, channelPick, volts, pct, desktopNote, reading, boardSlot, lay, rateKnob, voltPicture } from './cv-card.js';
+import { channelPick, volts, pct, desktopNote, reading, boardSlot, lay, rateKnob, voltPicture } from './cv-card.js';
 
-export function cvLfoOf(x) {
-  return {
-    ...lfoOf(x), on: x?.on !== false,
-    level: clamp(num(x?.level, 5), 0, 10), cvOffset: clamp(num(x?.cvOffset, 0), -10, 10),
-    bipolar: x?.bipolar !== false, out: channelOf(x?.out),
-  };
-}
+// The modulator's own settings and mappings (sound4.js lfoOf, shared with the legacy one), then
+// the manifest's fields.
+export const cvLfoOf = (x) => ({ ...lfoOf(x), ...settingsOf(x) });
 
 // Its volts at `phase` of a cycle (cv_lfo.rs lfo_volts, without jitter or smoothing).
 export function cvLfoVolts(s, phase) {
@@ -51,25 +48,11 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'cvLfo',
-  about: 'An LFO sent to an interface output as a control voltage, to move a modular synth. It runs free in hertz or on the song’s beat, with seven waves, a level and an offset. Its value can also move mapped controls. Desktop app only.',
+  ...generated,
   kind: {
-    code: 114, name: 'CV LFO', role: 'audio', modulator: true, settings: (x) => cvLfoOf(x),
-    // CvLfoSettings::from_floats order (the LFO's, then level, offset, bipolar, out); the board
-    // slot last.
-    layout: ['on', ['wave', LFO_WAVES], 'sync', 'rate', 'beats', 'amount', 'offset', 'jitter', 'smooth', 'invert', 'level', 'cvOffset', 'bipolar', 'out'],
-    params: [
-      kp('rate', 'CV LFO rate', 0.01, 40, 'Hz', true), kp('amount', 'CV LFO amount', 0, 1), kp('offset', 'CV LFO phase', 0, 1),
-      kp('jitter', 'CV LFO jitter', 0, 1), kp('smooth', 'CV LFO smooth', 0, 1), kp('level', 'CV LFO level', 0, 10, 'V'), kp('cvOffset', 'CV LFO offset', -10, 10, 'V'),
-    ],
+    ...generated.kind,
+    settings: (x) => cvLfoOf(x),
     floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
-  check: { card: 'cv-lfo' },
-  presets: [
-    ['Slow Sine', { wave: 'sine', rate: 0.2, level: 5, out: 3 }],
-    ['Synced Triangle', { wave: 'triangle', sync: true, beats: 4, level: 5, bipolar: false, out: 3 }],
-    ['Sample and Hold', { wave: 'random', sync: true, beats: 0.25, level: 3, out: 3 }],
-    ['Drifting Random', { wave: 'smooth', rate: 0.5, jitter: 0.5, smooth: 0.3, level: 2, out: 3 }],
-  ],
 });

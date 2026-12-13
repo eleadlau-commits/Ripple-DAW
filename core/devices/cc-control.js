@@ -5,26 +5,13 @@
 //
 // Sources: the "CC Control" section of Ableton's public Live 12 manual (no code).
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/ccControl.js';
 import { cardOf, pct, signed, ccName } from './kit6.js';
 
 export const CC_SLOTS = 8;
 
-export function ccControlOf(x) {
-  const out = {
-    on: x?.on !== false,
-    modwheel: clamp(num(x?.modwheel, 0), 0, 1),
-    bend: clamp(num(x?.bend, 0), -1, 1),
-    pressure: clamp(num(x?.pressure, 0), 0, 1),
-    expression: clamp(num(x?.expression, 1), 0, 1),
-    sustain: !!x?.sustain,
-  };
-  for (let i = 0; i < CC_SLOTS; i += 1) {
-    out[`cc${i}`] = Math.round(clamp(num(x?.[`cc${i}`], 0), 0, 127));
-    out[`value${i}`] = clamp(num(x?.[`value${i}`], 0), 0, 1);
-  }
-  return out;
-}
+export const ccControlOf = settingsOf;
 
 // The 0..127 a value is sent as.
 export const ccValue = (v) => Math.round(clamp(v, 0, 1) * 127);
@@ -47,23 +34,6 @@ const LAYOUT = ['on', 'modwheel', 'bend', 'pressure', 'expression', 'sustain'];
 for (let i = 0; i < CC_SLOTS; i += 1) LAYOUT.push(`cc${i}`, `value${i}`);
 
 export default registerDevice({
-  key: 'ccControl',
-  about: 'Sends MIDI controller values to the instrument from knobs you can automate: Mod Wheel, Pitch Bend, Pressure, Expression, Sustain and eight controllers of your choosing. It sends a value only when it changes.',
-  kind: {
-    code: 40, name: 'CC Control', role: 'midi', settings: (x) => ccControlOf(x),
-    // CcSettings::from_floats order: the five, then eight (controller, value).
-    layout: LAYOUT,
-    params: [
-      kp('modwheel', 'CC Control mod wheel', 0, 1), kp('bend', 'CC Control pitch bend', -1, 1), kp('pressure', 'CC Control pressure', 0, 1),
-      kp('expression', 'CC Control expression', 0, 1),
-      ...Array.from({ length: CC_SLOTS }, (_, i) => kp(`value${i}`, `CC Control custom ${i + 1}`, 0, 1)),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'cc-control' },
-  presets: [
-    ['Mod Wheel Half', { modwheel: 0.5 }],
-    ['Brightness and Resonance', { cc0: 74, value0: 0.7, cc1: 71, value1: 0.3 }],
-    ['Sustain Down', { sustain: true }],
-  ],
 });

@@ -17,11 +17,15 @@
 
 pub mod events;
 pub mod external;
+pub mod field;
 pub mod instrument;
+pub mod manifest;
 pub mod unit;
 
 pub use events::{EventKind, FxClock, NoteEvent, Sample, NOTE_BEND_RANGE};
+pub use field::{Field, Param, Saved, Shape};
 pub use instrument::{Instrument, InstrumentCtx, InstrumentInfo};
+pub use manifest::{Check, Manifest, Preset, RoundTrip, Value};
 pub use ripple_dsp as dsp;
 pub use ripple_dsp::{Clock, STANDARD_RATE};
 pub use unit::{

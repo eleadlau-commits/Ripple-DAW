@@ -26,6 +26,7 @@
 //! any oversampled clipper does. Nothing is allocated: the oversampling buffers and the dry
 //! delay live in the device.
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::inserts::{Oversampler, OS_BLOCK, OVERSAMPLE_LATENCY};
@@ -38,10 +39,52 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 91;
 pub const FLOATS: usize = CLIPPER_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/clipper.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 91,
+    key: "clipper",
+    name: "Clipper",
+    role: crate::chain::Role::Audio,
+    about: "Holds peaks under a ceiling. Hard cuts them flat, Soft rounds them off, and Analog adds a slightly uneven curve. Oversampling keeps the clipping from adding harsh, unrelated tones. Input and Output set the levels, and Dry/Wet blends in the untouched sound.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::choice("curve", "Curve", &["hard", "soft", "analog"], 1),
+        Field::linear("softness", "Softness", 0.0, 1.0, 0.3, "%")
+            .param("Clipper softness"),
+        Field::linear("input", "Input", -24.0, 36.0, 0.0, "dB")
+            .param("Clipper input"),
+        Field::linear("ceiling", "Ceiling", -36.0, 0.0, -0.3, "dB")
+            .param("Clipper ceiling"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, "dB")
+            .param("Clipper output"),
+        Field::int("oversample", "Oversample", 1.0, 4.0, 2.0).saved(Saved::OneOf(&[1.0, 2.0, 4.0])),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Clipper dry/wet"),
+        Field::flag("delta", "Delta", false),
+    ],
+    param_order: &["input", "ceiling", "output", "softness", "mix"],
+    presets: &[
+        ("Hard Ceiling", &[("curve", Value::Name("hard")), ("ceiling", Value::Num(-1.0)), ("oversample", Value::Num(4.0))]),
+        ("Gentle Round", &[("curve", Value::Name("soft")), ("softness", Value::Num(0.7)), ("input", Value::Num(3.0))]),
+        ("Drum Smash", &[("curve", Value::Name("hard")), ("input", Value::Num(9.0)), ("ceiling", Value::Num(-0.5)), ("output", Value::Num(-3.0)), ("oversample", Value::Num(4.0))]),
+        ("Warm Analog", &[("curve", Value::Name("analog")), ("softness", Value::Num(0.8)), ("input", Value::Num(6.0)), ("output", Value::Num(-2.0))]),
+        ("Parallel Bite", &[("curve", Value::Name("hard")), ("input", Value::Num(12.0)), ("mix", Value::Num(0.4))]),
+        ("Delta Listen", &[("curve", Value::Name("hard")), ("input", Value::Num(6.0)), ("ceiling", Value::Num(-6.0)), ("delta", Value::Flag(true))]),
+    ],
+    check: Check {
+        card: "clipper",
+        heard: &[("ceiling", Value::Num(-24.0)), ("curve", Value::Name("hard"))],
+    },
+    round_trip: Some(|v| ClipperSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 /// Its kind, with its row in the bench and the speed gate.
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "clipper", FLOATS, Role::Audio, |m| {
     Box::new(ClipperUnit(Clipper::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Clipper (soft, 4x oversampled, +12 dB in)", || {
     ClipperSettings {
         oversample: 4,

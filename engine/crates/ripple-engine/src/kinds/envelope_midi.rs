@@ -9,6 +9,7 @@
 //! documentation describes it (no code); the stages are the usual linear attack and exponential
 //! decay and release (the decay and release times are to within 1%).
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::kinds::expression_control::ModOut;
@@ -20,9 +21,47 @@ use crate::NoteEvent;
 pub const CODE: u16 = 45;
 pub const FLOATS: usize = ENV_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/envelopeMidi.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 45,
+    key: "envelopeMidi",
+    name: "Envelope MIDI",
+    role: crate::chain::Role::Midi,
+    about: "An ADSR envelope that the notes start and release, used to move other controls. Map it to any parameter on the track, or send it as a CC. Velocity scales it by how hard a note is played, and Retrigger starts it again on every note. The notes pass through.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("attack", "Attack", 0.0, 20000.0, 10.0, "ms")
+            .param("Envelope MIDI attack")
+            .param_log(true),
+        Field::log("decay", "Decay", 1.0, 20000.0, 300.0, "ms")
+            .param("Envelope MIDI decay"),
+        Field::linear("sustain", "Sustain", 0.0, 1.0, 0.5, "%")
+            .param("Envelope MIDI sustain"),
+        Field::log("release", "Release", 1.0, 20000.0, 400.0, "ms")
+            .param("Envelope MIDI release"),
+        Field::linear("velocity", "Velocity", 0.0, 1.0, 0.0, ""),
+        Field::flag("retrigger", "Retrigger", true),
+        Field::int("cc", "Cc", 0.0, 127.0, 0.0),
+    ],
+    presets: &[
+        ("Pluck", &[("attack", Value::Num(1.0)), ("decay", Value::Num(200.0)), ("sustain", Value::Num(0.0)), ("release", Value::Num(150.0))]),
+        ("Swell", &[("attack", Value::Num(800.0)), ("decay", Value::Num(500.0)), ("sustain", Value::Num(1.0)), ("release", Value::Num(1200.0))]),
+        ("Velocity Pluck", &[("attack", Value::Num(1.0)), ("decay", Value::Num(350.0)), ("sustain", Value::Num(0.1)), ("velocity", Value::Num(1.0))]),
+        ("Slow Fade", &[("attack", Value::Num(2000.0)), ("sustain", Value::Num(1.0)), ("release", Value::Num(4000.0))]),
+    ],
+    check: Check {
+        card: "envelope-midi",
+        heard: &[],
+    },
+    round_trip: Some(|v| EnvSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "envelopeMidi", FLOATS, Role::Midi, |m| {
     Box::new(EnvelopeMidiUnit::at_rate(m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

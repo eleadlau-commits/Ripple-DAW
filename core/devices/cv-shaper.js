@@ -7,21 +7,16 @@
 //
 //   cvShaper { the Shaper's fields (sync, rate, beats, amount, offset, smooth, points, maps),
 //     trigger, level (V), cvOffset (V), bipolar, out }
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/cvShaper.js';
 import { shaperOf, shaperAt, MOD_BEATS, SHAPER_POINTS } from '../sound4.js';
-import { channelOf, channelPick, volts, pct, desktopNote, reading, boardSlot, lay, rateKnob } from './cv-card.js';
+import { channelPick, volts, pct, desktopNote, reading, boardSlot, lay, rateKnob } from './cv-card.js';
 
-export const CV_TRIGGERS = ['free', 'retrigger', 'oneShot'];
+export const CV_TRIGGERS = LISTS.trigger;
 const TRIGGER_NAMES = { free: 'Free', retrigger: 'Retrigger', oneShot: 'One Shot' };
 
-export function cvShaperOf(x) {
-  return {
-    ...shaperOf(x), on: x?.on !== false,
-    trigger: pick(CV_TRIGGERS, x?.trigger, 'free'),
-    level: clamp(num(x?.level, 5), 0, 10), cvOffset: clamp(num(x?.cvOffset, 0), -10, 10),
-    bipolar: !!x?.bipolar, out: channelOf(x?.out),
-  };
-}
+// The drawn shape (sound4.js shaperOf, shared with the Shaper), then the manifest's fields.
+export const cvShaperOf = (x) => ({ ...shaperOf(x), ...settingsOf(x) });
 
 // Its volts at `phase` (0..1) of the shape (cv_shaper.rs shaper_volts, without smoothing).
 export function cvShaperVolts(s, phase) {
@@ -97,22 +92,16 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'cvShaper',
-  about: 'A shape you draw, sent to an interface output as a control voltage. It runs free, starts again with each note, or plays once per note and holds its end, which makes a multi-stage envelope for a modular voice. Desktop app only.',
+  ...generated,
   kind: {
-    code: 115, name: 'CV Shaper', role: 'audio', modulator: true, settings: (x) => cvShaperOf(x),
-    // CvShaperSettings::from_floats order: the Shaper's (on, sync, rate, beats, amount, offset,
-    // point count, smooth, 16 points as x, y), then trigger, level, offset, bipolar, out and
-    // the board slot.
-    layout: ['on', 'sync', 'rate', 'beats', 'amount', 'offset', 'count', 'smooth', ['trigger', CV_TRIGGERS], 'level', 'cvOffset', 'bipolar', 'out'],
-    params: [kp('rate', 'CV Shaper rate', 0.01, 40, 'Hz', true), kp('amount', 'CV Shaper amount', 0, 1), kp('offset', 'CV Shaper phase', 0, 1), kp('smooth', 'CV Shaper smooth', 0, 1)],
+    ...generated.kind,
+    settings: (x) => cvShaperOf(x),
     floats: (d, _ctx, v) => [
       ...v.slice(0, 6), d.points.length, d.smooth, ...d.points.flatMap((p) => [p.x, p.y]),
       ...new Array(2 * (SHAPER_POINTS - d.points.length)).fill(0), ...v.slice(8), boardSlot(d),
     ],
   },
   card,
-  check: { card: 'cv-shaper' },
   presets: [
     ['AD Envelope', { trigger: 'oneShot', sync: false, rate: 2, points: [{ x: 0, y: 0 }, { x: 0.05, y: 1 }, { x: 1, y: 0 }], out: 3 }],
     ['Bar Ramp', { trigger: 'free', sync: true, beats: 4, points: [{ x: 0, y: 0 }, { x: 1, y: 1 }], out: 3 }],

@@ -93,6 +93,35 @@ pub struct InstrumentInfo {
     pub name: &'static str,
     pub floats: usize,
     pub make: fn(&InstrumentCtx) -> Box<dyn Instrument>,
+    /// Its data, written once ([`crate::Manifest`]; its fields are its settings' numbers, the
+    /// same as its parameters' holder's). `None` for one that has none yet.
+    pub manifest: Option<&'static crate::Manifest>,
+}
+
+impl InstrumentInfo {
+    /// An instrument with no manifest yet.
+    pub const fn new(
+        code: u8,
+        name: &'static str,
+        floats: usize,
+        make: fn(&InstrumentCtx) -> Box<dyn Instrument>,
+    ) -> Self {
+        Self {
+            code,
+            name,
+            floats,
+            make,
+            manifest: None,
+        }
+    }
+
+    /// This instrument with its manifest.
+    pub const fn manifest(self, manifest: &'static crate::Manifest) -> Self {
+        Self {
+            manifest: Some(manifest),
+            ..self
+        }
+    }
 }
 
 impl std::fmt::Debug for InstrumentInfo {

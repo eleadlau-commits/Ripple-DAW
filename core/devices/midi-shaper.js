@@ -6,22 +6,18 @@
 // instrument. The notes pass through. Its kind, card and factory presets (docs/devices.md),
 // registered by one line in index.js.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
-import { shaperOf, shaperAt, modMapsOf, MOD_BEATS, SHAPER_POINTS } from '../sound4.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/midiShaper.js';
+import { shaperOf, shaperAt, MOD_BEATS, SHAPER_POINTS } from '../sound4.js';
 
-export const SHAPER_TRIGGERS = ['free', 'retrigger', 'oneShot'];
+export const SHAPER_TRIGGERS = LISTS.trigger;
 
 // ---- Settings: the Shaper's { on, sync, rate, beats, amount, offset, smooth, points, maps },
 // and trigger and cc (0: none, else the controller it sends) ----
 
-export function midiShaperOf(x) {
-  return {
-    ...shaperOf(x),
-    trigger: pick(SHAPER_TRIGGERS, x?.trigger, 'retrigger'),
-    cc: clamp(Math.round(num(x?.cc, 0)), 0, 127),
-    maps: modMapsOf(x?.maps),
-  };
-}
+// The drawn shape and its mappings (sound4.js shaperOf, shared with the Shaper), then the
+// manifest's fields.
+export const midiShaperOf = (x) => ({ ...shaperOf(x), ...settingsOf(x) });
 
 // Its value 0..1 at `phase` of a cycle (midi_shaper.rs shaper_value, without smoothing).
 export function midiShaperValue(s, phase) {
@@ -106,21 +102,16 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on,
 }
 
 export default registerDevice({
-  key: 'midiShaper',
-  about: 'A MIDI effect that draws a shape over time and uses it to move other controls. It runs free, starts again with each note, or plays once per note. Map it to any parameter on the track, or send it to the instrument as a MIDI CC. The notes pass through.',
+  ...generated,
   kind: {
-    code: 38, name: 'MIDI Shaper', role: 'midi', modulator: true, settings: (x) => midiShaperOf(x),
-    // MidiShaperSettings::from_floats order: the Shaper's (on, sync, rate, beats, amount,
-    // offset, point count, smooth, 16 points as x, y), then trigger and CC.
-    layout: ['on', 'sync', 'rate', 'beats', 'amount', 'offset', 'count', 'smooth', ['trigger', SHAPER_TRIGGERS], 'cc'],
-    params: [kp('rate', 'MIDI Shaper rate', 0.01, 40, 'Hz', true), kp('amount', 'MIDI Shaper amount', 0, 1), kp('offset', 'MIDI Shaper phase', 0, 1)],
+    ...generated.kind,
+    settings: (x) => midiShaperOf(x),
     floats: (x, ctx, v) => [
       ...v.slice(0, 6), x.points.length, x.smooth, ...x.points.flatMap((p) => [p.x, p.y]),
       ...new Array(2 * (SHAPER_POINTS - x.points.length)).fill(0), v[8], v[9],
     ],
   },
   card,
-  check: { card: 'midi-shaper' },
   presets: [
     ['Swell Per Note', { trigger: 'oneShot', sync: true, beats: 1, points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] }],
     ['Filter Pluck', { trigger: 'oneShot', sync: true, beats: 0.25, points: [{ x: 0, y: 1 }, { x: 0.3, y: 0.3 }, { x: 1, y: 0 }] }],

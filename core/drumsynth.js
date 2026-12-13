@@ -10,6 +10,9 @@
 //               (semitones -48..48), gain (dB) }
 //   modalFx     { on, note (12..108), body, inharmonicity, material, brightness, decay,
 //               position, spread, modes, mix (0..1), gain (dB) }
+import * as modalFx from './devices/generated/modalFx.js';
+import * as mallet from './devices/generated/mallet.js';
+import * as drumSynth from './devices/generated/drumSynth.js';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -67,18 +70,13 @@ export function drumSynthOf(x) {
     gain: clamp(num(x?.gain, d.gain), -60, 12),
   };
 }
-// drumsynth.rs DrumSettings::from_floats.
-export const drumSynthFloats = (s) => [DRUM_VOICES.indexOf(s.voice), s.model, s.tune, s.tone, s.decay, s.a, s.b, s.c, s.velocity, s.key, s.gain];
-// The engine's numbers as the device kind's layout (core/lite.js DEVICE_KINDS.drumSynth): the
-// parameters' holder takes the same numbers (ripple_engine::kinds::drum_synth::PARAMS).
-export const DRUM_SYNTH_LAYOUT = [['voice', DRUM_VOICES], 'model', 'tune', 'tone', 'decay', 'a', 'b', 'c', 'velocity', 'key', 'gain'];
-// What automation, macros, clip envelopes and knob surfaces move: [field, name, min, max, unit].
-// A, B and C are the voice's own knobs (DRUM_KNOBS names them on the card).
-export const DRUM_SYNTH_PARAMS = [
-  ['tune', 'Drum Synth tune', -36, 36, 'st'], ['tone', 'Drum Synth tone', 0, 1], ['decay', 'Drum Synth decay', 0, 1],
-  ['a', 'Drum Synth knob A', 0, 1], ['b', 'Drum Synth knob B', 0, 1], ['c', 'Drum Synth knob C', 0, 1],
-  ['velocity', 'Drum Synth velocity', 0, 1], ['key', 'Drum Synth key track', 0, 1], ['gain', 'Drum Synth volume', -60, 12, 'dB'],
-];
+// drumsynth.rs DrumSettings::from_floats, the device kind's layout (the parameters' holder
+// ripple_engine::kinds::drum_synth::PARAMS takes the same numbers) and what automation, macros,
+// clip envelopes and knob surfaces move ([field, name, min, max, unit, log]): its manifest's
+// (engine src/kinds/drum_synth.rs). A, B and C are the voice's own knobs (DRUM_KNOBS names them).
+export const drumSynthFloats = (s) => drumSynth.floatsOf(s);
+export const DRUM_SYNTH_LAYOUT = drumSynth.layout;
+export const DRUM_SYNTH_PARAMS = drumSynth.params.map((p) => [p.field, p.name, p.min, p.max, p.unit, p.log]);
 
 export const MODAL_BODIES = ['string', 'beam', 'marimba', 'membrane', 'plate', 'pipe'];
 export const MODAL_BODY_NAMES = { string: 'String', beam: 'Beam', marimba: 'Marimba', membrane: 'Membrane', plate: 'Plate', pipe: 'Pipe' };
@@ -94,27 +92,15 @@ function bankOf(x, d) {
 }
 const bankFloats = (s) => [MODAL_BODIES.indexOf(s.body), s.inharmonicity, s.material, s.brightness, s.decay, s.position, s.spread, s.modes];
 
-const MALLET = { mallet: 1, stiffness: 0.5, malletNoise: 0.1, noise: 0, noiseColor: 0.5, noiseAttack: 0.1, noiseDecay: 0.3, release: 0.6, sympathetic: 0 };
-export function malletOf(x) {
-  const out = bankOf(x, BANK);
-  for (const [k, d] of Object.entries(MALLET)) out[k] = clamp(num(x?.[k], d), 0, 1);
-  out.tune = clamp(num(x?.tune, 0), -48, 48);
-  out.gain = clamp(num(x?.gain, -6), -60, 12);
-  return out;
-}
+// The Mallet's settings, numbers and parameters are its manifest's (engine src/kinds/modal.rs).
+export const malletOf = (x) => mallet.settingsOf(x);
 // modal.rs MalletSettings::from_floats.
-export const malletFloats = (s) => [...bankFloats(s), ...Object.keys(MALLET).map((k) => s[k]), s.tune, s.gain];
-// The engine's numbers as the device kind's layout (core/lite.js DEVICE_KINDS.mallet; the
-// parameters' holder ripple_engine::kinds::modal::MALLET_PARAMS takes the same numbers).
-export const MALLET_LAYOUT = [['body', MODAL_BODIES], 'inharmonicity', 'material', 'brightness', 'decay', 'position', 'spread', 'modes', ...Object.keys(MALLET), 'tune', 'gain'];
-const MALLET_NAMES = { mallet: 'mallet level', stiffness: 'stiffness', malletNoise: 'mallet noise', noise: 'noise level', noiseColor: 'noise color', noiseAttack: 'noise attack', noiseDecay: 'noise decay', release: 'release', sympathetic: 'sympathetic' };
-// What automation, macros, clip envelopes and knob surfaces move: [field, name, min, max, unit].
-export const MALLET_KIND_PARAMS = [
-  ['inharmonicity', 'Mallet inharmonicity', -1, 1], ['material', 'Mallet material', 0, 1], ['brightness', 'Mallet brightness', 0, 1],
-  ['decay', 'Mallet decay', 0, 1], ['position', 'Mallet position', 0, 1], ['spread', 'Mallet spread', 0, 1],
-  ...Object.keys(MALLET).map((k) => [k, `Mallet ${MALLET_NAMES[k]}`, 0, 1]),
-  ['tune', 'Mallet tune', -48, 48, 'st'], ['gain', 'Mallet volume', -60, 12, 'dB'],
-];
+export const malletFloats = (s) => mallet.floatsOf(s);
+// The engine's numbers as the device kind's layout (the parameters' holder
+// ripple_engine::kinds::modal::MALLET_PARAMS takes the same numbers).
+export const MALLET_LAYOUT = mallet.layout;
+// What automation, macros, clip envelopes and knob surfaces move: [field, name, min, max, unit, log].
+export const MALLET_KIND_PARAMS = mallet.params.map((p) => [p.field, p.name, p.min, p.max, p.unit, p.log]);
 // The instruments the engine plays as registered instruments (ripple_engine::kinds): the
 // page's kind -> its engine code (rl_instrument_kind, rl_synth3), settings maker and numbers.
 export const DS_INSTRUMENTS = {
@@ -122,17 +108,10 @@ export const DS_INSTRUMENTS = {
   mallet: { code: 13, of: (x) => malletOf(x), floats: (s) => malletFloats(s) },
 };
 
-export function modalFxOf(x) {
-  return {
-    on: !!x?.on,
-    note: clamp(num(x?.note, 48), 12, 108),
-    ...bankOf(x, { ...BANK, body: 'string', decay: 0.45 }),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-    gain: clamp(num(x?.gain, 0), -60, 24),
-  };
-}
+// Modal Resonator's settings and numbers are its manifest's (engine src/kinds/modal.rs MODAL_FX_MANIFEST).
+export const modalFxOf = (x) => modalFx.settingsOf(x);
 // modal.rs ModalFxSettings::from_floats (the device registry sends these by MODAL_FX_LAYOUT).
-export const MODAL_FX_LAYOUT = ['on', 'note', ['body', MODAL_BODIES], 'inharmonicity', 'material', 'brightness', 'decay', 'position', 'spread', 'modes', 'mix', 'gain'];
+export const MODAL_FX_LAYOUT = modalFx.layout;
 export const modalFxFloats = (s) => [s.on ? 1 : 0, s.note, ...bankFloats(s), s.mix, s.gain];
 
 // ---- The pictures' arithmetic (modal.rs base_ratio, stretched_ratio and tune) ----

@@ -8,27 +8,18 @@
 // Sources (published; no code copied): Giannoulis, Massberg and Reiss, "Digital dynamic range
 // compressor design" (JAES 2012); Reiss and McPherson, Audio Effects, ch. 6. See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/fetComp.js';
 import { gainReduction, drawTransfer, fmtDb as db, fmtPct as pct, fmtMs as ms } from './classic-math.js';
 
 // fet_comp.rs RATIOS (sent as their index), THRESHOLD_DB.
-export const FET_RATIOS = ['4', '8', '12', '20', 'crush'];
+export const FET_RATIOS = LISTS.ratio;
 const RATIO_VALUES = [4, 8, 12, 20, 30];
 export const FET_THRESHOLD = -18;
 
 // ---- Settings ----
 
-export function fetCompOf(x) {
-  return {
-    on: x?.on !== false,
-    input: clamp(num(x?.input, 0), -24, 36),
-    output: clamp(num(x?.output, 0), -24, 24),
-    attack: clamp(num(x?.attack, 0.3), 0, 1),
-    release: clamp(num(x?.release, 0.4), 0, 1),
-    ratio: pick(FET_RATIOS, String(x?.ratio ?? '4'), '4'),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
-}
+export const fetCompOf = settingsOf;
 
 // ---- Its picture as numbers (fet_comp.rs) ----
 
@@ -70,24 +61,6 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'fetComp',
-  about: 'A fast, aggressive peak compressor. Input drives into a fixed threshold, and Output sets the level. Attack goes from 20 µs to 0.8 ms and release follows the music. Ratios run from 4 to 20, and Crush gives a steep curve that overshoots.',
-  kind: {
-    code: 124, name: 'FET Compressor', role: 'audio', settings: (x) => fetCompOf(x),
-    // FetSettings::from_floats order; the ratio goes as its index.
-    layout: ['on', 'input', 'output', 'attack', 'release', ['ratio', FET_RATIOS], 'mix'],
-    params: [
-      kp('input', 'FET input', -24, 36, 'dB'), kp('output', 'FET output', -24, 24, 'dB'),
-      kp('attack', 'FET attack', 0, 1), kp('release', 'FET release', 0, 1), kp('mix', 'FET dry/wet', 0, 1),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'fet-comp', heard: { input: 30, ratio: '20' } },
-  presets: [
-    ['Vocal Grab', { input: 14, output: -6, attack: 0.4, release: 0.35, ratio: '4' }],
-    ['Bass Even', { input: 16, output: -8, attack: 0.6, release: 0.5, ratio: '8' }],
-    ['Drum Room Crush', { input: 26, output: -12, attack: 0.1, release: 0.15, ratio: 'crush' }],
-    ['Parallel Drums', { input: 24, output: -6, attack: 0.2, release: 0.3, ratio: 'crush', mix: 0.4 }],
-    ['Peak Catcher', { input: 8, attack: 0, release: 0.5, ratio: '20' }],
-  ],
 });
