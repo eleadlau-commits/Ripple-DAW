@@ -234,6 +234,19 @@ pub extern "C" fn song_abort(h: u32) -> u32 {
     with_song(h, |s| s.abort_step()).unwrap_or(false) as u32
 }
 
+/// Where the open step is now (Song::step_mark): song_rollback takes back what it made after.
+#[no_mangle]
+pub extern "C" fn song_mark(h: u32) -> u32 {
+    with_song(h, |s| s.step_mark()).unwrap_or(0) as u32
+}
+
+/// Takes back what the open step made since song_mark gave `mark` (an edit of a live gesture
+/// the page refused), the step kept open: 1 if there was anything.
+#[no_mangle]
+pub extern "C" fn song_rollback(h: u32, mark: u32) -> u32 {
+    with_song(h, |s| s.rollback_step(mark as usize)).unwrap_or(false) as u32
+}
+
 /// Runs a command (JSON at ptr) that makes no undo step (song_apply's answers).
 ///
 /// # Safety

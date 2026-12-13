@@ -76,6 +76,10 @@ export async function loadSong(source) {
     takeFiles() { x.song_take_files(this.h); return JSON.parse(out()); }
     saveWith(filesJson, saved = Date.now()) { x.song_save_files(this.h, saved, ...put(filesJson || '{}')); return out(); }
     abort() { return !!x.song_abort(this.h); }
+    // Where the open step is now, and what it made since taken back (the step kept open): one
+    // edit of a live gesture refused (M31).
+    mark() { return x.song_mark(this.h); }
+    rollback(mark) { return !!x.song_rollback(this.h, mark >>> 0); }
     clearHistory() { x.song_clear_history(this.h); }
     read(query = {}) {
       if (!x.song_read(this.h, ...put(JSON.stringify(query)))) throw new Error(out());
