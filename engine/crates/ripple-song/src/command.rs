@@ -52,6 +52,13 @@ pub fn label_of(cmd: &str) -> &str {
         "removeItem" => "Delete",
         "addMarker" => "Add section",
         "addComment" => "Comment",
+        "setTrack" => "Track",
+        "insertTrack" => "Insert track",
+        "insertTracks" => "Insert tracks",
+        "deleteTracks" => "Delete tracks",
+        "moveTracks" => "Move tracks",
+        "groupTracks" => "Group tracks",
+        "ungroup" => "Ungroup",
         c => c,
     }
 }
@@ -246,6 +253,10 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
     };
     let id = val(c, "id");
     let item = val(c, "item");
+    // Tracks: mixer, routing, insert, move, delete, groups (tracks.rs).
+    if let Some(r) = crate::tracks::exec(tx, &name, c, now) {
+        return r;
+    }
     Ok(match name.as_str() {
         // model.js
         "updateRoom" => model::update_room(tx, obj_arg(c, "changes"), &strings(c, "unset"), now)?,
