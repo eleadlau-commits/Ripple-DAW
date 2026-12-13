@@ -2125,6 +2125,24 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.click('#devices [data-warp-mode]');
     await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.mode === 'repitch', warpId);
     for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+    // Grooves on audio (M29, Live's groove pool on warped clips): the Clip device's groove moves
+    // the recording's transients in the warp points the engine plays; Commit writes them as warp
+    // markers and takes the groove off; undo takes both back.
+    {
+      const sent = await page.evaluate((id) => { ripple.ui.sel = new Set([id]); ripple.song.emit(); return JSON.stringify(ripple.song.placed.get(id)?.warp?.points); }, warpId);
+      await page.waitForSelector('#devices .dev-groove-select');
+      const marks = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0, warpId);
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.selectOption('#devices .dev-groove-select', 'swing8-71');
+      await page.waitForFunction((id) => ripple.song.world.items.find((i) => i.id === id).groove === 'swing8-71', warpId, { timeout: 5000 });
+      await page.waitForFunction(([id, was]) => { const p = ripple.song.placed.get(id)?.warp?.points; return p && JSON.stringify(p) !== was; }, [warpId, sent], { timeout: 15000 });
+      await page.click('#devices .dev-groove button:has-text("Commit")');
+      await page.waitForFunction((id) => !ripple.song.world.items.find((i) => i.id === id).groove, warpId, { timeout: 15000 });
+      const after = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0, warpId);
+      assert.ok(after > marks, `Commit wrote warp markers at the transients (${marks} → ${after})`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(([id, n]) => (ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0) === n && !ripple.song.world.items.find((i) => i.id === id).groove, [warpId, marks], { timeout: 5000 });
+    }
     await page.evaluate(() => { ripple.view.pps = 60; ripple.view.scrollX = 0; ripple.ui.sel = new Set(); });
 
     // Automation: Shift+A, click two points into track 1's volume lane, drag one, double-click
@@ -3419,6 +3437,18 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await m.click('#roll button:has-text("Commit")');
       await m.waitForFunction((id) => !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
       assert.deepEqual(await m.evaluate((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => +n.t.toFixed(3)), id), [0, 0.66, 1, 1.66]);
+      // Extract Groove (M29): the clip's timing and accents as a new groove of the pool, which the
+      // clip then plays; its Base from the pool's panel; Remove takes it out and frees the clip.
+      await m.click('#roll .roll-more[title^="The groove pool"]');
+      await m.click('#roll [data-groove-extract]');
+      await m.waitForFunction((id) => (ripple.song.room.groove?.custom || []).length === 1 && ripple.song.room.midi.find((c) => c.id === id).groove === ripple.song.room.groove.custom[0].id, id, { timeout: 5000 });
+      const gid = await m.evaluate(() => ripple.song.room.groove.custom[0].id);
+      await m.waitForFunction((g) => document.querySelector('#roll .roll-groove').value === g, gid, { timeout: 3000 });
+      assert.equal(await m.evaluate(() => ripple.song.room.groove.custom[0].hits.length), 4, 'a hit for each note');
+      await m.selectOption('#roll .groove-base', String(0.5));
+      await m.waitForFunction((g) => ripple.song.room.groove.grooves[g].base === 0.5, gid, { timeout: 3000 });
+      await m.click('#roll [data-groove-remove]');
+      await m.waitForFunction((id) => !ripple.song.room.groove.custom.length && !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
       await mctx.close();
     }
 

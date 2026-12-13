@@ -39,6 +39,9 @@ fn flag(c: &Obj, k: &str, d: bool) -> bool {
 
 /// The undo step's name a command gets when it names none (the page's names where it has one).
 pub fn label_of(cmd: &str) -> &str {
+    if let Some(l) = crate::cmd::groove::label_of(cmd) {
+        return l;
+    }
     match cmd {
         "addClip" => "Add audio",
         "moveClip" => "Move clip",
@@ -254,6 +257,9 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         Some(Value::Num(t)) => *t,
         _ => tx.now(),
     };
+    if let Some(v) = crate::cmd::groove::exec(tx, &name, c, now)? {
+        return Ok(v);
+    }
     let id = val(c, "id");
     let item = val(c, "item");
     // Tracks: mixer, routing, insert, move, delete, groups (tracks.rs).

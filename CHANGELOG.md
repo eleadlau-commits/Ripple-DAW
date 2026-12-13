@@ -12,6 +12,8 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Under the hood: adding, moving, copying and setting devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust (your songs are unchanged).
 - Clip edits run in Rust: split, copy, trim, fades, crossfades, warp markers, clip envelopes, crop, reverse, consolidate, comping and Insert/Delete/Duplicate/Cut/Paste Time.
 - Tempo, time signatures, sections, the loop, Session View and track automation now edit the song in Rust: an automation edit in a 500-track song is hundreds of times faster.
+- The groove pool as in Live: Extract a groove from any MIDI or audio clip, and grooves on warped audio clips.
+- Grooves get Base, Quantize and Velocity down to -100% (accents reversed), Import and Export as .agr files, and Commit on audio.
 
 ## M28 · December 2026
 

@@ -598,3 +598,30 @@ pub unsafe extern "C" fn song_devices(ptr: *mut u8, len: usize) -> u32 {
         }
     }
 }
+
+/// The groove pool's questions (no song needed: ripple_song::cmd::groove::query, JSON at ptr).
+/// 1 with the answer (JSON) in the out buffer, or 0 with why.
+///
+/// # Safety
+/// See `take_text`.
+#[no_mangle]
+pub unsafe extern "C" fn song_groove(ptr: *mut u8, len: usize) -> u32 {
+    let text = take_text(ptr, len);
+    let q = match json::parse(&text) {
+        Ok(q) => q,
+        Err(e) => {
+            answer(&format!("not JSON: {e}"));
+            return 0;
+        }
+    };
+    match ripple_song::cmd::groove::query(&q) {
+        Ok(v) => {
+            answer(&v.to_json());
+            1
+        }
+        Err(e) => {
+            answer(&e.to_string());
+            0
+        }
+    }
+}

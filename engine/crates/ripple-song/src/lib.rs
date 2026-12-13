@@ -24,6 +24,7 @@ pub mod command;
 pub mod devices;
 pub mod fdlibm;
 pub mod format;
+pub mod groove;
 pub mod js;
 pub mod lite;
 pub mod model;
