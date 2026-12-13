@@ -23,7 +23,7 @@ pub enum List {
 
 /// Where an op starts: the room, an entry of one of the lists (by position), the files, or the
 /// file's own top-level fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Root {
     Room,
     Item(usize),
@@ -34,7 +34,7 @@ pub enum Root {
 }
 
 /// A step into a value: an object's key or an array's index.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Seg {
     Key(String),
     Idx(usize),
@@ -390,6 +390,27 @@ impl Song {
         }
     }
 
+    /// Where the open step is now (how many edits it holds): [`Song::rollback_step`] takes back
+    /// what it made after. 0 with no open step.
+    pub fn step_mark(&self) -> usize {
+        self.open.as_ref().map_or(0, |s| s.ops.len())
+    }
+    /// Takes back what the open step made since [`Song::step_mark`] gave `mark` (one edit of a
+    /// live gesture the page refused: a frozen track's), the rest of the step kept open.
+    /// Whether anything was.
+    pub fn rollback_step(&mut self, mark: usize) -> bool {
+        let Some(open) = self.open.as_mut() else {
+            return false;
+        };
+        if open.ops.len() <= mark {
+            return false;
+        }
+        let ops = open.ops.split_off(mark);
+        let label = open.label.clone();
+        self.revert(Step { label, ops });
+        true
+    }
+
     /// Runs a command without making it an undo step (a tempo followed from outside, a
     /// plug-in's settings read back before saving). The open step, if any, stays open.
     /// Steps made before it that it makes impossible to take back clear the history when
@@ -414,8 +435,10 @@ impl Song {
     }
     /// The ops applied since last asked, in order, as they were applied (commands, undo and
     /// redo, aborted steps): a copy of the song kept elsewhere replays them to stay the same.
+    /// An entry of a list written again later in the same batch is sent only as written last
+    /// (see [`coalesce`]): a track command that renumbers 500 tracks writes each twice.
     pub fn take_log(&mut self) -> Vec<Op> {
-        self.log.as_mut().map(std::mem::take).unwrap_or_default()
+        coalesce(self.log.as_mut().map(std::mem::take).unwrap_or_default())
     }
     /// The files, taken out of the song (the page keeps them; see [`Song::save_with_files`]).
     pub fn take_files(&mut self) -> Value {
@@ -815,6 +838,127 @@ impl Op {
     }
 }
 
+/// The ops as the JSON list of their [`Op::to_value`]s, written straight out (the page asks for
+/// them after every command: a renumbering of 500 tracks is a thousand ops).
+pub fn ops_json(ops: &[Op]) -> String {
+    use crate::json::{write_str, write_value};
+    use std::fmt::Write;
+    fn head(out: &mut String, op: &str, root: Root) {
+        let (r, i) = match root {
+            Root::Room => ("room", None),
+            Root::Item(i) => ("items", Some(i)),
+            Root::Link(i) => ("links", Some(i)),
+            Root::Comment(i) => ("comments", Some(i)),
+            Root::Files => ("files", None),
+            Root::Head => ("head", None),
+        };
+        let _ = write!(out, r#"{{"op":"{op}","r":"{r}""#);
+        if let Some(i) = i {
+            let _ = write!(out, r#","i":{i}"#);
+        }
+    }
+    fn path(out: &mut String, path: &[Seg]) {
+        out.push_str(r#","path":["#);
+        for (n, s) in path.iter().enumerate() {
+            if n > 0 {
+                out.push(',');
+            }
+            match s {
+                Seg::Key(k) => write_str(k, out),
+                Seg::Idx(i) => {
+                    let _ = write!(out, "{i}");
+                }
+            }
+        }
+        out.push(']');
+    }
+    let mut out = String::with_capacity(ops.len() * 64);
+    out.push('[');
+    for (n, op) in ops.iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        match op {
+            Op::Put {
+                root,
+                path: p,
+                key,
+                value,
+            }
+            | Op::PutAt {
+                root,
+                path: p,
+                key,
+                value,
+                ..
+            } => {
+                let put = matches!(op, Op::Put { .. });
+                head(&mut out, if put { "put" } else { "putAt" }, *root);
+                path(&mut out, p);
+                out.push_str(r#","key":"#);
+                write_str(key, &mut out);
+                out.push_str(r#","value":"#);
+                write_value(value, &mut out);
+                if let Op::PutAt { pos, .. } = op {
+                    let _ = write!(out, r#","pos":{pos}"#);
+                }
+            }
+            Op::Del { root, path: p, key } => {
+                head(&mut out, "del", *root);
+                path(&mut out, p);
+                out.push_str(r#","key":"#);
+                write_str(key, &mut out);
+            }
+            Op::ArrSet {
+                root,
+                path: p,
+                idx,
+                value,
+            }
+            | Op::ArrIns {
+                root,
+                path: p,
+                idx,
+                value,
+            } => {
+                let set = matches!(op, Op::ArrSet { .. });
+                head(&mut out, if set { "arrSet" } else { "arrIns" }, *root);
+                path(&mut out, p);
+                let _ = write!(out, r#","idx":{idx},"value":"#);
+                write_value(value, &mut out);
+            }
+            Op::ArrDel { root, path: p, idx } => {
+                head(&mut out, "arrDel", *root);
+                path(&mut out, p);
+                let _ = write!(out, r#","idx":{idx}"#);
+            }
+            Op::SetRoot { root, value } => {
+                head(&mut out, "setRoot", *root);
+                out.push_str(r#","value":"#);
+                write_value(value, &mut out);
+            }
+            Op::ListIns { list, idx, value } => {
+                let _ = write!(
+                    out,
+                    r#"{{"op":"listIns","list":"{}","idx":{idx},"value":"#,
+                    list_name(*list)
+                );
+                write_value(value, &mut out);
+            }
+            Op::ListDel { list, idx } => {
+                let _ = write!(
+                    out,
+                    r#"{{"op":"listDel","list":"{}","idx":{idx}"#,
+                    list_name(*list)
+                );
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn system_now() -> f64 {
     std::time::SystemTime::now()
@@ -851,6 +995,11 @@ impl Tx<'_> {
         let back = self.song.apply_op(op)?;
         self.ops.push(back);
         Ok(())
+    }
+    /// The ops that take back what this change made since it had made `n` (M30 songrec,
+    /// additive): no longer part of the change (the caller makes them, or drops them).
+    pub(crate) fn take_since(&mut self, n: usize) -> Vec<Op> {
+        self.ops.split_off(n.min(self.ops.len()))
     }
     /// How many ops this change has made so far.
     pub fn len(&self) -> usize {
@@ -997,5 +1146,259 @@ impl Tx<'_> {
     }
     pub fn item_del(&mut self, i: usize, key: &str) -> Result<(), Error> {
         self.del(Root::Item(i), &[], key)
+    }
+}
+
+/// The ops without each `arr[idx] = value` that a later one sets again, when replaying the rest
+/// still reaches the same song: nothing between them goes inside that entry or moves the
+/// entries of its list (or of a list above it), and no whole root or list entry changes.
+pub fn coalesce(ops: Vec<Op>) -> Vec<Op> {
+    // Nothing to drop unless an entry is set twice (the usual case: looked at in one pass).
+    let mut seen = std::collections::HashSet::new();
+    let twice = ops.iter().any(|op| match op {
+        Op::ArrSet {
+            root, path, idx, ..
+        } => !seen.insert((*root, path.as_slice(), *idx)),
+        _ => false,
+    });
+    if !twice {
+        return ops;
+    }
+    // The ArrSets after the op being looked at that still stand: (root, path, idx).
+    let mut later: Vec<(Root, &[Seg], usize)> = Vec::new();
+    let mut drop = vec![false; ops.len()];
+    for (i, op) in ops.iter().enumerate().rev() {
+        match op {
+            Op::SetRoot { .. } | Op::ListIns { .. } | Op::ListDel { .. } => later.clear(),
+            Op::ArrSet {
+                root, path, idx, ..
+            } => {
+                if later
+                    .iter()
+                    .any(|(r, p, j)| r == root && *p == path.as_slice() && j == idx)
+                {
+                    drop[i] = true;
+                    continue;
+                }
+                later.retain(|l| !blocks(*root, path, Some(*idx), false, l));
+                later.push((*root, path, *idx));
+            }
+            Op::ArrIns { root, path, .. } | Op::ArrDel { root, path, .. } => {
+                later.retain(|l| !blocks(*root, path, None, true, l));
+            }
+            Op::Put { root, path, .. }
+            | Op::Del { root, path, .. }
+            | Op::PutAt { root, path, .. } => {
+                later.retain(|l| !blocks(*root, path, None, false, l));
+            }
+        }
+    }
+    if !drop.contains(&true) {
+        return ops;
+    }
+    ops.into_iter()
+        .zip(drop)
+        .filter_map(|(o, d)| (!d).then_some(o))
+        .collect()
+}
+
+/// Whether an op at `path` (an ArrSet's `idx`; `moves`: it inserts or deletes in the list at
+/// `path`) stands between an earlier and a later write of entry `l`: it goes inside the entry, or
+/// it moves the entries of the entry's list or of a list above it.
+fn blocks(
+    root: Root,
+    path: &[Seg],
+    idx: Option<usize>,
+    moves: bool,
+    l: &(Root, &[Seg], usize),
+) -> bool {
+    let (r, p, j) = *l;
+    if r != root {
+        return false;
+    }
+    // Inside the entry: the op's path starts with p + [j].
+    let inside = path.len() > p.len() && path.starts_with(p) && path[p.len()] == Seg::Idx(j);
+    let itself = idx == Some(j) && path == p;
+    inside || itself || (moves && p.starts_with(path))
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    fn set(path: &[&str], idx: usize, v: f64) -> Op {
+        Op::ArrSet {
+            root: Root::Room,
+            path: path.iter().map(|&k| Seg::from(k)).collect(),
+            idx,
+            value: Value::Num(v),
+        }
+    }
+    fn values(ops: &[Op]) -> Vec<f64> {
+        ops.iter()
+            .filter_map(|o| match o {
+                Op::ArrSet {
+                    value: Value::Num(v),
+                    ..
+                } => Some(*v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_entry_written_twice_is_sent_once_unless_something_comes_between() {
+        // Written again: only the last write goes; other entries and lists are untouched.
+        let ops = vec![
+            set(&["tracks"], 0, 1.0),
+            set(&["tracks"], 1, 2.0),
+            set(&["midi"], 0, 3.0),
+            set(&["tracks"], 0, 4.0),
+        ];
+        assert_eq!(values(&coalesce(ops)), [2.0, 3.0, 4.0]);
+        // The list's entries moved between the writes: both go.
+        let ins = Op::ArrIns {
+            root: Root::Room,
+            path: vec![Seg::from("tracks")],
+            idx: 0,
+            value: Value::Null,
+        };
+        let ops = vec![
+            set(&["tracks"], 0, 1.0),
+            ins.clone(),
+            set(&["tracks"], 0, 4.0),
+        ];
+        assert_eq!(coalesce(ops).len(), 3);
+        // An edit inside the entry between the writes: both go.
+        let inside = Op::Put {
+            root: Root::Room,
+            path: vec![Seg::from("tracks"), Seg::Idx(0)],
+            key: "gain".into(),
+            value: Value::Num(1.0),
+        };
+        let ops = vec![set(&["tracks"], 0, 1.0), inside, set(&["tracks"], 0, 4.0)];
+        assert_eq!(coalesce(ops).len(), 3);
+        // A list above it moved: both go.
+        let above = Op::ArrDel {
+            root: Root::Room,
+            path: vec![Seg::from("tracks")],
+            idx: 2,
+        };
+        let deep = |v| Op::ArrSet {
+            root: Root::Room,
+            path: vec![Seg::from("tracks"), Seg::Idx(3), Seg::from("devices")],
+            idx: 0,
+            value: Value::Num(v),
+        };
+        assert_eq!(coalesce(vec![deep(1.0), above, deep(2.0)]).len(), 3);
+        // Another root's entry 0 is another entry.
+        let item = Op::ArrSet {
+            root: Root::Item(0),
+            path: vec![Seg::from("tracks")],
+            idx: 0,
+            value: Value::Num(9.0),
+        };
+        assert_eq!(
+            values(&coalesce(vec![
+                set(&["tracks"], 0, 1.0),
+                item,
+                set(&["tracks"], 0, 4.0)
+            ])),
+            [9.0, 4.0]
+        );
+    }
+}
+
+#[cfg(test)]
+mod ops_json_tests {
+    use super::*;
+    use crate::json::parse;
+
+    #[test]
+    fn written_as_their_values_are() {
+        let v = parse(r#"{"a":[1,2.5,-3e-7,"x\"y\n"],"b":null,"c":true,"d":1e21,"e":-0}"#).unwrap();
+        let p = vec![
+            Seg::Key("tracks".into()),
+            Seg::Idx(37),
+            Seg::Key("ü \"k\"".into()),
+        ];
+        let ops = vec![
+            Op::Put {
+                root: Root::Room,
+                path: p.clone(),
+                key: "lane".into(),
+                value: Value::Num(38.0),
+            },
+            Op::Put {
+                root: Root::Item(4),
+                path: vec![],
+                key: "k".into(),
+                value: v.clone(),
+            },
+            Op::Del {
+                root: Root::Link(2),
+                path: p.clone(),
+                key: "color".into(),
+            },
+            Op::PutAt {
+                root: Root::Comment(9),
+                path: vec![],
+                key: "x".into(),
+                value: v.clone(),
+                pos: 3,
+            },
+            Op::ArrSet {
+                root: Root::Room,
+                path: p.clone(),
+                idx: 5,
+                value: v.clone(),
+            },
+            Op::ArrIns {
+                root: Root::Files,
+                path: vec![],
+                idx: 0,
+                value: Value::Num(0.1 + 0.2),
+            },
+            Op::ArrDel {
+                root: Root::Head,
+                path: p.clone(),
+                idx: 7,
+            },
+            Op::SetRoot {
+                root: Root::Room,
+                value: v.clone(),
+            },
+            Op::ListIns {
+                list: List::Items,
+                idx: 2,
+                value: v.clone(),
+            },
+            Op::ListDel {
+                list: List::Comments,
+                idx: 1,
+            },
+        ];
+        assert_eq!(
+            ops_json(&ops),
+            Value::Arr(ops.iter().map(Op::to_value).collect()).to_json()
+        );
+        assert_eq!(ops_json(&[]), "[]");
+    }
+
+    #[test]
+    fn whole_numbers_as_javascript_writes_them() {
+        use crate::json::num_to_string;
+        for (x, s) in [
+            (38.0, "38"),
+            (-12.0, "-12"),
+            (1_765_000_000_000.0, "1765000000000"),
+            (9_007_199_254_740_992.0, "9007199254740992"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (0.5, "0.5"),
+            (-0.0, "0"),
+        ] {
+            assert_eq!(num_to_string(x), s);
+        }
     }
 }

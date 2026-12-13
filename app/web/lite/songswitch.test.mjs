@@ -11,6 +11,7 @@ import * as L from '../../../core/lite.js';
 import { pack, unpack } from '../../../core/bundle.js';
 import { tidyBundle } from '../../../core/tidy.js';
 import { Song } from './song.js';
+import { setUp, jsEdit, randomEdit } from './songsetup.mjs';
 import { rng, EDITS, richSong } from '../../../core/tests/random-song.js';
 
 // An engine that hears nothing (every message dropped).
@@ -22,9 +23,8 @@ function inStep(song, what) {
   assert.equal(copy, song.store.rs.snapshot(), `${what}: the page's copy is Rust's song`);
   const h = song.store.history();
   assert.deepEqual([song.undos.length, song.redos.length], [h.undo, h.redo], `${what}: the page's steps are Rust's`);
-  // And what the copy compares against is what it holds.
-  const st = song.store;
-  assert.deepEqual(st.diff().cmds, [], `${what}: nothing left to hand over`);
+  // And nothing on the page can write the copy (strict, as every test runs it).
+  assert.ok(song.store.strict && Object.isFrozen(song.world.items), `${what}: the copy is read-only`);
 }
 
 // A song as a newer Flowstate (or Workspace) might write it: fields nobody here knows, at
@@ -90,19 +90,17 @@ test('fields a newer app writes survive opening, editing and saving in the page'
   await song.open(text);
   inStep(song, 'opened');
   assert.deepEqual(lost(JSON.parse(song.save().text)), [], 'opened and saved: nothing lost');
-  // Edited: Rust commands (a clip moved, its warp, a MIDI clip's notes) and edits made in JS
-  // (a track's gain, the tempo).
+  // Edited: Rust commands (a clip moved, its warp, a MIDI clip's notes, a track's gain, a section).
   await song.command('Move clip', { cmd: 'moveClip', id: memo, at: 2 });
   await song.command('Warp', { cmd: 'setWarp', id: memo, changes: { bpm: 100 } });
   const midi = song.room.midi[0].id;
   await song.command('Notes', { cmd: 'updateMidi', id: midi, changes: { notes: [{ p: 62, t: 0, d: 1, v: 90, timbre: 0.7 }] } });
-  await song.change('Gain', (w, r) => L.setTrack(w, r, 0, { gain: 0.5 }));
-  await song.change('Marker', (w, r) => M.updateMarker(w, r, song.room.markers[0].id, { name: 'Hook' }));
+  await song.setTrack('Gain', 0, { gain: 0.5 });
+  await song.command('Marker', { cmd: 'updateMarker', id: song.room.markers[0].id, changes: { name: 'Hook' } });
   inStep(song, 'edited');
   const saved = JSON.parse(song.save().text);
-  // But for what an edit made in JS rebuilds from the fields it knows: lite.js setTrack makes
-  // the track afresh (until tracks' edits are Rust commands, docs/song.md phase 2 step 4).
-  assert.deepEqual(lost(saved), ['a track'], 'edited and saved: nothing lost but the track setTrack rebuilt');
+  // Every edit is a Rust command (M31): nothing a newer app wrote is lost, a track's too.
+  assert.deepEqual(lost(saved), [], 'edited and saved: nothing lost');
   assert.equal(saved.items[0].at, 2);
   assert.equal(saved.room.tracks[0].gain, 0.5);
   // Undone all the way: the file as it was opened (but for the time it was saved).
@@ -128,7 +126,7 @@ test('undoing a deleted item brings back its comments and links', async () => {
   const song = new Song(quiet());
   await song.open(text);
   const before = song.save().text;
-  await song.change('Delete', (w) => M.removeItem(w, memo));
+  await song.command('Delete', { cmd: 'removeItem', id: memo });
   assert.equal(song.world.comments.length, 0);
   assert.equal(song.world.links.length, 0);
   assert.equal(M.itemOf(song.world, words).anchor.to, 'ruler', 'the box hung on it is freed in place');
@@ -163,11 +161,11 @@ test('the page\'s copy is Rust\'s song after every edit, undo, redo and refused 
         if (c) await song.command('Move', { cmd: 'moveClip', id: c.id, at: R.range(0, 30), lane: R.int(4) });
         log.push('move');
       } else if (roll < 0.4) {
-        for (let k = 0; k < 5; k++) song.live('Pan', (w, r) => L.setTrack(w, r, 1, { pan: R.range(-1, 1) }));
+        for (let k = 0; k < 5; k++) song.live('Pan', { cmd: 'setTrack', lane: 1, changes: { pan: R.range(-1, 1) } });
         log.push('live');
       } else {
         const edit = R.pick(EDITS);
-        await song.change(edit[0], (w, r) => edit[1](w, r, R)).catch(() => {});
+        await randomEdit(song, edit, R).catch(() => {});
         log.push(edit[0]);
       }
       if (!song.liveStep) inStep(song, `seed ${seed}, step ${i}: ${log.slice(-6).join(' > ')}`);
@@ -180,9 +178,9 @@ test('the page\'s copy is Rust\'s song after every edit, undo, redo and refused 
 test('a change to a frozen track is refused and taken back in Rust too', async () => {
   const song = new Song(quiet());
   song.newSong('Frozen');
-  await song.change('Synth', (w, r) => L.setTrack(w, r, 0, { instrument: L.synthOf(null) }));
-  await song.change('Clip', (w, r) => L.addMidiClip(w, r, { lane: 0, at: 0, len: 1, notes: [] }));
-  await song.change('Freeze', (w, r) => L.setTrack(w, r, 0, { frozen: { media: 'm-f', at: 0, seconds: 2, bpm: 120 } }));
+  await song.command('Synth', { cmd: 'setTrackInstrument', lane: 0, changes: { instrument: L.synthOf(null) } });
+  await song.command('Clip', { cmd: 'addMidiClip', ...{ lane: 0, at: 0, len: 1, notes: [] } });
+  await song.setFrozen('Freeze', 0, { media: 'm-f', at: 0, len: 2 });
   let told = null;
   song.onFrozenEdit = (lane) => { told = lane; };
   const steps = song.undos.length;
@@ -193,7 +191,7 @@ test('a change to a frozen track is refused and taken back in Rust too', async (
   assert.equal(song.undos.length, steps, 'no step');
   inStep(song, 'refused');
   // A redo kept through a refusal.
-  await song.change('Name', (w, r) => L.setTrack(w, r, 1, { name: 'Other' }));
+  await song.setTrack('Name', 1, { name: 'Other' });
   await song.undo();
   told = null;
   await song.command('Move', { cmd: 'moveClip', id, at: 3 });
@@ -232,11 +230,11 @@ test('adding 12,000 clips one at a time costs what one costs', async () => {
 test('M28 fields (a plug-in output, a plug-in\'s sidechain) survive save, open, undo and redo', async () => {
   const song = new Song(quiet());
   song.newSong('Buses');
-  await song.change('Kit', (w, r) => L.setTrack(w, r, 0, { name: 'Drums', instrument: L.synthOf(null), plugins: [{ slot: -1, path: 'C:/x/Kit.vst3', name: 'Kit', instrument: true }] }));
-  await song.change('Duck', (w, r) => L.setTrack(w, r, 1, { plugins: [{ slot: 0, path: 'C:/x/Duck.vst3', name: 'Duck' }], devices: [{ id: 'plug0', kind: 'plugin', on: true, slot: 0 }] }));
+  await jsEdit(song, 'Kit', (w, r) => L.setTrack(w, r, 0, { name: 'Drums', instrument: L.synthOf(null), plugins: [{ slot: -1, path: 'C:/x/Kit.vst3', name: 'Kit', instrument: true }] }));
+  await jsEdit(song, 'Duck', (w, r) => L.setTrack(w, r, 1, { plugins: [{ slot: 0, path: 'C:/x/Duck.vst3', name: 'Duck' }], devices: [{ id: 'plug0', kind: 'plugin', on: true, slot: 0 }] }));
   const plain = JSON.parse(song.save().text);
-  await song.change('Key', (w, r) => L.setDevice(w, r, 1, 'plug0', { sidechain: { from: [0], pre: true } }));
-  await song.change('Out', (w, r) => L.setTrack(w, r, 2, { input: { from: 0, out: 1 } }));
+  await song.command('Key', { cmd: 'setDevice', lane: 1, id: 'plug0', changes: { sidechain: { from: [0], pre: true } } });
+  await song.setTrack('Out', 2, { input: { from: 0, out: 1 } });
   inStep(song, 'set');
   const fields = (f) => [f.room.tracks[2].input?.out, f.room.tracks[1].devices?.find((d) => d.id === 'plug0')?.sidechain];
   const saved = JSON.parse(song.save().text);
@@ -247,7 +245,7 @@ test('M28 fields (a plug-in output, a plug-in\'s sidechain) survive save, open, 
   assert.deepEqual(fields(JSON.parse(again.save().text)), [1, { from: [0], pre: true }], 'opened and saved again');
   assert.equal(L.routeOf(again.tracks()[2]).out, 1, 'the route plays the output');
   // Unset (Audio From picks another source): the field goes in Rust too.
-  await song.change('From', (w, r) => L.setTrack(w, r, 2, { input: { from: 1, out: null } }));
+  await song.setTrack('From', 2, { input: { from: 1, out: null } });
   inStep(song, 'unset');
   assert.equal(JSON.parse(song.save().text).room.tracks[2].input.out, undefined);
   await song.undo(); await song.undo(); await song.undo();
@@ -258,4 +256,26 @@ test('M28 fields (a plug-in output, a plug-in\'s sidechain) survive save, open, 
   await song.redo(); await song.redo();
   inStep(song, 'redone');
   assert.deepEqual(fields(JSON.parse(song.save().text)), [1, { from: [0], pre: true }], 'redone');
+});
+
+// M29 W1: Track Delay (`trackDelay`) is set through Rust's setTrackDelay, survives another
+// edit of the track (setTrack's normaliser knows it), saving and opening, and undoes exactly.
+test('Track Delay survives an edit of its track, save and open, and undo', async () => {
+  const song = new Song(quiet());
+  song.newSong('Delay');
+  await song.setTrack('Name', 1, { name: 'Bass' });
+  await song.setTrackDelay(1, -12.5);
+  assert.equal(song.undos.at(-1).label, 'Track Delay');
+  assert.equal(await song.setTrackDelay(1, -12.5), null, 'the same delay again: no step');
+  await song.setTrack('Volume', 1, { gain: 0.5 });
+  inStep(song, 'set and edited');
+  assert.equal(song.tracks()[1].trackDelay, -12.5, 'kept through setTrack');
+  const again = new Song(quiet());
+  await again.open(song.save().text);
+  assert.equal(again.tracks()[1].trackDelay, -12.5, 'saved and opened');
+  await song.undo();
+  await song.undo();
+  inStep(song, 'undone');
+  assert.equal(song.tracks()[1].trackDelay, 0);
+  assert.equal(JSON.stringify(song.room.tracks).includes('trackDelay'), false, 'not stored at 0');
 });

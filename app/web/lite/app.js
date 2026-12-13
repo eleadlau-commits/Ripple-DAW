@@ -2,6 +2,7 @@
 
 import { EngineLink, RATE } from './engine.js';
 import { NativeLink, isNative } from './native.js';
+import { jsEdit } from './testedit.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, gridStep, tempoRange, tempoY, tempoAtY } from './view.js';
@@ -19,7 +20,6 @@ import { createAutoKeys } from './autokeys.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom, EXPR_CODE } from './midi-input.js';
-import { exprInBeats } from './mpe.js';
 import { detectTempo, barsOf, passesOf, takeNotes, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
 import { createSurfaces } from './surfaces/index.js';
@@ -46,6 +46,7 @@ import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced, lostSends } from './bounce.js';
 import { createConvert } from './convert.js';
+import { synthCommands } from './presets.js';
 import { createFirstRun } from './firstrun.js';
 import { createReporter, captureConsole, log as pageLog } from './report.js';
 import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
@@ -133,10 +134,11 @@ async function captureAutomation() {
       return x ? { g, write: g.clip.write(writePasses(x.envelopes?.[g.key] || [], g.passes, g.key, g.before)) } : null;
     }
     const pts = writePasses(ownerOfLane(g.lane)?.automation?.[g.key] || [], g.passes, g.key, g.before);
-    return { g, write: (w, r) => L.setAutomation(w, r, g.lane, g.key, pts) };
+    return { g, auto: [g.lane, g.key, pts] };
   }).filter(Boolean);
-  const done = await change('Capture automation', (w, r) => writes.map((x) => x.write(w, r)));
-  if (!done) return;
+  // Clip envelopes through Rust's setSlotEnvelope, with the automation, as one step.
+  const done = await song.writeAutomation('Capture automation', writes.filter((x) => x.auto).map((x) => x.auto), writes.filter((x) => x.write).map((x) => x.write));
+  if (done == null) return;
   for (const { g } of writes) if (!g.clip) { autorec.release(g.lane, g.key); ui.autoKeys.set(g.lane, g.key); }
   const clips = writes.filter((x) => x.g.clip).length, lanes = writes.length - clips;
   const what = [lanes ? 'as automation' : '', clips ? `into ${clips === 1 ? 'a Session clip' : `${clips} Session clips`} as envelopes` : ''].filter(Boolean).join(' and ');
@@ -228,6 +230,8 @@ async function loadWaveforms() {
 }
 
 const change = (label, fn) => song.change(label, fn);
+// A Rust command (or a list of them) as one undo step (docs/song.md).
+const command = (label, cmd) => song.command(label, cmd);
 const devices = createDevices({ root: $('devices'), song, engine, change, ui });
 // The return tracks under the arrangement, and the mixer (Ctrl+Alt+M).
 const mixActions = {
@@ -305,6 +309,9 @@ const session = createSession({
 // in Live): the notes are kept in beats. Session slots recording keep it too.
 const recordingAudio = () => !!ui.recording && [...ui.armed].some((l) => ui.tracks[l] && !ui.tracks[l].instrument && !ui.tracks[l].group);
 song.tempoLocked = () => recordingAudio() || session.recording;
+// Rust couldn't take a step back on the song as it is and dropped the history (M28 referee
+// bug 6): said, and counted in Report a problem.
+song.onHistoryReset = () => toast('Undo history was reset: the song had changed under it. Nothing in the song was lost');
 song.onTempoLocked = () => {
   $('bpm').value = song.tempo().bpm;
   toast(session.recording
@@ -523,19 +530,19 @@ midimap = createMidiMap({
       const label = `MIDI: ${L.targetName(target, song.room)}`;
       if (p.master && p.key === 'crossfader') {
         const crossfader = pos * 2 - 1;
-        song.live(label, (w, r) => L.setMaster(w, r, { crossfader }), () => engine.crossfader(crossfader), !last);
+        song.live(label, { cmd: 'setMaster', changes: { crossfader } }, () => engine.crossfader(crossfader), !last);
         return;
       }
       if (p.master) {
         const gain = valueOf('gain', pos);
-        song.live(label, (w, r) => L.setMaster(w, r, { gain }), () => engine.master(gain), !last);
+        song.live(label, { cmd: 'setMaster', changes: { gain } }, () => engine.master(gain), !last);
         return;
       }
       const plug = L.plugOfKey(p.key);
       if (plug) { engine.param?.(p.lane, plug.slot, plug.id, pos); autorec.move(p.lane, p.key, pos); return; }
       const v = valueOf(p.key, pos);
       autorec.move(p.lane, p.key, v); // written while recording, else overrides automation
-      song.live(label, (w, r) => L.setStaticValue(w, r, p.lane, p.key, v), () => pushLane(p.lane), !last);
+      song.live(label, { cmd: 'setStaticValue', lane: p.lane, key: p.key, value: v }, () => pushLane(p.lane), !last);
     },
     press(target) {
       const p = L.targetParts(target);
@@ -547,7 +554,7 @@ midimap = createMidiMap({
       if (p.scene != null) { session.launchSlotOf(p.lane, p.scene); return; }
       if (p.key === 'arm') { if (!L.isReturnLane(p.lane)) toggleArm(p.lane); return; }
       const t = ownerOf(p.lane);
-      if (t) change(p.key === 'mute' ? 'Mute' : 'Solo', (w, r) => L.setTrack(w, r, p.lane, { [p.key]: !t[p.key] }));
+      if (t) song.setTrack(p.key === 'mute' ? 'Mute' : 'Solo', p.lane, { [p.key]: !t[p.key] });
     },
     settle: () => song.settle(),
     text(target, pos) {
@@ -569,6 +576,8 @@ $('midimap-btn').onclick = () => midimap.toggle();
 // app), and in the desktop app its pads and buttons are swallowed like mapped messages.
 // Sync (sync.js): following MIDI clock with a phase lock, sending it, and Ableton Link with
 // phase. Outside tempos never fill the undo history. Not saved with the song.
+// Link Follow Only: the session starts and stops the transport (sync.js).
+const FOLLOWING = 'Link Follow Only is on: the Link session starts and stops the transport';
 const sync = createSync({ engine, song, ui, playStop: () => playStop(), seek: (t) => seek(t), toast: (t) => toast(t), connect: () => midi.connect() });
 sync.mountSettings($('audio-box'));
 engine.onMidiClock = (m) => sync.feed(m.data, m.t / 1e9, m.beat ?? null); // the app stamps its own beat
@@ -664,10 +673,7 @@ async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   const tempo = song.tempo();
   const at = snap(t, tempo, view.pps, ui.gridPx);
   const len = L.barLength(L.tempoMap(tempo), Math.max(0, at));
-  const made = await change('New MIDI clip', (w, r) => {
-    if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-    return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
-  });
+  const made = (await command('New MIDI clip', [...synthCommands(ui.tracks, [lane]), { cmd: 'addMidiClip', lane, at: Math.max(0, at), len }]))?.at(-1);
   if (made) { selectOnly(made.id); openRoll(made.id); }
 }
 
@@ -783,14 +789,14 @@ async function toggleActive(lane = ui.lane) {
   const tracks = lanes.map((l) => ui.tracks[l]).filter(Boolean);
   if (!tracks.length) return;
   const on = !L.isActive(tracks[0]);
-  await change(on ? 'Activate track' : 'Deactivate track', (w, r) => { for (const t of tracks) L.setTrack(w, r, t.lane, { active: on }); });
+  await song.setTracks(on ? 'Activate track' : 'Deactivate track', tracks.map((t) => [t.lane, { active: on }]));
   toast(on ? `${tracks.length > 1 ? `${tracks.length} tracks` : tracks[0].name} switched on` : `${tracks.length > 1 ? `${tracks.length} tracks` : tracks[0].name} switched off: no sound, no cost`);
 }
 
 async function toggleInstrument(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  await change(t.instrument ? 'Audio track' : 'Instrument track', (w, r) => L.setTrack(w, r, lane, { instrument: t.instrument ? null : L.synthOf(null) }));
+  await song.command(t.instrument ? 'Audio track' : 'Instrument track', { cmd: 'setTrackInstrument', lane, changes: { instrument: t.instrument ? null : L.synthOf(null) } });
 }
 
 // ---- Layout ----
@@ -921,12 +927,12 @@ function fillHead(row, t) {
     const vol = row.querySelector('.vol'), pan = row.querySelector('.pan');
     knob(vol, {
       get: () => L.toDb(t.gain), set: (db) => engine.track(t.lane, { ...t, gain: L.fromDb(db) }),
-      commit: (db) => change('Volume', (w, r) => L.setTrack(w, r, t.lane, { gain: L.fromDb(db) })),
+      commit: (db) => song.setTrack('Volume', t.lane, { gain: L.fromDb(db) }),
       min: -70, max: 12, step: 0.25, reset: 0, show: dbText, toParam: L.fromDb,
     });
     knob(pan, {
       get: () => t.pan * 50, set: (p) => engine.track(t.lane, { ...t, pan: p / 50 }),
-      commit: (p) => change('Pan', (w, r) => L.setTrack(w, r, t.lane, { pan: Math.round(p) / 50 })),
+      commit: (p) => song.setTrack('Pan', t.lane, { pan: Math.round(p) / 50 }),
       min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true, toParam: (p) => p / 50,
     });
     for (const [el, key, label] of [[vol, 'gain', 'Volume'], [pan, 'pan', 'Pan']]) {
@@ -1007,7 +1013,7 @@ function fillHead(row, t) {
       fold.textContent = t.folded ? '▸' : '▾';
       fold.title = t.folded ? 'Show the group\'s tracks' : 'Fold the group\'s tracks away';
       fold.onpointerdown = (e) => e.stopPropagation();
-      fold.onclick = (e) => { e.stopPropagation(); change(t.folded ? 'Unfold group' : 'Fold group', (w, r) => L.setTrack(w, r, t.lane, { folded: !t.folded })); };
+      fold.onclick = (e) => { e.stopPropagation(); song.setTrack(t.folded ? 'Unfold group' : 'Fold group', t.lane, { folded: !t.folded }); };
       name.prepend(fold);
     }
     name.title = 'Double-click to rename';
@@ -1035,7 +1041,7 @@ function rename(t, el) {
   input.select();
   const done = (keep) => {
     input.onblur = null;
-    if (keep && input.value.trim() !== t.name) change('Rename track', (w, r) => L.setTrack(w, r, t.lane, { name: input.value }));
+    if (keep && input.value.trim() !== t.name) song.setTrack('Rename track', t.lane, { name: input.value });
     else { headRows.delete(t.lane); renderHeads(); } // the row the field was in, made again
   };
   input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); };
@@ -1044,7 +1050,7 @@ function rename(t, el) {
 
 function toggle(lane, key) {
   const t = ui.tracks[lane];
-  if (t) change(key === 'mute' ? 'Mute' : 'Solo', (w, r) => L.setTrack(w, r, lane, { [key]: !t[key] }));
+  if (t) song.setTrack(key === 'mute' ? 'Mute' : 'Solo', lane, { [key]: !t[key] });
 }
 
 // Selects a track; with `add` (Shift or Ctrl) adds it to the tracks selected, or takes it out.
@@ -1066,7 +1072,7 @@ function selectLane(lane, add = false) {
 
 // Inserting, moving (and dragging heads) and deleting tracks (tracks-ui.js).
 const tracksUi = createTracks({
-  ui, change, toast: (t) => toast(t), selectLane: (l, add) => selectLane(l, add), disarmAll: () => disarmAll(), rows: $('head-rows'),
+  ui, song, toast: (t) => toast(t), selectLane: (l, add) => selectLane(l, add), disarmAll: () => disarmAll(), rows: $('head-rows'),
   // The lane a drop at clientY lands before: the first shown head whose middle is below it.
   laneAtY: (y) => {
     for (const row of $('head-rows').querySelectorAll('.head:not([hidden])')) {
@@ -1078,10 +1084,9 @@ const tracksUi = createTracks({
 });
 
 // Ctrl+G: the selected tracks into a new group; Ctrl+Shift+G takes the selected group away.
-function groupSelected() {
+async function groupSelected() {
   const lanes = ui.lanes.size ? [...ui.lanes] : [ui.lane];
-  let made = null;
-  change('Group tracks', (w, r) => { made = L.groupTracks(w, r, lanes); });
+  const made = await song.command('Group tracks', { cmd: 'groupTracks', lanes });
   if (made == null) { toast('No room for another track'); return; }
   // Lanes below the group moved down one: disarm (the engine's inputs are per lane) and keep
   // each lane's automation choice with its track.
@@ -1091,10 +1096,10 @@ function groupSelected() {
   selectLane(made);
   toast(`Grouped ${lanes.length} track${lanes.length === 1 ? '' : 's'} (Ctrl+Shift+G to ungroup)`);
 }
-function ungroupSelected() {
+async function ungroupSelected() {
   const lane = ui.lane;
   if (!ui.tracks[lane]?.group) { toast('Select a group track to ungroup'); return; }
-  change('Ungroup', (w, r) => L.ungroup(w, r, lane));
+  await song.command('Ungroup', { cmd: 'ungroup', lane });
   disarmAll();
   const shift = (l) => (l > lane ? l - 1 : l);
   for (const [l, k] of [...ui.autoKeys]) { ui.autoKeys.delete(l); if (l !== lane) ui.autoKeys.set(shift(l), k); }
@@ -1107,7 +1112,7 @@ function toggleDevices() {
 
 function toggleFx(part, label) {
   const t = ui.tracks[ui.lane];
-  if (t) change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: { on: !t[part].on } }));
+  if (t) song.setTrack(label, t.lane, { [part]: { on: !t[part].on } });
 }
 
 // ---- Master volume and chain ----
@@ -1131,8 +1136,7 @@ function selectReturn(i) {
   if (document.body.classList.contains('no-devices')) toggleDevices();
 }
 async function addReturn(kind = 'reverb') {
-  let made = null;
-  await change('Add return track', (w, r) => { made = L.addReturn(w, r, kind); });
+  const made = await song.addReturn(kind);
   if (made == null) { toast(`${L.MAX_RETURNS} return tracks is the most`); return; }
   selectReturn(made);
   toast(`Return ${L.RETURN_KEYS[made]} added: turn up its send on a track`);
@@ -1145,7 +1149,7 @@ $('master').title = 'The master chain: EQ, glue compressor, limiter and loudness
 
 knob($('master-vol'), {
   get: () => L.toDb(L.masterOf(song.room).gain), set: (db) => engine.master(L.fromDb(db)),
-  commit: (db) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: L.fromDb(db) })),
+  commit: (db) => song.setMaster('Master volume', { gain: L.fromDb(db) }),
   min: -70, max: 12, step: 0.25, reset: 0, show: dbText,
 });
 
@@ -1353,10 +1357,8 @@ function startDrag(kind, c, x, y, e) {
       const moved = ui.clips.filter((k) => d.ids.has(k.id));
       // Lock Envelopes off (Live's default): the automation under the clips goes with them.
       const autoMoves = ui.lockEnvelopes ? [] : A.movedAutomation(ui.tracks, moved.map((k) => ({ lane: k.lane, at: k.at, len: k.len })), d.dt, d.dl);
-      change(d.ids.size > 1 ? 'Move clips' : 'Move clip', (w, r) => {
-        for (const k of moved) L.moveClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl });
-        for (const [lane, key, points] of autoMoves) L.setAutomation(w, r, lane, key, points);
-      });
+      const moves = moved.map((k) => ({ cmd: 'moveClip', id: k.id, at: k.at + d.dt, lane: k.lane + d.dl }));
+      song.writeAutomation(d.ids.size > 1 ? 'Move clips' : 'Move clip', autoMoves, moves);
       selectLane(c.lane + d.dl);
     };
   } else if ((kind === 'fadeIn' || kind === 'fadeOut') && xfadeTarget(c, kind)) {
@@ -1367,7 +1369,7 @@ function startDrag(kind, c, x, y, e) {
     d.value = null;
     d.preview = (clips) => clips.map((k) => (k.id === b.id && d.value != null ? { ...k, xfade: d.value } : k));
     d.update = (x2) => { d.value = Math.max(0, Math.min(most, 2 * Math.abs(view.time(x2) - b.at))); };
-    d.finish = () => { if (d.value != null) change('Crossfade', (w) => A.setCrossfade(w, b.id, d.value)); };
+    d.finish = () => { if (d.value != null) command('Crossfade', { cmd: 'setCrossfade', id: b.id, seconds: d.value }); };
   } else if (kind === 'start' || kind === 'end' || kind === 'fadeIn' || kind === 'fadeOut') {
     d.clip = c;
     d.value = null;
@@ -1375,10 +1377,10 @@ function startDrag(kind, c, x, y, e) {
     d.update = (x2, _y, ev) => { d.value = kind.startsWith('fade') ? view.time(x2) : snapped(view.time(x2), ev); };
     d.finish = () => {
       if (d.value == null) return;
-      if (kind === 'start' || kind === 'end') change('Trim clip', (w) => L.resizeClip(w, c.id, kind, d.value));
+      if (kind === 'start' || kind === 'end') command('Trim clip', { cmd: 'resizeClip', id: c.id, edge: kind, t: d.value });
       else {
         const k = shape(c, kind, d.value);
-        change('Fade', (w) => L.fadeClip(w, c.id, { fadeIn: k.fadeIn, fadeOut: k.fadeOut }));
+        command('Fade', { cmd: 'fadeClip', id: c.id, fadeIn: k.fadeIn, fadeOut: k.fadeOut });
       }
     };
   } else if (kind === 'box') {
@@ -1408,7 +1410,7 @@ function startDrag(kind, c, x, y, e) {
       const b = snapped(view.time(x2), ev);
       d.loop = { start: Math.min(a, b), end: Math.max(a, b), on: true };
     };
-    d.finish = () => { if (d.loop.end > d.loop.start) change('Set loop', (w, r) => L.setLoop(w, r, d.loop)); };
+    d.finish = () => { if (d.loop.end > d.loop.start) command('Set loop', { cmd: 'setLoop', changes: d.loop }); };
     d.click = () => {
       // A click inside the brace switches the loop on or off.
       const l = song.loop();
@@ -1433,13 +1435,13 @@ function startSection(x, y, e) {
   const mark = sectionMark(x);
   const d = { kind: 'section', x0: x, y0: y, moved: false, id: mark?.id, t: mark?.t };
   d.update = (x2, _y, ev) => { if (mark) d.t = snapped(view.time(x2), ev); };
-  d.finish = () => { if (mark && d.t !== mark.t) change('Move section', (w, r) => L.moveSection(w, r, mark.id, d.t)); };
+  d.finish = () => { if (mark && d.t !== mark.t) command('Move section', { cmd: 'moveSection', id: mark.id, t: d.t }); };
   d.click = () => { const m = mark || sectionAt(x); if (m) seek(m.t); };
   ui.drag = d;
 }
 
 async function addSection(t) {
-  const made = await change('Add section', (w, r) => L.addSection(w, r, t, 'Section'));
+  const made = await command('Add section', { cmd: 'addSection', t, name: 'Section' });
   if (made) renameSection(made);
 }
 
@@ -1457,7 +1459,7 @@ function renameSection(m) {
   const done = (keep) => {
     input.onblur = null;
     input.remove();
-    if (keep && input.value !== m.name) change(input.value.trim() ? 'Rename section' : 'Delete section', (w, r) => L.renameSection(w, r, m.id, input.value));
+    if (keep && input.value !== m.name) command(input.value.trim() ? 'Rename section' : 'Delete section', { cmd: 'renameSection', id: m.id, name: input.value });
   };
   input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); };
   input.onblur = () => done(true);
@@ -1511,7 +1513,7 @@ function startTempo(x, y, e) {
     else t.points[i - 1] = { ...t.points[i - 1], b: d.b, bpm: d.bpm };
     d.tempo = L.tempoOf({ tempo: t });
   };
-  d.finish = () => change('Move tempo change', (w, rid) => L.moveTempoPoint(w, rid, i, { b: i > 0 ? d.b : undefined, bpm: d.bpm }));
+  d.finish = () => command('Move tempo change', { cmd: 'moveTempoPoint', i, b: i > 0 ? d.b : undefined, bpm: d.bpm });
   ui.drag = d;
 }
 // A double-click in the tempo lane: on a change, it ramps to the next (or steps again); on the
@@ -1521,7 +1523,7 @@ function tempoDouble(x, y, e) {
   const i = tempoPointAt(x, y, pts);
   if (i != null) {
     if (i + 1 >= pts.length) return toast('The last tempo stays: add a change after it to ramp to');
-    return change(pts[i].ramp ? 'Tempo step' : 'Tempo ramp', (w, r) => L.setTempoRamp(w, r, i, !pts[i].ramp));
+    return command(pts[i].ramp ? 'Tempo step' : 'Tempo ramp', { cmd: 'setTempoRamp', i, ramp: !pts[i].ramp });
   }
   const tm = L.tempoMapOf(song.room);
   const t = snapped(view.time(x), e);
@@ -1531,7 +1533,7 @@ function tempoDouble(x, y, e) {
   addTempoChange(b, bpm);
 }
 async function addTempoChange(b, bpm) {
-  await change('Tempo change', (w, r) => L.addTempoPoint(w, r, b, bpm));
+  await command('Tempo change', { cmd: 'addTempoPoint', b, bpm });
   ui.tempoSel = L.tempoPoints(song.room).findIndex((p) => Math.abs(p.b - b) < 1e-6);
   if (ui.tempoSel < 0) ui.tempoSel = null;
 }
@@ -1555,8 +1557,8 @@ function editTimeSig(bar) {
     input.remove();
     if (!keep) return;
     const m = L.parseMeter(input.value);
-    if (m) change('Time signature', (w, r) => L.setTimeSig(w, r, bar + 1, m.beats, m.unit));
-    else if (!input.value.trim() && bar > 0) change('Remove time signature', (w, r) => L.removeTimeSig(w, r, bar + 1));
+    if (m) command('Time signature', { cmd: 'setTimeSig', bar: bar + 1, beats: m.beats, unit: m.unit });
+    else if (!input.value.trim() && bar > 0) command('Remove time signature', { cmd: 'removeTimeSig', bar: bar + 1 });
     else if (input.value.trim()) toast('A time signature is beats/unit: 7/8, 3/4, 5/16 (1 to 32 over 1, 2, 4, 8 or 16)');
   };
   input.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') done(true); if (ev.key === 'Escape') done(false); };
@@ -1591,25 +1593,25 @@ function startWarp(g, x, y, e) {
   selectOnly(c.id);
   selectLane(c.lane);
   roll.blur();
-  const item = M.itemOf(song.world, c.id);
-  // Worked out on a copy: a marker on a transient (and the clip's first, with one on its start).
-  const scratch = { items: [structuredClone(item)], rooms: [structuredClone(song.room)], links: [], comments: [] };
+  // Worked out by Rust (warpDrag: a marker on a transient, and the clip's first with one on its
+  // start, without changing the song), and as the drag moves (warpMove: the clip as letting go
+  // there would make it), for the preview.
   const made = g.i == null;
-  const i = made ? L.addWarpMarker(scratch, c.id, g.s) : g.i;
-  const pre = scratch.items[0];
-  const w = L.warpOf(pre);
+  const drag = song.ask({ ask: 'warpDrag', id: c.id, ...(made ? { s: g.s } : { i: g.i }) });
+  if (!drag) return;
+  const { i, item: pre } = drag;
   const beat0 = L.clipOf(pre, song.room).beat0;
   const tm = L.tempoMapOf(song.room);
-  const ms = w.markers;
-  const lo = i > 0 ? ms[i - 1].b + 1 / 64 : -Infinity, hi = i + 1 < ms.length ? ms[i + 1].b - 1 / 64 : Infinity;
+  const lo = drag.lo ?? -Infinity, hi = drag.hi ?? Infinity;
   ui.warpSel = { clip: c.id, i };
-  const d = { kind: 'warp', x0: x, y0: y, moved: false, b: ms[i].b };
+  const d = { kind: 'warp', x0: x, y0: y, moved: false, b: drag.b };
   d.update = (x2, _y, ev) => { d.b = Math.min(hi, Math.max(lo, L.beatAt(tm, snapped(view.time(x2), ev)) - beat0)); };
-  d.preview = (clips) => clips.map((k) => (k.id === c.id ? L.clipOf({ ...pre, ...L.rewarp(pre, L.movedMarkers(w, i, d.b)) }, song.room) || k : k));
-  d.finish = () => change(made ? 'Add warp marker' : 'Move warp marker', (wd) => {
-    const at = made ? L.addWarpMarker(wd, c.id, g.s) : i;
-    L.moveWarpMarker(wd, c.id, at, d.b);
-  });
+  let shown = null;
+  d.preview = (clips) => {
+    if (shown?.b !== d.b) shown = { b: d.b, clip: L.clipOf(song.ask({ ask: 'warpMove', item: pre, i, b: d.b }, { fresh: false }), song.room) };
+    return clips.map((k) => (k.id === c.id ? shown.clip || k : k));
+  };
+  d.finish = () => command(made ? 'Add warp marker' : 'Move warp marker', made ? { cmd: 'addWarpMarker', id: c.id, s: g.s, b: d.b } : { cmd: 'moveWarpMarker', id: c.id, i, b: d.b });
   d.click = () => { if (made) addWarpAt(c, x); };
   ui.drag = d;
 }
@@ -1618,8 +1620,7 @@ async function addWarpAt(c, x) {
   const near = view.pps >= HIT_PPS ? warpAt(x, view.y(c.lane) + 20) : null;
   const s = near?.s ?? L.clipSource(c, c.offset + (view.time(x) - c.at));
   if (s <= 0 || s >= c.raw) return;
-  let i = null;
-  await change('Add warp marker', (w) => { i = L.addWarpMarker(w, c.id, s); });
+  const i = await command('Add warp marker', { cmd: 'addWarpMarker', id: c.id, s });
   selectOnly(c.id);
   if (i != null) ui.warpSel = { clip: c.id, i };
 }
@@ -1638,7 +1639,7 @@ function nudgeWarp(dir, e) {
   const unit = gridUnit(song.tempo(), view.pps, t, ui.gridPx);
   const step = e?.shiftKey ? L.barAt(tm, L.beatAt(tm, t)).beats : unit.beats ?? 1;
   const i = ui.warpSel.i;
-  change('Move warp marker', (w) => L.moveWarpMarker(w, c.id, i, m.b + dir * step));
+  command('Move warp marker', { cmd: 'moveWarpMarker', id: c.id, i, b: m.b + dir * step });
 }
 function selectWarp(dir) {
   const c = warpClip();
@@ -1685,13 +1686,11 @@ function insertAutoShape(kind) {
   if (!r || !(r.end > r.start)) return toast('Select a time range first (drag across a lane)');
   const lanes = [...(r.lanes || [ui.lane])].filter((l) => ownerOfLane(l));
   const period = Math.min(60 / L.bpmAt(L.tempoMapOf(song.room), r.start), gridStep(song.tempo(), view.pps, ui.gridPx) * 4);
-  change(`Insert ${SHAPES.find((x) => x.id === kind).name.toLowerCase()}`, (w, rid) => {
-    for (const lane of lanes) {
-      const key = autoKey(lane);
-      const t = L.ownerOf(w, rid, lane);
-      L.setAutomation(w, rid, lane, key, insertShape(t.automation[key] || [], shapePoints(kind, r.start, r.end, key, { period }), r.start, r.end, key));
-    }
-  });
+  song.writeAutomation(`Insert ${SHAPES.find((x) => x.id === kind).name.toLowerCase()}`, lanes.map((lane) => {
+    const key = autoKey(lane);
+    const t = L.ownerOf(song.world, song.roomId, lane);
+    return [lane, key, insertShape(t.automation[key] || [], shapePoints(kind, r.start, r.end, key, { period }), r.start, r.end, key)];
+  }));
   if (!ui.auto) toggleAutomation();
 }
 
@@ -1723,7 +1722,7 @@ function startAuto(lane, x, y, e) {
     const paint = (x2, y2) => { d.points = paintStep(d.points, Math.max(0, view.time(x2)), step, valueAtY(view, lane, key, y2), key); };
     paint(x, y);
     d.update = (x2, y2) => paint(x2, y2);
-    const commitDraw = () => change('Draw automation', (w, r) => L.setAutomation(w, r, lane, key, d.points));
+    const commitDraw = () => song.writeAutomation('Draw automation', [[lane, key, d.points]]);
     d.finish = commitDraw;
     d.click = commitDraw;
     ui.drag = d;
@@ -1748,7 +1747,7 @@ function startAuto(lane, x, y, e) {
     // Shift keeps the point's time and moves only its value.
     d.update = (x2, y2, ev) => { d.points = movePoint(pts, i, ev.shiftKey ? pts[i][0] : snapped(view.time(x2), ev), valueAtY(view, lane, key, y2)); };
   }
-  const commit = (label) => change(label, (w, r) => L.setAutomation(w, r, lane, key, d.points));
+  const commit = (label) => song.writeAutomation(label, [[lane, key, d.points]]);
   d.finish = () => commit(d.curve ? 'Curve automation' : 'Automation');
   d.click = () => { if (d.added) { ui.autoAdded = performance.now(); commit('Add automation point'); } };
   ui.drag = d;
@@ -1788,7 +1787,7 @@ async function promoteTake() {
   const g = s && ui.takeGroups.find((x) => x.id === s.group);
   const take = g?.takes[s.take];
   if (!take) return;
-  await change('Comp', (w, r) => L.compRange(w, r, g.id, take.id, s.from, s.to));
+  await command('Comp', { cmd: 'compRange', group: g.id, take: take.id, from: s.from, to: s.to });
 }
 
 // ↑ ↓: the take above or below plays the selected range (a take lane's selection, or the
@@ -1827,7 +1826,7 @@ async function toggleTakeLanes(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
   if (!t.takeLanes && !ui.takeGroups.some((g) => g.lane === lane)) return toast('No takes on this track yet: loop a range (Ctrl+L) and record over it (R) to make some');
-  await change(t.takeLanes ? 'Hide take lanes' : 'Show take lanes', (w, r) => L.setTrack(w, r, lane, { takeLanes: !t.takeLanes }));
+  await song.setTrack(t.takeLanes ? 'Hide take lanes' : 'Show take lanes', lane, { takeLanes: !t.takeLanes });
   if (t.takeLanes) ui.takeSel = null;
 }
 
@@ -1904,7 +1903,7 @@ ink.addEventListener('dblclick', (e) => {
     if (performance.now() - (ui.autoAdded || -1e9) < 700) return;
     const lane = view.lane(y), key = autoKey(lane), pts = ui.tracks[lane].automation[key] || [];
     const g = grabAuto(pts, view, lane, key, x, y);
-    if (g?.point != null) change('Delete automation point', (w, r) => L.setAutomation(w, r, lane, key, pts.filter((_, i) => i !== g.point)));
+    if (g?.point != null) song.writeAutomation('Delete automation point', [[lane, key, pts.filter((_, i) => i !== g.point)]]);
     return;
   }
   const g = grab(ui.clips, view, x, y);
@@ -1991,7 +1990,7 @@ ink.addEventListener('pointerup', async (e) => {
   if (d.kind === 'move' && d.copy) {
     // Alt+Shift-drag: copies land where the drag ended; the originals stay.
     const src = ui.clips.filter((k) => d.ids.has(k.id));
-    const made = await change(src.length > 1 ? 'Copy clips' : 'Copy clip', (w) => src.map((k) => L.copyClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl })));
+    const made = await command(src.length > 1 ? 'Copy clips' : 'Copy clip', src.map((k) => ({ cmd: 'copyClip', id: k.id, at: k.at + d.dt, lane: k.lane + d.dl })));
     ui.sel = new Set((made || []).map((i) => i.id));
     return;
   }
@@ -2031,7 +2030,7 @@ stage.addEventListener('drop', async (e) => {
   const row = e.dataTransfer.getData(DRAG_TYPE);
   if (row) { selectLane(Math.min(lane, ui.tracks.length - 1)); return browser.load(row, { type: 'track', lane, at }); }
   const id = e.dataTransfer.getData('text/x-ripple-item');
-  if (id) return change('Place recording', (w) => L.moveClip(w, id, { at, lane }));
+  if (id) return command('Place recording', { cmd: 'moveClip', id, at, lane });
   const files = [...e.dataTransfer.files];
   const songFile = files.find((f) => /\.(ripple|briktion)$/i.test(f.name));
   if (songFile) return openText(await songFile.text(), songFile.name);
@@ -2121,7 +2120,7 @@ async function setMonitor(lane, mode) {
       toast(`No audio input: ${e.message}`);
     }
   }
-  await change(`Monitor ${L.MONITOR_NAMES[mode]}`, (w, r) => L.setTrack(w, r, lane, { monitor: mode }));
+  await song.setTrack(`Monitor ${L.MONITOR_NAMES[mode]}`, lane, { monitor: mode });
 }
 
 async function toggleArm(lane) {
@@ -2161,6 +2160,7 @@ async function record() {
     await endRecording();
     return;
   }
+  if (!ui.playing && sync.following()) return toast(FOLLOWING);
   // With the Automation Arm on, Live records automation even with no track armed.
   if (!ui.armed.size && !autorec.armed) await toggleArm(ui.lane);
   if (!ui.armed.size && !autorec.armed) return;
@@ -2219,12 +2219,11 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
   const cc = looped ? {} : midi.recordedLanes(range[0], (t) => L.beatAt(tm, t) - b0);
   if (!notes.length && !Object.keys(cc).length) return;
   if (!(range[1] > range[0])) return;
-  const made = await change(looped ? 'Loop record MIDI' : 'Record MIDI', (w, r) => lanes.map((lane) => {
-    const under = (ui.overdub || looped) && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
-    if (under) return mergeIntoClip(w, under, notes, range, tm, grid, cc);
-    const c = L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Recorded', notes: clipNotes(notes, range[0], tm, grid) });
-    return c && L.updateMidi(w, c.id, { cc });
-  }));
+  // Rust's recordMidi (ripple-song cmd/rec.rs): the notes in beats on the grid, into a clip on
+  // each lane or (overdub, or loop passes) into the clip under them; one undo step.
+  const made = await command(looped ? 'Loop record MIDI' : 'Record MIDI', {
+    cmd: 'recordMidi', lanes, from: range[0], to: range[1], notes, grid, merge: ui.overdub || looped, name: 'Recorded', cc,
+  });
   if (made?.length) {
     ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
     toast(looped ? `Recorded ${passes.length} passes, ${notes.length} notes, into one clip` : ui.overdub && made.some((c) => c && c.name !== 'Recorded') ? `Overdubbed ${notes.length} notes` : `Recorded ${notes.length} notes`);
@@ -2234,31 +2233,12 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
 // The record quantisation's grid in beats (0: as played).
 const recGrid = () => L.REC_QUANTS.find(([n]) => n === ui.recQuant)?.[1] || 0;
 
-// Notes in song seconds ({ p, t, d, v }) as a clip starting at `at` has them: beats from its
-// start, starts on the record quantisation's grid of the song.
-function clipNotes(list, at, tm, grid = 0) {
-  const b0 = L.beatAt(tm, at);
-  const out = list.map((n) => {
-    const b = L.beatAt(tm, n.t);
-    return { p: n.p, t: b - b0, d: Math.max(1 / 64, L.beatAt(tm, n.t + n.d) - b), v: n.v, ...exprInBeats(n, (s) => L.beatAt(tm, n.t + s) - b) };
-  });
-  return quantizeBeats(out, grid, b0).filter((n) => n.t >= -1e-6);
-}
-
-// Overdub: notes (song seconds) played over `range` go into clip `c`, which grows to hold them.
-function mergeIntoClip(w, c, notes, range, tm, grid, cc = {}) {
-  let { at, len } = c;
-  let old = c.notes;
-  if (range[0] < at - 1e-6) {
-    const shift = L.beatAt(tm, at) - L.beatAt(tm, range[0]);
-    old = old.map((n) => ({ ...n, t: n.t + shift }));
-    len += at - range[0];
-    at = range[0];
-  }
-  if (range[1] > at + len) len = range[1] - at;
-  const add = clipNotes(notes, at, tm, grid).map((n) => ({ ...n, t: n.t + c.offset }));
-  const lanes = Object.keys(cc).length ? L.mergeLanes(c.cc || {}, cc) : undefined;
-  return L.updateMidi(w, c.id, { at, len, notes: L.mergeNotes(old, add), cc: lanes });
+// A step that gives the lanes without an instrument the synth (ripple-song's setTrackInstrument)
+// and then runs Rust's `cmd`: one undo step. Resolves with what `cmd` returns.
+function withInstruments(label, lanes, cmd) {
+  const bare = lanes.filter((l) => !ui.tracks[l]?.instrument);
+  if (!bare.length) return command(label, cmd);
+  return command(label, [...synthCommands(ui.tracks, bare), cmd]).then((out) => out?.at(-1));
 }
 
 // Capture MIDI (Ctrl+Shift+C): what was just played on the armed tracks becomes a clip, without
@@ -2289,18 +2269,12 @@ async function captureMidi() {
     const grid = recGrid();
     // Session View: into the armed tracks' selected slots (Live's Capture there), launched.
     if (session.open) {
-      const beats = L.beatAt(tm, range[1]) - L.beatAt(tm, range[0]);
-      const slots = await session.captureInto(lanes, clipNotes(notes, range[0], tm, grid), Math.max(0.25, beats));
+      const slots = await session.captureInto(lanes, { notes, at: range[0], to: range[1], grid });
       if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}`);
       else toast('Capture into a slot needs an instrument track');
       return;
     }
-    made = await change('Capture MIDI', (w, r) => lanes.map((lane) => {
-      if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-      const under = ui.overdub && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
-      if (under) return mergeIntoClip(w, under, notes, range, tm, grid);
-      return L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Captured', notes: clipNotes(notes, range[0], tm, grid) });
-    }));
+    made = await withInstruments('Capture MIDI', lanes, { cmd: 'recordMidi', lanes, from: range[0], to: range[1], notes, grid, merge: ui.overdub, name: 'Captured' });
     if (made?.length) toast(`Captured ${notes.length} notes`);
   } else {
     // Stopped: the phrase's own timing (a steady clock), its tempo found from it.
@@ -2317,26 +2291,14 @@ async function captureMidi() {
     const iois = onsetsGap(ons) / beat;
     const bars = found && empty ? found.bars : barsOf((lastOn + iois) * beat, bpm, L.barQuarters(tempo));
     if (session.open) {
-      if (empty && found) await change('Capture tempo', (w, r) => L.setTempo(w, r, { bpm }));
-      const slots = await session.captureInto(lanes, notes, bars * L.barQuarters(tempo));
+      if (empty && found) await command('Capture tempo', { cmd: 'setTempo', changes: { bpm } });
+      const slots = await session.captureInto(lanes, { notes, beats: bars * L.barQuarters(tempo) });
       if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}, ${bars} bar${bars > 1 ? 's' : ''}`);
       return;
     }
-    made = await change('Capture MIDI', (w, r) => {
-      if (empty && found) L.setTempo(w, r, { bpm });
-      const tm = L.tempoMapOf(M.roomOf(w, r));
-      const b = L.beatAt(tm, engine.position() / RATE);
-      const bar = L.barAt(tm, b + 1e-6);
-      const at = L.timeAt(tm, bar.b0);
-      const end = L.timeAt(tm, bar.b0 + bars * bar.beats);
-      const list = lanes.map((lane) => {
-        if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-        return L.addMidiClip(w, r, { lane, at, len: end - at, name: 'Captured', notes });
-      });
-      // A new loop over it, as Live makes one.
-      L.setLoop(w, r, { start: at, end, on: true });
-      return list;
-    });
+    // Rust's captureLoop: the tempo (when found), a clip of `bars` bars from the bar the
+    // playhead is in on each lane, and a new loop over it, as Live makes one.
+    made = await withInstruments('Capture MIDI', lanes, { cmd: 'captureLoop', lanes, at: engine.position() / RATE, bars, notes, ...(empty && found ? { bpm } : {}) });
     if (made?.length) toast(empty && found ? `Captured ${notes.length} notes at ${bpm} bpm, ${bars} bar${bars > 1 ? 's' : ''}` : `Captured ${notes.length} notes, ${bars} bar${bars > 1 ? 's' : ''}`);
   }
   if (made?.length) ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
@@ -2357,7 +2319,7 @@ const openExport = () => exporter.open();
 // The export becomes the song's draft: Flowstate's "finished track", played from its pane on Home.
 async function makeDraft(bytes, mime, name, seconds) {
   const media = await song.addFile(bytes, mime);
-  await change('Make the draft', (w, r) => L.setDraft(w, r, { media, mime, seconds, name }));
+  await song.command('Make the draft', { cmd: 'setDraft', media, mime, seconds, name });
 }
 
 
@@ -2393,8 +2355,8 @@ async function saveFile() {
 $('open-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await openText(await f.text(), f.name); e.target.value = ''; };
 $('add-file').onchange = async (e) => { await addFiles([...e.target.files], ui.lane, engine.position() / RATE); e.target.value = ''; };
 $('midi-file').onchange = async (e) => { const f = e.target.files[0]; if (f) { try { await addMidiFile(f); } catch (err) { toast(err.message); } } e.target.value = ''; };
-$('title').onchange = (e) => change('Rename song', (w, r) => M.updateRoom(w, r, { title: e.target.value }));
-$('bpm').onchange = (e) => change('Tempo', (w, r) => L.setTempo(w, r, { bpm: Number(e.target.value) }));
+$('title').onchange = (e) => song.command('Rename song', { cmd: 'updateRoom', changes: { title: e.target.value } });
+$('bpm').onchange = (e) => { const bpm = Number(e.target.value); if (Number.isFinite(bpm)) command('Tempo', { cmd: 'setTempo', changes: { bpm } }); };
 for (const el of [$('title'), $('bpm')]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') el.blur(); e.stopPropagation(); });
 
 // ---- Commands ----
@@ -2408,7 +2370,7 @@ function nudge(dir, e) {
   const cs = selected();
   if (cs.length) {
     const dt = Math.max(dir * step, -Math.min(...cs.map((c) => c.at)));
-    return change('Nudge', (w) => { for (const c of cs) L.moveClip(w, c.id, { at: c.at + dt }); });
+    return command('Nudge', cs.map((c) => ({ cmd: 'moveClip', id: c.id, at: c.at + dt })));
   }
   seek(Math.max(0, now() + dir * step));
 }
@@ -2417,7 +2379,7 @@ function shiftLane(dir) {
   if (cs.length) {
     const dl = Math.max(dir, -Math.min(...cs.map((c) => c.lane)));
     selectLane(ui.lane + dl);
-    return change('Move to track', (w) => { for (const c of cs) L.moveClip(w, c.id, { lane: c.lane + dl }); });
+    return command('Move to track', cs.map((c) => ({ cmd: 'moveClip', id: c.id, lane: c.lane + dl })));
   }
   selectLane(ui.lane + dir);
 }
@@ -2429,9 +2391,8 @@ function split() {
   let cs = selected().filter((c) => t > c.at && t < c.at + c.len);
   if (!cs.length) cs = ui.clips.filter((c) => c.lane === ui.lane && t > c.at && t < c.at + c.len);
   if (!cs.length) return toast('Nothing under the playhead to split');
-  change('Split', (w) => {
-    const right = cs.map((c) => L.splitClip(w, c.id, t)).filter(Boolean);
-    ui.sel = new Set(right.map((i) => i.id));
+  command('Split', cs.map((c) => ({ cmd: 'splitClip', id: c.id, t }))).then((right) => {
+    if (right) ui.sel = new Set(right.filter(Boolean).map((i) => i.id));
   });
 }
 
@@ -2441,8 +2402,8 @@ async function duplicate() {
   if (!cs.length) return;
   const from = Math.min(...cs.map((c) => c.at));
   const span = Math.max(...cs.map((c) => c.at + c.len)) - from;
-  const made = await change('Duplicate', (w) => cs.map((c) => L.copyClip(w, c.id, { at: c.at + span })));
-  ui.sel = new Set(made.map((i) => i.id));
+  const made = await command('Duplicate', cs.map((c) => ({ cmd: 'copyClip', id: c.id, at: c.at + span })));
+  ui.sel = new Set((made || []).filter(Boolean).map((i) => i.id));
 }
 
 function copy() {
@@ -2461,13 +2422,13 @@ async function paste() {
   const clip = ui.clipboard?.filter((k) => ui.clips.some((c) => c.id === k.id) || song.world.items.some((i) => i.id === k.id));
   if (!clip?.length) return;
   const t = now();
-  const made = await change('Paste', (w) => clip.map((k) => L.copyClip(w, k.id, { at: t + k.dt, lane: ui.lane + k.dl })).filter(Boolean));
-  ui.sel = new Set(made.map((i) => i.id));
+  const made = await command('Paste', clip.map((k) => ({ cmd: 'copyClip', id: k.id, at: t + k.dt, lane: ui.lane + k.dl })));
+  ui.sel = new Set((made || []).filter(Boolean).map((i) => i.id));
 }
 
 function toggleLoop() {
   const l = song.loop();
-  if (l.end > l.start) return change(l.on ? 'Loop off' : 'Loop on', (w, r) => L.setLoop(w, r, { on: !l.on }));
+  if (l.end > l.start) return command(l.on ? 'Loop off' : 'Loop on', { cmd: 'setLoop', changes: { on: !l.on } });
   loopSelection();
 }
 
@@ -2478,7 +2439,7 @@ function loopSelection() {
   const bar = L.barAt(tm, Math.max(0, L.beatAt(tm, now())));
   const start = cs.length ? Math.min(...cs.map((c) => c.at)) : Math.max(0, L.timeAt(tm, bar.b0));
   const end = cs.length ? Math.max(...cs.map((c) => c.at + c.len)) : L.timeAt(tm, L.barBeatOf(tm, bar.bar + 4));
-  change('Set loop', (w, r) => L.setLoop(w, r, { start, end, on: true }));
+  command('Set loop', { cmd: 'setLoop', changes: { start, end, on: true } });
 }
 
 function setMetronome(on) {
@@ -2531,7 +2492,7 @@ add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s s
 add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });
 add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
-add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
+add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; song.removeReturn(i); } });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan, sends and device settings (right-click a device knob to automate it)', keys: ['Shift+A'], run: toggleAutomation });
 // The lane the automation commands act on: the master or the return shown, else the selected
 // track.
@@ -2541,7 +2502,7 @@ const ownerName = () => (ui.master ? 'the master' : ui.ret != null ? 'the return
 add({
   id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows; the master or a return when shown)',
   when: () => !!autoOwner()?.automation[autoKey(autoTarget())],
-  run: () => { const lane = autoTarget(); change('Clear automation', (w, r) => L.setAutomation(w, r, lane, autoKey(lane), [])); },
+  run: () => { const lane = autoTarget(); song.writeAutomation('Clear automation', [[lane, autoKey(lane), []]]); },
 });
 for (const sh of SHAPES) add({ id: `shape-${sh.id}`, name: `Insert shape: ${sh.name} over the time selection (automation)`, when: () => !!ui.range, run: () => insertAutoShape(sh.id) });
 add({ id: 'draw-mode', name: 'Draw Mode: drag across an automation lane to draw steps on the grid', keys: ['B'], run: () => { ui.drawMode = !ui.drawMode; document.body.classList.toggle('draw-mode', ui.drawMode); toast(ui.drawMode ? 'Draw Mode on: drag across a lane to draw steps on the grid (B)' : 'Draw Mode off'); } });
@@ -2554,18 +2515,18 @@ add({
   run: () => {
     const lane = autoTarget(), key = autoKey(lane), pts = autoOwner().automation[key];
     const next = L.simplifyPoints(pts, key);
-    change('Simplify envelope', (w, r) => L.setAutomation(w, r, lane, key, next));
+    song.writeAutomation('Simplify envelope', [[lane, key, next]]);
     toast(`Envelope simplified: ${pts.length} points to ${next.length}`);
   },
 });
 add({
   id: 'clear-all-automation', name: 'Clear all of the selected track\'s automation (the master or a return when shown)',
   when: () => Object.keys(autoOwner()?.automation || {}).length > 0,
-  run: () => { const lane = autoTarget(), keys = Object.keys(autoOwner().automation); change('Clear all automation', (w, r) => { for (const k of keys) L.setAutomation(w, r, lane, k, []); }); toast(`Cleared ${ownerName()}'s automation`); },
+  run: () => { const lane = autoTarget(), keys = Object.keys(autoOwner().automation); song.writeAutomation('Clear all automation', keys.map((k) => [lane, k, []])); toast(`Cleared ${ownerName()}'s automation`); },
 });
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
-add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
+add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; command('Delete clips', ids.map((id) => ({ cmd: 'removeClip', id }))); } });
 add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.range = null; ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
 for (const c of tracksUi.commands) add(c);
@@ -2573,7 +2534,7 @@ add({ id: 'group', name: 'Group the selected tracks', keys: ['Ctrl+G'], run: gro
 add({ id: 'ungroup', name: 'Ungroup', keys: ['Ctrl+Shift+G'], run: ungroupSelected });
 add({ id: 'fold', name: 'Fold or unfold the selected group', keys: ['Alt+Enter'], run: () => {
   const t = ui.tracks[ui.lane];
-  if (t?.group) change(t.folded ? 'Unfold group' : 'Fold group', (w, r) => L.setTrack(w, r, t.lane, { folded: !t.folded }));
+  if (t?.group) song.setTrack(t.folded ? 'Unfold group' : 'Fold group', t.lane, { folded: !t.folded });
 } });
 add({ id: 'split', name: 'Split at the playhead', keys: ['Ctrl+E'], run: split });
 add({ id: 'duplicate', name: 'Duplicate', keys: ['Ctrl+D'], when: hasSel, run: duplicate });
@@ -2586,7 +2547,7 @@ function togglePunch(key) {
   const l = song.loop();
   if (!(l.end > l.start)) return toast('Set the loop brace first: its ends are the punch locators');
   const name = key === 'punchIn' ? 'Punch-In' : 'Punch-Out';
-  change(`${name} ${l[key] ? 'off' : 'on'}`, (w, r) => L.setLoop(w, r, { [key]: !l[key] }));
+  command(`${name} ${l[key] ? 'off' : 'on'}`, { cmd: 'setLoop', changes: { [key]: !l[key] } });
 }
 for (const dir of ['up', 'down', 'left', 'right']) {
   add({ id: `box${dir}`, name: `Session box ${dir} (grid controller)`, run: () => gridCtl.move(dir) });
@@ -2605,7 +2566,12 @@ add({ id: 'midi-clock-out', name: 'Send MIDI clock to every MIDI output (desktop
 add({ id: 'link', name: 'Ableton Link on or off (desktop app)', run: () => {
   if (!engine.native) return toast('Link needs the desktop app');
   sync.setLink(!sync.state.link);
-  toast(sync.state.link ? `Link on: tempo, start/stop and the beat (a quantum of ${sync.state.quantum}) shared with the apps on this network` : 'Link off');
+  toast(sync.state.link ? `Link on: tempo, ${sync.state.startStop || sync.state.arrange ? 'start/stop ' : ''}and the beat (a quantum of ${sync.state.quantum}) shared with the apps on this network${sync.state.followOnly ? ', following only' : ''}` : 'Link off');
+} });
+add({ id: 'link-follow-only', name: 'Link Follow Only on or off: follow the session, never change it (desktop app)', run: () => {
+  if (!engine.native) return toast('Link needs the desktop app');
+  sync.setFollowOnly(!sync.state.followOnly);
+  toast(sync.state.followOnly ? 'Link Follow Only: the session sets the tempo and the transport' : 'Link Follow Only off');
 } });
 add({ id: 'punchin', name: 'Punch-In on or off (record from the loop start)', run: () => togglePunch('punchIn') });
 add({ id: 'punchout', name: 'Punch-Out on or off (stop recording at the loop end)', run: () => togglePunch('punchOut') });
@@ -2664,8 +2630,8 @@ add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', ke
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
 add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });
-add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => change('Sampler', (w, r) => L.setInstrument(w, r, ui.lane, 'sampler')) });
-add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => change('Drum Rack', (w, r) => L.setInstrument(w, r, ui.lane, 'drums')) });
+add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => song.command('Sampler', { cmd: 'setInstrument', lane: ui.lane, kind: 'sampler' }) });
+add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => song.command('Drum Rack', { cmd: 'setInstrument', lane: ui.lane, kind: 'drums' }) });
 add({ id: 'mpe-input', name: 'MPE input on or off (MIDI keyboards play each note\'s own bend, slide and pressure)', run: () => {
   const on = !midi.state.mpe;
   try { localStorage.setItem('ripple-lite:mpe', on ? '1' : '0'); } catch { /* private mode */ }
@@ -2678,7 +2644,7 @@ add({ id: 'eq', name: 'EQ on or off (selected track)', keys: ['Ctrl+Alt+E'], run
 add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Alt+W'], when: () => ui.clips.some((c) => !c.midi && ui.sel.has(c.id)), run: () => {
   const cs = ui.clips.filter((c) => !c.midi && ui.sel.has(c.id));
   const on = !cs.every((c) => c.warp.on);
-  change(on ? 'Warp on' : 'Warp off', (w) => cs.forEach((c) => L.setWarp(w, c.id, { on })));
+  command(on ? 'Warp on' : 'Warp off', cs.map((c) => ({ cmd: 'setWarp', id: c.id, changes: { on } })));
   toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
 } });
 add({ id: 'midi-map', name: 'MIDI map mode: map a controller to any control', keys: ['Ctrl+Alt+K'], run: () => midimap.toggle() });
@@ -2712,7 +2678,7 @@ add({
 add({
   id: 'tempo-ramp', name: 'Tempo: ramp from the selected change to the next, or step (double-click a change)', keys: ['Alt+R'],
   when: () => ui.tempoSel != null,
-  run: () => { const p = L.tempoPoints(song.room)[ui.tempoSel], i = ui.tempoSel; if (p) change(p.ramp ? 'Tempo step' : 'Tempo ramp', (w, r) => L.setTempoRamp(w, r, i, !p.ramp)); },
+  run: () => { const p = L.tempoPoints(song.room)[ui.tempoSel], i = ui.tempoSel; if (p) command(p.ramp ? 'Tempo step' : 'Tempo ramp', { cmd: 'setTempoRamp', i, ramp: !p.ramp }); },
 });
 add({
   id: 'time-sig', name: 'Time signature from the playhead\'s bar…',
@@ -2722,7 +2688,7 @@ add({ id: 'tempo-up', name: 'Tempo: the selected change up 1 bpm (Shift: 0.1)', 
 add({ id: 'tempo-down', name: 'Tempo: the selected change down 1 bpm (Shift: 0.1)', keys: ['ArrowDown', 'Shift+ArrowDown'], when: () => ui.tempoSel != null, run: () => stepTempo(lastKey?.shiftKey ? -0.1 : -1) });
 add({ id: 'tempo-left', name: 'Tempo: the selected change a beat earlier', keys: ['ArrowLeft'], when: () => ui.tempoSel > 0, run: () => moveTempoSel(-1) });
 add({ id: 'tempo-right', name: 'Tempo: the selected change a beat later', keys: ['ArrowRight'], when: () => ui.tempoSel > 0, run: () => moveTempoSel(1) });
-add({ id: 'tempo-delete', name: 'Tempo: delete the selected change', keys: ['Delete', 'Backspace'], when: () => ui.tempoSel > 0, run: () => { const i = ui.tempoSel; ui.tempoSel = null; change('Delete tempo change', (w, r) => L.removeTempoPoint(w, r, i)); } });
+add({ id: 'tempo-delete', name: 'Tempo: delete the selected change', keys: ['Delete', 'Backspace'], when: () => ui.tempoSel > 0, run: () => { const i = ui.tempoSel; ui.tempoSel = null; command('Delete tempo change', { cmd: 'removeTempoPoint', i }); } });
 add({
   id: 'warp-marker', name: 'Warp marker at the playhead (selected audio clip)', keys: ['Alt+I'], when: () => !!warpClip(),
   run: async () => {
@@ -2730,8 +2696,7 @@ add({
     const t = now();
     if (t <= c.at || t >= c.at + c.len) return toast('Put the playhead inside the clip to add a warp marker there');
     const s = L.clipSource(c, c.offset + (t - c.at));
-    let i = null;
-    await change('Add warp marker', (w) => { i = L.addWarpMarker(w, c.id, s); });
+    const i = await command('Add warp marker', { cmd: 'addWarpMarker', id: c.id, s });
     selectOnly(c.id);
     if (i != null) ui.warpSel = { clip: c.id, i };
   },
@@ -2740,24 +2705,24 @@ add({ id: 'warp-prev', name: 'Select the previous warp marker', keys: ['Alt+Arro
 add({ id: 'warp-next', name: 'Select the next warp marker', keys: ['Alt+ArrowRight'], when: () => !!warpClip(), run: () => selectWarp(1) });
 add({ id: 'warp-left', name: 'Move the selected warp marker a grid step earlier (Shift: a bar)', keys: ['ArrowLeft', 'Shift+ArrowLeft'], when: () => !!ui.warpSel, run: () => nudgeWarp(-1, lastKey) });
 add({ id: 'warp-right', name: 'Move the selected warp marker a grid step later (Shift: a bar)', keys: ['ArrowRight', 'Shift+ArrowRight'], when: () => !!ui.warpSel, run: () => nudgeWarp(1, lastKey) });
-add({ id: 'warp-delete', name: 'Delete the selected warp marker', keys: ['Delete', 'Backspace'], when: () => !!ui.warpSel, run: () => { const { clip, i } = ui.warpSel; ui.warpSel = null; change('Delete warp marker', (w) => L.removeWarpMarker(w, clip, i)); } });
+add({ id: 'warp-delete', name: 'Delete the selected warp marker', keys: ['Delete', 'Backspace'], when: () => !!ui.warpSel, run: () => { const { clip, i } = ui.warpSel; ui.warpSel = null; command('Delete warp marker', { cmd: 'removeWarpMarker', id: clip, i }); } });
 add({
   id: 'warp-mode', name: 'Warp mode: Beats, Tones, Complex or Re-Pitch (selected audio clips, the next one)',
   when: () => ui.clips.some((c) => !c.midi && ui.sel.has(c.id)),
   run: () => {
     const cs = ui.clips.filter((c) => !c.midi && ui.sel.has(c.id));
     const next = L.WARP_MODES[(L.WARP_MODES.indexOf(L.warpMode(cs[0].warp)) + 1) % L.WARP_MODES.length];
-    change('Warp mode', (w) => cs.forEach((c) => L.setWarp(w, c.id, { mode: next })));
+    command('Warp mode', cs.map((c) => ({ cmd: 'setWarp', id: c.id, changes: { mode: next } })));
     toast(`Warp mode: ${next}`);
   },
 });
 function stepTempo(dbpm) {
   const p = L.tempoPoints(song.room)[ui.tempoSel], i = ui.tempoSel;
-  if (p) change('Tempo', (w, r) => L.moveTempoPoint(w, r, i, { bpm: clampBpm(Math.round((p.bpm + dbpm) * 100) / 100) }));
+  if (p) command('Tempo', { cmd: 'moveTempoPoint', i, bpm: clampBpm(Math.round((p.bpm + dbpm) * 100) / 100) });
 }
 function moveTempoSel(dir) {
   const p = L.tempoPoints(song.room)[ui.tempoSel], i = ui.tempoSel;
-  if (p) change('Move tempo change', (w, r) => L.moveTempoPoint(w, r, i, { b: p.b + dir }));
+  if (p) command('Move tempo change', { cmd: 'moveTempoPoint', i, b: p.b + dir });
 }
 
 // Arrangement editing (arrange-ui.js): time edits, consolidate, crossfades, reverse, crop.
@@ -2771,8 +2736,8 @@ const pickedDevice = () => {
   const owner = ownerOfLane(p.lane);
   return owner && L.findDevice(owner.devices, p.id) ? p : null;
 };
-add({ id: 'device-duplicate', name: 'Duplicate the picked device', keys: ['Ctrl+D'], when: () => !!pickedDevice(), run: async () => { const p = pickedDevice(); const made = await change('Duplicate device', (w, r) => L.duplicateDevice(w, r, p.lane, p.id)?.track); if (made) ui.device = null; } });
-add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'Backspace'], when: () => !!pickedDevice(), run: () => { const p = pickedDevice(); ui.device = null; change('Remove device', (w, r) => L.deleteDevice(w, r, p.lane, p.id)); } });
+add({ id: 'device-duplicate', name: 'Duplicate the picked device', keys: ['Ctrl+D'], when: () => !!pickedDevice(), run: async () => { const p = pickedDevice(); const made = await song.command('Duplicate device', { cmd: 'duplicateDevice', lane: p.lane, id: p.id }); if (made) ui.device = null; } });
+add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'Backspace'], when: () => !!pickedDevice(), run: () => { const p = pickedDevice(); ui.device = null; song.command('Remove device', { cmd: 'deleteDevice', lane: p.lane, id: p.id }); } });
 const selectedSlotId = () => { const id = session.open && session.sel.col === 'track' ? L.sessionOf(song.room).scenes[session.sel.scene]?.id : null; return id && L.sessionSlot(song.room, session.sel.lane, id) ? `slot:${session.sel.lane}:${id}` : null; };
 add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip or slot', keys: ['Alt+E'], when: () => hasSel() || !!selectedSlotId(), run: () => openClipEnv(selectedSlotId() || undefined) });
 
@@ -3157,6 +3122,7 @@ async function openTemplate(id, ask = false) {
 // Arrangement; anything played or launched first takes its place.
 let sceneOnPlay = null;
 function playOrScene() {
+  if (sync.following()) return toast(FOLLOWING);
   const s = sceneOnPlay;
   sceneOnPlay = null;
   if (s && !ui.playing && song.room?.id === s.room && L.sessionOf(song.room).scenes.some((x) => x.id === s.scene)) return session.launchSceneOf(s.scene);
@@ -3205,5 +3171,5 @@ if (benchUi) {
 } else {
   offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
 }
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
+window.ripple = { testEdit: (label, fn) => jsEdit(song, label, fn), song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
 window.ripple.layout = barLayout;

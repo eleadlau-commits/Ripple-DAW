@@ -12,7 +12,6 @@
 
 import * as L from '../../../core/lite.js';
 import * as A from '../../../core/arrange.js';
-import * as M from '../../../core/model.js';
 
 const PAD = 10;
 const HIT = 7;
@@ -113,18 +112,13 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
   // Writes a change to the clip's envelopes or loop as one undo step.
   const setEnv = (label, key, list) => {
     const ref = slotRef(st.id);
-    if (!ref) return change(label, (w) => A.setClipEnvelope(w, st.id, key, list));
-    return change(label, (w, r) => {
-      const x = L.sessionSlot(M.roomOf(w, r), ref.lane, ref.scene);
-      const envelopes = { ...(x?.envelopes || {}) };
-      if (list?.length) envelopes[key] = list; else delete envelopes[key];
-      return L.updateSlot(w, r, ref.lane, ref.scene, { envelopes });
-    });
+    if (!ref) return song.command(label, { cmd: 'setClipEnvelope', id: st.id, key, points: list ?? null });
+    return song.command(label, { cmd: 'setSlotEnvelope', lane: ref.lane, scene: ref.scene, key, points: list ?? null });
   };
   const setLoop = (beats) => {
     const ref = slotRef(st.id);
-    if (!ref) return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w) => A.setClipEnvLoop(w, st.id, beats || 0));
-    return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w, r) => L.updateSlot(w, r, ref.lane, ref.scene, { envLoop: beats || 0 }));
+    if (!ref) return song.command(beats ? 'Unlinked envelopes' : 'Linked envelopes', { cmd: 'setClipEnvLoop', id: st.id, beats: beats || 0 });
+    return song.command(beats ? 'Unlinked envelopes' : 'Linked envelopes', { cmd: 'updateSlot', lane: ref.lane, scene: ref.scene, changes: { envLoop: beats || 0 } });
   };
   linkSel.onchange = () => {
     const c = clip();

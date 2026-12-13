@@ -36,6 +36,54 @@ function ioSelect(choices, value, onChange, title) {
   return sel;
 }
 
+// Track Delay (M29 W1, as Live's mixer has it): a field under In/Out, in ms or, with the
+// toggle beside it (this computer's setting, as Live's "Show Delay in Samples"), in samples.
+// Enter or leaving the field sets it (Rust's setTrackDelay, one undo step); Escape puts it back;
+// Up/Down step it (Shift: ten times as much). Not automatable, as in Live.
+export const DELAY_UNIT_KEY = 'ripple-lite:trackDelaySamples';
+export function delayInSamples(storage = globalThis.localStorage) {
+  try { return storage?.getItem?.(DELAY_UNIT_KEY) === '1'; } catch { return false; }
+}
+function setDelayInSamples(on, storage = globalThis.localStorage) {
+  try { storage?.setItem?.(DELAY_UNIT_KEY, on ? '1' : '0'); } catch { /* private mode */ }
+}
+// What is typed in the field (in its unit) as ms, or null when it isn't a number.
+export function parseDelay(text, samples) {
+  const v = Number(String(text).replace(/(ms|smp|samples?)\s*$/i, '').trim().replace(',', '.'));
+  if (!Number.isFinite(v)) return null;
+  return L.trackDelayOf(samples ? L.trackDelayMs(Math.round(v)) : v);
+}
+function delayField(ms, onSet) {
+  const samples = delayInSamples();
+  const box = h('span', 'io-delay-box');
+  const input = h('input', 'io-delay-val');
+  input.type = 'text';
+  input.inputMode = 'decimal';
+  input.dataset.act = 'track-delay';
+  const shown = () => (samples ? String(Math.round(ms * 48)) : (Math.round(ms * 100) / 100).toFixed(2));
+  input.value = shown();
+  input.title = `Track Delay: heard later (+) or earlier (-) than the other tracks, ${samples ? 'in samples' : 'in milliseconds'}. Earlier is made up by delaying the others (delay compensation: up to 85 ms in the browser, 341 ms in the desktop app). Up/Down step it`;
+  input.onpointerdown = stop;
+  const commit = () => { const v = parseDelay(input.value, samples); if (v == null || v === L.trackDelayOf(ms)) { input.value = shown(); return; } onSet(v); };
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { input.onblur = null; commit(); input.blur(); } else if (e.key === 'Escape') { input.onblur = null; input.value = shown(); input.blur(); } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const step = (samples ? 1 : 0.1) * (e.shiftKey ? 10 : 1) * (e.key === 'ArrowUp' ? 1 : -1);
+      const now = Number(input.value) || 0;
+      input.value = samples ? String(Math.round(now + step)) : (Math.round((now + step) * 100) / 100).toFixed(2);
+    }
+  };
+  input.onblur = commit;
+  const unit = h('button', 'io-delay-unit', samples ? 'smp' : 'ms');
+  unit.dataset.act = 'track-delay-unit';
+  unit.title = samples ? 'Show Track Delays in milliseconds' : 'Show Track Delays in samples';
+  unit.onpointerdown = stop;
+  unit.onclick = (e) => { e.stopPropagation(); setDelayInSamples(!samples); onSet(null); };
+  box.append(input, unit);
+  return box;
+}
+
 const sendShort = (db) => (db <= -70 ? '-inf' : db.toFixed(1));
 const stop = (e) => e.stopPropagation();
 // The shortest fader the strips shrink to before the mixer scrolls instead (bug 2 of the M26
@@ -219,6 +267,12 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       row.append(h('small', null, 'To'), ioSelect(o.midiTos, o.midiTo, o.setMidiTo, 'MIDI To: where its notes go (its own instrument, or another instrument track while that is armed)'));
       io.append(row);
     }
+    // Track Delay.
+    if (o.setDelay) {
+      const row = h('label', 'io io-delay');
+      row.append(h('small', null, 'Dly'), delayField(o.delay || 0, o.setDelay));
+      io.append(row);
+    }
     if (shows('io')) s.append(section(io, 'io'));
 
     // Sends: a row per return, so the rows line up across strips.
@@ -376,7 +430,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const audioFroms = t.group || t.instrument ? null : [[null, 'Audio in'], ...pick(named, 'input'), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling'], ...(engine.native || t.input.from === 'link' ? [['link', 'Link Audio']] : [])];
     const midiFroms = t.instrument ? [[null, 'All ins'], ...pick(instruments, 'midiFrom')] : null;
     const midiTos = t.instrument ? [[null, 'Own instrument'], ...pick(instruments, 'midiTo')] : null;
-    const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
+    const set = (label, c) => song.setTrack(label, t.lane, c);
     const s = strip(t.group ? 'group' : 'track', {
       name: t.name, color: t.color, lane: t.lane, number: t.lane + 1, owner: t,
       input: 'Its tracks',
@@ -389,20 +443,22 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       setTap: (v) => (String(v).startsWith('out:') ? set('Audio From', { input: { out: Number(v.slice(4)) } }) : set('Audio From tap', { input: { tap: v, out: null } })),
       midiTos: t.instrument ? midiTos : null, midiTo: t.midiTo, setMidiTo: (v) => set('MIDI To', { midiTo: v }),
       side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
+      // Track Delay through Rust (null: only the unit changed, so just draw again).
+      delay: t.trackDelay, setDelay: (ms) => (ms == null ? render() : song.setTrackDelay(t.lane, ms)),
       monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,
       inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, the master (Resampling), or Link Audio (the channel chosen in Sync); heard when armed',
       outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name]), ...extChoices()], output: t.extOut && t.output == null ? `ext:${t.extOut}` : t.output,
       outputTitle: 'Where its sound goes: the master, a group, or another output of the audio interface (Ext. Out)',
-      setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, extOf(v) ? { output: null, extOut: extOf(v) } : { output: v, extOut: 0 })),
+      setOutput: (v) => song.setTrack('Audio to', t.lane, extOf(v) ? { output: null, extOut: extOf(v) } : { output: v, extOut: 0 }),
       returns, sends: t.sends, sendsPre: t.sendsPre,
       liveSends: (sends) => engine.fx(t.lane, { ...t, sends }),
-      setSends: (sends) => change('Send', (w, r) => L.setTrack(w, r, t.lane, { sends })),
-      setSendsPre: (sendsPre) => change('Send pre/post', (w, r) => L.setTrack(w, r, t.lane, { sendsPre })),
+      setSends: (sends) => song.setTrack('Send', t.lane, { sends }),
+      setSendsPre: (sendsPre) => song.setTrack('Send pre/post', t.lane, { sendsPre }),
       autoSend: (i) => { const a = L.AUTOMATABLE.find((x) => x.send === i); return a && t.automation[a.key]; },
       gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, autoGain: !!t.automation.gain, autoPan: !!t.automation.pan,
       gainAuto: t.automation.gain || null,
       live: (c) => engine.track(t.lane, { ...t, ...c }),
-      set: (c) => change(c.gain != null ? 'Volume' : c.pan != null ? 'Pan' : c.mute != null ? 'Mute' : 'Solo', (w, r) => L.setTrack(w, r, t.lane, c)),
+      set: (c) => song.setTrack(c.gain != null ? 'Volume' : c.pan != null ? 'Pan' : c.mute != null ? 'Mute' : 'Solo', t.lane, c),
       arm: t.group ? null : () => actions.toggleArm(t.lane),
       select: () => actions.selectLane(t.lane), selKey: `t${t.lane}`,
       peak: (st) => st.peaks[t.lane] || 0,
@@ -420,15 +476,17 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       input: 'Sends', inputTitle: 'What the tracks (and earlier returns) send it', outputText: 'Master',
       outputs: extChoices().length ? [[null, 'Master'], ...extChoices()] : null, output: r.extOut ? `ext:${r.extOut}` : null,
       outputTitle: 'Where its sound goes: the master, or another output of the audio interface (Ext. Out)',
-      setOutput: (v) => change('Audio to', (w, room) => L.setReturn(w, room, r.index, { extOut: extOf(v) })),
+      setOutput: (v) => song.setReturn('Audio to', r.index, { extOut: extOf(v) }),
       returns, sends: r.sends, sendsPre: r.sendsPre,
       liveSends: (sends) => engine.fx(r.lane, { ...r, sends }),
-      setSends: (sends) => change('Send', (w, room) => L.setReturn(w, room, r.index, { sends })),
-      setSendsPre: (sendsPre) => change('Send pre/post', (w, room) => L.setReturn(w, room, r.index, { sendsPre })),
+      setSends: (sends) => song.setReturn('Send', r.index, { sends }),
+      setSendsPre: (sendsPre) => song.setReturn('Send pre/post', r.index, { sendsPre }),
       gain: r.gain, pan: r.pan, mute: r.mute, solo: r.solo,
       live: (c) => engine.track(r.lane, { ...r, ...c }),
-      set: (c) => change(c.gain != null ? 'Return volume' : c.pan != null ? 'Return pan' : c.mute != null ? 'Mute return' : 'Solo return', (w, room) => L.setReturn(w, room, r.index, c)),
-      side: r.xfade, setSide: (xfade) => change('Crossfade assign', (w, room) => L.setReturn(w, room, r.index, { xfade })),
+      set: (c) => song.setReturn(c.gain != null ? 'Return volume' : c.pan != null ? 'Return pan' : c.mute != null ? 'Mute return' : 'Solo return', r.index, c),
+      side: r.xfade, setSide: (xfade) => song.setReturn('Crossfade assign', r.index, { xfade }),
+      // Track Delay, as a track's (M30: Rust's setTrackDelay on the return's lane).
+      delay: r.trackDelay, setDelay: (ms) => (ms == null ? render() : song.setTrackDelay(r.lane, ms)),
       select: () => actions.selectReturn(r.index), selKey: `r${r.index}`,
       peak: (st) => st.returns?.[r.index] || 0,
       cpu: (st) => st.cpu?.returns?.[r.index] || 0,
@@ -443,10 +501,10 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       cue: cueOut(), setCue: (k) => { setCueOut(k); engine.cueOut?.(k); render(); },
       gain: m.gain, pan: null, mute: null,
       live: (c) => engine.master(c.gain),
-      set: (c) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: c.gain })),
+      set: (c) => song.setMaster('Master volume', { gain: c.gain }),
       crossfader: m.crossfader, liveCrossfader: (v) => engine.crossfader(v),
-      setCrossfader: (crossfader) => change('Crossfader', (w, r) => L.setMaster(w, r, { crossfader })),
-      unsolo: () => change('Unsolo all', (w, r) => unsoloAll(w, r)), soloed: anySolo(ui.tracks, returns),
+      setCrossfader: (crossfader) => song.setMaster('Crossfader', { crossfader }),
+      unsolo: () => change('Unsolo all', (w, r) => unsoloAll(w, r, (c) => song.rust(c))), soloed: anySolo(ui.tracks, returns),
       select: () => actions.showMaster(), selKey: 'm',
       peak: (st, ch) => st.master?.[ch] || 0,
       cpu: (st) => st.cpu?.master || 0,
@@ -569,7 +627,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
 // Unsolo all (Live 13's button in the Main track), one undo step; false when nothing was soloed.
 export function unsoloCommand(song, change) {
   if (!song.room || !anySolo(song.tracks(), L.returnsOf(song.room))) return false;
-  change('Unsolo all', (w, r) => unsoloAll(w, r));
+  change('Unsolo all', (w, r) => unsoloAll(w, r, (c) => song.rust?.(c)));
   return true;
 }
 
@@ -632,13 +690,13 @@ export function createReturnRows({ root, song, engine, change, ui, actions, lane
         input.select();
         const done = (keep) => {
           input.onblur = null;
-          if (keep && input.value.trim() && input.value.trim() !== r.name) change('Rename return', (w, room) => L.setReturn(w, room, r.index, { name: input.value.trim() }));
+          if (keep && input.value.trim() && input.value.trim() !== r.name) song.setReturn('Rename return', r.index, { name: input.value.trim() });
           else render();
         };
         input.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') done(true); if (ev.key === 'Escape') done(false); };
         input.onblur = () => done(true);
       };
-      const set = (label, c) => change(label, (w, room) => L.setReturn(w, room, r.index, c));
+      const set = (label, c) => song.setReturn(label, r.index, c);
       const mute = h('button', `mute${r.mute ? ' on' : ''}`, 'M');
       mute.title = `Mute return ${r.key}`;
       mute.onpointerdown = stop;
@@ -694,7 +752,7 @@ export function createReturnRows({ root, song, engine, change, ui, actions, lane
     const vol = h('span', 'knob vol');
     knob(vol, {
       get: () => Math.max(-70, L.toDb(m.gain)), set: (db) => engine.master(L.fromDb(db)),
-      commit: (db) => change('Master volume', (w, room) => L.setMaster(w, room, { gain: L.fromDb(db) })), min: -70, max: 6, step: 0.25, reset: 0, show: dbText, toParam: gainOf,
+      commit: (db) => song.setMaster('Master volume', { gain: L.fromDb(db) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText, toParam: gainOf,
     });
     vol.title = 'Master volume: drag up or down, double-click for 0 dB';
     vol.dataset.map = 'master:gain';

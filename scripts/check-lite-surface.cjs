@@ -23,7 +23,7 @@ module.exports = async function checkSurface(browser, url, errors) {
     // Track 5 an instrument, selected and armed.
     await p.evaluate(async () => {
       const L = await import('/core/lite.js');
-      await ripple.song.change('Instrument', (w, r) => L.setTrack(w, r, 4, { instrument: L.synthOf(null) }));
+      await ripple.testEdit('Instrument', (w, r) => L.setTrack(w, r, 4, { instrument: L.synthOf(null) }));
     });
     await p.click('.head >> nth=4 >> .name');
     await p.waitForFunction(() => ripple.ui.lane === 4);

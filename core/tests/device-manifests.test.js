@@ -8,10 +8,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { pages } from './device-pages.js';
 import * as R from '../devices/index.js';
+import { LEGACY } from '../devices/legacy.js';
 import '../lite.js';
 
 const before = JSON.parse(fs.readFileSync(new URL('./device-pages.json', import.meta.url)));
-const generated = fs.readdirSync(new URL('../devices/generated/', import.meta.url)).filter((f) => f.endsWith('.js')).map((f) => f.slice(0, -3));
+// The legacy kinds' modules (core/devices/legacy.js) are checked by legacy-manifests.test.js.
+const legacy = new Set(Object.values(LEGACY).map((m) => m.default.key));
+const generated = fs.readdirSync(new URL('../devices/generated/', import.meta.url)).filter((f) => f.endsWith('.js')).map((f) => f.slice(0, -3)).filter((k) => !legacy.has(k));
 const now = pages(R, generated);
 
 test('every generated module belongs to a registered device', () => {

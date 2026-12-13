@@ -10,6 +10,10 @@ import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { createSurfaces, surfaceFor } from './surfaces/index.js';
 import { createSurfaceHost } from './surface-app.js';
+import { Song } from './song.js';
+import { setUp } from './songsetup.mjs';
+
+const quiet = () => new Proxy({ native: false, timing: undefined, pluginAutomation: undefined }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
 import { createSurface, encoderDelta } from './surface.js';
 import { pressOf, LAYOUTS, lpIndex, createDriver, dimmed } from './surface-hw.js';
 import { pushMode, pushPaletteEntry, PUSH_REAPPLY } from './surface-push.js';
@@ -20,22 +24,19 @@ const IN = 'MIDIIN2 (Ableton Push 2)';
 
 // A song with an instrument on track 0 (armed) and a Drum Rack-ish track 1, as the app has it.
 function app() {
-  const world = M.emptyWorld();
-  const room = M.makeRoom(world, { title: 'Surface' }, 1000);
-  L.setTrack(world, room.id, 0, { instrument: L.synthOf(null) });
-  L.setTrack(world, room.id, 1, { instrument: L.synthOf(null) });
-  const song = {
-    world, roomId: room.id,
-    get room() { return M.roomOf(world, room.id); },
-    tempo: () => L.tempoOf(M.roomOf(world, room.id)),
-    labels: [],
-    change: async (label, fn) => { song.labels.push(label); return fn(world, room.id); },
-  };
+  // The page's song (song.js on ripple-song): the surface's edits are its commands.
+  const song = new Song(quiet());
+  song.newSong('Surface');
+  const room = { id: song.roomId };
+  setUp(song, (w, r) => L.setTrack(w, r, 0, { instrument: L.synthOf(null) }));
+  setUp(song, (w, r) => L.setTrack(w, r, 1, { instrument: L.synthOf(null) }));
+  Object.defineProperty(song, 'labels', { get: () => song.undos.map((u) => u.label) });
+  const world = song.world;
   const ui = { tracks: L.tracksOf(world, room.id), armed: new Set([0]), lane: 0, playing: false, recording: null, metronome: false };
   let pos = 0;
   const engine = { position: () => pos };
   const ran = [];
-  const host = createSurfaceHost({ song, ui, change: song.change, engine, commands: { run: (id) => ran.push(id) }, selectLane: (l) => { ui.lane = l; } });
+  const host = createSurfaceHost({ song, ui, engine, commands: { run: (id) => ran.push(id) }, selectLane: (l) => { ui.lane = l; } });
   const played = [], sent = [], toasts = [], log = [];
   const values = new Map();
   const control = { get: (t) => values.get(t) ?? 0.5, set: (t, v) => values.set(t, v), settle() {} };
@@ -53,7 +54,7 @@ function app() {
   });
   const press = (type, number, value = 1) => hub.handle({ type, number, value, device: IN });
   const cc = (n) => { press('cc', n, 1); press('cc', n, 0); };
-  return { world, room, song, ui, hub, host, press, cc, played, sent, log, toasts, values, ran, setPos: (p) => { pos = p; }, setOuts: (o) => { outs = o; } };
+  return { get world() { return song.world; }, room, song, ui, hub, host, press, cc, played, sent, log, toasts, values, ran, setPos: (p) => { pos = p; }, setOuts: (o) => { outs = o; } };
 }
 
 test('Push 2 goes into User mode on its User port, and plays a C major scale on its bottom row', () => {
@@ -265,7 +266,7 @@ test('Push 2 encoders: Device moves the selected device eight a bank, Mix the bo
 
 test('a Custom Layout plays its own notes; Launchpad Pro MK3 lights in RGB', () => {
   const a = app();
-  const lay = L.addSurfaceLayout(a.world, a.room.id, { name: 'Fingers', pads: L.padsFromRows([[], [], [], [], [], [], [], [36, 38, 42, 46, 60, 64, 67, 72]]) });
+  const lay = setUp(a.song, (w, r) => L.addSurfaceLayout(w, r, { name: 'Fingers', pads: L.padsFromRows([[], [], [], [], [], [], [], [36, 38, 42, 46, 60, 64, 67, 72]]) }));
   assert.ok(lay);
   a.hub.refresh();
   a.cc(50);

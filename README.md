@@ -510,7 +510,10 @@ MIDI clock with song position to the MIDI outputs (with a sync delay in the Audi
 Ableton Link (tempo, start/stop and the beat's phase at a quantum of 1, 2, 4 or 8 beats, set in
 the Audio box; with **Link Arrangement Sync** ticked there, as in Live 13, a start or a jump in one
 app plays the others from the same bar. Live 13's wire format for it isn't published, so it runs
-between Ripples, in an entry of Ripple's own that other Link apps skip). Outside tempos never add undo steps: switching following off leaves one step back
+between Ripples, in an entry of Ripple's own that other Link apps skip; **Link Start Stop Sync**
+unticked shares only tempo and beat, Live 13's Tempo Only, and **Link Follow Only** follows the
+session without ever changing it; `link_testplan.rs` runs Ableton's published Link test plan on
+pretend networks of Ripples). Outside tempos never add undo steps: switching following off leaves one step back
 to the tempo the song had. While recording the outside tempo is held (the takes keep the beat
 they were played to) and lands when recording stops. **Control surfaces** (`app/web/lite/surfaces/`,
 controllers as data): a Launchpad X, Mini MK3 or Pro MK3 is put into programmer mode by SysEx
@@ -564,9 +567,13 @@ hold), Chord (six shifts), Scale (the clip's scale, or a root and scale of its o
 Random and Velocity, before the instrument. They run in the engine (`midifx.rs`) on the clips'
 notes and on live input, and their knobs automate like any device's.
 
-**Grooves:** the piano roll's groove menu gives a clip one of ten generated swing grooves (8ths
-and 16ths, 54 to 71%), applied as it plays; ▾ sets the pool's global amount and the groove's
-timing, random and velocity; Commit writes it into the notes.
+**Grooves** (Live's groove pool): the piano roll's groove menu gives a clip a groove from the
+pool, ten generated swings (8ths and 16ths, 54 to 71%) and any added to it, applied as it plays;
+▾ opens the pool: Global Amount (to 130%) and the groove's Base, Quantize, Timing, Random and
+Velocity (-100 to 100%), Extract (this clip's timing and accents as a new groove), Import and
+Export (`.agr`: Ripple's own groove file, since Live's format isn't published), Rename and Remove.
+Commit writes it into the notes. A warped audio clip takes a groove too (the Clip device's Groove,
+Commit and Pool): its transients move with it as it plays, and Commit makes them warp markers.
 
 **MIDI map mode** (Ctrl+Alt+K, or MIDI in the top bar) works like Ableton's: the controls you can
 map turn blue (volumes, pans, sends, mute, solo, arm, device knobs, plug-in parameters, the

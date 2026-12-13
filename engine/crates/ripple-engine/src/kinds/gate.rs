@@ -3,6 +3,7 @@
 //! sidechain. Its attack, hold and release are worked out at the device's sample rate. The
 //! track's built-in chain runs the same [`Gate`] (`crate::devices::Gate`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{clean, key_of, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, gain_to_db};
 use crate::instrument::InstrumentInfo;
@@ -15,9 +16,33 @@ pub const CODE: u16 = 4;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 8;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/gate.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 4,
+    key: "gate",
+    name: "Gate",
+    role: Role::Audio,
+    about: "Silences the sound when it falls below the threshold, to cut noise and bleed between hits. Return sets how far below it reopens, Range how far it closes, and Attack, Hold and Release how it moves. A sidechain lets another track open it.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("threshold", "Threshold", -80.0, 0.0, -40.0, "dB")
+            .param("Gate threshold"),
+        Field::linear("return", "Return", 0.0, 24.0, 3.0, ""),
+        Field::linear("range", "Range", -80.0, 0.0, -80.0, "dB")
+            .param("Gate range"),
+        Field::linear("attack", "Attack", 0.02, 100.0, 0.5, ""),
+        Field::linear("hold", "Hold", 0.0, 1000.0, 20.0, ""),
+        Field::log("release", "Release", 1.0, 3000.0, 100.0, "ms")
+            .param("Gate release"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "gate", FLOATS, Role::Audio, |m| {
     Box::new(GateUnit(Gate::at_rate(m.sample_rate), None))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

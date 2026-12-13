@@ -119,7 +119,7 @@ export function createRetLanes({ view, song, change, ui, autorec, toast = () => 
 
   function commit(d, label) {
     lastAdd = d.addedAt || lastAdd;
-    return change(label, (w, r) => L.setAutomation(w, r, d.lane, d.key, d.points));
+    return song.writeAutomation(label, [[d.lane, d.key, d.points]]);
   }
   let lastAdd = -1e9;
 
@@ -156,7 +156,7 @@ export function createRetLanes({ view, song, change, ui, autorec, toast = () => 
     const { x, y } = local(c, e);
     const key = keyOf(lane), pts = stored(lane, key);
     const g = grabAuto(pts, laneView(view), lane, key, x, y);
-    if (g?.point != null) change('Delete automation point', (w, r) => L.setAutomation(w, r, lane, key, pts.filter((_, i) => i !== g.point)));
+    if (g?.point != null) song.writeAutomation('Delete automation point', [[lane, key, pts.filter((_, i) => i !== g.point)]]);
   }
 
   // Draws every lane whose picture changed: its grid, the time selection and the envelope. The

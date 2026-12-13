@@ -5,6 +5,7 @@
 //! same lines when first switched on ([`crate::effects::Memory`]). The track's built-in chain
 //! runs the same [`ReverbFx`] (`crate::effects::ReverbFx`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{wet_dry, Effect};
 use crate::instrument::InstrumentInfo;
@@ -16,9 +17,32 @@ pub const CODE: u16 = 6;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 6;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/reverb.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 6,
+    key: "reverb",
+    name: "Reverb",
+    role: Role::Audio,
+    about: "An algorithmic reverb. Size sets the room, Damping how quickly the highs die away, Width the stereo spread and Pre-delay the gap before it starts. On a return track it is fully wet.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("size", "Size", 0.0, 1.0, 0.7, "")
+            .param("Reverb size"),
+        Field::linear("damp", "Damping", 0.0, 1.0, 0.4, "")
+            .param("Reverb damping"),
+        Field::linear("width", "Width", 0.0, 1.0, 1.0, ""),
+        Field::linear("predelay", "Predelay", 0.0, 200.0, 20.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.3, "")
+            .param("Reverb dry/wet"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "reverb", FLOATS, Role::Audio, |m| {
     Box::new(ReverbUnit::at_rate(m.sample_rate))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

@@ -28,6 +28,13 @@
 //! Times are the app's own clock ([`crate::audio::now_ns`]), the one the audio callbacks
 //! stamp, so the session's beat and the engine's heard beat are read at the same instant.
 //!
+//! **Start Stop Sync** and **Follow Only** (Live's; [`Core::start_stop_sync`],
+//! [`Core::set_follow_only`]): with Start Stop Sync off (Live 13's Tempo Only transport mode)
+//! only the tempo and the beat are shared; the session's starts and stops are neither sent nor
+//! followed. With Follow Only on, the app follows the session's tempo, transport (as its mode
+//! has it) and arrangement but never changes them: its own tempo, starts, stops and jumps stay
+//! home. The checks against Ableton's published Link test plan are in `link_testplan.rs`.
+//!
 //! The protocol's state is [`Core`], driven with explicit times and returning the datagrams to
 //! send, so the tests run two peers without a network. [`Link`] runs it on a thread.
 
@@ -471,6 +478,11 @@ pub struct Core {
     pub arrange: bool,
     /// The session's arrangement as last set or heard.
     pub arrangement: Option<Arrangement>,
+    /// Start Stop Sync (on unless set): the app's starts and stops go to the session, and the
+    /// session's come back as [`Event::Playing`]. Off is Live 13's Tempo Only mode.
+    pub start_stop_sync: bool,
+    /// Follow Only ([`Core::set_follow_only`]): the app follows the session and never leads it.
+    pub follow_only: bool,
 }
 
 impl Core {
@@ -492,6 +504,27 @@ impl Core {
             events: Vec::new(),
             arrange: false,
             arrangement: None,
+            start_stop_sync: true,
+            follow_only: false,
+        }
+    }
+
+    /// Follow Only on or off, as Live 13's button. Turned on in a session with others, the app
+    /// is brought to the session at once: its tempo, and (with Start Stop Sync) its transport
+    /// and (with Arrangement Sync) its place, where the app (`app_playing`) differs.
+    pub fn set_follow_only(&mut self, on: bool, app_playing: bool, now: i64) {
+        let was = std::mem::replace(&mut self.follow_only, on);
+        if !on || was || self.peers() == 0 {
+            return;
+        }
+        self.events.push(Event::Tempo(self.bpm()));
+        let playing = self.start_stop.playing;
+        if self.start_stop_sync && playing != app_playing {
+            if let Some(a) = self.arrangement.filter(|_| self.arrange && playing) {
+                let at = a.song_at(self.timeline.beats(self.ghost(now)));
+                self.events.push(Event::Locate(at as f64 / 1e6));
+            }
+            self.events.push(Event::Playing(playing));
         }
     }
 
@@ -548,6 +581,9 @@ impl Core {
     /// Arrangement Sync: the app's arrangement is at beat `song` (quarter notes from bar one)
     /// now, after its own start or jump; the session hears it and the others follow.
     pub fn set_arrangement(&mut self, song: f64, now: i64) {
+        if self.follow_only {
+            return;
+        }
         let g = self.ghost(now);
         let last = self.arrangement.map_or(i64::MIN / 2, |a| a.timestamp);
         self.arrangement = Some(Arrangement {
@@ -568,7 +604,7 @@ impl Core {
             .arrangement
             .is_none_or(|m| (m.offset() - a.offset()).abs() > 15_625); // a 64th note
         self.arrangement = Some(a);
-        if self.arrange && playing && moved {
+        if self.arrange && self.start_stop_sync && playing && moved {
             let at = a.song_at(self.timeline.beats(self.ghost(now)));
             self.events.push(Event::Locate(at as f64 / 1e6));
         }
@@ -576,6 +612,9 @@ impl Core {
 
     /// The app's tempo changed.
     pub fn set_tempo(&mut self, bpm: f64, now: i64) {
+        if self.follow_only {
+            return;
+        }
         if micros_per_beat(bpm) != self.timeline.tempo {
             self.timeline = self.timeline.with_tempo(bpm, self.ghost(now));
             self.changed = true;
@@ -583,6 +622,9 @@ impl Core {
     }
     /// The app's transport started or stopped.
     pub fn set_playing(&mut self, playing: bool, now: i64) {
+        if self.follow_only || !self.start_stop_sync {
+            return;
+        }
         let g = self.ghost(now);
         self.start_stop = StartStop {
             playing,
@@ -630,7 +672,7 @@ impl Core {
                 self.changed = true;
             }
             if s.start_stop.timestamp > self.start_stop.timestamp {
-                if s.start_stop.playing != self.start_stop.playing {
+                if self.start_stop_sync && s.start_stop.playing != self.start_stop.playing {
                     self.events.push(Event::Playing(s.start_stop.playing));
                 }
                 self.start_stop = s.start_stop;
@@ -755,7 +797,9 @@ impl Core {
         }
         if let Some(s) = newest {
             self.start_stop = s;
-            self.events.push(Event::Playing(s.playing));
+            if self.start_stop_sync {
+                self.events.push(Event::Playing(s.playing));
+            }
         }
         self.changed = true;
         self.remeasure_at = now + REMEASURE;
@@ -880,8 +924,9 @@ impl PhaseLock {
             return 0;
         }
         let mut off = phase_offset(core.beats_at(now), beat, self.quantum);
-        if started && off < 0.0 {
-            // On start, into the bar rather than back before the top.
+        if started && beat + off < 0.0 {
+            // On start, into the bar rather than back before the top. (Otherwise the nearer
+            // way: a start a hair behind the session, as after a locate, isn't a bar late.)
             off += self.quantum;
         }
         let frames = off * 60.0 * ripple_engine::SAMPLE_RATE as f64 / bpm.max(1.0);
@@ -987,6 +1032,9 @@ struct Shared {
     bpm: f64,
     /// Arrangement Sync on.
     arrange: bool,
+    /// Start Stop Sync on (off: Tempo Only), and Follow Only ([`Core`]'s).
+    start_stop: bool,
+    follow_only: bool,
     peers: usize,
     error: Option<String>,
     events: Vec<Value>,
@@ -1017,6 +1065,7 @@ impl Link {
             shared: Arc::new(Mutex::new(Shared {
                 bpm: 120.0,
                 quantum: 4.0,
+                start_stop: true,
                 audio_name: "Ripple Workspace".into(),
                 ..Default::default()
             })),
@@ -1076,6 +1125,20 @@ impl Link {
         }
     }
 
+    /// Start Stop Sync on (as it is unless set) or off (Live 13's Tempo Only mode).
+    pub fn set_start_stop(&mut self, on: bool) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.start_stop = on;
+        }
+    }
+
+    /// Follow Only on or off: the app follows the session and never changes it.
+    pub fn set_follow_only(&mut self, on: bool) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.follow_only = on;
+        }
+    }
+
     /// The quantum the beat lines up at (1, 2, 4 or 8 beats).
     pub fn set_quantum(&mut self, q: f64) {
         if let Ok(mut s) = self.shared.lock() {
@@ -1128,7 +1191,7 @@ impl Link {
                 audio["from"] = json!(s.audio_from.as_ref().map(audio::id_text));
                 json!({ "enabled": self.enabled(), "peers": s.peers, "bpm": s.bpm, "error": s.error,
                     "quantum": s.quantum, "phase": s.phase, "offMs": s.off_ms, "arrange": s.arrange,
-                    "audio": audio })
+                    "startStop": s.start_stop, "followOnly": s.follow_only, "audio": audio })
             }
             Err(_) => json!({ "enabled": self.enabled() }),
         }
@@ -1221,10 +1284,17 @@ fn run(
             }
         }
         link_audio.step(&aud, group, &core, audio.as_deref(), &shared, now());
+        // The modes first: a tempo sent with Follow Only just on stays home.
+        let (arrange, start_stop, follow_only) = shared
+            .lock()
+            .map(|s| (s.arrange, s.start_stop, s.follow_only))
+            .unwrap_or((false, true, false));
+        core.arrange = arrange;
+        core.start_stop_sync = start_stop;
+        core.set_follow_only(follow_only, playing, now());
         if let Some(bpm) = shared.lock().ok().and_then(|mut s| s.tempo.take()) {
             core.set_tempo(bpm, now());
         }
-        core.arrange = shared.lock().map(|s| s.arrange).unwrap_or(false);
         let p = status.playing();
         if p != playing {
             playing = p;
@@ -2435,7 +2505,8 @@ mod tests {
         let (mut a, _ea) = engine(120.0);
         let (mut b, _eb) = engine(95.0);
         a.set_enabled(true);
-        std::thread::sleep(Duration::from_millis(300));
+        // Over the protocol's half-second tie, so a's session is the older for sure.
+        std::thread::sleep(Duration::from_millis(1000));
         b.set_enabled(true);
         let mut joined = false;
         for _ in 0..50 {
@@ -2448,5 +2519,28 @@ mod tests {
         assert!(joined, "{} {}", a.status(), b.status());
         assert_eq!(b.status()["bpm"], 120.0);
         assert!(b.take_events().iter().any(|e| e["bpm"] == 120.0));
+        // Follow Only on b: its tempo stays home, a's still reaches it.
+        b.set_follow_only(true);
+        b.set_tempo(150.0);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(a.status()["bpm"], 120.0, "{}", a.status());
+        assert_eq!(b.status()["followOnly"], true);
+        a.set_tempo(111.0);
+        let mut heard = false;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            if b.take_events()
+                .iter()
+                .any(|e| (e["bpm"].as_f64().unwrap_or(0.0) - 111.0).abs() < 0.01)
+            {
+                heard = true;
+                break;
+            }
+        }
+        assert!(heard, "{}", b.status());
     }
 }
+
+#[cfg(test)]
+#[path = "link_testplan.rs"]
+mod testplan;

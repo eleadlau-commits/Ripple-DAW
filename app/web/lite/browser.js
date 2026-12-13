@@ -16,7 +16,7 @@
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
 import { eachDoc } from './docs.js';
-import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
+import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, presetCommand, synthCommands, presetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -389,8 +389,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     if (n.kind === 'preset') await presetSamples(n.preset);
     // An empty slot (a mixer's): the device goes there, and is then the one Enter replaces.
     if (!t.id) {
-      let made = null;
-      await change(`Add ${n.name}`, (w, r) => { made = L.insertDevice(w, r, t.lane, kind, { ...(t.index != null ? { index: t.index } : {}), settings: settings || undefined }); return made; });
+      const made = await song.command(`Add ${n.name}`, { cmd: 'insertDevice', lane: t.lane, kind, ...(t.index != null ? { index: t.index } : {}), ...(settings ? { settings } : {}) });
       if (!made?.id) { toast(`${n.name} can't go there`); return false; }
       hot = { ...t, id: made.id, kind, name: n.name };
       toast(`${n.name} added`);
@@ -399,18 +398,15 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       return true;
     }
     let id = t.id;
-    const done = await change(`Hot-Swap ${n.name}`, (w, r) => {
-      const owner = L.ownerOf(w, r, t.lane);
-      const d = owner && L.findDevice(owner.devices, t.id);
-      if (!d) return null;
-      if (d.kind === kind && kind !== 'rack' && settings) return L.setDevice(w, r, t.lane, t.id, { ...settings, on: d.on });
-      const index = owner.devices.findIndex((x) => x.id === t.id);
-      if (index < 0) return L.setDevice(w, r, t.lane, t.id, settings || {});
-      L.removeDevice(w, r, t.lane, t.id);
-      const made = L.insertDevice(w, r, t.lane, kind, { index, settings: settings || undefined });
-      id = made?.id ?? id;
-      return made;
-    });
+    // As the device is now: the same kind takes the settings; another goes in its place.
+    const owner = song.roomId ? L.ownerOf(song.world, song.roomId, t.lane) : null;
+    const d = owner && L.findDevice(owner.devices, t.id);
+    const index = owner ? owner.devices.findIndex((x) => x.id === t.id) : -1;
+    const set = (changes) => ({ cmd: 'setDevice', lane: t.lane, id: t.id, changes });
+    const swap = !d ? null : d.kind === kind && kind !== 'rack' && settings ? set({ ...settings, on: d.on }) : index < 0 ? set(settings || {})
+      : [{ cmd: 'removeDevice', lane: t.lane, id: t.id }, { cmd: 'insertDevice', lane: t.lane, kind, index, ...(settings ? { settings } : {}) }];
+    let done = swap && await song.command(`Hot-Swap ${n.name}`, swap);
+    if (Array.isArray(done)) { done = done[1]; id = done?.id ?? id; }
     if (!done) { toast('That device is gone: Hot-Swap ended'); endHot(); return false; }
     hot = { ...t, id, kind, name: n.name };
     if (!ctx) hotBar.textContent = `Hot-Swap: ${hot.name} · Enter loads in its place · Esc ends`;
@@ -649,7 +645,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     if (t.group) { toast('A group track plays no instrument or device of its own'); return false; }
     if (t.ret && (INSTRUMENTS.includes(p.kind) || RACK_PRESETS.includes(p.kind))) { toast('A return track plays no instrument'); return false; }
     await presetSamples(p);
-    await change(`Load ${p.name}`, (w, r) => applyPreset(w, r, lane, p));
+    await song.command(`Load ${p.name}`, presetCommand(lane, p));
     toast(`${p.name} on ${t.name}`);
     return true;
   }
@@ -669,7 +665,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       if (target.type === 'chain' && target.into && ['device', 'preset', 'instrument', 'midifx'].includes(n.kind)) {
         if (n.kind === 'preset') await presetSamples(n.preset);
         const kind = n.kind === 'instrument' ? n.inst : n.device;
-        const ok = await change(`Add ${n.name}`, (w, r) => (n.kind === 'preset' ? applyPresetInto(w, r, target.lane, n.preset, target.into) : L.insertDevice(w, r, target.lane, kind, { into: target.into })?.track ?? null));
+        const cmd = n.kind === 'preset' ? presetInto(target.lane, n.preset, target.into) : { cmd: 'insertDevice', lane: target.lane, kind, into: target.into };
+        const ok = cmd && await song.command(`Add ${n.name}`, cmd);
         if (ok === false || ok === null) toast(`${n.name} can't go in that chain`);
         return true;
       }
@@ -677,27 +674,27 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       if (n.kind === 'instrument') {
         const t = ui.tracks[target.lane];
         if (!t || t.group) { toast('Pick a track for the instrument'); return false; }
-        await change(KIND_NAMES[n.inst], (w, r) => {
-          if (t.plugins.some((x) => x.slot === -1)) L.setPlugin(w, r, target.lane, -1, null);
-          return L.setInstrument(w, r, target.lane, n.inst);
-        });
+        await song.command(KIND_NAMES[n.inst], [
+          ...(t.plugins.some((x) => x.slot === -1) ? [{ cmd: 'setPlugin', lane: target.lane, slot: -1, plugin: null }] : []),
+          { cmd: 'setInstrument', lane: target.lane, kind: n.inst },
+        ]);
         return true;
       }
       if (n.kind === 'device') {
         const lane = target.lane;
         const t = L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
         if (!t) return false;
-        await change(`Add ${n.name}`, (w, r) => L.addDevice(w, r, lane, n.device));
+        await song.command(`Add ${n.name}`, { cmd: 'addDevice', lane, kind: n.device });
         return true;
       }
       if (n.kind === 'midifx') {
         const lane = target.lane;
         const t = ui.tracks[lane];
         if (!t || L.isReturnLane(lane) || t.group) { toast('MIDI effects go on an instrument track'); return false; }
-        await change(`Add ${n.name}`, (w, r) => {
-          if (!t.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-          return n.device === 'midiRack' ? L.insertDevice(w, r, lane, 'midiRack')?.track ?? null : L.addMidiFx(w, r, lane, n.device);
-        });
+        await song.command(`Add ${n.name}`, [
+          ...(t.instrument ? [] : [{ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } }]),
+          n.device === 'midiRack' ? { cmd: 'insertDevice', lane, kind: 'midiRack' } : { cmd: 'addMidiFx', lane, key: n.device },
+        ]);
         return true;
       }
       if (n.kind === 'plugin') return loadPlugin(n.plugin, target.lane);
@@ -716,12 +713,12 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const plug = { path: p.path, cid: p.cid, name: p.name, instrument: p.instrument };
     if (p.instrument) {
       if (t.ret) { toast('A return track plays no instrument'); return false; }
-      await change('Add plug-in', (w, r) => { if (!t.instrument) L.setInstrument(w, r, lane, 'synth'); return L.setPlugin(w, r, lane, -1, plug); });
+      await song.command('Add plug-in', [...(t.instrument ? [] : [{ cmd: 'setInstrument', lane, kind: 'synth' }]), { cmd: 'setPlugin', lane, slot: -1, plugin: plug }]);
       return true;
     }
     const slot = Array.from({ length: L.INSERTS }, (_, i) => i).find((i) => !t.plugins.some((x) => x.slot === i));
     if (slot == null) { toast(`${t.name}'s ${L.INSERTS} plug-in slots are full`); return false; }
-    await change('Add plug-in', (w, r) => L.setPlugin(w, r, lane, slot, plug));
+    await song.command('Add plug-in', { cmd: 'setPlugin', lane, slot, plugin: plug });
     return true;
   }
 
@@ -729,15 +726,15 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const t = ui.tracks[target.lane];
     if (target.type === 'pad') {
       const m = await sampleMedia(n);
-      await change('Load pad', (w, r) => L.setPad(w, r, target.lane, target.pad, { media: m.media, name: m.name, start: 0, end: 1 }));
+      await song.command('Load pad', { cmd: 'setPad', lane: target.lane, pad: target.pad, changes: { media: m.media, name: m.name, start: 0, end: 1 } });
       return true;
     }
     if (target.type === 'sampler') {
       const m = await sampleMedia(n);
-      await change('Load sample', (w, r) => {
-        if (t.instrumentKind !== 'sampler' || !t.instrument) L.setInstrument(w, r, target.lane, 'sampler');
-        return L.setTrack(w, r, target.lane, { sampler: { media: m.media, name: m.name, start: 0, end: 1, loopStart: 0, loopEnd: 1 } });
-      });
+      await song.command('Load sample', [
+        ...(t.instrumentKind !== 'sampler' || !t.instrument ? [{ cmd: 'setInstrument', lane: target.lane, kind: 'sampler' }] : []),
+        { cmd: 'setTrackInstrument', lane: target.lane, changes: { sampler: { media: m.media, name: m.name, start: 0, end: 1, loopStart: 0, loopEnd: 1 } } },
+      ]);
       return true;
     }
     if (target.type === 'slot') {
@@ -747,7 +744,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       const seconds = a?.seconds || 0;
       // It loops its whole length (in beats of the song's tempo).
       const loop = seconds / (60 / song.tempo().bpm);
-      await change('Add clip to slot', (w, r) => L.setSlot(w, r, target.lane, target.scene, { kind: 'audio', media: m.media, name: m.name, seconds, loop }));
+      await song.command('Add clip to slot', { cmd: 'setSlot', lane: target.lane, scene: target.scene, slot: { kind: 'audio', media: m.media, name: m.name, seconds, loop } });
       return true;
     }
     // A track (or the chain): an instrument track loads it into what it plays (a synth track
@@ -758,7 +755,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     }
     const at = target.at ?? actions.position();
     if (n.src.item) {
-      await change('Place recording', (w) => L.moveClip(w, n.src.item, { at, lane: target.lane }));
+      await song.command('Place recording', { cmd: 'moveClip', id: n.src.item, at, lane: target.lane });
       actions.selectOnly(n.src.item);
       return true;
     }
@@ -784,7 +781,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       if (n.user && c.kind === 'midi') {
         const x = { kind: 'midi', name: c.name, notes: c.notes, loop: c.loop };
         if (!L.fitsTrack(t, x)) { toast('An instrument track takes MIDI clips'); return false; }
-        await change('Add clip to slot', (w, r) => L.setSlot(w, r, target.lane, target.scene, x));
+        await song.command('Add clip to slot', { cmd: 'setSlot', lane: target.lane, scene: target.scene, slot: x });
         return true;
       }
       if (n.user) return loadSample({ name: n.name, src: { file: new File([fromBase64(c.data)], `${n.name}.wav`, { type: c.mime }) } }, target);
@@ -793,16 +790,13 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const lane = target.lane;
     const at = target.at ?? actions.position();
     if (c.kind === 'midi') {
-      const made = await change('Add MIDI clip', (w, r) => {
-        if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-        if (n.user) return L.addMidiClip(w, r, { lane, at, len: c.loop * beat, name: c.name, notes: c.notes });
-        return L.copyClip(w, c.songClip, { at, lane });
-      });
+      const clip = n.user ? { cmd: 'addMidiClip', lane, at, len: c.loop * beat, name: c.name, notes: c.notes } : { cmd: 'copyClip', id: c.songClip, at, lane };
+      const made = (await song.command('Add MIDI clip', [...synthCommands(ui.tracks, [lane]), clip]))?.at(-1);
       if (made?.id) actions.selectOnly(made.id);
       return !!made;
     }
     if (n.user) return loadSample({ name: n.name, file: `${n.name}.wav`, src: { file: new File([fromBase64(c.data)], `${n.name}.wav`, { type: c.mime }) } }, { type: 'track', lane, at });
-    const made = await change('Copy clip', (w) => L.copyClip(w, c.songClip, { at, lane }));
+    const made = await song.command('Copy clip', { cmd: 'copyClip', id: c.songClip, at, lane });
     if (made?.id) actions.selectOnly(made.id);
     return !!made;
   }
@@ -1524,8 +1518,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     if (kind && sideOf(kind) === 'audio') {
       if (n.kind === 'preset') await presetSamples(n.preset);
       const settings = n.kind === 'preset' ? structuredClone(n.preset.settings) : undefined;
-      let made = null;
-      await change(`Add ${n.name}`, (w, r) => { made = L.insertDevice(w, r, lane, kind, { index, settings }); return made?.track ?? null; });
+      const made = await song.command(`Add ${n.name}`, { cmd: 'insertDevice', lane, kind, ...(index != null ? { index } : {}), ...(settings ? { settings } : {}) });
       if (!made) { toast(`${n.name} can't go there`); return false; }
       return true;
     }

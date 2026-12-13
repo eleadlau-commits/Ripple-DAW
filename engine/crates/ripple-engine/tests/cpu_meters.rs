@@ -75,7 +75,7 @@ fn a_heavy_device_reads_more_than_a_light_one() {
     for t in 0..2 {
         c.send(Command::AddClip {
             track: t,
-            clip: Clip::whole(1 + t as u32, 0, noise(48_000 * 4)),
+            clip: Clip::whole(1 + t as u32, 0, noise(48_000 * 12)), // playing through all the rounds
         })
         .unwrap();
     }
@@ -86,25 +86,57 @@ fn a_heavy_device_reads_more_than_a_light_one() {
     put(&mut c, 1, 3, utility, &[]);
     order(&mut c, 1, &[0, 3]);
     c.send(Command::Play).unwrap();
+    // The meters time the blocks by the wall clock, so on a busy machine (other builds, other
+    // tests) a block the scheduler interrupts reads long. Five rounds, each with fresh meters,
+    // and the medians compared: one interrupted round can't decide the outcome (the M28
+    // referee saw a single run fail under load).
+    let mut rounds = Vec::new();
     let mut m = Meters::new(c.status());
-    m.watch(c.status(), Some(0));
-    run(&mut e, &c, &mut m, 800);
-
-    let row = m.row();
-    let (light, heavy) = (row[cpu::device(0)], row[cpu::device(1)]);
-    assert!(heavy > 0.0, "{row:?}");
-    assert!(heavy > 3.0 * light, "heavy {heavy}, light {light}");
-    // Nothing runs in the other slots.
-    assert_eq!(row[cpu::device(2)], 0.0);
-    assert_eq!(row[cpu::INSTRUMENT], 0.0);
+    for _ in 0..5 {
+        m = Meters::new(c.status());
+        m.watch(c.status(), Some(0));
+        run(&mut e, &c, &mut m, 800);
+        let row = m.row();
+        // Nothing runs in the other slots (exactly, in every round).
+        assert_eq!(row[cpu::device(2)], 0.0);
+        assert_eq!(row[cpu::INSTRUMENT], 0.0);
+        rounds.push([
+            row[cpu::device(0)],
+            row[cpu::device(1)],
+            m.lane(0, c.status()),
+            m.lane(1, c.status()),
+            m.load(),
+            m.lane(3, c.status()),
+        ]);
+    }
+    let median = |i: usize| {
+        let mut v: Vec<f32> = rounds.iter().map(|r| r[i]).collect();
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
+    let (light, heavy, t0, t1, load, idle) = (
+        median(0),
+        median(1),
+        median(2),
+        median(3),
+        median(4),
+        median(5),
+    );
+    assert!(heavy > 0.0, "{rounds:?}");
+    assert!(
+        heavy > 3.0 * light,
+        "heavy {heavy}, light {light}: {rounds:?}"
+    );
     // The track's Performance Impact covers its devices, and is more than the light track's.
-    let (t0, t1) = (m.lane(0, c.status()), m.lane(1, c.status()));
-    assert!(t0 >= heavy * 0.9, "track {t0}, device {heavy}");
-    assert!(t0 > 2.0 * t1, "heavy track {t0}, light track {t1}");
+    assert!(t0 >= heavy * 0.9, "track {t0}, device {heavy}: {rounds:?}");
+    assert!(
+        t0 > 2.0 * t1,
+        "heavy track {t0}, light track {t1}: {rounds:?}"
+    );
     // The engine's meter covers its tracks (it times every block, the tracks a sample of them,
     // so the two agree only roughly on a busy machine); idle tracks cost next to nothing.
-    assert!(m.load() >= t0 * 0.5, "engine {}, track {t0}", m.load());
-    assert!(m.lane(3, c.status()) < t0 / 10.0);
+    assert!(load >= t0 * 0.5, "engine {load}, track {t0}: {rounds:?}");
+    assert!(idle < t0 / 10.0, "idle {idle}, track {t0}: {rounds:?}");
     // Outside the lanes there is nothing.
     assert_eq!(m.lane(99, c.status()), 0.0);
 

@@ -28,6 +28,19 @@ impl Device {
     }
 }
 
+/// A manifest's fields with its `on` switch (the first field) starting on, for a plug-in whose
+/// device should be heard as soon as it is loaded (`N`: how many fields).
+pub const fn switched_on<const N: usize>(fields: &[Field]) -> [Field; N] {
+    let mut out = [fields[0]; N];
+    let mut i = 1;
+    while i < N {
+        out[i] = fields[i];
+        i += 1;
+    }
+    out[0].default = 1.0;
+    out
+}
+
 /// A plug-in: its devices in series (the first hears the input, the last is heard), and
 /// what hosts know it by.
 #[derive(Debug)]

@@ -814,6 +814,10 @@ main.no-bin > .bin { display: none; }
 .monitor button.mon.on { background: #f5c542; border-color: #f5c542; color: #1a1400; }
 .monitor button.mon.mon-auto.on { background: #3a4050; border-color: #3a4050; color: var(--text); }
 .strip-io .io-monitor .monitor { margin-left: 0; }
+.strip-io .io-delay-box { display: grid; grid-template-columns: 1fr auto; gap: 2px; min-width: 0; }
+.strip-io .io-delay-val { min-width: 0; width: 100%; box-sizing: border-box; background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 1px 3px; font: 11px ui-monospace, Consolas, monospace; text-align: right; }
+.strip-io .io-delay-val:focus { outline: none; border-color: var(--accent); }
+.strip-io .io-delay-unit { padding: 0 4px; font-size: 10px; color: var(--muted); border-radius: 5px; }
 
 /* Return and master automation lanes (retlanes.js), in automation mode. */
 .ret-row.auto { height: var(--track-h); }
@@ -856,6 +860,7 @@ button.br-tag.on { color: #031316; background: var(--accent); border-color: var(
 .br-menu .br-mi { text-align: left; padding: 4px 8px; border: 0; background: transparent; font-size: 12px; }
 .br-menu .br-mi:hover { background: var(--panel-2); }
 .br-menu .br-mi.sub { padding-left: 16px; color: var(--muted); }
+.br-menu .br-mi.on { color: var(--text); }
 .br-mcols { display: flex; gap: 4px; padding: 4px; }
 .br-mcol { width: 16px; height: 16px; padding: 0; border-radius: 50%; background: var(--dot); border: 2px solid transparent; }
 .br-mcol.on { border-color: #fff; }

@@ -225,12 +225,59 @@ fn entry(name: &str, numeric: bool) -> String {
     }
 }
 
+/// Settings as an object: a dotted key ('res.1.semis') is a field of an object (or of a list's
+/// entry) inside, as the page writes it.
 fn js_object(m: &Manifest, pairs: &[(&str, Value)]) -> String {
-    let inner: Vec<String> = pairs
-        .iter()
-        .map(|(k, v)| format!("{}: {}", js_key(k), js_value(m.field(k), v)))
-        .collect();
-    format!("{{ {} }}", inner.join(", "))
+    enum Part {
+        Leaf(String),
+        Branch(Vec<(String, Part)>),
+    }
+    fn put(tree: &mut Vec<(String, Part)>, path: &[&str], v: String) {
+        let (head, rest) = (path[0], &path[1..]);
+        if rest.is_empty() {
+            tree.push((head.into(), Part::Leaf(v)));
+            return;
+        }
+        if !tree.iter().any(|(k, _)| k == head) {
+            tree.push((head.into(), Part::Branch(Vec::new())));
+        }
+        if let Some((_, Part::Branch(b))) = tree.iter_mut().find(|(k, _)| k == head) {
+            put(b, rest, v);
+        }
+    }
+    fn text(tree: &[(String, Part)]) -> String {
+        let list = tree
+            .iter()
+            .all(|(k, _)| k.chars().all(|c| c.is_ascii_digit()));
+        let inner: Vec<String> = tree
+            .iter()
+            .map(|(k, p)| {
+                let v = match p {
+                    Part::Leaf(v) => v.clone(),
+                    Part::Branch(b) => text(b),
+                };
+                if list {
+                    v
+                } else {
+                    format!("{}: {v}", js_key(k))
+                }
+            })
+            .collect();
+        if list {
+            format!("[{}]", inner.join(", "))
+        } else {
+            format!("{{ {} }}", inner.join(", "))
+        }
+    }
+    let mut tree = Vec::new();
+    for (k, v) in pairs {
+        let path: Vec<&str> = k.split('.').collect();
+        put(&mut tree, &path, js_value(m.field(k), v));
+    }
+    if tree.is_empty() {
+        return "{  }".into();
+    }
+    text(&tree)
 }
 
 /// The name a choice's list goes by in the module (`LISTS.shape`, `LISTS['osc.0.wave']`).
@@ -244,7 +291,7 @@ fn list_ref(key: &str) -> String {
 }
 
 fn list_literal(f: &Field) -> Option<String> {
-    if let Saved::OneOf(values) = f.saved {
+    if let Saved::OneOf(values) | Saved::Exactly(values) = f.saved {
         let items: Vec<String> = values.iter().map(|v| js_num(*v)).collect();
         return Some(format!("[{}]", items.join(", ")));
     }
@@ -283,6 +330,9 @@ fn read(f: &Field, get: &str) -> String {
         }
         _ if matches!(f.saved, Saved::OneOf(_)) => {
             format!("pick({}, num({get}, {d}), {d})", list_ref(f.key))
+        }
+        _ if matches!(f.saved, Saved::Exactly(_)) => {
+            format!("pick({}, {get}, {d})", list_ref(f.key))
         }
         Shape::Int if f.saved == Saved::Counter => {
             format!("Math.max(0, Math.round(num({get}, {d})))")

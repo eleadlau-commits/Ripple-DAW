@@ -240,7 +240,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     realtime = mode === 'realtime';
     began = performance.now();
     localStorage.setItem(TEMPO_KEY, withTempo() ? '1' : '0');
-    if (!mx && L.renderMatrixOf(song.room).on) { L.setRenderMatrix(song.world, song.roomId, { ...L.renderMatrixOf(song.room), on: false }); song.dirty = true; }
+    if (!mx && L.renderMatrixOf(song.room).on) { song.quiet({ cmd: 'setRenderMatrix', matrix: { ...L.renderMatrixOf(song.room), on: false } }); song.dirty = true; }
     $('export-go').disabled = true;
     progressBar().hidden = false;
     setProgress(0);
@@ -361,7 +361,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
   async function runMatrix(format) {
     const keys = { ranges: picked('mx-range'), sources: picked('mx-source') };
     let pattern = $('export-name').value.trim() || '{song} {range} {track}';
-    L.setRenderMatrix(song.world, song.roomId, { on: true, ...keys, pattern });
+    song.quiet({ cmd: 'setRenderMatrix', matrix: { on: true, ...keys, pattern } }); // (kept with the song, no undo step)
     song.dirty = true;
     const ranges = rangesNow().filter((r) => keys.ranges.includes(r.key) && r.end > r.start);
     const src = matrixSources(keys.sources);

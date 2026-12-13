@@ -3,6 +3,27 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M30 · December 2026
+
+- A track's own instrument in Rust: switching instruments, pads, Slice to Drum Rack, MIDI effects, presets, kits and modulator maps are each one quick step.
+- Returns and the master in Rust: their faders, sends, envelopes, adding and removing returns, and Track Delay on a return.
+- Freeze, Flatten and Bounce in Place run in Rust; Bounce in Place keeps the track's effects, switched off.
+- Recording and capture in Rust: MIDI takes, Capture MIDI, Session recording, Record Session into Arrangement and Comp to Arrangement.
+- Separate to Stems, bounces, Import MIDI, Convert to MIDI and Push's step and quantise edits now edit the song in Rust.
+
+## M29 · December 2026
+
+- Track Delay, as in Live: each track can be heard up to a second later or earlier, set in ms or samples under the mixer's In/Out.
+- Configure Mixer's ticked sections can be read, a focused automation lane no longer types into the next song, and undo history is kept.
+- Under the hood: the first effects, MIDI effects, racks, modulators and the built-in instruments' parameters are written once, in the engine, like every other device.
+- Tracks, groups and routing now run in Rust: insert, move, delete, group and ungroup, the mixer's fields and Audio To/From are each one quick step, also in a 500-track song.
+- Under the hood: adding, moving, copying and setting devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust (your songs are unchanged).
+- Clip edits run in Rust: split, copy, trim, fades, crossfades, warp markers, clip envelopes, crop, reverse, consolidate, comping and Insert/Delete/Duplicate/Cut/Paste Time.
+- Tempo, time signatures, sections, the loop, Session View and track automation now edit the song in Rust: an automation edit in a 500-track song is hundreds of times faster.
+- The groove pool as in Live: Extract a groove from any MIDI or audio clip, and grooves on warped audio clips.
+- Grooves get Base, Quantize and Velocity down to -100% (accents reversed), Import and Export as .agr files, and Commit on audio.
+- Link Follow Only, as in Live 13: follow the session's tempo and transport without changing them. Untick Link Start Stop Sync to share only the tempo.
+
 ## M28 · December 2026
 
 - The mixer as Live 13: Unsolo on the master clears every solo, sends can be sliders, and Configure Mixer hides sections.
@@ -17,6 +38,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Pick which stems to make; Merge to Single Track sums two or three of them into one track.
 - Bounce as in Live 12: Bounce Track in Place, Bounce to New Track (Ctrl+B), group bounces and Paste Bounced Audio. Bounces sound exactly as the song did.
 - The song is now held in Rust: open, save, edits, undo. A newer Flowstate's fields are kept, undoing a deletion restores its comments, and 12,000 clips add in seconds.
+- Drum Buss, Echo, Resonators and Cabinet run as fast as before they followed the sample rate (Drum Buss was 13% slower), and the app opens sooner.
 
 ## M26 · December 2026
 

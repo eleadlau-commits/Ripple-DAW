@@ -260,6 +260,24 @@ const MERGED = {
     ['W2 The bounce family', /Bounce Track in Place/],
     ['songswitch The song in Rust', /song is now held in Rust/],
   ],
+  M29: [
+    ['fixes29 W1 Track Delay', /Track Delay, as in Live/],
+    ['fixes29 M28 referee bugs', /Configure Mixer's ticked sections can be read/],
+    ['legacymf The legacy kinds\' manifests', /built-in instruments' parameters are written once/],
+    ['songtracks Tracks, groups and routing in Rust', /Tracks, groups and routing now run in Rust/],
+    ['songdevices Device chains as song commands', /devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust/],
+    ['songclips Clip edits in Rust', /Clip edits run in Rust/],
+    ['songtime Time, Session View and automation in Rust', /Session View and track automation now edit the song in Rust/],
+    ['groove Groove Pool depth', /Extract a groove from any MIDI or audio clip/],
+    ['linksync Link to the test plan, Follow Only', /Link Follow Only/],
+  ],
+  M30: [
+    ['songinst A track\'s own instrument in Rust', /A track's own instrument in Rust/],
+    ['songreturns Returns, the master, freeze and flatten', /Returns and the master in Rust/],
+    ['songreturns + songimport Bounce in Place', /Bounce in Place keeps the track's effects/],
+    ['songrec Recording and capture', /Recording and capture in Rust/],
+    ['songimport Stems, bounces, imports', /Import MIDI, Convert to MIDI/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {

@@ -4,6 +4,7 @@
 //! device's sample rate and its lines sized for it. The track's built-in chain runs the same
 //! [`Phaser`] (`crate::effects::Phaser`).
 
+use ripple_device_sdk::{Field, Manifest, Saved};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::{
@@ -20,12 +21,42 @@ pub const CODE: u16 = 10;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 11;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/phaser.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 10,
+    key: "phaser",
+    name: "Phaser",
+    role: Role::Audio,
+    about: "Sweeps notches through the sound. Mode picks a phaser, a flanger or a doubler; Poles set how many notches, Rate the speed (free or on the beat), and Feedback the intensity.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::int("poles", "Poles", 2.0, 12.0, 4.0).saved(Saved::OneOf(&[2.0, 4.0, 6.0, 8.0, 10.0, 12.0])),
+        Field::log("freq", "Frequency", 20.0, 18000.0, 800.0, "Hz")
+            .param("Phaser frequency"),
+        Field::log("rate", "Rate", 0.01, 40.0, 0.5, "Hz")
+            .param("Phaser rate"),
+        Field::flag("sync", "Sync", false),
+        Field::linear("beats", "Beats", 0.0625, 16.0, 4.0, ""),
+        Field::linear("depth", "Depth", 0.0, 1.0, 0.6, "")
+            .param("Phaser depth"),
+        Field::linear("feedback", "Feedback", -0.95, 0.95, 0.3, "")
+            .param("Phaser feedback"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.5, "")
+            .param("Phaser dry/wet"),
+        Field::choice("mode", "Mode", &["phaser", "flanger", "doubler"], 0),
+        Field::linear("time", "Time", 0.1, 40.0, 2.5, ""),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "phaser", FLOATS, Role::Audio, |m| {
     Box::new(PhaserUnit {
         dev: Phaser::at_rate(m.sample_rate),
         on: false,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

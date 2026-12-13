@@ -18,6 +18,7 @@
 //!   Välimäki, Bilbao, Smith, Abel, Pakarinen & Berners, "Virtual analog effects" (in DAFX, 2nd
 //!   ed., Wiley 2011), section 12.4.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::effects::{soft_clip, svf_k, Clock, FilterKind, Svf, SvfCoefs};
 use crate::fx::{db_to_gain, fast_db, fast_gain};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
@@ -34,10 +35,62 @@ pub const CODE: u16 = 16;
 /// How many numbers its settings take.
 pub const FLOATS: usize = ECHO_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/echo.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 16,
+    key: "echo",
+    name: "Echo",
+    role: Role::Audio,
+    about: "A tape-style delay: two times (on the beat or free), stereo, ping-pong or mid/side, with filters, wow, flutter and hiss in the loop. A reverb sits inside or after the echoes, ducking clears space while you play, and feedback past 100% saturates instead of running away.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("sync", "Sync", true),
+        Field::linear("beatsL", "Beats l", 0.015625, 8.0, 0.75, ""),
+        Field::linear("beatsR", "Beats r", 0.015625, 8.0, 0.75, ""),
+        Field::linear("timeL", "Time l", 1.0, 5000.0, 375.0, ""),
+        Field::linear("timeR", "Time r", 1.0, 5000.0, 375.0, ""),
+        Field::flag("link", "Link", true),
+        Field::linear("feedback", "Feedback", 0.0, 1.1, 0.45, "")
+            .param("Echo feedback"),
+        Field::linear("input", "Input", -24.0, 24.0, 0.0, ""),
+        Field::choice("mode", "Mode", &["stereo", "pingPong", "midSide"], 0),
+        Field::log("highPass", "High pass", 20.0, 4000.0, 80.0, "Hz")
+            .param("Echo high pass"),
+        Field::log("lowPass", "Low pass", 200.0, 20000.0, 8000.0, "Hz")
+            .param("Echo low pass"),
+        Field::linear("resonance", "Resonance", 0.0, 1.0, 0.1, ""),
+        Field::linear("wow", "Wow", 0.0, 1.0, 0.15, "")
+            .param("Echo wow"),
+        Field::linear("flutter", "Flutter", 0.0, 1.0, 0.1, ""),
+        Field::linear("rate", "Rate", 0.05, 10.0, 0.6, ""),
+        Field::linear("noise", "Noise", 0.0, 1.0, 0.0, ""),
+        Field::linear("reverb", "Reverb", 0.0, 1.0, 0.0, "")
+            .param("Echo reverb"),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.5, ""),
+        Field::flag("reverbLoop", "Reverb loop", false),
+        Field::linear("duck", "Duck", 0.0, 1.0, 0.0, ""),
+        Field::linear("duckRelease", "Duck release", 10.0, 3000.0, 250.0, ""),
+        Field::linear("width", "Width", 0.0, 2.0, 1.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.35, "")
+            .param("Echo dry/wet"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+    ],
+    param_order: &["feedback", "lowPass", "highPass", "wow", "reverb", "mix"],
+    presets: &[
+        ("Tape Slap", &[("sync", Value::Flag(false)), ("timeL", Value::Num(110.0)), ("feedback", Value::Num(0.15)), ("wow", Value::Num(0.3)), ("flutter", Value::Num(0.25)), ("noise", Value::Num(0.1)), ("lowPass", Value::Num(5000.0)), ("mix", Value::Num(0.3))]),
+        ("Dub Delay", &[("beatsL", Value::Num(0.75)), ("feedback", Value::Num(0.8)), ("highPass", Value::Num(300.0)), ("lowPass", Value::Num(2500.0)), ("resonance", Value::Num(0.35)), ("reverb", Value::Num(0.3)), ("reverbLoop", Value::Flag(true)), ("mix", Value::Num(0.4))]),
+        ("Ping-Pong Eighths", &[("beatsL", Value::Num(0.5)), ("mode", Value::Name("pingPong")), ("feedback", Value::Num(0.5)), ("wow", Value::Num(0.05)), ("flutter", Value::Num(0.02)), ("mix", Value::Num(0.3))]),
+        ("Ducked Vocal Echo", &[("beatsL", Value::Num(0.75)), ("beatsR", Value::Num(1.0)), ("link", Value::Flag(false)), ("feedback", Value::Num(0.4)), ("duck", Value::Num(0.8)), ("mix", Value::Num(0.35))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "echo", FLOATS, Role::Audio, |m| {
     echo_unit_at(m.sample_rate)
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
@@ -298,8 +351,8 @@ pub struct EchoVerb {
     /// The lines' and allpasses' lengths (frames) and their rings (powers of two).
     lens: [usize; 4],
     ap_lens: [usize; 2],
-    lines: Vec<Vec<f32>>,
-    ap: Vec<Vec<f32>>,
+    lines: [Vec<f32>; 4],
+    ap: [Vec<f32>; 2],
     pos: usize,
     ap_pos: usize,
     lp: [f32; 4],
@@ -321,8 +374,8 @@ impl EchoVerb {
             fs,
             lens: VERB_LINES.map(|l| frames_at(l, fs)),
             ap_lens: VERB_AP.map(|l| frames_at(l, fs)),
-            lines: vec![vec![0.0; ring_for(VERB_LEN, fs)]; 4],
-            ap: vec![vec![0.0; ring_for(AP_LEN, fs)]; 2],
+            lines: std::array::from_fn(|_| vec![0.0; ring_for(VERB_LEN, fs)]),
+            ap: std::array::from_fn(|_| vec![0.0; ring_for(AP_LEN, fs)]),
             pos: 0,
             ap_pos: 0,
             lp: [0.0; 4],
@@ -346,31 +399,36 @@ impl EchoVerb {
     /// One frame in (mono), two out.
     #[inline]
     fn tick(&mut self, x: f32) -> (f32, f32) {
+        // Each ring is taken as a slice of exactly its length (mask + 1) and every index is
+        // masked, so the frame has no bounds checks (the rings' lengths follow the rate since
+        // M28; with them fixed the compiler knew; M28 performance referee).
         // Diffusion: two Schroeder allpasses (g 0.6).
         let mut v = x;
         let ap_mask = self.ap[0].len() - 1;
-        for (k, &len) in self.ap_lens.iter().enumerate() {
-            let buf = &mut self.ap[k];
-            let d = buf[(self.ap_pos + ap_mask + 1 - len) & ap_mask];
+        let ap_pos = self.ap_pos & ap_mask;
+        for (buf, &len) in self.ap.iter_mut().zip(&self.ap_lens) {
+            let buf = &mut buf[..=ap_mask];
+            let d = buf[(ap_pos + ap_mask + 1 - len) & ap_mask];
             let w = v + 0.6 * d;
-            buf[self.ap_pos] = w;
+            buf[ap_pos] = w;
             v = d - 0.6 * w;
         }
-        self.ap_pos = (self.ap_pos + 1) & ap_mask;
+        self.ap_pos = (ap_pos + 1) & ap_mask;
         let mask = self.lines[0].len() - 1;
+        let pos = self.pos & mask;
         let mut out = [0.0f32; 4];
-        for (k, &len) in self.lens.iter().enumerate() {
-            let o = self.lines[k][(self.pos + mask + 1 - len) & mask];
+        for k in 0..4 {
+            let o = self.lines[k][..=mask][(pos + mask + 1 - self.lens[k]) & mask];
             // Damping: a gentle low pass in each line.
             self.lp[k] += self.damp * (o - self.lp[k]);
             out[k] = self.lp[k] * self.gains[k];
         }
         // Householder: each line gets every other line, mixed losslessly.
         let sum = 0.5 * (out[0] + out[1] + out[2] + out[3]);
-        for (k, o) in out.iter().enumerate() {
-            self.lines[k][self.pos] = o - sum + v;
+        for (line, o) in self.lines.iter_mut().zip(out) {
+            line[..=mask][pos] = o - sum + v;
         }
-        self.pos = (self.pos + 1) & mask;
+        self.pos = (pos + 1) & mask;
         for l in &mut self.lp {
             flush(l);
         }
@@ -523,6 +581,8 @@ impl Echo {
         let [tl, tr] = tape;
         let len = tl.len();
         let mask = len - 1;
+        // The longest a head reads back, once per block (a usize to f32 is not one instruction).
+        let longest = (len - 8) as f32;
         for i in 0..n {
             let t = (i + 1) as f32 / n as f32;
             let g = |k: usize| from[k] + (to[k] - from[k]) * t;
@@ -552,7 +612,7 @@ impl Echo {
                     + wow_depth * (1.0 + w)
                     + flutter_depth * (1.0 + f + 4.0 * self.jitter[c]);
                 let buf = if c == 0 { &*tl } else { &*tr };
-                heads[c] = read_ring(buf, self.write, d.clamp(4.0, (len - 8) as f32));
+                heads[c] = read_ring(buf, self.write, d.clamp(4.0, longest));
             }
             self.phase[0] = (self.phase[0] + wow_step).fract();
             self.phase[1] = (self.phase[1] + flutter_step).fract();

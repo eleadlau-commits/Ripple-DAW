@@ -67,7 +67,9 @@ export async function runUiBench(ripple) {
   const t0 = performance.now();
   const data = benchSong();
   const bpm = 120, sec = 60 / bpm;
-  await song.change('UI benchmark', (w, r) => {
+  // A JavaScript edit handed to the Rust song as one step (app.js jsEdit), as check-lite's big set.
+  const edit = ripple.testEdit || ((label, fn) => song.change(label, fn));
+  await edit('UI benchmark', (w, r) => {
     for (let l = 0; l < TRACKS; l++) L.setTrack(w, r, l, { name: data[l].name, instrument: L.synthOf(null) });
     // The clips go in as one list: adding 12,000 one at a time re-reads every clip each time.
     const midi = [];

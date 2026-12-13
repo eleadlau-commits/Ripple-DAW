@@ -34,6 +34,7 @@
 import { DEVICE_KINDS } from './devices/registry.js';
 import * as analog from './devices/generated/analog.js';
 import * as electric from './devices/generated/electric.js';
+import { LEGACY } from './devices/legacy.js';
 import { noteName } from './notes.js';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -41,77 +42,24 @@ const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const pick = (list, v, d) => (list.includes(v) ? v : d);
 const flag = (v, d) => (v == null ? d : !!v);
 
-export const PEDAL_KINDS = ['overdrive', 'distortion', 'fuzz'];
-export const PEDAL_MIDS = ['low', 'mid', 'high'];
+export const PEDAL_KINDS = LEGACY.pedal.LISTS.type;
+export const PEDAL_MIDS = LEGACY.pedal.LISTS.midFreq;
 export function pedalOf(x) {
-  return {
-    on: !!x?.on,
-    type: pick(PEDAL_KINDS, x?.type, 'overdrive'),
-    gain: clamp(num(x?.gain, 0.5), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-    bass: clamp(num(x?.bass, 0), -1, 1),
-    mid: clamp(num(x?.mid, 0), -1, 1),
-    midFreq: pick(PEDAL_MIDS, x?.midFreq, 'mid'),
-    treble: clamp(num(x?.treble, 0), -1, 1),
-    sub: !!x?.sub,
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
+  return LEGACY.pedal.settingsOf(x);
 }
 
-export const EROSION_MODES = ['noise', 'sine', 'wide'];
+export const EROSION_MODES = LEGACY.erosion.LISTS.mode;
 export function erosionOf(x) {
-  return {
-    on: !!x?.on,
-    mode: pick(EROSION_MODES, x?.mode, 'noise'),
-    freq: clamp(num(x?.freq, 6000), 800, 18000),
-    width: clamp(num(x?.width, 0.5), 0.01, 1),
-    amount: clamp(num(x?.amount, 0.3), 0, 1),
-  };
+  return LEGACY.erosion.settingsOf(x);
 }
 
 export function vinylOf(x) {
-  return {
-    on: !!x?.on,
-    traceDrive: clamp(num(x?.traceDrive, 0.4), 0, 1),
-    traceFreq: clamp(num(x?.traceFreq, 4000), 50, 18000),
-    traceWidth: clamp(num(x?.traceWidth, 2), 0.1, 4),
-    pinchDrive: clamp(num(x?.pinchDrive, 0), 0, 1),
-    pinchFreq: clamp(num(x?.pinchFreq, 2000), 50, 18000),
-    pinchWidth: clamp(num(x?.pinchWidth, 1), 0.1, 4),
-    pinchSoft: flag(x?.pinchSoft, true),
-    pinchStereo: flag(x?.pinchStereo, true),
-    crackle: clamp(num(x?.crackle, 0.2), 0, 1),
-    density: clamp(num(x?.density, 0.3), 0, 1),
-  };
+  return LEGACY.vinyl.settingsOf(x);
 }
 
-export const RESONATOR_FILTERS = ['off', 'lowpass', 'bandpass', 'highpass', 'notch'];
-// II..V of the five: a minor chord with its fifth and octave, as the engine's default.
-const RES_DEFAULTS = [{ semis: 12, gain: 0.8 }, { semis: 7, gain: 0.7 }, { semis: 3, gain: 0.6 }, { semis: 19, gain: 0.5 }];
+export const RESONATOR_FILTERS = LEGACY.resonators.LISTS.filter;
 export function resonatorsOf(x) {
-  return {
-    on: !!x?.on,
-    filter: pick(RESONATOR_FILTERS, x?.filter, 'off'),
-    filterFreq: clamp(num(x?.filterFreq, 1000), 20, 18000),
-    modeB: !!x?.modeB,
-    decay: clamp(num(x?.decay, 0.5), 0, 1),
-    color: clamp(num(x?.color, 0.5), 0, 1),
-    width: clamp(num(x?.width, 1), 0, 1),
-    note: clamp(num(x?.note, 48), 24, 108),
-    fine: clamp(num(x?.fine, 0), -50, 50),
-    gain1: clamp(num(x?.gain1, 1), 0, 1),
-    res: RES_DEFAULTS.map((d, i) => {
-      const r = Array.isArray(x?.res) ? x.res[i] : null;
-      return {
-        on: flag(r?.on, true),
-        semis: clamp(Math.round(num(r?.semis, d.semis)), -24, 24),
-        cents: clamp(num(r?.cents, 0), -50, 50),
-        gain: clamp(num(r?.gain, d.gain), 0, 1),
-      };
-    }),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-  };
+  return LEGACY.resonators.settingsOf(x);
 }
 // A resonator's pitch (MIDI note) and level: I is the note, II..V are offsets from it.
 export function resonatorNotes(s) {
@@ -121,7 +69,7 @@ export function resonatorNotes(s) {
 }
 
 // Spectrum and Tuner only look: on by default.
-export const meterOf = (x) => ({ on: x?.on !== false });
+export const meterOf = (x) => LEGACY.spectrum.settingsOf(x);
 
 // ---- Modulators ----
 
@@ -129,39 +77,19 @@ export const MOD_MAPS = 32; // ripple_engine::chain::MACRO_MAPS
 export const MOD_KINDS = ['lfo', 'envFollower', 'shaper'];
 // A device module (core/devices/) that is a modulator says so on its kind (the MIDI Shaper).
 export const isModulator = (kind) => MOD_KINDS.includes(kind) || !!DEVICE_KINDS[kind]?.modulator;
-export const LFO_WAVES = ['sine', 'triangle', 'sawUp', 'sawDown', 'square', 'random', 'smooth'];
+export const LFO_WAVES = LEGACY.lfo.LISTS.wave;
 // Synced rates (beats per cycle) a modulator offers.
 export const MOD_BEATS = [[0.0625, '1/64'], [0.125, '1/32'], [0.25, '1/16'], [0.5, '1/8'], [1, '1/4'], [2, '1/2'], [4, '1 bar'], [8, '2 bars'], [16, '4 bars'], [32, '8 bars'], [64, '16 bars']];
 export function modMapsOf(list) {
   return (Array.isArray(list) ? list : []).filter((m) => typeof m?.device === 'string' && typeof m?.field === 'string')
     .slice(0, MOD_MAPS).map((m) => ({ device: m.device, field: m.field, min: num(m.min, 0), max: num(m.max, 1) }));
 }
-const beatsOf = (v, d) => clamp(num(v, d), 1 / 16, 64);
 export function lfoOf(x) {
-  return {
-    on: !!x?.on,
-    wave: pick(LFO_WAVES, x?.wave, 'sine'),
-    sync: !!x?.sync,
-    rate: clamp(num(x?.rate, 1), 0.01, 40),
-    beats: beatsOf(x?.beats, 1),
-    amount: clamp(num(x?.amount, 1), 0, 1),
-    offset: clamp(num(x?.offset, 0), 0, 1),
-    jitter: clamp(num(x?.jitter, 0), 0, 1),
-    smooth: clamp(num(x?.smooth, 0), 0, 1),
-    invert: !!x?.invert,
-    maps: modMapsOf(x?.maps),
-  };
+  // By hand: its mappings (not numbers; the engine takes them as the owner's map table).
+  return { ...LEGACY.lfo.settingsOf(x), maps: modMapsOf(x?.maps) };
 }
 export function envFollowerOf(x) {
-  return {
-    on: !!x?.on,
-    gain: clamp(num(x?.gain, 0), -24, 24),
-    rise: clamp(num(x?.rise, 10), 0.1, 1000),
-    fall: clamp(num(x?.fall, 200), 1, 5000),
-    amount: clamp(num(x?.amount, 1), 0, 1),
-    invert: !!x?.invert,
-    maps: modMapsOf(x?.maps),
-  };
+  return { ...LEGACY.envFollower.settingsOf(x), maps: modMapsOf(x?.maps) };
 }
 export const SHAPER_POINTS = 16;
 const SHAPER_DEFAULT = [{ x: 0, y: 0 }, { x: 0.5, y: 1 }, { x: 1, y: 0 }];
@@ -175,17 +103,8 @@ export function shaperPoints(list) {
   });
 }
 export function shaperOf(x) {
-  return {
-    on: !!x?.on,
-    sync: flag(x?.sync, true),
-    rate: clamp(num(x?.rate, 1), 0.01, 40),
-    beats: beatsOf(x?.beats, 4),
-    amount: clamp(num(x?.amount, 1), 0, 1),
-    offset: clamp(num(x?.offset, 0), 0, 1),
-    smooth: clamp(num(x?.smooth, 0), 0, 1),
-    points: shaperPoints(x?.points),
-    maps: modMapsOf(x?.maps),
-  };
+  // By hand: its drawn points (sent after its numbers, `count` of them) and its mappings.
+  return { ...LEGACY.shaper.settingsOf(x), points: shaperPoints(x?.points), maps: modMapsOf(x?.maps) };
 }
 // The Shaper's level 0..1 at `phase` (0..1) before its amount: straight lines between the
 // points (as modulators.rs shaper_at, without its smoothing).

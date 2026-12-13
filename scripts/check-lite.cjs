@@ -32,6 +32,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
 (async () => {
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  // Strict: an edit that is not a Rust command throws (scripts/strict-song.cjs).
+  require('./strict-song.cjs')(browser);
   // A context of its own, so a second page shares its storage (autosave and recovery).
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
   const page = await ctx.newPage();
@@ -204,6 +206,16 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForTimeout(200);
     bass = (await clipsNow()).filter((c) => c.name === 'Bass');
     assert.deepEqual([bass[0].at, bass[0].len], [2, 1], 'trimmed by its edge');
+    // Insert Time over the first second (Rust's editTime, M29): every clip goes a second later,
+    // in one undo step.
+    const beforeTime = await clipsNow();
+    await page.evaluate(() => { ripple.ui.range = { start: 0, end: 1, lanes: new Set([0]) }; return ripple.commands.run('insert-time'); });
+    await page.waitForTimeout(200);
+    assert.deepEqual((await clipsNow()).map((c) => c.at), beforeTime.map((c) => c.at + 1), 'Insert Time moves every clip');
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(200);
+    assert.deepEqual(await clipsNow(), beforeTime, 'Insert Time undone');
+    await page.evaluate(() => { ripple.ui.range = null; });
     // A box from empty space selects what it touches.
     await page.keyboard.press('Escape');
     const b2 = await page.evaluate(() => {
@@ -382,7 +394,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // An old song (per-kind device fields, no devices[]) loads as devices[] and sounds the same
     // through the free chains as through the fixed chain it was made for (render compare).
     const undoAt = await page.evaluate(() => ripple.song.undos.length);
-    await page.evaluate(() => ripple.song.change('Old song', (w, r) => {
+    await page.evaluate(() => ripple.testEdit('Old song', (w, r) => {
       const room = w.rooms.find((x) => x.id === r);
       for (const t of room.tracks) {
         if (t.lane > 2) continue;
@@ -589,7 +601,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         const L = await import('/core/lite.js');
         const t = ripple.song.tracks()[0];
         const v = k === 'eq8' ? { bands: L.eq8Of({ bands: x.bands }).bands } : x;
-        await ripple.song.change(k, (w, r) => L.setTrack(w, r, t.lane, { [k]: v }));
+        await ripple.testEdit(k, (w, r) => L.setTrack(w, r, t.lane, { [k]: v }));
       }, [key, hard[key]]);
       const level = await levelOf();
       const change = 20 * Math.log10(level / plain);
@@ -610,7 +622,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(id, `${key} on, last`);
       await page.evaluate(async ([i, x]) => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+        await ripple.testEdit('Device', (w, r) => L.setDevice(w, r, 0, i, x));
       }, [id, hard[key]]);
       const level = await levelOf();
       const change = 20 * Math.log10(level / plain);
@@ -639,7 +651,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(id, `${key} on, last`);
       await page.evaluate(async ([i, x]) => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+        await ripple.testEdit('Device', (w, r) => L.setDevice(w, r, 0, i, x));
       }, [id, hard3[key]]);
       const level = await levelOf();
       const change = 20 * Math.log10(Math.max(level, 1e-6) / plain);
@@ -666,7 +678,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       if (heard) {
         await page.evaluate(async ([i, x]) => {
           const L = await import('/core/lite.js');
-          await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+          await ripple.testEdit('Device', (w, r) => L.setDevice(w, r, 0, i, x));
         }, [id, heard]);
         const level = await levelOf();
         const change = 20 * Math.log10(Math.max(level, 1e-6) / plain);
@@ -705,7 +717,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.equal(await page.locator('#devices .device.transient .sc-sources').count(), 1, 'the Transient Shaper picks a sidechain');
       await page.evaluate(async () => {
         const d = ripple.song.tracks()[0].devices.find((x) => x.kind === 'transientShaper');
-        await ripple.song.change('Sidechain', (w, r) => ripple.L.setDevice(w, r, 0, d.id, { sidechain: { from: [1], pre: false } }));
+        await ripple.testEdit('Sidechain', (w, r) => ripple.L.setDevice(w, r, 0, d.id, { sidechain: { from: [1], pre: false } }));
       });
       await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(0)).units.find((u) => u.code === 92)?.floats.at(-1) > 0, null, { timeout: 3000 });
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
@@ -730,7 +742,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(Math.abs(20 * Math.log10(Math.max(unity, 1e-6) / plain)) < 1, `the Gain patch at 100 dB in Pd is unity: ${plain} → ${unity}`);
       await page.evaluate(async (i) => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Patch gain', (w, r) => L.setDevice(w, r, 0, i, { p1: 0.5 })); // 76 dB in Pd: -24 dB
+        await ripple.testEdit('Patch gain', (w, r) => L.setDevice(w, r, 0, i, { p1: 0.5 })); // 76 dB in Pd: -24 dB
       }, id);
       const down = await levelOf();
       assert.ok(20 * Math.log10(Math.max(down, 1e-6) / plain) < -12, `the patch plays in the browser: ${plain} → ${down}`);
@@ -862,7 +874,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the External Audio Effect passes the sound through: ${plain} → ${level}`);
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'externalFx'));
-      await page.evaluate(async () => { await ripple.song.change('External Instrument', (w, r) => ripple.L.setInstrument(w, r, 0, 'externalInstrument')); });
+      await page.evaluate(async () => { await ripple.testEdit('External Instrument', (w, r) => ripple.L.setInstrument(w, r, 0, 'externalInstrument')); });
       await page.waitForSelector('#devices .device.external-instrument .ext-desktop');
       assert.match(await page.textContent('#devices .device.external-instrument .ext-desktop'), /silent/);
       assert.equal(await page.locator('#devices .device.external-instrument [data-route="midiTo"] option').first().textContent(), 'None');
@@ -884,7 +896,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(id, `${key} on, last`);
       await page.evaluate(async ([i, x]) => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+        await ripple.testEdit('Device', (w, r) => L.setDevice(w, r, 0, i, x));
       }, [id, hard4[key]]);
       if (key === 'pedal' || key === 'resonators') {
         const level = await levelOf();
@@ -928,7 +940,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.evaluate(async (i) => {
         const L = await import('/core/lite.js');
         const d = ripple.song.tracks()[0].devices.find((x) => x.id === i);
-        await ripple.song.change('LFO', (w, r) => L.setDevice(w, r, 0, i, { amount: 0, maps: [{ ...d.maps[0], min: -36, max: -36 }] }));
+        await ripple.testEdit('LFO', (w, r) => L.setDevice(w, r, 0, i, { amount: 0, maps: [{ ...d.maps[0], min: -36, max: -36 }] }));
       }, ids.lfo);
       const level = await levelOf();
       assert.ok(20 * Math.log10(Math.max(level, 1e-6) / plain) < -20, `the LFO holds the Utility down: ${plain} → ${level}`);
@@ -1081,7 +1093,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await fp.keyboard.press('Escape');
       await fp.evaluate(() => {
         const c = ripple.song.midiClips().find((x) => x.notes.length === 0);
-        return ripple.song.change('Notes', (w) => ripple.L.updateMidi(w, c.id, { notes: [48, 52, 55, 60].map((p, i) => ({ p, t: i * 0.45, d: 0.4, v: 110 })) }));
+        return ripple.testEdit('Notes', (w) => ripple.L.updateMidi(w, c.id, { notes: [48, 52, 55, 60].map((p, i) => ({ p, t: i * 0.45, d: 0.4, v: 110 })) }));
       });
       const peak = await trackPeak(fp, lane, 0);
       assert.ok(peak > 0.02, `${how}: the new instrument track sounds (track peak ${peak.toFixed(3)})`);
@@ -1093,7 +1105,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     const raw = () => page.evaluate(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id));
     await page.evaluate(async () => {
       const L = await import('../../core/lite.js');
-      await ripple.song.change('Test notes', (w) => L.updateMidi(w, ripple.roll.id, { notes: [{ p: 60, t: 0.1, d: 0.5, v: 100 }, { p: 64, t: 1.05, d: 0.5, v: 90 }, { p: 67, t: 2.2, d: 0.5, v: 80 }] }));
+      await ripple.testEdit('Test notes', (w) => L.updateMidi(w, ripple.roll.id, { notes: [{ p: 60, t: 0.1, d: 0.5, v: 100 }, { p: 64, t: 1.05, d: 0.5, v: 90 }, { p: 67, t: 2.2, d: 0.5, v: 80 }] }));
     });
     await page.mouse.click(rb.x + rb.width - 20, rb.y + 30); // empty space: focus, nothing selected
     await page.keyboard.press('Control+u');
@@ -1157,7 +1169,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     assert.deepEqual(await undos(), undoBefore, 'and adds no undo step');
     await page.evaluate(async () => {
       const L = await import('../../core/lite.js');
-      await ripple.song.change('Test velocity', (w) => L.updateMidi(w, ripple.roll.id, { notes: ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes.map((n, i) => (i === 2 ? { ...n, v: 30 } : n)) }));
+      await ripple.testEdit('Test velocity', (w) => L.updateMidi(w, ripple.roll.id, { notes: ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes.map((n, i) => (i === 2 ? { ...n, v: 30 } : n)) }));
     });
     await page.waitForTimeout(50);
     assert.equal(await page.evaluate(() => { ripple.roll.refresh(); return ripple.roll.notes?.()[2]?.v ?? null; }), 30, 'the roll follows the song after a cancel');
@@ -1203,7 +1215,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Notes to steps');
     await page.keyboard.press('Control+z');
     await page.waitForFunction(() => !ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq);
-    await page.evaluate(() => ripple.song.change('Test steps', (w) => ripple.L.updateMidi(w, ripple.roll.id, { notes: [], seq: ripple.L.newSeq('drum') })));
+    await page.evaluate(() => ripple.testEdit('Test steps', (w) => ripple.L.updateMidi(w, ripple.roll.id, { notes: [], seq: ripple.L.newSeq('drum') })));
     await page.waitForSelector('#roll .seq-step[data-lane="0"][data-step="0"]');
     assert.ok(await page.evaluate(() => ripple.roll.steps()?.mode === 'drum'), 'the roll shows the steps');
     await page.click('#roll .seq-step[data-lane="0"][data-step="0"]');
@@ -1255,7 +1267,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const two = await page.evaluate(async () => {
         const L = ripple.L;
         const first = ripple.song.midiClips().find((c) => c.lane === 4);
-        const made = await ripple.song.change('Second clip', (w, r) => L.addMidiClip(w, r, { lane: 4, at: first.at + first.len + 2, len: 2, name: 'Second', notes: [{ p: 48, t: 0.5, d: 0.5, v: 90 }, { p: 52, t: 1, d: 0.5, v: 90 }] }));
+        const made = await ripple.testEdit('Second clip', (w, r) => L.addMidiClip(w, r, { lane: 4, at: first.at + first.len + 2, len: 2, name: 'Second', notes: [{ p: 48, t: 0.5, d: 0.5, v: 90 }, { p: 52, t: 1, d: 0.5, v: 90 }] }));
         ripple.ui.sel = new Set([first.id, made.id]);
         ripple.commands.run('piano-roll');
         return { a: first.id, b: made.id };
@@ -1279,7 +1291,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.keyboard.press('Control+z');
       await page.waitForFunction((b) => ripple.song.room.midi.find((c) => c.id === b).notes[0].p === 48, two.b);
       await page.keyboard.press('Escape');
-      await page.evaluate((b) => ripple.song.change('Drop second', (w) => ripple.L.removeClip(w, b)), two.b);
+      await page.evaluate((b) => ripple.testEdit('Drop second', (w) => ripple.L.removeClip(w, b)), two.b);
     }
     await page.keyboard.press('Home');
     await page.keyboard.press('Space');
@@ -1317,7 +1329,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForFunction((g) => Math.abs(ripple.song.tracks()[0].gain - g) < 1e-6, mapGain0, { timeout: 3000 });
     // Pick-up takeover: the knob was left at the top, the volume is back where it was. Turning
     // the knob down from the top doesn't jump the volume until it passes it, then it follows.
-    await page.evaluate(() => ripple.song.change('MIDI map mode', (w, r) => ripple.L.updateMapping(w, r, 0, { takeover: 'pickup' })));
+    await page.evaluate(() => ripple.testEdit('MIDI map mode', (w, r) => ripple.L.updateMapping(w, r, 0, { takeover: 'pickup' })));
     await page.evaluate(() => window.__midiIn([0xb0, 7, 120]));
     await page.waitForTimeout(200);
     assert.ok(await page.evaluate((g) => Math.abs(ripple.song.tracks()[0].gain - g) < 1e-6, mapGain0), 'pick-up: no jump');
@@ -1629,7 +1641,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[0].pingpong && ripple.engine.synth3s.get(5).split(',')[47] === '1', null, { timeout: 5000 });
       const stopMap = await page.evaluate(() => document.querySelector('#devices .device.looplet .knob[data-field="stop"]')?.dataset.map || '');
       assert.ok(/^track:5:dev:looplet.*:stop$/.test(stopMap), `Looplet's tape stop is automatable (${stopMap})`);
-      await page.evaluate(() => ripple.song.change('Tape stop', (w, r) => ripple.L.setTrack(w, r, 5, { looplet: { ...ripple.song.tracks()[5].looplet, stop: 1500 } })));
+      await page.evaluate(() => ripple.testEdit('Tape stop', (w, r) => ripple.L.setTrack(w, r, 5, { looplet: { ...ripple.song.tracks()[5].looplet, stop: 1500 } })));
       await page.waitForFunction(() => ripple.engine.synth3s.get(5).split(',')[45] === '1500', null, { timeout: 5000 });
       const lvol = await page.evaluate(() => document.querySelector('#devices .device.looplet .knob[data-field="heads.1.speed"]')?.dataset.map || '');
       assert.ok(/^track:5:dev:looplet.*:heads\.1\.speed$/.test(lvol), `Looplet's head 2 speed is automatable (${lvol})`);
@@ -1689,13 +1701,13 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         await page.keyboard.press('Control+z');
         await page.keyboard.press('Control+z');
         await page.waitForFunction(() => ripple.song.tracks()[5].drumSynth.voice === 'snare' && ripple.engine.synth3s.get(5).startsWith('drumSynth:1,'), null, { timeout: 5000 });
-        await page.evaluate(() => ripple.song.change('Hits', (w, r) => ripple.L.addMidiClip(w, r, { lane: 5, at: 0, len: 2, notes: [0, 0.5, 1, 1.5].map((t) => ({ p: 60, t, d: 0.25, v: 110 })) })));
+        await page.evaluate(() => ripple.testEdit('Hits', (w, r) => ripple.L.addMidiClip(w, r, { lane: 5, at: 0, len: 2, notes: [0, 0.5, 1, 1.5].map((t) => ({ p: 60, t, d: 0.25, v: 110 })) })));
         const plain = await dsLoud();
         assert.ok(plain > 0.005, `the Drum Synth renders (${plain})`);
         await page.evaluate(async () => {
           const L = ripple.L;
           const d = L.topInstrument(ripple.song.tracks()[5].devices);
-          await ripple.song.change('Automate', (w, r) => L.setAutomation(w, r, 5, L.devKey(d.id, 'gain'), [[0, -60], [2, -60]]));
+          await ripple.testEdit('Automate', (w, r) => L.setAutomation(w, r, 5, L.devKey(d.id, 'gain'), [[0, -60], [2, -60]]));
         });
         const quiet = await dsLoud();
         assert.ok(quiet < plain * 0.05, `automating its volume reaches the engine (${plain} -> ${quiet})`);
@@ -1709,7 +1721,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const undo0 = await page.evaluate(() => ripple.song.undos.length);
       await page.evaluate(async () => {
         const { FACTORY_DRUM_SYNTH_KIT, applyPreset } = await import('./lite/presets.js');
-        await ripple.song.change('Drum Synth Kit', (w, r) => applyPreset(w, r, 5, FACTORY_DRUM_SYNTH_KIT));
+        await ripple.testEdit('Drum Synth Kit', (w, r) => applyPreset(w, r, 5, FACTORY_DRUM_SYNTH_KIT));
       });
       await page.waitForSelector('#devices .device.drum-rack .pad[data-note="36"]', { timeout: 5000 });
       const kickLane = await page.evaluate(() => ripple.L.chainLane(5, 0));
@@ -1821,7 +1833,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.evaluate(async () => {
       const L = await import('/core/lite.js');
       const r = L5();
-      await ripple.song.change('Split', (w, rr) => {
+      await ripple.testEdit('Split', (w, rr) => {
         L.setRackChain(w, rr, 5, r.id, 0, { key: { lo: 0, hi: 59, fadeLo: 0, fadeHi: 0 }, pan: -1 });
         L.setRackChain(w, rr, 5, r.id, 1, { key: { lo: 60, hi: 127, fadeLo: 0, fadeHi: 0 }, pan: 1 });
         return L.addMidiClip(w, rr, { lane: 5, at: 0, len: 3, notes: [{ p: 48, t: 0, d: 1, v: 110 }, { p: 72, t: 3, d: 1, v: 110 }] });
@@ -1839,7 +1851,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.evaluate(async () => {
       const L = await import('/core/lite.js');
       const r = L5();
-      await ripple.song.change('Map', (w, rr) => { const u = L.insertDevice(w, rr, 5, 'utility', { into: { rack: r.id, chain: 1 } }); return L.mapMacro(w, rr, 5, r.id, 0, u.id, 'gain'); });
+      await ripple.testEdit('Map', (w, rr) => { const u = L.insertDevice(w, rr, 5, 'utility', { into: { rack: r.id, chain: 1 } }); return L.mapMacro(w, rr, 5, r.id, 0, u.id, 'gain'); });
     });
     await page.click('#devices .device.inst-rack .rack-store');
     await page.waitForSelector('#devices .device.inst-rack [data-variation="0"]');
@@ -1884,7 +1896,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForSelector('#devices .pad[data-note="36"].full', { timeout: 10000 });
     await page.evaluate(async () => {
       const L = await import('/core/lite.js');
-      await ripple.song.change('Hit', (w, r) => L.addMidiClip(w, r, { lane: 5, at: 0, len: 1, notes: [{ p: 36, t: 0, d: 0.5, v: 110 }] }));
+      await ripple.testEdit('Hit', (w, r) => L.addMidiClip(w, r, { lane: 5, at: 0, len: 1, notes: [{ p: 36, t: 0, d: 0.5, v: 110 }] }));
     });
     await page.waitForFunction(() => ripple.engine.sampled?.get(`pad${ripple.L.CHAIN_LANE + 5 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
     const dryTail = await rackLoud(48000, 72000);
@@ -1900,7 +1912,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // A stub plug-in on the track, moved into the pad's chain, its parameter 7 mapped to macro 1.
     await page.evaluate(async () => {
       const L = await import('/core/lite.js');
-      await ripple.song.change('Plug-in', (w, r) => L.setPlugin(w, r, 5, 0, { path: 'C:/stub.vst3', cid: '0123', name: 'Stub', instrument: false }));
+      await ripple.testEdit('Plug-in', (w, r) => L.setPlugin(w, r, 5, 0, { path: 'C:/stub.vst3', cid: '0123', name: 'Stub', instrument: false }));
     });
     await page.click('#devices .drum-pad-chain .rack-chain-devices .add-device-btn');
     await page.click('#devices .drum-pad-chain .add-device-menu [data-add-plug="0"]');
@@ -1908,7 +1920,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.evaluate(async () => {
       const L = await import('/core/lite.js');
       const r = L5(), plug = L.allPlugins(r.chains[0].devices)[0];
-      await ripple.song.change('Map', (w, rr) => L.mapMacro(w, rr, 5, r.id, 0, plug.id, 'param:7'));
+      await ripple.testEdit('Map', (w, rr) => L.mapMacro(w, rr, 5, r.id, 0, plug.id, 'param:7'));
     });
     await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(5)).racks[0].maps.some((m) => m[0] === 0 && m[1] === 0x8000 && m[2] === 7), null, { timeout: 5000 });
     if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drum-rack.png') });
@@ -1940,7 +1952,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const L = await import('/core/lite.js');
       const tm = L.tempoMapOf(ripple.song.room);
       const at = L.timeAt(tm, L.barBeatOf(tm, 4));
-      const c = await ripple.song.change('MIDI', (w, r) => { L.setTrack(w, r, 6, { instrument: L.synthOf(null) }); return L.addMidiClip(w, r, { lane: 6, at, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }, { p: 64, t: 1, d: 1, v: 100 }] }); });
+      const c = await ripple.testEdit('MIDI', (w, r) => { L.setTrack(w, r, 6, { instrument: L.synthOf(null) }); return L.addMidiClip(w, r, { lane: 6, at, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }, { p: 64, t: 1, d: 1, v: 100 }] }); });
       ripple.view.scrollX = 0;
       ripple.view.pps = 60;
       return c.id;
@@ -2007,7 +2019,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForFunction(() => !ripple.song.tempo().points, null, { timeout: 5000 });
     await page.evaluate(async (id) => {
       const L = await import('/core/lite.js');
-      await ripple.song.change('Steady', (w, r) => { L.setTempoRamp(w, r, 0, false); L.removeClip(w, id); L.setInstrument(w, r, 6, null); });
+      await ripple.testEdit('Steady', (w, r) => { L.setTempoRamp(w, r, 0, false); L.removeClip(w, id); L.setInstrument(w, r, 6, null); });
     }, midiId);
     await page.waitForFunction(() => JSON.parse(ripple.song.timingKey).points.length === 0, null, { timeout: 5000 });
     // A 7/8 time signature (M20 bug 4): a double-click on the lane's time-signature row at bar 2
@@ -2047,7 +2059,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.keyboard.press('Escape');
     const wc = await page.evaluate(async (id) => {
       const L = await import('/core/lite.js');
-      await ripple.song.change('Warp', (w) => L.setWarp(w, id, { on: true, mode: 'complex' }));
+      await ripple.testEdit('Warp', (w) => L.setWarp(w, id, { on: true, mode: 'complex' }));
       const c = ripple.song.audioClips().find((x) => x.id === id);
       ripple.view.pps = 200;
       ripple.view.scrollX = c.at;
@@ -2087,12 +2099,12 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForFunction(([id, was]) => JSON.stringify(ripple.song.placed.get(id)?.warp?.points) !== was, [warpId, handle.sent], { timeout: 5000 });
     assert.equal(await page.evaluate((id) => ripple.song.rendering.size + (ripple.song.placed.get(id).render ? 1 : 0), warpId), 0, 'nothing rendered');
     // Complex Pro transposes, keeping the formants: the Clip device shows Transpose and Formants.
-    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.song.change('Warp', (w) => L.setWarp(w, id, { mode: 'complexpro', transpose: 3 })); }, warpId);
+    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.testEdit('Warp', (w) => L.setWarp(w, id, { mode: 'complexpro', transpose: 3 })); }, warpId);
     await page.waitForFunction((id) => { const p = ripple.song.placed.get(id); return p?.warp?.mode === 6 && p.warp.transpose === 3; }, warpId, { timeout: 5000 });
     await page.waitForSelector('#devices [data-warp-transpose]');
     assert.equal(await page.evaluate(() => document.querySelector('#devices [data-warp-mode]').dataset.warpMode), 'complexpro');
     // Texture (M21): grains, with Grain and Flux on the Clip device; the engine plays mode 7.
-    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.song.change('Warp', (w) => L.setWarp(w, id, { mode: 'texture', grain: 70, flux: 40 })); }, warpId);
+    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.testEdit('Warp', (w) => L.setWarp(w, id, { mode: 'texture', grain: 70, flux: 40 })); }, warpId);
     await page.waitForFunction((id) => { const p = ripple.song.placed.get(id); return p?.warp?.mode === 7 && Math.abs(p.warp.envelope - 0.7) < 1e-6 && Math.abs(p.warp.formants - 0.4) < 1e-6; }, warpId, { timeout: 15000 });
     await page.waitForSelector('#devices [data-warp-grain]');
     await page.waitForSelector('#devices [data-warp-flux]');
@@ -2100,7 +2112,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // Undo it: the undo list is capped, and the session checks below undo back to a mark.
     await page.evaluate(() => ripple.song.undo());
     await page.waitForFunction((id) => ripple.song.placed.get(id)?.warp?.mode === 6, warpId, { timeout: 15000 });
-    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.song.change('Warp', (w) => L.setWarp(w, id, { mode: 'complex', transpose: 0 })); }, warpId);
+    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.testEdit('Warp', (w) => L.setWarp(w, id, { mode: 'complex', transpose: 0 })); }, warpId);
     await page.waitForFunction((id) => ripple.song.placed.get(id)?.warp?.mode === 2, warpId, { timeout: 5000 });
     // Keys: Alt+ArrowRight selects the next marker, ArrowLeft nudges it, Delete removes it.
     await page.keyboard.press('Alt+ArrowRight');
@@ -2115,6 +2127,24 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.click('#devices [data-warp-mode]');
     await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.mode === 'repitch', warpId);
     for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+    // Grooves on audio (M29, Live's groove pool on warped clips): the Clip device's groove moves
+    // the recording's transients in the warp points the engine plays; Commit writes them as warp
+    // markers and takes the groove off; undo takes both back.
+    {
+      const sent = await page.evaluate((id) => { ripple.ui.sel = new Set([id]); ripple.song.emit(); return JSON.stringify(ripple.song.placed.get(id)?.warp?.points); }, warpId);
+      await page.waitForSelector('#devices .dev-groove-select');
+      const marks = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0, warpId);
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.selectOption('#devices .dev-groove-select', 'swing8-71');
+      await page.waitForFunction((id) => ripple.song.world.items.find((i) => i.id === id).groove === 'swing8-71', warpId, { timeout: 5000 });
+      await page.waitForFunction(([id, was]) => { const p = ripple.song.placed.get(id)?.warp?.points; return p && JSON.stringify(p) !== was; }, [warpId, sent], { timeout: 15000 });
+      await page.click('#devices .dev-groove button:has-text("Commit")');
+      await page.waitForFunction((id) => !ripple.song.world.items.find((i) => i.id === id).groove, warpId, { timeout: 15000 });
+      const after = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0, warpId);
+      assert.ok(after > marks, `Commit wrote warp markers at the transients (${marks} → ${after})`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(([id, n]) => (ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length || 0) === n && !ripple.song.world.items.find((i) => i.id === id).groove, [warpId, marks], { timeout: 5000 });
+    }
     await page.evaluate(() => { ripple.view.pps = 60; ripple.view.scrollX = 0; ripple.ui.sel = new Set(); });
 
     // Automation: Shift+A, click two points into track 1's volume lane, drag one, double-click
@@ -2426,7 +2456,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForFunction(() => ripple.ui.lane === 1);
     const comp2 = await page.evaluate(async () => {
       let id;
-      await ripple.song.change('Add Compressor', (w, r) => { id = ripple.L.insertDevice(w, r, 1, 'comp').id; });
+      await ripple.testEdit('Add Compressor', (w, r) => { id = ripple.L.insertDevice(w, r, 1, 'comp').id; });
       return id;
     });
     const pickSource = async (nth, lane) => {
@@ -2498,7 +2528,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.evaluate(async ({ RET, sc0 }) => {
         const L = await import('/core/lite.js');
         const rev = ripple.song.returns()[0].devices.find((d) => d.kind === 'reverb');
-        await ripple.song.change('Clip envelope', (w, r) => L.updateSlot(w, r, RET, sc0, { envelopes: { [L.devKey(rev.id, 'mix')]: [[0, 0], [4, 1]] } }));
+        await ripple.testEdit('Clip envelope', (w, r) => L.updateSlot(w, r, RET, sc0, { envelopes: { [L.devKey(rev.id, 'mix')]: [[0, 0], [4, 1]] } }));
       }, { RET, sc0 });
       await page.click('#clipenv button:has-text("Close")');
       assert.ok(await page.locator(`.slot.ret.env[data-lane="${RET}"][data-scene="${sc0}"]`).count() === 1, 'shown as an envelope clip');
@@ -2589,7 +2619,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // back here), as the engine's status shows.
     await page.evaluate(async ({ lane, s }) => {
       const L = await import('/core/lite.js');
-      await ripple.song.change('Follow action', (w, r) => L.updateSlot(w, r, lane, s, { follow: { on: true, linked: false, time: 2, a: 'previous', chanceA: 100 } }));
+      await ripple.testEdit('Follow action', (w, r) => L.updateSlot(w, r, lane, s, { follow: { on: true, linked: false, time: 2, a: 'previous', chanceA: 100 } }));
     }, { lane: drag.lane, s: sc[1] });
     await page.waitForTimeout(400);
     await page.evaluate(({ lane, s }) => ripple.session.launchSlotOf(lane, s), { lane: drag.lane, s: sc[0] });
@@ -2618,7 +2648,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     const sceneBpm = await page.evaluate(async (s) => {
       const L = await import('/core/lite.js');
       const bpm = ripple.song.tempo().bpm + 30;
-      await ripple.song.change('Scene tempo', (w, r) => L.setSceneTempo(w, r, s, { bpm }));
+      await ripple.testEdit('Scene tempo', (w, r) => L.setSceneTempo(w, r, s, { bpm }));
       return bpm;
     }, sc[1]);
     const landing = await page.evaluate(async ({ s, bpm }) => {
@@ -2643,7 +2673,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     assert.ok(landing.jump < 0.5, `the beat goes on through the scene's tempo change: ${JSON.stringify(landing)}`);
     await page.evaluate(async ({ lane, s }) => {
       const L = await import('/core/lite.js');
-      await ripple.song.change('Follow action', (w, r) => L.updateSlot(w, r, lane, s, { follow: { on: false } }));
+      await ripple.testEdit('Follow action', (w, r) => L.updateSlot(w, r, lane, s, { follow: { on: false } }));
     }, { lane: drag.lane, s: sc[1] });
     // Gate: the second slot plays while Enter is held.
     await page.click(`${slotOf(drag.lane, sc[1])} .clip-name`);
@@ -2839,7 +2869,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.keyboard.press('Control+z');
     await page.waitForFunction(() => !ripple.song.clips().some((c) => c.lane === 3));
     // Punch: the loop brace on 0.5-1.5 s (loop off), Punch-In and Punch-Out on, record 2.2 s.
-    await page.evaluate(() => ripple.song.change('Loop', (w, r) => ripple.L.setLoop(w, r, { start: 0.5, end: 1.5, on: false })));
+    await page.evaluate(() => ripple.testEdit('Loop', (w, r) => ripple.L.setLoop(w, r, { start: 0.5, end: 1.5, on: false })));
     await barClick(page, '#punch-in');
     await barClick(page, '#punch-out');
     await page.waitForFunction(() => ripple.song.loop().punchIn && ripple.song.loop().punchOut && !ripple.song.loop().on);
@@ -2937,8 +2967,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     {
       const undosBefore = await page.evaluate(() => ripple.song.undos.length);
       await page.evaluate(async () => {
-        await ripple.song.change('Tempo ramp', (w, r) => { ripple.L.addTempoPoint(w, r, 8, 150); ripple.L.setTempoRamp(w, r, 0, true); });
-        await ripple.song.change('Time signature', (w, r) => ripple.L.setTimeSig(w, r, 4, 3, 4));
+        await ripple.testEdit('Tempo ramp', (w, r) => { ripple.L.addTempoPoint(w, r, 8, 150); ripple.L.setTempoRamp(w, r, 0, true); });
+        await ripple.testEdit('Time signature', (w, r) => ripple.L.setTimeSig(w, r, 4, 3, 4));
       });
       const got = [];
       const onDl = (d) => got.push(d);
@@ -2982,7 +3012,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     const midiLane = await page.evaluate(() => {
       const used = new Set(ripple.song.clips().map((c) => c.lane));
       const lane = ripple.song.tracks().findIndex((t, l) => !used.has(l) && !t.group);
-      ripple.song.change('MIDI clip', (w, r) => { ripple.L.setTrack(w, r, lane, { instrument: ripple.L.synthOf(null) }); return ripple.L.addMidiClip(w, r, { lane, at: 0, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }, { p: 64, t: 1, d: 1, v: 90 }] }); });
+      ripple.testEdit('MIDI clip', (w, r) => { ripple.L.setTrack(w, r, lane, { instrument: ripple.L.synthOf(null) }); return ripple.L.addMidiClip(w, r, { lane, at: 0, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }, { p: 64, t: 1, d: 1, v: 90 }] }); });
       return lane;
     });
     assert.ok(midiLane >= 0);
@@ -2999,6 +3029,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     const imp = await page.evaluate(() => ripple.lastMidiImport);
     assert.ok(imp.tracks >= 1 && imp.notes > 0 && imp.tempo, JSON.stringify(imp));
     assert.equal(await page.evaluate(() => ripple.song.undos.length), midiBefore.undo + 1, 'one undo step');
+    // Each imported part's track plays an instrument (Rust's setTrackInstrument in the same step).
+    assert.ok(await page.evaluate((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).slice(n).every((c) => ripple.song.tracks()[c.lane]?.instrument), midiBefore.midi), 'imported tracks are instrument tracks');
     await page.keyboard.press('Control+z');
     await page.waitForFunction((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).length === n, midiBefore.midi);
     await page.evaluate(() => ripple.song.undo()); // the MIDI clip
@@ -3140,7 +3172,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // Track 5 an instrument track, selected and armed; the computer keyboard on.
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Instrument', (w, r) => { L.setTrack(w, r, 4, { instrument: L.synthOf(null) }); L.setTrack(w, r, 5, { instrument: L.synthOf(null) }); });
+        await ripple.testEdit('Instrument', (w, r) => { L.setTrack(w, r, 4, { instrument: L.synthOf(null) }); L.setTrack(w, r, 5, { instrument: L.synthOf(null) }); });
       });
       await m.click('.head >> nth=4 >> .name');
       await m.waitForFunction(() => ripple.ui.lane === 4);
@@ -3167,7 +3199,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // 100 bpm), the clip is a new loop at the playhead.
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Empty', (w) => { for (const c of ripple.song.clips()) L.removeClip(w, c.id); });
+        await ripple.testEdit('Empty', (w) => { for (const c of ripple.song.clips()) L.removeClip(w, c.id); });
       });
       assert.equal(await m.evaluate(() => ripple.song.clips().length), 0);
       await play('ASDFGHJK', 300);
@@ -3185,7 +3217,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await m.waitForFunction(() => !ripple.song.room.midi?.some((c) => c.name === 'Captured'));
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Loop off, 120', (w, r) => { L.setLoop(w, r, { on: false }); L.setTempo(w, r, { bpm: 120 }); });
+        await ripple.testEdit('Loop off, 120', (w, r) => { L.setLoop(w, r, { on: false }); L.setTempo(w, r, { bpm: 120 }); });
       });
 
       // Capture while playing: the clip goes where the notes were played, whole bars.
@@ -3223,7 +3255,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await m.waitForFunction(() => ripple.ui.armed.has(5));
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Loop', (w, r) => L.setLoop(w, r, { start: 0, end: 2, on: true }));
+        await ripple.testEdit('Loop', (w, r) => L.setLoop(w, r, { start: 0, end: 2, on: true }));
         ripple.engine.seek(0);
       });
       await m.waitForTimeout(200);
@@ -3243,13 +3275,40 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.deepEqual([looped[0].at, looped[0].len], [0, 2], 'over the loop');
       assert.deepEqual(looped[0].notes.map((n) => n.p).sort(), [60, 67], 'a note from each pass');
       assert.ok(looped[0].notes.every((n) => Math.abs(n.t * 2 - Math.round(n.t * 2)) < 1e-6), 'on the eighths (record quantisation)');
+      // The take is one undo step, ripple-song's recordMidi (M30 songrec).
+      assert.equal(await m.evaluate(() => ripple.song.undos.at(-1).label), 'Loop record MIDI');
       await barSelect(m, '#rec-quant', 'none');
+
+      // A tempo followed from outside (MIDI clock, Link): no undo step while it follows (quiet
+      // setTempo commands); when following ends, one step (ripple-song's endFollow) whose undo is
+      // the tempo following began at, and its redo the tempo followed to.
+      const follow = await m.evaluate(async () => {
+        const s = ripple.song;
+        const bpm = s.tempo().bpm, n = s.undos.length;
+        for (const b of [bpm + 3, bpm + 5.5, bpm + 7.25]) s.followTempo(b, 'Tempo (sync)');
+        const during = s.undos.length, now = s.tempo().bpm;
+        s.endFollow();
+        const after = s.undos.length, label = s.undos.at(-1)?.label;
+        await s.step(true);
+        const undone = s.tempo().bpm;
+        await s.step(false);
+        const redone = s.tempo().bpm;
+        await s.step(true); // the song goes on at its own tempo
+        return { bpm, n, during, now, after, label, undone, redone };
+      });
+      assert.equal(follow.during, follow.n, `following makes no undo step (${JSON.stringify(follow)})`);
+      assert.equal(follow.now, follow.bpm + 7.25);
+      assert.equal(follow.after, follow.n + 1, 'ending it makes one');
+      assert.equal(follow.label, 'Tempo (sync)');
+      assert.equal(follow.undone, follow.bpm, 'undone: the tempo it began at');
+      assert.equal(follow.redone, follow.now, 'redone: the tempo followed to');
+      console.log(`  a followed tempo: ${follow.bpm} → ${follow.now} bpm with no undo step, one when it ends`);
 
       // An arpeggiator on a synth track plays a held chord at its rate: its meter pulses at
       // each sixteenth (a short, plucked synth, gate 30%).
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Arp', (w, r) => {
+        await ripple.testEdit('Arp', (w, r) => {
           L.setLoop(w, r, { on: false });
           L.setTrack(w, r, 5, { instrument: { amp: { attack: 0.5, decay: 20, sustain: 1, release: 3 } } });
           L.addMidiClip(w, r, { lane: 5, at: 4, len: 4, name: 'Chord', notes: [60, 64, 67].map((p) => ({ p, t: 0, d: 8, v: 100 })) });
@@ -3278,7 +3337,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(arp.edges >= 11 && arp.edges <= 20, `about 16 notes in two seconds (${JSON.stringify(arp)})`);
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Arp off', (w, r) => L.setTrack(w, r, 5, { midiArp: { on: false } }));
+        await ripple.testEdit('Arp off', (w, r) => L.setTrack(w, r, 5, { midiArp: { on: false } }));
       });
       const held = await pulses();
       assert.ok(held.edges <= 2, `without it, one held chord (${JSON.stringify(held)})`);
@@ -3295,14 +3354,14 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(await m.evaluate(() => { const d = [...document.querySelectorAll('#devices .device')]; return d.findIndex((x) => x.dataset.midifx === 'midiShaper') < d.findIndex((x) => x.classList.contains('synth')); }), 'the MIDI Shaper sits before the synth');
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('EQ', (w, r) => L.insertDevice(w, r, 5, 'channelEq'));
+        await ripple.testEdit('EQ', (w, r) => L.insertDevice(w, r, 5, 'channelEq'));
       });
       await m.waitForSelector('#devices .device.channel-eq');
       await m.click('#devices .device[data-midifx="midiShaper"] [data-map-add]');
       await m.waitForFunction(() => ripple.song.tracks()[5].devices.find((d) => d.kind === 'midiShaper')?.maps.length === 1, null, { timeout: 3000 });
       await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Tidy', (w, r) => { L.removeDevice(w, r, 5, 'midiShaper'); L.removeDevice(w, r, 5, 'channelEq'); });
+        await ripple.testEdit('Tidy', (w, r) => { L.removeDevice(w, r, 5, 'midiShaper'); L.removeDevice(w, r, 5, 'channelEq'); });
       });
       await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiShaper' || d.kind === 'channelEq'));
       // Effects round six's MIDI devices (M22): each from "+" with its card, before the
@@ -3316,7 +3375,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         if (key === 'mpeControl') {
           await m.evaluate(async () => {
             const L = await import('/core/lite.js');
-            await ripple.song.change('Utility', (w, r) => L.insertDevice(w, r, 5, 'utility'));
+            await ripple.testEdit('Utility', (w, r) => L.insertDevice(w, r, 5, 'utility'));
           });
           await m.click('#devices .device[data-midifx="mpeControl"] [data-map-add]');
           await m.waitForFunction(() => ripple.song.tracks()[5].devices.find((d) => d.kind === 'mpeControl')?.maps.length === 1, null, { timeout: 3000 });
@@ -3346,10 +3405,10 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
             let t = ripple.song.tracks().find((x) => x.instrument && !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane));
             if (!t) {
               const lane = ripple.song.tracks().find((x) => !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane)).lane;
-              await ripple.song.change('Instrument', (w, r) => L.setTrack(w, r, lane, { instrument: L.synthOf(null) }));
+              await ripple.testEdit('Instrument', (w, r) => L.setTrack(w, r, lane, { instrument: L.synthOf(null) }));
               t = ripple.song.tracks()[lane];
             }
-            await ripple.song.change('MIDI Monitor', (w, r) => L.insertDevice(w, r, t.lane, 'midiMonitor'));
+            await ripple.testEdit('MIDI Monitor', (w, r) => L.insertDevice(w, r, t.lane, 'midiMonitor'));
             return t.lane;
           });
           const uids = await m.evaluate((lane) => [5, lane].map((l) => ripple.song.tracks()[l].devices.find((d) => d.kind === 'midiMonitor')), other);
@@ -3376,7 +3435,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         const lane = await m.evaluate(async () => {
           const L = await import('/core/lite.js');
           const t = ripple.song.tracks().find((x) => !x.instrument && !x.group && x.lane !== 5);
-          await ripple.song.change('Auto Shift', (w, r) => L.insertDevice(w, r, t.lane, 'autoShift', { settings: { midi: true } }));
+          await ripple.testEdit('Auto Shift', (w, r) => L.insertDevice(w, r, t.lane, 'autoShift', { settings: { midi: true } }));
           ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = t.lane; ripple.ui.sel = new Set(); ripple.song.emit();
           return t.lane;
         });
@@ -3394,7 +3453,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // writes it into the notes.
       const id = await m.evaluate(async () => {
         const L = await import('/core/lite.js');
-        return (await ripple.song.change('Groove', (w, r) => {
+        return (await ripple.testEdit('Groove', (w, r) => {
           const c = L.addMidiClip(w, r, { lane: 4, at: 16, len: 2, name: 'Eighths', notes: [0, 0.5, 1, 1.5].map((t) => ({ p: 60, t, d: 0.25, v: 100 })) });
           L.updateMidi(w, c.id, { groove: 'swing8-66' });
           return c;
@@ -3409,6 +3468,18 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await m.click('#roll button:has-text("Commit")');
       await m.waitForFunction((id) => !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
       assert.deepEqual(await m.evaluate((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => +n.t.toFixed(3)), id), [0, 0.66, 1, 1.66]);
+      // Extract Groove (M29): the clip's timing and accents as a new groove of the pool, which the
+      // clip then plays; its Base from the pool's panel; Remove takes it out and frees the clip.
+      await m.click('#roll .roll-more[title^="The groove pool"]');
+      await m.click('#roll [data-groove-extract]');
+      await m.waitForFunction((id) => (ripple.song.room.groove?.custom || []).length === 1 && ripple.song.room.midi.find((c) => c.id === id).groove === ripple.song.room.groove.custom[0].id, id, { timeout: 5000 });
+      const gid = await m.evaluate(() => ripple.song.room.groove.custom[0].id);
+      await m.waitForFunction((g) => document.querySelector('#roll .roll-groove').value === g, gid, { timeout: 3000 });
+      assert.equal(await m.evaluate(() => ripple.song.room.groove.custom[0].hits.length), 4, 'a hit for each note');
+      await m.selectOption('#roll .groove-base', String(0.5));
+      await m.waitForFunction((g) => ripple.song.room.groove.grooves[g].base === 0.5, gid, { timeout: 3000 });
+      await m.click('#roll [data-groove-remove]');
+      await m.waitForFunction((id) => !ripple.song.room.groove.custom.length && !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
       await mctx.close();
     }
 
@@ -3424,7 +3495,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await tp.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
       await tp.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Pad', (w, r) => {
+        await ripple.testEdit('Pad', (w, r) => {
           L.setTrack(w, r, 6, { instrument: L.synthOf({ amp: { attack: 5, decay: 50, sustain: 0.8, release: 200 } }) });
           L.addMidiClip(w, r, { lane: 6, at: 0, len: 64, notes: [{ p: 57, t: 0, d: 60, v: 110 }] });
         });
@@ -3438,7 +3509,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         await new Promise((r) => setTimeout(r, 700));
         const off = e.onStatus(() => seen.push(e.status.peaks[6]));
         const bpm0 = ripple.song.tempo().bpm;
-        const tempo = (bpm) => ripple.song.change('Tempo', (w, r) => L.setTempo(w, r, { bpm }));
+        const tempo = (bpm) => ripple.testEdit('Tempo', (w, r) => L.setTempo(w, r, { bpm }));
         await tempo(bpm0 - 25); // the header
         await new Promise((r) => setTimeout(r, 300));
         for (let i = 1; i <= 12; i++) { tempo(bpm0 - 25 + i * 4); await new Promise((r) => setTimeout(r, 40)); } // a drag
@@ -3462,7 +3533,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         for (let i = 0; i < n; i++) { x = (x * 1103515245 + 12345) >>> 0; left[i] = 0.2 * Math.sin(i * 0.031) + ((i % 12000) < 200 ? ((x / 2 ** 32) - 0.5) * 0.6 : 0); }
         await ripple.song.addFileAs('m-warp-test', wavFloat32(left), 'audio/wav');
         await ripple.song.media('m-warp-test');
-        await ripple.song.change('Warped', (w, r) => {
+        await ripple.testEdit('Warped', (w, r) => {
           L.setTempo(w, r, { bpm: 120 });
           for (const c of L.clipsOf(w, r)) L.removeClip(w, c.id);
           for (let i = 0; i < 8; i++) {
@@ -3482,7 +3553,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         await new Promise((r) => setTimeout(r, 300));
         const sentBefore = [...ripple.song.placed.values()].map((p) => p.warp);
         const t0 = performance.now();
-        const changed = ripple.song.change('Tempo', (w, r) => L.setTempo(w, r, { bpm: 90 }));
+        const changed = ripple.testEdit('Tempo', (w, r) => L.setTempo(w, r, { bpm: 90 }));
         const sync = performance.now() - t0; // the change and the sync it starts, until it returns
         await changed;
         const marked = ripple.song.rendering.size;
@@ -3567,7 +3638,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
       // Swap to similar (Live 12): the Sampler's › loads the nearest sample to the one it began
       // from, then the next; ‹ steps back; Ctrl+Z undoes a step and › goes on from there.
-      const sl = await q.evaluate(async () => { const n = ripple.song.tracks().length; await ripple.song.change('MIDI track', (w, r) => ripple.L.insertTrack(w, r, n, { midi: true })); return n; });
+      const sl = await q.evaluate(async () => { const n = ripple.song.tracks().length; await ripple.testEdit('MIDI track', (w, r) => ripple.L.insertTrack(w, r, n, { midi: true })); return n; });
       assert.ok(await q.evaluate((l) => !!ripple.song.tracks()[l]?.instrument, sl), 'a MIDI track');
       await q.evaluate((l) => ripple.browser.load('smp-kick', { type: 'sampler', lane: l }), sl);
       await q.waitForFunction((l) => ripple.song.tracks()[l].instrumentKind === 'sampler' && ripple.song.tracks()[l].sampler.name === 'Kick', sl);
@@ -3621,7 +3692,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         const L = await import('/core/lite.js');
         const c = ripple.song.clips().find((k) => k.name === 'Pad');
         const scene = L.sessionOf(ripple.song.room).scenes[0].id;
-        await ripple.song.change('Slot', (w, r) => {
+        await ripple.testEdit('Slot', (w, r) => {
           L.clipToSlot(w, r, c.id, c.lane, scene);
           const x = L.sessionSlot(ripple.song.room, c.lane, scene) || L.sessionOf(w.rooms.find((y) => y.id === r)).slots[c.lane][scene];
           const half = (60 / ripple.song.tempo().bpm) * (x.warp.on ? ripple.song.tempo().bpm / x.warp.bpm : 1);
@@ -3684,7 +3755,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // it launches.
       await q.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Instrument', (w, r) => L.setTrack(w, r, 4, { instrument: L.synthOf(null) }));
+        await ripple.testEdit('Instrument', (w, r) => L.setTrack(w, r, 4, { instrument: L.synthOf(null) }));
       });
       await q.waitForSelector('.ses-head:not(.scenes) >> nth=4');
       await q.click(`.slot[data-lane="4"][data-scene="${slotInfo.scene}"]`);
@@ -3731,7 +3802,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         const rd = ripple.song.returns()[0].devices.find((d) => d.kind !== 'plugin' && L.kindParams(d.kind).length);
         const p = L.kindParams(rd.kind)[0];
         const rkey = L.devKey(rd.id, p.field);
-        await ripple.song.change('Automate', (w, r) => {
+        await ripple.testEdit('Automate', (w, r) => {
           L.setAutomation(w, r, MASTER, 'dev:eq:low', [[0, -6], [2, 6]]);
           L.setAutomation(w, r, RET, rkey, [[0, p.min], [2, p.max]]);
         });
@@ -3799,7 +3870,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // 240 bpm: a bar is a second. Track 4 armed (the fake microphone).
       await q.evaluate(async () => {
         const L = await import('/core/lite.js');
-        await ripple.song.change('Tempo', (w, r) => { L.setTempo(w, r, { bpm: 240 }); L.setTrack(w, r, 4, { instrument: L.synthOf(null) }); });
+        await ripple.testEdit('Tempo', (w, r) => { L.setTempo(w, r, { bpm: 240 }); L.setTrack(w, r, 4, { instrument: L.synthOf(null) }); });
       });
       const lane = 3;
       await q.click('.head >> nth=3 >> .name');
@@ -3933,7 +4004,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const RET = await q.evaluate(() => ripple.L.RETURN_LANE);
 
       // The Pad only through return A (its fader down, its send before the fader).
-      await q.evaluate(() => ripple.song.change('Pad to A', (w, r) => ripple.L.setTrack(w, r, 2, { gain: 0, sends: [1, 0], sendsPre: [true, false] })));
+      await q.evaluate(() => ripple.testEdit('Pad to A', (w, r) => ripple.L.setTrack(w, r, 2, { gain: 0, sends: [1, 0], sendsPre: [true, false] })));
       const retRms = () => q.evaluate(async () => {
         const { render } = await import('./lite/render.js');
         await ripple.song.sync();
@@ -3992,7 +4063,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await q.keyboard.press('Shift+A');
 
       // Monitor In on an unarmed Audio From track: track 4 listens to the Kick.
-      await q.evaluate(() => ripple.song.change('Audio From', (w, r) => ripple.L.setTrack(w, r, 3, { input: { from: 0, tap: 'mixer' } })));
+      await q.evaluate(() => ripple.testEdit('Audio From', (w, r) => ripple.L.setTrack(w, r, 3, { input: { from: 0, tap: 'mixer' } })));
       const peak4 = async () => {
         await q.evaluate(() => { ripple.engine.seek(0); });
         await q.keyboard.press('Space');
@@ -4015,7 +4086,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
       // The tempo changes while recording MIDI (notes keep their beats); recording audio, it's
       // locked, and the toast says why.
-      await q.evaluate(() => ripple.song.change('Synth', (w, r) => ripple.L.setTrack(w, r, 4, { instrument: ripple.L.synthOf(null) })));
+      await q.evaluate(() => ripple.testEdit('Synth', (w, r) => ripple.L.setTrack(w, r, 4, { instrument: ripple.L.synthOf(null) })));
       await q.locator('.head[data-lane="4"] .arm').click();
       await q.waitForFunction(() => ripple.ui.armed.has(4));
       await q.evaluate(() => { ripple.engine.seek(0); ripple.commands.run('record'); });
@@ -4023,7 +4094,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const n1 = await q.evaluate(() => { const t = ripple.engine.position() / 48000; const from = ripple.ui.recording.from; ripple.midi.noteOn(60, 100); return { t, from }; });
       await q.waitForTimeout(250);
       await q.evaluate(() => ripple.midi.noteOff(60));
-      await q.evaluate(() => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: 90 })));
+      await q.evaluate(() => ripple.testEdit('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: 90 })));
       assert.equal(await q.evaluate(() => ripple.song.tempo().bpm), 90, 'the tempo changed while recording MIDI');
       await q.waitForTimeout(400);
       const t2 = await q.evaluate(() => { const t = ripple.engine.position() / 48000; ripple.midi.noteOn(64, 100); return t; });
@@ -4079,7 +4150,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         await q.evaluate(() => ripple.commands.run('mpe-input'));
         assert.ok(await q.evaluate(() => !ripple.midi.state.mpe));
         // Back as it was: the clip gone, the playhead and the view at the start.
-        await q.evaluate((old) => ripple.song.change('Drop MPE clip', (w) => { for (const c of ripple.song.room.midi.filter((x) => x.lane === 4 && !old.includes(x.id))) ripple.L.removeClip(w, c.id); }), old);
+        await q.evaluate((old) => ripple.testEdit('Drop MPE clip', (w) => { for (const c of ripple.song.room.midi.filter((x) => x.lane === 4 && !old.includes(x.id))) ripple.L.removeClip(w, c.id); }), old);
         await q.evaluate((was) => { ripple.engine.seek(was.pos); ripple.view.scrollX = was.scroll; }, was);
       }
       await q.locator('.head[data-lane="4"] .arm').click();
@@ -4087,7 +4158,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await q.waitForFunction(() => ripple.ui.armed.has(3) && !ripple.ui.armed.has(4));
       await q.evaluate(() => ripple.commands.run('record'));
       await q.waitForFunction(() => ripple.ui.recording && ripple.ui.playing);
-      await q.evaluate(() => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: 130 })));
+      await q.evaluate(() => ripple.testEdit('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: 130 })));
       assert.equal(await q.evaluate(() => ripple.song.tempo().bpm), 90, 'locked while recording audio');
       assert.match(await q.textContent('#toast'), /locked while recording audio/);
       await q.keyboard.press('Space');
@@ -4120,7 +4191,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
       // Hot-swap: an Echo on track 1; its ⇄ opens the browser on Echo presets, ↓ and Enter
       // load Dub Delay in its place (the same device, its place in the chain kept).
-      await q.evaluate(() => ripple.song.change('Echo', (w, r) => ripple.L.addDevice(w, r, 0, 'echo')));
+      await q.evaluate(() => ripple.testEdit('Echo', (w, r) => ripple.L.addDevice(w, r, 0, 'echo')));
       await q.evaluate(() => { ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = 0; ripple.ui.sel = new Set(); });
       await q.waitForSelector('#devices .device[data-kind="echo"] .dev-swap');
       const chainBefore = await q.evaluate(() => ripple.song.tracks()[0].devices.map((d) => [d.id, d.kind]));
@@ -4191,7 +4262,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await q.evaluate(() => ripple.commands.run('insert-track'));
       await q.waitForFunction((n) => ripple.song.tracks().length === n + 1, nT, { timeout: 3000 });
       // A new track has the default EQ and compressor: take them out, for an empty chain.
-      await q.evaluate((n) => ripple.song.change('Empty the chain', (w, r) => { for (const d of ripple.L.tracksOf(w, r)[n].devices) ripple.L.removeDevice(w, r, n, d.id); return true; }), nT);
+      await q.evaluate((n) => ripple.testEdit('Empty the chain', (w, r) => { for (const d of ripple.L.tracksOf(w, r)[n].devices) ripple.L.removeDevice(w, r, n, d.id); return true; }), nT);
       await q.waitForSelector('#mixer .strip.track .mix-slot.empty');
       await q.click('#mixer .strip.track .mix-slot.empty', { button: 'right' });
       await q.waitForFunction(() => ripple.browser.context?.side === 'audio' && ripple.browser.hot?.id === null && ripple.browser.hot?.index === 0, null, { timeout: 3000 });
@@ -4360,7 +4431,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         const L = ripple.L;
         const ids = L.sessionOf(ripple.song.room).scenes.map((s) => s.id);
         const pad = ripple.song.clips().find((c) => c.name === 'Pad'), k = ripple.song.clips().find((c) => c.name === 'Kick');
-        await ripple.song.change('Scenes', (w, r) => {
+        await ripple.testEdit('Scenes', (w, r) => {
           L.clipToSlot(w, r, pad.id, pad.lane, ids[0]);
           L.clipToSlot(w, r, k.id, k.lane, ids[1]);
           L.setSceneFollow(w, r, ids[0], { on: true, time: 4, a: 'next', chanceA: 100, chanceB: 0 });
@@ -4402,14 +4473,14 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.ok(fm[0] > 0, `a frozen song still plays (${fm})`);
       // The frozen recording follows the tempo: at another tempo the engine warps it by beats.
       const bpm0 = await page.evaluate(() => ripple.song.tempo().bpm);
-      await page.evaluate((b) => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b / 2 })), bpm0);
+      await page.evaluate((b) => ripple.testEdit('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b / 2 })), bpm0);
       // In Complex (bug 8), starting afresh on the recording's own hits.
       await page.waitForFunction((l) => ripple.song.placed.get(`frozen-${l}`)?.warp?.mode === 2, lane, { timeout: 10000 });
-      await page.evaluate((b) => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b })), bpm0);
+      await page.evaluate((b) => ripple.testEdit('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b })), bpm0);
       await page.waitForFunction((l) => ripple.song.placed.has(`frozen-${l}`) && !ripple.song.placed.get(`frozen-${l}`).warp, lane, { timeout: 10000 });
       // Its clips can't be edited: a move is refused, and the toast offers Unfreeze.
       const fc = await page.evaluate((l) => ripple.song.audioClips().find((c) => c.lane === l), lane);
-      await page.evaluate((c) => ripple.song.change('Move clip', (w) => ripple.L.moveClip(w, c.id, { at: c.at + 1.5, lane: c.lane })), fc);
+      await page.evaluate((c) => ripple.testEdit('Move clip', (w) => ripple.L.moveClip(w, c.id, { at: c.at + 1.5, lane: c.lane })), fc);
       await page.waitForSelector('#toast.show .toast-action', { timeout: 3000 });
       assert.match(await page.evaluate(() => document.querySelector('#toast').textContent), /is frozen/);
       assert.equal(await page.evaluate((id) => ripple.song.audioClips().find((c) => c.id === id).at, fc.id), fc.at, 'the clip stayed');
@@ -4423,7 +4494,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // dialog says it before Export, and nothing is frozen or rendered.
     {
       const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
-      await page.evaluate((l) => ripple.song.change('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => ripple.testEdit('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
       await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
       await page.waitForFunction(() => /This track plays hardware: render it in the desktop app/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
       await page.waitForTimeout(300);
@@ -4448,7 +4519,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
       // (Its Session slots, from earlier checks, go first: a group whose tracks have some
       // isn't frozen, since they could not play while it is.)
-      const g = await page.evaluate((l) => ripple.song.change('Group', (w, r) => {
+      const g = await page.evaluate((l) => ripple.testEdit('Group', (w, r) => {
         for (const id of Object.keys(ripple.L.sessionOf(ripple.song.room).slots[l] || {})) ripple.L.clearSlot(w, r, l, id);
         // (No sends either, first: a track that sends is frozen with the group, below.)
         ripple.L.setTrack(w, r, l, { sends: [], automation: Object.fromEntries(Object.entries(ripple.L.tracksOf(w, r)[l].automation || {}).filter(([k]) => !/^send[A-Z]/.test(k))) });
@@ -4475,7 +4546,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.waitForFunction(([x, m]) => !ripple.song.tracks()[x].frozen && ripple.engine.trackSent.get(m)?.on !== false, [g, member], { timeout: 10000 });
       // A track that sends to a return is frozen with its group, for its sends (M21 referee
       // bug 1): it plays its own recording into them only, and its banner says so.
-      await page.evaluate((m) => ripple.song.change('Send', (w, r) => ripple.L.setTrack(w, r, m, { sends: [0.5] })), member);
+      await page.evaluate((m) => ripple.testEdit('Send', (w, r) => ripple.L.setTrack(w, r, m, { sends: [0.5] })), member);
       await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
       await page.waitForFunction(([x, m]) => !!ripple.song.tracks()[x].frozen && ripple.song.tracks()[m].frozen?.sends, [g, member], { timeout: 30000 });
       await page.waitForFunction((m) => ripple.engine.trackSent.get(m)?.on !== false && ripple.engine.trackSent.get(m)?.only === true, member, { timeout: 5000 });
@@ -4509,7 +4580,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
       // An effect on it (a delay, whose tail must stay), and no Session clips (a group of a
       // track with some isn't bounced whole, as it isn't frozen).
-      await page.evaluate((l) => ripple.song.change('Bounce setup', (w, r) => {
+      await page.evaluate((l) => ripple.testEdit('Bounce setup', (w, r) => {
         for (const id of Object.keys(ripple.L.sessionOf(ripple.song.room).slots[l] || {})) ripple.L.clearSlot(w, r, l, id);
         ripple.L.insertDevice(w, r, l, 'delay');
       }), lane);
@@ -4552,7 +4623,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // A group of it, with a saturator: bounced in place, its bus is one audio track. (Its
       // track's sends to the returns go with the track, as in Live, and the toast says so; for
       // the null test it sends nothing.)
-      const g = await page.evaluate((l) => ripple.song.change('Group', (w, r) => {
+      const g = await page.evaluate((l) => ripple.testEdit('Group', (w, r) => {
         ripple.L.setTrack(w, r, l, { sends: ripple.song.tracks()[l].sends.map(() => 0) });
         const g = ripple.L.groupTracks(w, r, [l], 'Bounce Bus');
         ripple.L.insertDevice(w, r, g, 'saturator');
@@ -4608,7 +4679,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.click('#version-save');
       await page.waitForFunction(() => document.querySelectorAll('#versions-list li[data-id]').length === 1, null, { timeout: 5000 });
       const was = await page.evaluate(() => ripple.song.room.title);
-      await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Renamed later'; }));
+      await page.evaluate(() => ripple.testEdit('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Renamed later'; }));
       await page.click('#versions-list li[data-id] .restore');
       await page.waitForFunction((t) => ripple.song.room.title === t, was, { timeout: 5000 });
       assert.match(await page.evaluate(() => ripple.song.undos.at(-1).label), /Restore version "Before rename"/);
@@ -4658,7 +4729,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await q.click('.ml-box button:has-text("Cancel")');
       assert.equal(await q.evaluate(() => document.querySelector('.ml-box')), null);
       // Only what the clip plays is separated: trim it to its middle first.
-      await q.evaluate(() => ripple.song.change('Trim', (w) => ripple.L.trimClip(w, ripple.song.clips().find((c) => c.name === 'Bass').id, { start: 0.5, end: 3.5 })));
+      await q.evaluate(() => ripple.testEdit('Trim', (w) => ripple.L.trimClip(w, ripple.song.clips().find((c) => c.name === 'Bass').id, { start: 0.5, end: 3.5 })));
       const trimmed = await q.evaluate(() => ripple.song.snapshot());
       // Separate (Best: two passes).
       await menu('Bass', 'Separate to Stems');
@@ -4940,7 +5011,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // median of 11), on the reference machine.
       await q.evaluate(async () => {
         const { song, L } = ripple;
-        await song.change('Big set', (w, r) => {
+        await ripple.testEdit('Big set', (w, r) => {
           for (let l = 0; l < 500; l++) {
             L.setTrack(w, r, l, { name: `T${l}`, ...(l % 2 ? { instrument: L.synthOf(null) } : {}) });
             if (l % 2) L.addMidiClip(w, r, { lane: l, at: l % 8, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }] });
@@ -4991,9 +5062,17 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const mainPlayed = await page.evaluate(() => { const p = !!ripple.ui.playing; if (p) ripple.commands.run('play'); return p; });
       const tries = {
         insert: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-track').run(); }),
+        // M30 songinst: Insert MIDI track, the track and its synth one Rust command.
+        insertMidi: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-midi-track').run(); }),
         move: await timed((r) => r.tracks.moveTo([2], 20)),
-        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.change('Group', (w, room) => r.L.groupTracks(w, room, [...r.ui.lanes])); }),
-        route: await timed((r) => r.song.change('Output', (w, room) => r.L.setTrack(w, room, 5, { output: 1 }))),
+        // (Ctrl+G and Audio To as the page makes them: Rust's groupTracks and setTrack, M29.)
+        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.command('Group', { cmd: 'groupTracks', lanes: [...r.ui.lanes] }); }),
+        route: await timed((r) => r.song.setTrack('Output', 5, { output: 1 })),
+        // Clip and time edits as Rust commands (M29 songclips): a split, and Insert Time across all.
+        split: await timed((r) => r.song.command('Split', { cmd: 'splitClip', id: r.song.room.midi.find((c) => c.lane === 1).id, t: 2 })),
+        insertTime: await timed((r) => r.song.command('Insert time', { cmd: 'editTime', kind: 'insert', a: 4, b: 6 })),
+        // M29 songtime: an envelope drawn on a track (ripple-song's setAutomation).
+        auto: await timed((r) => r.song.writeAutomation('Draw automation', [[7, 'gain', [[0, 1], [2, 0.5, 0.3], [4, 0.8]]]])),
       };
       console.log(`  500 tracks: this machine ${calib.toFixed(1)} ms for the reference copy (${REF_MS} ms on the reference machine), gate ${gate.toFixed(1)} ms`);
       console.log(`  500 tracks (ms, median of 11${Object.values(tries).some((t) => t.length > 1) ? '; tries' : ''}): ${Object.entries(tries).map(([k, v]) => `${k} ${v.map((x) => x.toFixed(1)).join(' / ')}`).join(', ')}`);
@@ -5015,6 +5094,12 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // The song in Rust (M28): 12,000 clips added one at a time, in a page of its own.
     await require('./check-lite-songswitch.cjs')(browser, url, errors);
 
+    // M29 songtime: tempo, sections, the loop, Session View and automation as Rust commands.
+    await require('./check-lite-songtime.cjs')(browser, url, errors);
+
+    // M30 songinst: a track's own instrument, pads, presets and modulator maps as Rust commands.
+    await require('./check-lite-songinst.cjs')(browser, url, errors);
+
     // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
     // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
     await require('./check-firstrun.cjs')(browser, url, errors);
@@ -5026,12 +5111,18 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // The mixer as Live 13 (M28 W5: Unsolo, sends as sliders, Configure Mixer) and at 1280 × 800.
     await require('./check-mixer.cjs')(browser, url, errors);
 
+    // Track Delay in the mixer (M29 W1) and the keyboard-automation focus across songs (M28 bug 2).
+    await require('./check-trackdelay.cjs')(browser, url, errors);
+
+    // Returns, the master, Freeze and Flatten as ripple-song commands (M30 songreturns).
+    await require('./check-lite-returns.cjs')(browser, url, errors);
+
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);
 
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
-    await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
+    await page.evaluate(() => ripple.testEdit('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
     assert.ok(await page.evaluate(() => ripple.song.dirty && ripple.autosave.timer != null), 'an autosave is on its way');
     await page.evaluate(() => ripple.autosave.flush());
     const keptClips = await page.evaluate(() => ripple.song.clips().length);
@@ -5053,7 +5144,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // Crash recovery (M24): the app is killed with unsaved changes; opened again empty, it
     // brings the song back by itself, with a "Recovered" note, unsaved and kept from then on.
-    await again.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'After the crash'; }));
+    await again.evaluate(() => ripple.testEdit('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'After the crash'; }));
     await again.evaluate(() => ripple.autosave.flush());
     await again.close({ runBeforeUnload: false });
     const back = await ctx.newPage();

@@ -45,7 +45,7 @@ export const WRITE_MODES = ['touch', 'latch'];
 
 // Where a moved control's pass goes in Session Record: the clip playing on its track, given by
 // `clipTarget(lane, key)` as { local(t): the clip's own time for timeline seconds t (null: not
-// playing), base: its envelope now, write(points): an undo step's change (w, r) => ... }.
+// playing), base: its envelope now, write(points): the ripple-song command that writes it }.
 // onMove(lane, key, value): every live move that isn't written (Capture Automation keeps them).
 export function createAutoRec({ song, engine, writing, now, onChange = () => {}, clipTarget = () => null, onMove = () => {} }) {
   const touches = new Map(); // `${lane}|${key}` → { lane, key, base, before, t0, pts, timer, held, latched, clip }
@@ -161,10 +161,11 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {},
     const points = L.writeAutomation(tc.base, tc.pts, tc.key, tc.t0, t1, tc.before);
     // Nothing would change (an owner that can't hold it): no empty undo step.
     if (JSON.stringify(points) === JSON.stringify(tc.base)) { onChange(); return false; }
-    const write = tc.clip ? tc.clip.write(points) : (w, r) => L.setAutomation(w, r, tc.lane, tc.key, points);
-    // A controller's glide may have an undo step under way (its own value moving): one step.
-    if (song.liveStep) { song.liveStep.label = 'Record automation'; song.live('Record automation', write); song.settle(); }
-    else song.change('Record automation', write);
+    // One undo step for the pass: Rust's setSlotEnvelope into a clip, else the envelope written
+    // (song.writeAutomation). A controller's glide may have a step under way (its own value
+    // moving live): the pass joins it, still one step (song.js settle).
+    if (tc.clip) song.commandLive('Record automation', tc.clip.write(points));
+    else song.writeAutomation('Record automation', [[tc.lane, tc.key, points]]);
     onChange({ wrote: tc });
     return true;
   }

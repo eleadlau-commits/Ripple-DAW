@@ -4,6 +4,7 @@
 //! plucked-string algorithm", CMJ 7(2), 1983) driven by the input. Mode B negates the feedback:
 //! odd harmonics only, an octave lower (no code copied).
 
+use ripple_device_sdk::{Field, Manifest, Saved, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
 use crate::fx::db_to_gain;
@@ -22,10 +23,68 @@ pub const CODE: u16 = 81;
 pub const FLOATS: usize = RESONATORS_N;
 pub const RESONATORS_N: usize = 28;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/resonators.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 81,
+    key: "resonators",
+    name: "Resonators",
+    role: Role::Audio,
+    about: "Five tuned resonators that ring at a chord of pitches. Set the root note, then each of the other four as an interval. Decay, Color and Width shape them; a filter picks what feeds them.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("filter", "Filter", &["off", "lowpass", "bandpass", "highpass", "notch"], 0),
+        Field::log("filterFreq", "Filter", 20.0, 18000.0, 1000.0, "Hz")
+            .param("Resonators filter"),
+        Field::flag("modeB", "Mode b", false),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.5, "")
+            .param("Resonators decay"),
+        Field::linear("color", "Color", 0.0, 1.0, 0.5, "")
+            .param("Resonators color"),
+        Field::linear("width", "Width", 0.0, 1.0, 1.0, "")
+            .param("Resonators width"),
+        Field::linear("note", "Note", 24.0, 108.0, 48.0, "st")
+            .param("Resonators note"),
+        Field::linear("fine", "Fine", -50.0, 50.0, 0.0, ""),
+        Field::linear("gain1", "Gain1", 0.0, 1.0, 1.0, ""),
+        Field::flag("res.0.on", "Res on 1", true).saved(Saved::Truthy),
+        Field::int("res.0.semis", "Res semis 1", -24.0, 24.0, 12.0),
+        Field::linear("res.0.cents", "Res cents 1", -50.0, 50.0, 0.0, ""),
+        Field::linear("res.0.gain", "Res gain 1", 0.0, 1.0, 0.8, ""),
+        Field::flag("res.1.on", "Res on 2", true).saved(Saved::Truthy),
+        Field::int("res.1.semis", "Res semis 2", -24.0, 24.0, 7.0),
+        Field::linear("res.1.cents", "Res cents 2", -50.0, 50.0, 0.0, ""),
+        Field::linear("res.1.gain", "Res gain 2", 0.0, 1.0, 0.7, ""),
+        Field::flag("res.2.on", "Res on 3", true).saved(Saved::Truthy),
+        Field::int("res.2.semis", "Res semis 3", -24.0, 24.0, 3.0),
+        Field::linear("res.2.cents", "Res cents 3", -50.0, 50.0, 0.0, ""),
+        Field::linear("res.2.gain", "Res gain 3", 0.0, 1.0, 0.6, ""),
+        Field::flag("res.3.on", "Res on 4", true).saved(Saved::Truthy),
+        Field::int("res.3.semis", "Res semis 4", -24.0, 24.0, 19.0),
+        Field::linear("res.3.cents", "Res cents 4", -50.0, 50.0, 0.0, ""),
+        Field::linear("res.3.gain", "Res gain 4", 0.0, 1.0, 0.5, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.5, "")
+            .param("Resonators dry/wet"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+    ],
+    presets: &[
+        ("Minor Chord", &[("note", Value::Num(48.0)), ("decay", Value::Num(0.6)), ("mix", Value::Num(0.5))]),
+        ("Octaves", &[("note", Value::Num(36.0)), ("res.0.semis", Value::Num(12.0)), ("res.1.semis", Value::Num(24.0)), ("res.2.semis", Value::Num(-12.0)), ("res.3.semis", Value::Num(19.0)), ("decay", Value::Num(0.7)), ("color", Value::Num(0.7))]),
+        ("Hollow Mode B", &[("note", Value::Num(55.0)), ("modeB", Value::Flag(true)), ("decay", Value::Num(0.5)), ("filter", Value::Name("bandpass")), ("filterFreq", Value::Num(800.0))]),
+    ],
+    round_trip: Some(|v| {
+        ResonatorsSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "resonators", FLOATS, Role::Audio, |m| {
     Box::new(ResonatorsUnit(Box::new(Resonators::at_rate(m.sample_rate))))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
@@ -182,7 +241,7 @@ pub struct Resonators {
     fs: f32,
     s: ResonatorsSettings,
     /// The delay lines, each a power of two (as long in time as [`LINE`] at the standard rate).
-    lines: Vec<Vec<f32>>,
+    lines: [Vec<f32>; RESONATOR_COUNT],
     at: usize,
     /// Per resonator: its period (frames), loop gain, input level, damping state, pan side.
     period: [f32; RESONATOR_COUNT],
@@ -208,7 +267,7 @@ impl Resonators {
         let mut r = Self {
             fs,
             s: ResonatorsSettings::default(),
-            lines: vec![vec![0.0; ring_for(LINE, fs)]; RESONATOR_COUNT],
+            lines: std::array::from_fn(|_| vec![0.0; ring_for(LINE, fs)]),
             at: 0,
             period: [100.0; RESONATOR_COUNT],
             fb: [0.0; RESONATOR_COUNT],
@@ -287,6 +346,7 @@ impl Resonators {
         let len = self.lines[0].len();
         let mask = len - 1;
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let at = self.at & mask;
             let mut x = 0.5 * (*l + *r);
             if let Some(k) = kind {
                 x = self.filter.tick(&self.filter_c, k, x);
@@ -296,21 +356,23 @@ impl Resonators {
                 if self.level[k] == 0.0 {
                     continue;
                 }
-                let line = &mut self.lines[k];
+                // Exactly the ring, every index masked: no bounds checks per read (its length
+                // follows the rate since M28; M28 performance referee).
+                let line = &mut self.lines[k][..=mask];
                 // The sound a period ago, read between frames.
                 let p = self.period[k];
                 let i = p as usize;
                 let t = p - i as f32;
-                let a = line[(self.at + len - i) & mask];
-                let b = line[(self.at + len - i - 1) & mask];
+                let a = line[(at + len - i) & mask];
+                let b = line[(at + len - i - 1) & mask];
                 let back = a + (b - a) * t;
                 self.damp[k] += self.damp_a * (back - self.damp[k]);
                 let y = x * self.level[k] + self.fb[k] * self.damp[k];
-                line[self.at] = y;
+                line[at] = y;
                 ol += y * self.side[k][0];
                 or += y * self.side[k][1];
             }
-            self.at = (self.at + 1) & mask;
+            self.at = (at + 1) & mask;
             *l = *l * dry + ol * wet;
             *r = *r * dry + or * wet;
         }

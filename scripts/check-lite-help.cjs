@@ -28,7 +28,7 @@ module.exports = async function checkHelp(browser, url, errors) {
     assert.equal((await shown()).open, false);
 
     // A device clicked in the panel: F1 opens on its page (made from its registry entry).
-    await p.evaluate(() => ripple.song.change('Echo', (w, r) => ripple.L.addDevice(w, r, 0, 'echo')));
+    await p.evaluate(() => ripple.testEdit('Echo', (w, r) => ripple.L.addDevice(w, r, 0, 'echo')));
     await p.evaluate(() => { ripple.ui.lane = 0; });
     const card = await p.waitForSelector('#devices .device[data-kind="echo"] .dev-title', { timeout: 5000 });
     // Its title says what it does when the mouse rests on it.
@@ -46,7 +46,7 @@ module.exports = async function checkHelp(browser, url, errors) {
     assert.ok(await p.evaluate(() => /Parameters you can automate/.test(document.querySelector('#help .help-page').textContent)), 'with its parameters');
     // With the mouse on another device's card, F1 opens that one's page.
     await p.keyboard.press('F1');
-    await p.evaluate(() => ripple.song.change('Redux', (w, r) => ripple.L.addDevice(w, r, 0, 'redux')));
+    await p.evaluate(() => ripple.testEdit('Redux', (w, r) => ripple.L.addDevice(w, r, 0, 'redux')));
     const redux = await p.waitForSelector('#devices .device[data-kind="redux"] .dev-title', { timeout: 5000 });
     await redux.hover();
     await p.keyboard.press('F1');

@@ -8,6 +8,7 @@ import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { toBase64 } from '../../../core/bundle.js';
 import { Song } from './song.js';
+import { setUp } from './songsetup.mjs';
 import { render } from './render.js';
 import { wavFloat32 } from './wav.js';
 import { parseWav } from './wavetables.js';
@@ -51,7 +52,7 @@ const addAudio = (song, lane, at, seconds, seed, text = `clip ${lane}`) => {
   const n = Math.round(seconds * 48000);
   const id = M.newId('m');
   song.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(noise(n, 0.5, seed), noise(n, 0.5, seed + 1))) };
-  return M.makeItem(song.world, song.roomId, { kind: 'memo', media: id, mime: 'audio/wav', seconds, takeName: 'Take 1', text, at, lane });
+  return setUp(song, (w, r) => M.makeItem(w, r, { kind: 'memo', media: id, mime: 'audio/wav', seconds, takeName: 'Take 1', text, at, lane }));
 };
 
 // Track 0 "Bass": two clips with a gap, an EQ, a saturator and a delay (a tail into the gap),
@@ -62,11 +63,11 @@ async function twoTracks() {
   addAudio(song, 0, 0.25, 0.5, 1, 'Riff A');
   addAudio(song, 0, 2, 0.5, 3, 'Riff B');
   addAudio(song, 1, 0, 1.5, 5, 'Pad');
-  L.insertDevice(song.world, song.roomId, 0, 'eq');
-  L.insertDevice(song.world, song.roomId, 0, 'saturator');
-  L.insertDevice(song.world, song.roomId, 0, 'delay');
-  L.setTrack(song.world, song.roomId, 0, { gain: 0.6, pan: 0.3, name: 'Bass' });
-  L.setTrack(song.world, song.roomId, 1, { name: 'Pad' });
+  setUp(song, (w, r) => L.insertDevice(w, r, 0, 'eq'));
+  setUp(song, (w, r) => L.insertDevice(w, r, 0, 'saturator'));
+  setUp(song, (w, r) => L.insertDevice(w, r, 0, 'delay'));
+  setUp(song, (w, r) => L.setTrack(w, r, 0, { gain: 0.6, pan: 0.3, name: 'Bass' }));
+  setUp(song, (w, r) => L.setTrack(w, r, 1, { name: 'Pad' }));
   await song.syncNow();
   return song;
 }
@@ -221,8 +222,8 @@ test('Bounce Track in Place: the song sounds the same; clips on the layout, devi
 test('Bounce Track in Place on an instrument track and on a frozen track', async () => {
   const song = new Song(fakeEngine());
   song.newSong('Keys');
-  L.setTrack(song.world, song.roomId, 0, { instrument: L.synthOf(null), name: 'Keys' });
-  L.addMidiClip(song.world, song.roomId, { lane: 0, at: 0.5, len: 1, name: 'Chords', notes: [{ p: 60, t: 0, d: 0.5, v: 110 }, { p: 64, t: 0.5, d: 0.5, v: 90 }] });
+  setUp(song, (w, r) => L.setTrack(w, r, 0, { instrument: L.synthOf(null), name: 'Keys' }));
+  setUp(song, (w, r) => L.addMidiClip(w, r, { lane: 0, at: 0.5, len: 1, name: 'Chords', notes: [{ p: 60, t: 0, d: 0.5, v: 110 }, { p: 64, t: 0.5, d: 0.5, v: 90 }] }));
   addAudio(song, 1, 0, 2, 9);
   await song.syncNow();
   const live = await mix(song);
@@ -257,8 +258,8 @@ test('lostSends: the tracks of a group whose sends go with them when it is bounc
 
 test('Bounce Group in Place: the group becomes an audio track playing its bus', async () => {
   const song = await twoTracks();
-  const g = L.groupTracks(song.world, song.roomId, [0, 1], 'Band');
-  L.insertDevice(song.world, song.roomId, g, 'saturator');
+  const g = setUp(song, (w, r) => L.groupTracks(w, r, [0, 1], 'Band'));
+  setUp(song, (w, r) => L.insertDevice(w, r, g, 'saturator'));
   await song.syncNow();
   const live = await mix(song);
   const made = await bounceInPlace(song, g);
@@ -292,7 +293,7 @@ test('Bounce to New Track: clips selected, the original switched off, the song t
 
 test('Bounce Group to New Track over a time selection; one clip of the selection', async () => {
   const song = await twoTracks();
-  const g = L.groupTracks(song.world, song.roomId, [0, 1], 'Band');
+  const g = setUp(song, (w, r) => L.groupTracks(w, r, [0, 1], 'Band'));
   addAudio(song, 3, 0, 3, 11, 'Outside');
   await song.syncNow();
   const live = await mix(song, 0.2, 2.6);
@@ -314,8 +315,8 @@ test('Paste Bounced Audio: the copied clip as it sounds now, on an audio track o
   const song = await twoTracks();
   const a = song.audioClips().find((c) => c.name === 'Riff A');
   // Its sound live, alone, on its own track as the paste target will play it (same fader).
-  L.setTrack(song.world, song.roomId, 5, { gain: 0.6, pan: 0.3 });
-  L.setTrack(song.world, song.roomId, 6, { gain: 0.6, pan: 0.3, instrument: L.synthOf(null) });
+  setUp(song, (w, r) => L.setTrack(w, r, 5, { gain: 0.6, pan: 0.3 }));
+  setUp(song, (w, r) => L.setTrack(w, r, 6, { gain: 0.6, pan: 0.3, instrument: L.synthOf(null) }));
   await song.syncNow();
   const solo = onlyClips(song.world, song.roomId, new Set([0]), new Set([a.id]));
   const s = Object.assign(Object.create(Object.getPrototypeOf(song)), song, { world: solo });
@@ -331,8 +332,8 @@ test('Paste Bounced Audio: the copied clip as it sounds now, on an audio track o
   await pasteBounced(song, { copied: { ids: [a.id] }, lane: 6, at: 3.25 });
   assert.equal(song.tracks()[6].instrument, null);
   // A MIDI track with clips refuses; what was copied and is gone refuses.
-  L.setTrack(song.world, song.roomId, 7, { instrument: L.synthOf(null) });
-  L.addMidiClip(song.world, song.roomId, { lane: 7, at: 0, len: 1 });
+  setUp(song, (w, r) => L.setTrack(w, r, 7, { instrument: L.synthOf(null) }));
+  setUp(song, (w, r) => L.addMidiClip(w, r, { lane: 7, at: 0, len: 1 }));
   await assert.rejects(pasteBounced(song, { copied: { ids: [a.id] }, lane: 7, at: 0 }), /empty MIDI track/);
   await assert.rejects(pasteBounced(song, { copied: { ids: ['gone'] }, lane: 5, at: 0 }), /Copy clips first/);
 });
@@ -346,7 +347,7 @@ test('Paste Bounced Audio onto a take lane: a new take, as long as the others, t
     song.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(noise(n, 0.2, 20 + k), noise(n, 0.2, 30 + k))) };
     takes.push({ media: id, mime: 'audio/wav', seconds: 4 });
   }
-  const item = L.addTakeGroup(song.world, song.roomId, { lane: 4, at: 1, takes });
+  const item = setUp(song, (w, r) => L.addTakeGroup(w, r, { lane: 4, at: 1, takes }));
   await song.syncNow();
   const a = song.audioClips().find((c) => c.name === 'Riff A');
   const take = await pasteBounced(song, { copied: { ids: [a.id] }, lane: 4, at: 2, takeGroup: item.id });
