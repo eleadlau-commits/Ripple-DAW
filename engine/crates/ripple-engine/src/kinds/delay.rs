@@ -5,6 +5,7 @@
 //! ([`crate::effects::Memory`]). The track's built-in chain runs the same [`DelayFx`]
 //! (`crate::effects::DelayFx`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{wet_dry, Clock, Effect};
 use crate::fx::{Biquad, Coefs};
@@ -17,9 +18,35 @@ pub const CODE: u16 = 7;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 8;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/delay.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 7,
+    key: "delay",
+    name: "Delay",
+    role: Role::Audio,
+    about: "A stereo delay on the song’s beat or in milliseconds, with feedback, ping-pong and a tone filter in the loop. On a return track it is fully wet.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("sync", "Sync", true),
+        Field::linear("beats", "Beats", 0.0625, 4.0, 0.75, ""),
+        Field::log("time", "Time", 1.0, 4000.0, 375.0, "ms")
+            .param("Delay time"),
+        Field::linear("feedback", "Feedback", 0.0, 0.95, 0.35, "")
+            .param("Delay feedback"),
+        Field::flag("pingPong", "Ping pong", true),
+        Field::log("tone", "Tone", 200.0, 20000.0, 6000.0, "Hz")
+            .param("Delay tone"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.3, "")
+            .param("Delay dry/wet"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "delay", FLOATS, Role::Audio, |m| {
     Box::new(DelayUnit::at_rate(m.sample_rate))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

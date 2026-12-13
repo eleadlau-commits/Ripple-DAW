@@ -30,6 +30,9 @@ function app() {
     tempo: () => L.tempoOf(M.roomOf(world, room.id)),
     labels: [],
     change: async (label, fn) => { song.labels.push(label); return fn(world, room.id); },
+    tracks: () => L.tracksOf(world, room.id),
+    // (song.js runs Rust's setTrack; the same edit in JS stands in for it here.)
+    setTrack: (label, lane, c) => song.change(label, (w, r) => L.setTrack(w, r, lane, c)),
   };
   const ui = { tracks: L.tracksOf(world, room.id), armed: new Set([0]), lane: 0, playing: false, recording: null, metronome: false };
   let pos = 0;

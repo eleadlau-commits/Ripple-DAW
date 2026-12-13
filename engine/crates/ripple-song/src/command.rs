@@ -48,10 +48,18 @@ pub fn label_of(cmd: &str) -> &str {
         "removeClip" => "Delete clip",
         "addMidiClip" => "Add MIDI clip",
         "updateMidi" => "Edit MIDI clip",
+        "setTrackDelay" => "Track Delay",
         "makeItem" => "Add",
         "removeItem" => "Delete",
         "addMarker" => "Add section",
         "addComment" => "Comment",
+        "setTrack" => "Track",
+        "insertTrack" => "Insert track",
+        "insertTracks" => "Insert tracks",
+        "deleteTracks" => "Delete tracks",
+        "moveTracks" => "Move tracks",
+        "groupTracks" => "Group tracks",
+        "ungroup" => "Ungroup",
         c => crate::cmd::clips::label(c)
             .or_else(|| crate::cmd::time::label(c))
             .unwrap_or(c),
@@ -248,6 +256,10 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
     };
     let id = val(c, "id");
     let item = val(c, "item");
+    // Tracks: mixer, routing, insert, move, delete, groups (tracks.rs).
+    if let Some(r) = crate::tracks::exec(tx, &name, c, now) {
+        return r;
+    }
     Ok(match name.as_str() {
         // model.js
         "updateRoom" => model::update_room(tx, obj_arg(c, "changes"), &strings(c, "unset"), now)?,
@@ -308,6 +320,7 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         "removeClip" => lite::remove_clip(tx, id, now)?,
         "addMidiClip" => lite::add_midi_clip(tx, c, now)?,
         "updateMidi" => lite::update_midi(tx, id, obj_arg(c, "changes"), now)?,
+        "setTrackDelay" => crate::cmd::trackdelay::set_track_delay(tx, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;
@@ -402,6 +415,8 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
             }
             Value::Arr(out)
         }
+        // Device chains (devices/: M29 songdevices).
+        d if crate::devices::is_command(d) => crate::devices::exec(tx, d, c, now)?,
         other => {
             if let Some(r) = crate::cmd::clips::exec(tx, other, c, now) {
                 return r;

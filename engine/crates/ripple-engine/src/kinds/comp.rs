@@ -4,6 +4,7 @@
 //! The static curve ([`gain_reduction`]) is the textbook one (e.g. D. Giannoulis, M. Massberg,
 //! J. D. Reiss, "Digital Dynamic Range Compressor Design: A Tutorial and Analysis", JAES 2012).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{clean, key_of, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, fast_db, fast_gain, glide_step};
 use crate::instrument::InstrumentInfo;
@@ -16,13 +17,39 @@ pub const CODE: u16 = 2;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 8;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/comp.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 2,
+    key: "comp",
+    name: "Compressor",
+    role: Role::Audio,
+    about: "A compressor: above the threshold it turns the sound down by the ratio, with attack, release, knee and makeup gain. Its meter shows the gain reduction. With a sidechain it listens to another track, for ducking.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("threshold", "Threshold", -60.0, 0.0, -18.0, "dB")
+            .param("Compressor threshold"),
+        Field::log("ratio", "Ratio", 1.0, 100.0, 4.0, ":1")
+            .param("Compressor ratio"),
+        Field::log("attack", "Attack", 0.1, 300.0, 10.0, "ms")
+            .param("Compressor attack"),
+        Field::log("release", "Release", 5.0, 3000.0, 120.0, "ms")
+            .param("Compressor release"),
+        Field::linear("knee", "Knee", 0.0, 24.0, 6.0, ""),
+        Field::linear("makeup", "Makeup", -12.0, 36.0, 0.0, "dB")
+            .param("Compressor makeup"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "comp", FLOATS, Role::Audio, |m| {
     Box::new(CompUnit {
         comp: Compressor::at_rate(m.sample_rate),
         on: false,
         key: None,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

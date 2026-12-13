@@ -490,7 +490,7 @@ export function withUserIr(base, kit) {
         if (!f) return;
         try {
           const m = await song.addIrFile(f);
-          change('Load impulse response', (w, r) => L.setDevice(w, r, t.lane, x.id, { space: 'user', ir: m.media, irName: m.name }));
+          song.command('Load impulse response', { cmd: 'setDevice', lane: t.lane, id: x.id, changes: { space: 'user', ir: m.media, irName: m.name } });
         } catch (err) { window.dispatchEvent(new CustomEvent('ripple:toast', { detail: err.message })); }
       };
       input.click();

@@ -93,6 +93,43 @@ a group track) · `moveClip {id, at?, lane?}` · `trimClip {id, start, end}` ·
 `fadeClip {id, fadeIn, fadeOut}` · `setWarp {id, changes}` · `removeClip {id}` ·
 `addMidiClip {lane, at, len?, name?, notes?, offset?}` (no `len`: a bar) · `updateMidi {id, changes}`
 
+Track families (`src/cmd/<family>.rs`, M29): `setTrackDelay {lane, ms}` (Track Delay: the
+track's `trackDelay`, ms within ±1000, later or earlier; not stored at 0; only that field of the
+track's entry is touched; checked against lite.js setTrack in `core/tests/trackdelay-rs.test.js`).
+From `core/lite.js` (Workspace's tracks, M29: `ripple-song/src/tracks.rs`):
+
+`setTrack {lane, changes}` (the mixer and routing fields only: name, color, gain, pan, mute, solo,
+active, sends, sendsPre, folded, output, extOut, input, midiFrom, midiTo, xfade, monitor,
+takeLanes; any other field is refused and still goes through lite.js's setTrack) ·
+`insertTrack {lane?, midi?, name?, group?}` · `insertTracks {lane, count}` ·
+`deleteTracks {lanes}` · `moveTracks {lanes, to}` · `groupTracks {lanes, name?}` · `ungroup {lane}`
+
+A track command that renumbers lanes answers `{ value, relanes }`: what the JS function returns,
+and the renumberings it made (`[{ n, map }]`, as lite.js noteRelane), which the page hands to
+relaneNow (song.js `trackAnswer`). A saved track is written as setTrack writes it: `lane`, the
+normalised mixer fields that differ from a new track's, in setTrack's order; the fields Rust
+doesn't normalise yet (devices, instruments, automation...) as saved; fields no app knows kept
+after them. Renumbering keeps the MIDI mappings and Session slots as saved (lite.js rewrote them
+normalised). Where Rust and lite.js write a track differently: a track whose devices come back to
+a new track's (a sidechain let go) keeps them in Rust (it doesn't know the devices' defaults yet:
+the devices family's); lite.js leaves them out. The song reads the same either way
+(`core/tests/lanes.test.js` compares those songs as tracksOf reads them, the rest byte for byte).
+
+### Lanes, groups and routing: one place (`lite.rs` `Lanes`)
+
+Every lane, group and routing rule lives in `ripple-song/src/lite.rs` (`Lanes`, `Route`): the
+routing fix (`fix`: a track sending into what isn't a group or round in a loop goes to the
+master; sidechains, Audio From and MIDI From/To from itself or a missing track let go; a loop
+the engine would refuse broken by putting each back in turn), `loops`, `reach`/`fits` (the route
+menus), `groups_of`, `hidden`, `with_members`, `group_members`, `frozen_group_above`,
+`group_above`, `clip_lane`, `track_count`. The commands ask them of the saved tracks
+(`Lanes::of_song`); the page's views of the tracks they show, through `core/lanes.js` and
+`ripple_song.wasm`'s `lanes_*` exports: lite.js hands the tracks over as a table of i32
+(`routeTable`, kept per tracks list, loaded once while the same tracks are asked about) and
+tracksOf's routing fix, routesLoop, routeReach, groupsOf, hiddenLanes, withMembers,
+groupMembers, frozenGroupAbove and clipLane answer from Rust. `core/song-lib.js` loads the module
+once for the page, its workers and Node. The JavaScript they replaced is kept only as the oracle
+of the differential tests (`core/tests/lanes-oracle.js`).
 Clip and time edits (M29, `src/cmd/clips.rs` and `src/cmd/time.rs`, from `core/lite.js` and
 `core/arrange.js`; differential test `core/tests/song-clips.test.js`):
 
@@ -127,6 +164,69 @@ command is ported):
 - `batch {cmds}`: several commands as one step.
 
 Reading: `Song::read({ target, path })` (also `"items"`, `"links"`, `"comments"` as targets).
+
+### Devices (M29)
+
+From `core/lite.js` (device chains; `engine/crates/ripple-song/src/devices/`). Every command takes
+`lane` (a track, `RETURN_LANE + r` a return, `MASTER_LANE` the master) and returns `{lane, id?}`
+(the device it made or moved), or null when it changes nothing (as the JS returned null or threw):
+
+`insertDevice {lane, kind, index?, into?: {rack, chain}, settings?, want?}` (`addDevice` the
+same) · `deleteDevice {lane, id}` · `removeDevice {lane, id}` (an id or a kind) ·
+`setDevice {lane, id, changes}` · `duplicateDevice {lane, id}` ·
+`placeDevice {lane, id, index, into?}` · `moveDevice {lane, id, index}` ·
+`groupDevices {lane, ids}` · `addRackChain {lane, rack, chain?}` ·
+`setRackChain {lane, rack, index, changes}` · `removeRackChain {lane, rack, index}` ·
+`setRackSplit {lane, rack, split}` · `setDrumPad {lane, rack, note, changes}` ·
+`addDrumReturn` / `setDrumReturn {.., index, changes}` / `removeDrumReturn {.., index}` ·
+`setChainPlugin {lane, rack, index, plugin}` · `setChainPluginState {lane, rack, index, state}` ·
+`setMacro {lane, rack, macro, changes}` · `mapMacro {lane, rack, macro, device, field, range?}` ·
+`unmapMacro` / `setMacroMap {.., changes}` · `setMacroCount {lane, rack, count}` ·
+`moveMacro {lane, rack, from, to}` · `storeVariation {lane, rack, name?}` ·
+`recallVariation` / `deleteVariation {.., index}` ·
+`randomizeMacros {lane, rack, random: [numbers 0..1]}` (the page's `Math.random()`s: a command
+is the same on every replay) · `setInstrumentDevice {lane, id, changes}` ·
+`setPlugin {lane, slot, plugin}` · `setPluginState {lane, slot, state}` ·
+`nameParam {lane, slot, param, name, value?}`
+
+**Who decides what.** Rust makes every decision lite.js made: where a device goes and its id, the
+uids, what a deletion takes with it (macro mappings, automation, a plug-in's slot), racks and
+chains made whole, the track's older fields written from its devices (`eq`, `comp`, ...,
+`chain`, `midiChain`, the instrument's field and `instrumentKind`, `drums`), sidechains and
+`syncSidechains`, the stored key order. What each *kind* holds is the device registry's: the
+embedder hands it in once (`devices::set_registry`). The page's (`core/song-devices.js`) is
+`deviceSchema()` (each kind's role, keyed or not, parameters with their ranges, the instruments
+and their fields, setTrack's key order: from the registry, whose manifest devices are the
+engine's generated data) and `deviceHook(q)` (a kind's settings made valid, an instrument's, a
+pad's, a split's), which Rust calls through the wasm import `env.song_device_ask`. Rust's tests
+and bench use `devices::simple::Simple`, a dozen kinds.
+
+**Trust.** Devices as saved are read as lite.js last wrote them: their leaf settings are not made
+valid again on every command (only racks are, and what the command changed), so a command costs
+the track it edits, not every device of the song.
+
+**Checked** by `core/tests/song-devices.test.js`: random sequences of every device command on
+four songs (an empty one; plain, instrument, Instrument Rack, Drum Rack and grouped tracks with
+macros, sidechains, plug-ins and automation; the same with returns' and the master's devices; a
+fuzzed rich song), with undo and redo, against the lite.js functions (kept as its oracle):
+byte-identical after every step (`SONG_RS_RUNS=40` ran 480 sequences of 150 steps clean).
+`engine/crates/ripple-song/tests/devices.rs` checks exact undo in Rust.
+
+**Where it differs from lite.js, on purpose or not yet:**
+
+- A sidechain that would make a routing loop is not let go (lite.js `fixRoutes` does on every
+  read): routing is `lite.rs`'s (songtracks); the page offers only routes that fit
+  (`routeReach`), and the differential test makes only those. A sidechain on itself or on a lane
+  that doesn't exist is let go, as in lite.js.
+- A device saved in a shape lite.js no longer writes (an older song's) is not made valid until a
+  command changes it; fields of a track no app here knows are kept.
+- `moveMacro` renumbers the session's and the MIDI map's macro keys without normalising the rest
+  of them (lite.js rewrote both whole).
+- Plug-in commands on the master return null (the master has no plug-in slots).
+- Not ported (still JS edits that go over as generic ones): `setInstrument` and `setPad` (a
+  track's own instrument, the legacy 16 pads), `slicesToDrumRack`, `addMidiFx`, instrument
+  presets (`presets.js applyPreset`'s instrument branch, Load a kit), a track's own instrument
+  card (`setTrack` of its settings), Pd patch reloads (`setPatch`).
 
 ## Undo
 
@@ -224,6 +324,12 @@ reads, as before.
 - **Rust commands from the page.** `addClip` (Add audio, imports, recordings: `song.addClip`,
   `song.addClips`) and the piano roll's note edits (`updateMidi`: the song's other MIDI clips are
   no longer rebuilt, and keep what this page doesn't know).
+  M29: the device panel's, racks', macros', the browser's, the mixer's slots' and the command
+  palette's device edits are the device commands (`song.command(label, {cmd: 'setDevice', ...})`;
+  a knob drag stays engine-only until it ends, then one command), and the plug-in settings read
+  before saving are quiet ones (`SongStore.applyQuiet`). Under the tracks, the returns and the
+  master, the copy is changed copy-on-write as it follows Rust (`SongStore.replay`), as lite.js's
+  own edits do: lite.js keeps its track readings by object.
 - **Undo is Rust's.** `undo`/`redo` are Rust's exact undo; `song.undos`/`song.redos` keep, step for
   step with Rust's history, each step's label and its track renumbering (`relane`). Undoing a
   deleted item brings back its comments and links (the page's snapshot held only the room and
@@ -256,8 +362,10 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
 
 ### Phase 2: what is left
 
-1. Port lite.js's edits to commands, most used first (tracks, devices, automation, tempo,
-   session), each with its differential test in `song-rs.test.js`. Until then they go over as
+1. Port lite.js's edits to commands, most used first (tracks: done in M29 for the mixer,
+   routing, insert/move/delete/group; still in JS: returns and the master's fields, sidechain
+   choices (they live on the devices), freeze and flatten, a track's devices; then devices,
+   automation, tempo, session), each with its differential test in `song-rs.test.js`. Until then they go over as
    generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
    fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
    drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.

@@ -213,10 +213,26 @@ field's range).
 A field says how the page saves it (`Saved`): `Plain` (numbers held to the range, switches,
 choice names), `Truthy` (`v == null ? d : !!v`), `StrictFlag`, `NumericChoice` (saved as its
 number, 24 not '24'), `TextChoice` (read as text: 48 finds '48'), `OneOf(&[..])` (one of these
-numbers, sent as itself), `Counter` (a press count) and `Computed` (a number the page's own
+numbers, sent as itself), `Exactly(&[..])` (the same, but a number saved as text is not one),
+`Counter` (a press count) and `Computed` (a number the page's own
 `floats` works out: a sidechain key, a patch's hash; not saved). `extra` holds saved settings
 that are not engine numbers; `saved_order` and `param_order` keep the page's key and parameter
 order where it differs from the fields'.
+
+**The legacy kinds** (M29): the 53 kinds `core/lite.js` writes into `DEVICE_KINDS` itself (EQ
+to Redux, the MIDI effects, the racks, the modulators, the built-in instruments' parameters'
+holders, effects rounds two to four) have manifests in their engine files too. They have no page
+module of their own: `core/devices/legacy.js` lists their generated modules by the page's key
+(a holder's is generated under its engine name, `synthParams` for `synth`), `core/lite.js`
+spreads each kind (`legacyKind`) and makes its settings makers from them (`eqOf` is
+`LEGACY.eq.settingsOf`), `core/devices/about.js` takes their paragraphs and
+`app/web/lite/presets.js` their factory presets. By hand on purpose: a return's Reverb and Delay
+(on and all wet), the Vocoder's tracking range (its top follows its bottom), a Hybrid Reverb's
+own impulse response, a MIDI effect's `on` (off when there is none), a Chord's saved list, the
+modulators' `maps` and a Shaper's points (and its three presets), the racks' macros and their
+page role, and the holders' settings (the instrument's own). `core/tests/legacy-pages.json` is
+the snapshot of the hand-written tables; `core/tests/legacy-manifests.test.js` checks the page is
+the same.
 
 ## 2. The page: `core/devices/<name>.js`
 

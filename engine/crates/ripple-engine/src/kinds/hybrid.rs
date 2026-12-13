@@ -19,6 +19,7 @@
 //! the kind, decay, size or damping makes a new one. Pre-delay, the blend, the wet EQ, width and
 //! mix change at once.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Memory, Role, Unit};
 use crate::convolution::{Convolver, HOP};
 use crate::fx::{db_to_gain, Biquad, Coefs, Reverb, ReverbSettings};
@@ -37,12 +38,49 @@ pub const CODE: u16 = 21;
 /// How many numbers its settings take.
 pub const FLOATS: usize = HYBRID_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/hybrid.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 21,
+    key: "hybrid",
+    name: "Hybrid Reverb",
+    role: Role::Audio,
+    about: "A convolution reverb blended with the algorithmic one. Pick a space (hall, room, plate, chamber, cathedral or gated) and its decay, size and damping, or load your own impulse response. Blend sets the mix of the two.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("space", "Space", &["hall", "room", "plate", "chamber", "cathedral", "gated", "user"], 0),
+        Field::linear("decay", "Decay", 0.2, 6.0, 2.5, ""),
+        Field::linear("size", "Size", 0.0, 1.0, 0.6, ""),
+        Field::linear("damp", "Damp", 0.0, 1.0, 0.4, ""),
+        Field::linear("predelay", "Hybrid pre-delay", 0.0, 300.0, 10.0, "ms")
+            .param("Hybrid pre-delay"),
+        Field::linear("width", "Width", 0.0, 1.5, 1.0, ""),
+        Field::linear("lowCut", "Low cut", 20.0, 2000.0, 80.0, ""),
+        Field::linear("highCut", "High cut", 1000.0, 20000.0, 16000.0, ""),
+        Field::linear("blend", "Hybrid blend", 0.0, 1.0, 0.0, "")
+            .param("Hybrid blend"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.3, "")
+            .param("Hybrid dry/wet"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+    ],
+    presets: &[
+        ("Concert Hall", &[("space", Value::Name("hall")), ("decay", Value::Num(2.8)), ("size", Value::Num(0.75)), ("predelay", Value::Num(25.0)), ("mix", Value::Num(0.3))]),
+        ("Small Room", &[("space", Value::Name("room")), ("decay", Value::Num(0.7)), ("size", Value::Num(0.3)), ("damp", Value::Num(0.5)), ("mix", Value::Num(0.25))]),
+        ("Bright Plate", &[("space", Value::Name("plate")), ("decay", Value::Num(1.8)), ("damp", Value::Num(0.15)), ("mix", Value::Num(0.3))]),
+        ("Cathedral", &[("space", Value::Name("cathedral")), ("decay", Value::Num(5.5)), ("size", Value::Num(1.0)), ("predelay", Value::Num(60.0)), ("blend", Value::Num(0.3)), ("mix", Value::Num(0.35))]),
+        ("Gated Drums", &[("space", Value::Name("gated")), ("decay", Value::Num(1.0)), ("size", Value::Num(0.5)), ("mix", Value::Num(0.4))]),
+        ("Your Own Space", &[("space", Value::Name("user")), ("decay", Value::Num(2.0)), ("mix", Value::Num(0.3))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]). Its impulse response follows its
 /// settings ([`MEMORY`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "hybrid", FLOATS, Role::Audio, |m| {
     Box::new(HybridUnit(Hybrid::at_rate(m.sample_rate)))
 })
-.memory(MEMORY)];
+.memory(MEMORY)
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
@@ -920,5 +958,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(HybridSettings::from_floats(&hybrid_floats(&h)), Some(h));
+    }
+}
+/// M28 referee bug 4: a Hybrid Reverb rendered by M26 and M28 differed by up to 1.3e-5. The
+/// DSP moved without a change at 48 kHz (`new` and `new_at(48 kHz)` are the same bit for bit);
+/// the difference is the convolver's stagger, which comes from a process-wide count of the
+/// responses made (`STAGGER`), so it shifts where the big partitions' blocks begin and with it
+/// the rounding. Same stagger: bit-identical. Another stagger: the same sound to about -100 dB.
+#[cfg(test)]
+mod stagger_tests {
+    use super::*;
+
+    fn render(mem: HybridMemory) -> Vec<f32> {
+        let s = HybridSettings {
+            on: true,
+            mix: 0.5,
+            ..Default::default()
+        };
+        let mut h = Hybrid::at_rate(FS);
+        h.set(&s);
+        h.give(Box::new(mem));
+        let mut x = 1u32;
+        let mut l: Vec<f32> = (0..96_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32 - 0.5) * 0.5
+            })
+            .collect();
+        let mut r = l.clone();
+        for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            h.process(a, b);
+        }
+        l
+    }
+
+    #[test]
+    fn a_hybrid_at_48k_is_bit_identical_for_the_same_stagger_and_within_rounding_for_another() {
+        let key = IrKey::of(&HybridSettings::default());
+        let a = render(HybridMemory::new(&key, 0));
+        let b = render(HybridMemory::new_at(&key, 0, FS));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        for stagger in 1..4 {
+            let c = render(HybridMemory::new(&key, stagger));
+            let d = a.iter().zip(&c).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            assert!(d < 1e-4, "stagger {stagger}: {d}");
+        }
     }
 }

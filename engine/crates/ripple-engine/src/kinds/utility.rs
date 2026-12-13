@@ -3,6 +3,7 @@
 //! worked out at the device's sample rate. The track's built-in chain runs the same [`Utility`]
 //! (`crate::devices::Utility`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::instrument::InstrumentInfo;
@@ -15,9 +16,34 @@ pub const CODE: u16 = 5;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 8;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/utility.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 5,
+    key: "utility",
+    name: "Utility",
+    role: Role::Audio,
+    about: "Gain, stereo width, mono and phase in one place. Bass Mono makes the low end mono below a frequency, and DC removes an offset. Handy at the end of a chain or for checking a mix in mono.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("gain", "Gain", -36.0, 36.0, 0.0, "dB")
+            .param("Utility gain"),
+        Field::linear("width", "Width", 0.0, 4.0, 1.0, "")
+            .param("Utility width"),
+        Field::linear("bassMono", "Bass mono", 0.0, 500.0, 0.0, ""),
+        Field::flag("mono", "Mono", false),
+        Field::flag("invertLeft", "Invert left", false),
+        Field::flag("invertRight", "Invert right", false),
+        Field::flag("dc", "Dc", false),
+    ],
+    saved_order: &["on", "gain", "width", "mono", "bassMono", "invertLeft", "invertRight", "dc"],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "utility", FLOATS, Role::Audio, |m| {
     Box::new(UtilUnit(Utility::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

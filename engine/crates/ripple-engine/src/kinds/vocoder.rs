@@ -27,6 +27,7 @@
 //! The bands are kept as arrays side by side (one array per coefficient and state), so the
 //! compiler runs several bands per instruction.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::db_to_gain;
 use crate::fx2::{flush, note_hz, Noise};
@@ -44,10 +45,53 @@ pub const CODE: u16 = 20;
 /// gate names its key ([`crate::chain::key_at`]).
 pub const FLOATS: usize = VOCODER_FLOATS + 1;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/vocoder.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 20,
+    key: "vocoder",
+    name: "Vocoder",
+    role: Role::Audio,
+    about: "Makes one sound speak through another. The carrier is noise, a saw, other tracks, the sound itself or a voice that tracks its pitch. Bands sets the detail, Formant shifts the voice, and Unvoiced adds noise for consonants.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("carrier", "Carrier", &["noise", "saw", "external", "modulator", "tracking"], 0),
+        Field::int("bands", "Bands", 8.0, 40.0, 20.0),
+        Field::linear("low", "Low", 20.0, 2000.0, 80.0, ""),
+        Field::linear("high", "High", 1000.0, 18000.0, 12000.0, ""),
+        Field::linear("bandwidth", "Bandwidth", 0.25, 3.0, 1.0, ""),
+        Field::linear("formant", "Formant", -12.0, 12.0, 0.0, "st")
+            .param("Vocoder formant"),
+        Field::linear("attack", "Attack", 0.1, 300.0, 3.0, ""),
+        Field::linear("release", "Release", 1.0, 3000.0, 80.0, ""),
+        Field::linear("pitch", "Pitch", 12.0, 108.0, 48.0, ""),
+        Field::linear("unvoiced", "Unvoiced", 0.0, 1.0, 0.0, "")
+            .param("Vocoder unvoiced"),
+        Field::linear("depth", "Depth", 0.0, 1.0, 1.0, "")
+            .param("Vocoder depth"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Vocoder dry/wet"),
+        Field::linear("output", "Output", -36.0, 24.0, 0.0, ""),
+        Field::linear("sensitivity", "Sensitivity", 0.0, 1.0, 0.5, "")
+            .param("Vocoder sensitivity"),
+        Field::linear("trackLow", "Track low", 50.0, 500.0, 70.0, ""),
+        Field::linear("trackHigh", "Track high", 105.0, 1500.0, 800.0, ""),
+        Field::flag("enhance", "Enhance", false),
+    ],
+    param_order: &["formant", "depth", "mix", "unvoiced", "sensitivity"],
+    presets: &[
+        ("Robot Voice", &[("carrier", Value::Name("saw")), ("pitch", Value::Num(45.0)), ("bands", Value::Num(24.0))]),
+        ("Whisper", &[("carrier", Value::Name("noise")), ("bands", Value::Num(32.0)), ("release", Value::Num(40.0))]),
+        ("Track Carrier", &[("carrier", Value::Name("external")), ("bands", Value::Num(40.0)), ("unvoiced", Value::Num(0.3))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "vocoder", FLOATS, Role::Audio, |m| {
     Box::new(VocoderUnit::at_rate(m.sample_rate))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

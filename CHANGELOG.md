@@ -5,6 +5,11 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 
 ## M29 · December 2026
 
+- Track Delay, as in Live: each track can be heard up to a second later or earlier, set in ms or samples under the mixer's In/Out.
+- Configure Mixer's ticked sections can be read, a focused automation lane no longer types into the next song, and undo history is kept.
+- Under the hood: the first effects, MIDI effects, racks, modulators and the built-in instruments' parameters are written once, in the engine, like every other device.
+- Tracks, groups and routing now run in Rust: insert, move, delete, group and ungroup, the mixer's fields and Audio To/From are each one quick step, also in a 500-track song.
+- Under the hood: adding, moving, copying and setting devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust (your songs are unchanged).
 - Clip edits run in Rust: split, copy, trim, fades, crossfades, warp markers, clip envelopes, crop, reverse, consolidate, comping and Insert/Delete/Duplicate/Cut/Paste Time.
 
 ## M28 · December 2026

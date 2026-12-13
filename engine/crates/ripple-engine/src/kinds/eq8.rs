@@ -4,6 +4,7 @@
 //! sections with the Q's of an 8th-order Butterworth filter. All worked out at the device's
 //! sample rate. The track's built-in chain runs the same [`Eq8`] (`crate::inserts::Eq8`).
 
+use ripple_device_sdk::{Field, Manifest, Saved};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::{effect_of, Effect};
@@ -17,12 +18,68 @@ pub const CODE: u16 = 14;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 42;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/eq8.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 14,
+    key: "eq8",
+    name: "EQ Eight",
+    role: Role::Audio,
+    about: "An eight-band EQ. Each band is a cut, a shelf, a bell or a notch, at the frequency, gain and Q you drag on its curve. Use it for detailed tone shaping.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("output", "Output", -24.0, 24.0, 0.0, ""),
+        Field::flag("bands.0.on", "Bands on 1", false),
+        Field::choice("bands.0.type", "Bands type 1", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 0),
+        Field::linear("bands.0.freq", "Bands freq 1", 10.0, 22000.0, 30.0, ""),
+        Field::linear("bands.0.gain", "Bands gain 1", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.0.q", "Bands q 1", 0.1, 18.0, 0.71, ""),
+        Field::flag("bands.1.on", "Bands on 2", true).saved(Saved::Truthy),
+        Field::choice("bands.1.type", "Bands type 2", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 2),
+        Field::linear("bands.1.freq", "Bands freq 2", 10.0, 22000.0, 100.0, ""),
+        Field::linear("bands.1.gain", "Bands gain 2", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.1.q", "Bands q 2", 0.1, 18.0, 0.71, ""),
+        Field::flag("bands.2.on", "Bands on 3", true).saved(Saved::Truthy),
+        Field::choice("bands.2.type", "Bands type 3", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 3),
+        Field::linear("bands.2.freq", "Bands freq 3", 10.0, 22000.0, 250.0, ""),
+        Field::linear("bands.2.gain", "Bands gain 3", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.2.q", "Bands q 3", 0.1, 18.0, 0.71, ""),
+        Field::flag("bands.3.on", "Bands on 4", true).saved(Saved::Truthy),
+        Field::choice("bands.3.type", "Bands type 4", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 3),
+        Field::linear("bands.3.freq", "Bands freq 4", 10.0, 22000.0, 500.0, ""),
+        Field::linear("bands.3.gain", "Bands gain 4", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.3.q", "Bands q 4", 0.1, 18.0, 0.71, ""),
+        Field::flag("bands.4.on", "Bands on 5", true).saved(Saved::Truthy),
+        Field::choice("bands.4.type", "Bands type 5", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 3),
+        Field::linear("bands.4.freq", "Bands freq 5", 10.0, 22000.0, 1000.0, ""),
+        Field::linear("bands.4.gain", "Bands gain 5", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.4.q", "Bands q 5", 0.1, 18.0, 0.71, ""),
+        Field::flag("bands.5.on", "Bands on 6", true).saved(Saved::Truthy),
+        Field::choice("bands.5.type", "Bands type 6", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 3),
+        Field::linear("bands.5.freq", "Bands freq 6", 10.0, 22000.0, 2500.0, ""),
+        Field::linear("bands.5.gain", "Bands gain 6", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.5.q", "Bands q 6", 0.1, 18.0, 0.71, ""),
+        Field::flag("bands.6.on", "Bands on 7", true).saved(Saved::Truthy),
+        Field::choice("bands.6.type", "Bands type 7", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 5),
+        Field::linear("bands.6.freq", "Bands freq 7", 10.0, 22000.0, 6000.0, ""),
+        Field::linear("bands.6.gain", "Bands gain 7", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.6.q", "Bands q 7", 0.1, 18.0, 0.71, ""),
+        Field::flag("bands.7.on", "Bands on 8", false),
+        Field::choice("bands.7.type", "Bands type 8", &["lowCut48", "lowCut12", "lowShelf", "bell", "notch", "highShelf", "highCut12", "highCut48"], 6),
+        Field::linear("bands.7.freq", "Bands freq 8", 10.0, 22000.0, 18000.0, ""),
+        Field::linear("bands.7.gain", "Bands gain 8", -15.0, 15.0, 0.0, ""),
+        Field::linear("bands.7.q", "Bands q 8", 0.1, 18.0, 0.71, ""),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "eq8", FLOATS, Role::Audio, |m| {
     Box::new(Eq8Unit {
         dev: Eq8::at_rate(m.sample_rate),
         on: false,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

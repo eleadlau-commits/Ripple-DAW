@@ -330,6 +330,9 @@ pub(crate) struct Routing {
     /// Plug-in delay compensation: the frames each track's own plug-ins add, how far each must
     /// hold its sound back, and how late the master hears the song (see `compensate`).
     pub own: Vec<u32>,
+    /// Frames each track is made early by (a negative Track Delay, [`crate::trackdelay`]):
+    /// counted as late as that where the paths meet, so the others wait for it.
+    pub early: Vec<u32>,
     pub comp: Vec<u32>,
     pub latency: u32,
     arrive: Vec<u32>,
@@ -397,6 +400,7 @@ impl Routing {
             seen: vec![false; all],
             listeners: vec![0; all],
             own: vec![0; all],
+            early: vec![0; all],
             comp: vec![0; all],
             latency: 0,
             arrive: vec![0; all],
@@ -432,6 +436,7 @@ impl Routing {
         r.apply(&mut self.midi_to[..t]);
         r.apply(&mut self.side[..t]);
         r.apply(&mut self.own[..t]);
+        r.apply(&mut self.early[..t]);
         r.apply(&mut self.midi_out[..t]);
         let lane = |l: usize| r.lane(l);
         for v in 0..self.outputs.len() {
@@ -541,29 +546,29 @@ impl Routing {
         let mut master = 0;
         // The order runs every track before the group it feeds.
         for &v in &self.order[..t] {
-            let out = self.arrive[v] + self.own[v];
+            let out = self.arrive[v] + (self.own[v] + self.early[v]);
             match self.outputs[v] {
                 Some(g) => self.arrive[g] = self.arrive[g].max(out),
                 None => master = master.max(out),
             }
         }
         let sends = (0..t)
-            .map(|v| self.arrive[v] + self.own[v])
+            .map(|v| self.arrive[v] + (self.own[v] + self.early[v]))
             .max()
             .unwrap_or(0);
         for r in 0..self.returns() {
             let mut at = sends;
             for q in 0..r {
                 if self.rsend[q][r] {
-                    at = at.max(self.arrive[t + q] + self.own[t + q]);
+                    at = at.max(self.arrive[t + q] + (self.own[t + q] + self.early[t + q]));
                 }
             }
             self.arrive[t + r] = at;
             self.in_delay[r] = at - sends;
-            master = master.max(at + self.own[t + r]);
+            master = master.max(at + (self.own[t + r] + self.early[t + r]));
         }
         for &v in &self.order[..t] {
-            let out = self.arrive[v] + self.own[v];
+            let out = self.arrive[v] + (self.own[v] + self.early[v]);
             let meet = self.outputs[v].map_or(master, |g| self.arrive[g]);
             self.comp[v] = meet - out;
             self.sdelay[v] = sends - out;
@@ -580,7 +585,7 @@ impl Routing {
             }
         }
         for r in 0..self.returns() {
-            let out = self.arrive[t + r] + self.own[t + r];
+            let out = self.arrive[t + r] + (self.own[t + r] + self.early[t + r]);
             self.comp[t + r] = master - out;
             for q in 0..crate::RETURNS {
                 self.pair[r][q] = if q > r && q < self.returns() && self.rsend[r][q] {

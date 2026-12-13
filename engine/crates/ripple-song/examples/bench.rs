@@ -73,13 +73,215 @@ fn main() {
             m.apply(c).unwrap();
         }
     });
+    // M29 W1: Track Delay on a 500-track song (every track named, as songs have them).
+    let mut d = Song::new_song("Bench", NOW, 1);
+    let named = (0..500)
+        .map(|l| format!(r#"{{"lane":{l},"name":"Track {l}","gain":0.8}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    d.apply(
+        &parse(&format!(
+            r#"{{"cmd":"updateRoom","changes":{{"tracks":[{named}]}}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let delays: Vec<_> = (0..5_000)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"setTrackDelay","lane":{},"ms":{}}}"#,
+                (i * 37) % 500,
+                (i % 41) as f64 - 20.0
+            ))
+            .unwrap()
+        })
+        .collect();
+    time(
+        "set 5,000 Track Delays (500 tracks), a step each",
+        5_000,
+        || {
+            for c in &delays {
+                d.apply(c).unwrap();
+            }
+        },
+    );
     let mut text = String::new();
     time("save the 12,000-clip song", 1, || text = s.save(NOW));
     println!("  ({} bytes)", text.len());
     time("open it", 1, || {
         Song::open(&text, NOW, 1).unwrap();
     });
+    tracks();
+    devices();
     clip_edits();
+}
+
+/// The track family (M29 songtracks) in a 500-track song: each a step of its own.
+fn tracks() {
+    let mut t = Song::new_song("Tracks", NOW, 1);
+    let named: Vec<String> = (0..500)
+        .map(|l| format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}"}}}}"#))
+        .collect();
+    time("500 tracks named, one step each", 500, || {
+        for c in &named {
+            t.apply_json(c).unwrap();
+        }
+    });
+    let run = |t: &mut Song, name: &str, cmd: &str, n: usize| {
+        let c = parse(cmd).unwrap();
+        time(name, n, || {
+            for _ in 0..n {
+                t.apply(&c).unwrap();
+                t.undo();
+            }
+        });
+    };
+    run(
+        &mut t,
+        "500 tracks: Volume (setTrack), and undo",
+        r#"{"cmd":"setTrack","lane":40,"changes":{"gain":0.5}}"#,
+        100,
+    );
+    run(
+        &mut t,
+        "500 tracks: Audio To a group, and undo",
+        r#"{"cmd":"setTrack","lane":40,"changes":{"output":20}}"#,
+        100,
+    );
+    run(
+        &mut t,
+        "500 tracks: insert a track, and undo",
+        r#"{"cmd":"insertTrack","lane":10}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: move a track, and undo",
+        r#"{"cmd":"moveTracks","lanes":[3],"to":400}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: group 10, and undo",
+        r#"{"cmd":"groupTracks","lanes":[20,21,22,23,24,25,26,27,28,29]}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: delete a track, and undo",
+        r#"{"cmd":"deleteTracks","lanes":[100]}"#,
+        20,
+    );
+}
+
+// Device chains (src/devices, M29), with the small registry (the page's asks the page's
+// normalisers, so its own costs more): 64 tracks of 8 devices, a rack on each.
+fn devices() {
+    ripple_song::devices::set_registry(std::rc::Rc::new(
+        ripple_song::devices::simple::Simple::default(),
+    ));
+    let mut d = Song::new_song("Bench", NOW, 1);
+    let cmds = |f: &dyn Fn(usize) -> String, n: usize| -> Vec<_> {
+        (0..n).map(|i| parse(&f(i)).unwrap()).collect()
+    };
+    const KINDS: [&str; 4] = ["saturator", "reverb", "eq", "comp"];
+    let inserts = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"insertDevice","lane":{},"kind":"{}"}}"#,
+                i % 64,
+                KINDS[(i / 64) % 4]
+            )
+        },
+        64 * 6,
+    );
+    time(
+        "insert 384 devices on 64 tracks, one step each",
+        inserts.len(),
+        || {
+            for c in &inserts {
+                d.apply(c).unwrap();
+            }
+        },
+    );
+    let racks = cmds(
+        &|i| format!(r#"{{"cmd":"insertDevice","lane":{i},"kind":"rack"}}"#),
+        64,
+    );
+    let fill = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"insertDevice","lane":{i},"kind":"reverb","into":{{"rack":"rack","chain":0}}}}"#
+            )
+        },
+        64,
+    );
+    for c in racks.iter().chain(&fill) {
+        d.apply(c).unwrap();
+    }
+    let sets = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"setDevice","lane":{},"id":"saturator","changes":{{"drive":{}}}}}"#,
+                i % 64,
+                i % 30
+            )
+        },
+        2_000,
+    );
+    time(
+        "set a device 2,000 times (knob drags' ends)",
+        sets.len(),
+        || {
+            for c in &sets {
+                d.apply(c).unwrap();
+            }
+        },
+    );
+    let maps = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"mapMacro","lane":{},"rack":"rack","macro":{},"device":"reverb-2","field":"size"}}"#,
+                i % 64,
+                i / 64
+            )
+        },
+        512,
+    );
+    time("map 512 macros", maps.len(), || {
+        for c in &maps {
+            d.apply(c).unwrap();
+        }
+    });
+    let moves = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"placeDevice","lane":{},"id":"eq","index":{}}}"#,
+                i % 64,
+                i % 7
+            )
+        },
+        1_000,
+    );
+    time("move a device 1,000 times", moves.len(), || {
+        for c in &moves {
+            d.apply(c).unwrap();
+        }
+    });
+    let deletes = cmds(
+        &|i| format!(r#"{{"cmd":"deleteDevice","lane":{i},"id":"rack"}}"#),
+        64,
+    );
+    time("delete 64 racks", deletes.len(), || {
+        for c in &deletes {
+            d.apply(c).unwrap();
+        }
+    });
+    time("undo 200 device steps", 200, || {
+        for _ in 0..200 {
+            d.undo();
+        }
+    });
 }
 
 /// The clip and time edits (src/cmd/clips.rs, time.rs; M29 songclips) in a 12,000-clip song.

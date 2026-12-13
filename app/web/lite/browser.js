@@ -16,7 +16,7 @@
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
 import { eachDoc } from './docs.js';
-import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
+import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, presetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -389,8 +389,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     if (n.kind === 'preset') await presetSamples(n.preset);
     // An empty slot (a mixer's): the device goes there, and is then the one Enter replaces.
     if (!t.id) {
-      let made = null;
-      await change(`Add ${n.name}`, (w, r) => { made = L.insertDevice(w, r, t.lane, kind, { ...(t.index != null ? { index: t.index } : {}), settings: settings || undefined }); return made; });
+      const made = await song.command(`Add ${n.name}`, { cmd: 'insertDevice', lane: t.lane, kind, ...(t.index != null ? { index: t.index } : {}), ...(settings ? { settings } : {}) });
       if (!made?.id) { toast(`${n.name} can't go there`); return false; }
       hot = { ...t, id: made.id, kind, name: n.name };
       toast(`${n.name} added`);
@@ -399,18 +398,15 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       return true;
     }
     let id = t.id;
-    const done = await change(`Hot-Swap ${n.name}`, (w, r) => {
-      const owner = L.ownerOf(w, r, t.lane);
-      const d = owner && L.findDevice(owner.devices, t.id);
-      if (!d) return null;
-      if (d.kind === kind && kind !== 'rack' && settings) return L.setDevice(w, r, t.lane, t.id, { ...settings, on: d.on });
-      const index = owner.devices.findIndex((x) => x.id === t.id);
-      if (index < 0) return L.setDevice(w, r, t.lane, t.id, settings || {});
-      L.removeDevice(w, r, t.lane, t.id);
-      const made = L.insertDevice(w, r, t.lane, kind, { index, settings: settings || undefined });
-      id = made?.id ?? id;
-      return made;
-    });
+    // As the device is now: the same kind takes the settings; another goes in its place.
+    const owner = song.roomId ? L.ownerOf(song.world, song.roomId, t.lane) : null;
+    const d = owner && L.findDevice(owner.devices, t.id);
+    const index = owner ? owner.devices.findIndex((x) => x.id === t.id) : -1;
+    const set = (changes) => ({ cmd: 'setDevice', lane: t.lane, id: t.id, changes });
+    const swap = !d ? null : d.kind === kind && kind !== 'rack' && settings ? set({ ...settings, on: d.on }) : index < 0 ? set(settings || {})
+      : [{ cmd: 'removeDevice', lane: t.lane, id: t.id }, { cmd: 'insertDevice', lane: t.lane, kind, index, ...(settings ? { settings } : {}) }];
+    let done = swap && await song.command(`Hot-Swap ${n.name}`, swap);
+    if (Array.isArray(done)) { done = done[1]; id = done?.id ?? id; }
     if (!done) { toast('That device is gone: Hot-Swap ended'); endHot(); return false; }
     hot = { ...t, id, kind, name: n.name };
     if (!ctx) hotBar.textContent = `Hot-Swap: ${hot.name} · Enter loads in its place · Esc ends`;
@@ -669,7 +665,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       if (target.type === 'chain' && target.into && ['device', 'preset', 'instrument', 'midifx'].includes(n.kind)) {
         if (n.kind === 'preset') await presetSamples(n.preset);
         const kind = n.kind === 'instrument' ? n.inst : n.device;
-        const ok = await change(`Add ${n.name}`, (w, r) => (n.kind === 'preset' ? applyPresetInto(w, r, target.lane, n.preset, target.into) : L.insertDevice(w, r, target.lane, kind, { into: target.into })?.track ?? null));
+        const cmd = n.kind === 'preset' ? presetInto(target.lane, n.preset, target.into) : { cmd: 'insertDevice', lane: target.lane, kind, into: target.into };
+        const ok = cmd && await song.command(`Add ${n.name}`, cmd);
         if (ok === false || ok === null) toast(`${n.name} can't go in that chain`);
         return true;
       }
@@ -687,7 +684,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
         const lane = target.lane;
         const t = L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
         if (!t) return false;
-        await change(`Add ${n.name}`, (w, r) => L.addDevice(w, r, lane, n.device));
+        await song.command(`Add ${n.name}`, { cmd: 'addDevice', lane, kind: n.device });
         return true;
       }
       if (n.kind === 'midifx') {
@@ -721,7 +718,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     }
     const slot = Array.from({ length: L.INSERTS }, (_, i) => i).find((i) => !t.plugins.some((x) => x.slot === i));
     if (slot == null) { toast(`${t.name}'s ${L.INSERTS} plug-in slots are full`); return false; }
-    await change('Add plug-in', (w, r) => L.setPlugin(w, r, lane, slot, plug));
+    await song.command('Add plug-in', { cmd: 'setPlugin', lane, slot, plugin: plug });
     return true;
   }
 
@@ -1524,8 +1521,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     if (kind && sideOf(kind) === 'audio') {
       if (n.kind === 'preset') await presetSamples(n.preset);
       const settings = n.kind === 'preset' ? structuredClone(n.preset.settings) : undefined;
-      let made = null;
-      await change(`Add ${n.name}`, (w, r) => { made = L.insertDevice(w, r, lane, kind, { index, settings }); return made?.track ?? null; });
+      const made = await song.command(`Add ${n.name}`, { cmd: 'insertDevice', lane, kind, ...(index != null ? { index } : {}), ...(settings ? { settings } : {}) });
       if (!made) { toast(`${n.name} can't go there`); return false; }
       return true;
     }

@@ -14,6 +14,7 @@
 //!   Sciences 2017, for their character);
 //! * the bands are split by [`crate::effects::Crossover`] (4th-order Linkwitz-Riley).
 
+use ripple_device_sdk::{Field, Manifest, Saved, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::effects::{svf_k, Clock, Crossover, FilterKind, Svf, SvfCoefs};
@@ -33,10 +34,73 @@ pub const CODE: u16 = 18;
 /// How many numbers its settings take.
 pub const FLOATS: usize = ROAR_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/roar.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 18,
+    key: "roar",
+    name: "Roar",
+    role: Role::Audio,
+    about: "Saturation in up to three stages, each with one of nine curves, a bias and a filter. The stages run single, in series, in parallel, mid/side or by frequency band, oversampled, with feedback for screaming tones.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("routing", "Routing", &["single", "serial", "parallel", "midSide", "multiband"], 0),
+        Field::linear("input", "Input", -24.0, 24.0, 0.0, "dB")
+            .param("Roar input"),
+        Field::int("oversample", "Oversample", 1.0, 4.0, 2.0).saved(Saved::OneOf(&[1.0, 2.0, 4.0])),
+        Field::flag("on1", "On1", true),
+        Field::choice("shape1", "Shape1", &["soft", "tube", "diode", "hard", "fold", "triFold", "rectify", "fractal", "crush"], 0),
+        Field::linear("drive1", "Drive", -12.0, 48.0, 12.0, "dB")
+            .param("Roar drive"),
+        Field::linear("bias1", "Bias1", -1.0, 1.0, 0.0, ""),
+        Field::choice("filter1", "Filter1", &["off", "lowpass", "bandpass", "highpass", "notch"], 0),
+        Field::log("freq1", "Filter", 20.0, 20000.0, 2000.0, "Hz")
+            .param("Roar filter"),
+        Field::linear("res1", "Res1", 0.0, 1.0, 0.3, ""),
+        Field::linear("level1", "Level1", -36.0, 12.0, 0.0, ""),
+        Field::flag("on2", "On2", true),
+        Field::choice("shape2", "Shape2", &["soft", "tube", "diode", "hard", "fold", "triFold", "rectify", "fractal", "crush"], 1),
+        Field::linear("drive2", "Drive2", -12.0, 48.0, 6.0, ""),
+        Field::linear("bias2", "Bias2", -1.0, 1.0, 0.0, ""),
+        Field::choice("filter2", "Filter2", &["off", "lowpass", "bandpass", "highpass", "notch"], 0),
+        Field::linear("freq2", "Freq2", 20.0, 20000.0, 2000.0, ""),
+        Field::linear("res2", "Res2", 0.0, 1.0, 0.3, ""),
+        Field::linear("level2", "Level2", -36.0, 12.0, 0.0, ""),
+        Field::flag("on3", "On3", true),
+        Field::choice("shape3", "Shape3", &["soft", "tube", "diode", "hard", "fold", "triFold", "rectify", "fractal", "crush"], 4),
+        Field::linear("drive3", "Drive3", -12.0, 48.0, 3.0, ""),
+        Field::linear("bias3", "Bias3", -1.0, 1.0, 0.0, ""),
+        Field::choice("filter3", "Filter3", &["off", "lowpass", "bandpass", "highpass", "notch"], 0),
+        Field::linear("freq3", "Freq3", 20.0, 20000.0, 2000.0, ""),
+        Field::linear("res3", "Res3", 0.0, 1.0, 0.3, ""),
+        Field::linear("level3", "Level3", -36.0, 12.0, 0.0, ""),
+        Field::linear("feedback", "Feedback", 0.0, 1.0, 0.0, "")
+            .param("Roar feedback"),
+        Field::linear("fbTime", "Fb time", 2.0, 1000.0, 50.0, ""),
+        Field::flag("fbSync", "Fb sync", false),
+        Field::linear("fbBeats", "Fb beats", 0.015625, 2.0, 0.25, ""),
+        Field::linear("fbFreq", "Fb freq", 20.0, 20000.0, 1000.0, ""),
+        Field::linear("lowFreq", "Low freq", 30.0, 2000.0, 200.0, ""),
+        Field::linear("highFreq", "High freq", 400.0, 16000.0, 2500.0, ""),
+        Field::linear("comp", "Comp", 0.0, 1.0, 0.0, ""),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Roar dry/wet"),
+    ],
+    presets: &[
+        ("Warm Saturation", &[("routing", Value::Name("single")), ("shape1", Value::Name("tube")), ("drive1", Value::Num(9.0)), ("mix", Value::Num(0.8))]),
+        ("Fold Growl", &[("routing", Value::Name("serial")), ("shape1", Value::Name("fold")), ("drive1", Value::Num(18.0)), ("filter1", Value::Name("bandpass")), ("freq1", Value::Num(900.0)), ("res1", Value::Num(0.5)), ("shape2", Value::Name("soft")), ("drive2", Value::Num(6.0))]),
+        ("Multiband Grit", &[("routing", Value::Name("multiband")), ("shape1", Value::Name("soft")), ("drive1", Value::Num(6.0)), ("shape2", Value::Name("tube")), ("drive2", Value::Num(12.0)), ("shape3", Value::Name("crush")), ("drive3", Value::Num(4.0)), ("level3", Value::Num(-6.0)), ("comp", Value::Num(0.3))]),
+        ("Screaming Feedback", &[("routing", Value::Name("single")), ("shape1", Value::Name("diode")), ("drive1", Value::Num(20.0)), ("feedback", Value::Num(0.6)), ("fbTime", Value::Num(12.0)), ("fbFreq", Value::Num(1800.0)), ("mix", Value::Num(0.6))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "roar", FLOATS, Role::Audio, |m| {
     roar_unit_at(m.sample_rate)
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
