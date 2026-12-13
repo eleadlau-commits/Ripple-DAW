@@ -121,6 +121,39 @@ a new track's (a sidechain let go) keeps them in Rust (it doesn't know the devic
 the devices family's); lite.js leaves them out. The song reads the same either way
 (`core/tests/lanes.test.js` compares those songs as tracksOf reads them, the rest byte for byte).
 
+Returns, the master, Freeze and Flatten (M30 songreturns: `src/cmd/returns.rs`,
+`src/cmd/freeze.rs`; differential test `core/tests/song-returns.test.js`, random sequences of all
+of them with undo and redo, byte-identical to lite.js; `SONG_RS_RUNS=15` ran 135 sequences of 150
+steps clean):
+
+- `setReturn {index, changes}`: a return's mixer fields (name, color, gain, pan, mute, solo,
+  sends, sendsPre, xfade, extOut, trackDelay, automation; anything else is refused: its devices
+  are the device commands'). Every return is written again from its normal form, as lite.js
+  writeReturns does (the device commands' `returns`/`ret_of`/`write_returns`, one writer), field
+  by field. Fields of a saved return that no app here knows are kept (lite.js drops them).
+- `addReturn {kind?}` (`'reverb'`, `'delay'`; returns its index, or null at eight) ·
+  `removeReturn {index}`: the tracks' and later returns' sends to it go and those to later
+  returns move up a letter, with their send automation; a track's Audio From it is let go and
+  from a later return moves up (new in M30, in lite.js too); its envelope slots go and later
+  returns' move up a lane. The tracks are written through tracks.rs setTrack.
+- `setMaster {changes}`: gain, crossfader, automation (its devices: the device commands);
+  every other field of the master kept, its devices list written again when it has one.
+- `setAutomation` and `setTrackDelay` take a return's lane and the master's (Track Delay on a
+  return is new in M30: `trackDelay` on its entry in `room.returns`, not stored at 0, shown in
+  the return's mixer strip, played by the engine and by renders).
+- `setFrozen {lane, frozen, members?}` (frozenOf: recording, warp, hits, slots; a group's tracks
+  in `members` frozen with it for their sends; null unfreezes) · `flattenTrack {lane, seconds?}`
+  (its clips to the bin or away, its frozen slots its slots, the recording its clip, its
+  instrument, MIDI effects, devices and plug-ins dropped; a frozen group's tracks deleted
+  through tracks.rs deleteTracks, answering `{value, relanes}`). Frozen slot keys are lite.js
+  frozenSlotKey's hash, to the bit.
+
+The page calls `song.setReturn`, `setMaster`, `addReturn`, `removeReturn`, `setFrozen`,
+`flattenTrack` (and `song.rust` inside Bounce in Place's change); `song.setTrack` sends a
+return's or the master's mixer fields to these too. Not ported: a MIDI controller's glide on the
+master's fader or the crossfader (a live step, still lite.js setMaster on the copy until it
+settles).
+
 ### Lanes, groups and routing: one place (`lite.rs` `Lanes`)
 
 Every lane, group and routing rule lives in `ripple-song/src/lite.rs` (`Lanes`, `Route`): the
@@ -182,9 +215,8 @@ From `core/lite.js` (M29: the song's time, Session View and automation; `ripple-
   `node scripts/gen-song-params.mjs`; a test fails when it is out of date). Only the track's
   `automation` is written, in place: a track saved in setTrack's normal form (any the page has
   written) comes out byte for byte as lite.js writes it; one saved otherwise keeps its other
-  fields as saved (the same track to tracksOf; tested). Return tracks' and the master's lanes
-  are refused: lite.js rebuilds their whole settings on every edit, which isn't ported yet, so
-  the page edits those in JS (`song.writeAutomation` picks).
+  fields as saved (the same track to tracksOf; tested). A return's (`RETURN_LANE + r`) and the
+  master's (`MASTER_LANE`) are written as setReturn and setMaster write them (M30, below).
 
 The groove pool (M29, `src/cmd/groove.rs`; the arithmetic in `src/groove.rs`; the page reads it
 through `core/groove.js`):
@@ -425,13 +457,12 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
 ### Phase 2: what is left
 
 1. Port lite.js's edits to commands, most used first (tracks: done in M29 for the mixer,
-   routing, insert/move/delete/group; still in JS: returns and the master's fields, sidechain
-   choices (they live on the devices), freeze and flatten, a track's devices; then devices,
+   routing, insert/move/delete/group; M30 did returns and the master's fields and freeze and
+   flatten; still in JS: sidechain choices (they live on the devices), a track's devices; then devices,
    automation, tempo, session), each with its differential test in `song-rs.test.js`. Until then they go over as
 1. Port lite.js's edits to commands, most used first (tracks, devices; M29 did tempo, sections,
    the loop, session and track automation), each with its differential test in
-   `song-rs.test.js`. Of M29's family these still edit the page's copy: the automation of
-   return tracks and the master, recording automation during a controller's glide (a live
+   `song-rs.test.js`. Of M29's family these still edit the page's copy: recording automation during a controller's glide (a live
    step), clip-envelope writes made through a clip editor's write function, Capture MIDI (a
    tempo, a track, clips and the loop at once) and Capture into slots, Copy clip to slot (from
    the arrangement), Record Session into Arrangement and Comp to Arrangement, a MIDI file's

@@ -419,3 +419,64 @@ pub fn set_owner_automation(
         .cloned()
         .unwrap_or(Value::Obj(Obj::new())))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::json::parse;
+    use crate::Song;
+
+    fn run(s: &mut Song, c: &str) -> crate::Value {
+        s.apply(&parse(c).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_return_taken_away_moves_the_sends_and_undoes_exactly() {
+        crate::devices::set_registry(std::rc::Rc::new(crate::devices::simple::Simple::default()));
+        let mut s = Song::new_song("Returns", 1_765_000_000_000.0, 1);
+        let start = s.snapshot();
+        run(
+            &mut s,
+            r#"{"cmd":"setTrack","lane":0,"changes":{"sends":[0.1,0.2,0.3]}}"#,
+        );
+        run(
+            &mut s,
+            r#"{"cmd":"setTrack","lane":1,"changes":{"input":{"from":4098}}}"#,
+        );
+        assert_eq!(
+            run(&mut s, r#"{"cmd":"addReturn","kind":"delay"}"#),
+            crate::Value::Num(2.0)
+        );
+        run(&mut s, r#"{"cmd":"setTrackDelay","lane":4098,"ms":7}"#);
+        run(
+            &mut s,
+            r#"{"cmd":"setAutomation","lane":4098,"key":"gain","points":[[0,1]]}"#,
+        );
+        run(
+            &mut s,
+            r#"{"cmd":"setAutomation","lane":65535,"key":"gain","points":[[0,0.5]]}"#,
+        );
+        let before = s.snapshot();
+        assert_eq!(
+            run(&mut s, r#"{"cmd":"removeReturn","index":1}"#),
+            crate::Value::Bool(true)
+        );
+        let room = s.room();
+        let t = &room.get("tracks").unwrap().as_arr().unwrap();
+        assert_eq!(
+            t[0].get("sends").unwrap().to_json(),
+            "[0.1,0.3,0,0,0,0,0,0]"
+        );
+        assert_eq!(
+            t[1].get("input").unwrap().get("from").unwrap().to_json(),
+            "4097"
+        );
+        let r = room.get("returns").unwrap().as_arr().unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1].get("trackDelay").unwrap().to_json(), "7");
+        assert_eq!(r[1].get("name").unwrap().to_json(), r#""Delay""#);
+        s.undo();
+        assert_eq!(s.snapshot(), before, "undone exactly");
+        while s.undo().is_some() {}
+        assert_eq!(s.snapshot(), start, "back to the new song");
+    }
+}
