@@ -284,6 +284,8 @@ export function createDevices({ root, song, engine, change, ui }) {
       }
       list.append(row);
       if (card) list.append(card);
+      const extra = p ? plugBuses(t, slot, p) : null;
+      if (extra) list.append(extra);
       if (picking === key) list.append(picker(t, slot));
     }
     // Slots on the left, the open plug-in's parameters beside them.
@@ -292,6 +294,33 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (open && open.startsWith(`${t.lane}:`) && native) body.append(paramKnobs(t, Number(open.split(':')[1])));
     d.append(body);
     return d;
+  }
+
+  // W1: under a plug-in's row, its sidechain input's key (an effect's, as a compressor's
+  // sidechain; the tracks it hears are kept on its entry in devices[]) or the tracks its extra
+  // outputs play on (an instrument's: each track picks one in its Audio From, as in Live).
+  function plugBuses(t, slot, p) {
+    const buses = song.pluginBuses?.get(`${t.lane}:${slot}`);
+    if (slot >= 0) {
+      const d = t.devices.find((x) => x.kind === 'plugin' && x.slot === slot);
+      if (!d || t.master || t.ret || (!buses?.key && !d.sidechain?.from?.length)) return null;
+      const row = h('div', 'plug-key');
+      row.dataset.slot = slot;
+      row.title = `${p.name}'s sidechain input (${buses?.key || 'sidechain'}): the tracks it hears there, summed`;
+      row.append(sidechainSelect(t, d, false, 'None'));
+      return row;
+    }
+    if (!buses?.outs?.length) return null;
+    const row = h('div', 'plug-outs');
+    row.dataset.slot = slot;
+    row.title = `${p.name}'s other outputs: an audio track plays one when its Audio From picks this track and the output (in the mixer)`;
+    buses.outs.forEach((o, k) => {
+      const takers = ui.tracks.filter((x) => x.input?.from === t.lane && x.input?.out === k).map((x) => `${x.lane + 1} ${x.name}`);
+      const line = h('small', 'plug-out', `Out ${o.label}${o.name ? ` ${o.name}` : ''}: ${takers.length ? takers.join(', ') : 'not used'}`);
+      line.dataset.out = k;
+      row.append(line);
+    });
+    return row;
   }
 
   let available = null; // engine.plugins(), read once
@@ -599,7 +628,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   // L.KEY_SOURCES tracks it listens to, summed, each picked in a select (one more appears while
   // there is room), and whether it listens before their faders. A Vocoder hears it as its
   // carrier (`carrier`: the first select's name and its empty choice).
-  function sidechainSelect(t, d, carrier = false) {
+  function sidechainSelect(t, d, carrier = false, none = null) {
     const sc = d.sidechain || { from: [], pre: false };
     const set = (from) => change('Sidechain', (w, r) => L.setDevice(w, r, t.lane, d.id, { sidechain: { ...sc, from } }));
     const wrap = h('div', 'sc-sources' + (carrier ? ' carrier-track' : ''));
@@ -610,7 +639,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       // track already plays into it.
       const reach = L.routeReach(ui.tracks);
       const fits = (lane) => reach.fits(t.lane, 'sidechain', lane);
-      const choices = [[null, i === 0 && !carrier ? 'Itself' : 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && !others.includes(x.lane) && fits(x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
+      const choices = [[null, none || (i === 0 && !carrier ? 'Itself' : 'None')], ...ui.tracks.filter((x) => x.lane !== t.lane && !others.includes(x.lane) && fits(x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
       const box = routeSelect(i > 0 ? 'And' : carrier ? 'Carrier track' : 'Sidechain', choices, sc.from[i] ?? null, (v) => set(v == null ? others : [...others.slice(0, i), v, ...others.slice(i)]));
       box.title = i > 0 ? 'Another track it listens to, summed with the others'
         : carrier ? 'The tracks whose sound this Vocoder shapes (each Vocoder picks its own)' : 'What it listens to: its own sound, or other tracks’ (ducking under a kick, say)';

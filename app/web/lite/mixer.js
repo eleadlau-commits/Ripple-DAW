@@ -171,6 +171,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     // Its devices, a slot each (mixslots.js).
     if (o.owner && shows('slots')) s.append(section(deviceSlots({ owner: o.owner, lane: o.lane ?? L.MASTER_LANE, change, engine, song, actions }), 'slots'));
     s.onpointerdown = (e) => { if (e.button === 0) o.select(); };
+    if (o.lane != null) s.dataset.lane = o.lane;
 
     // Input and output.
     const io = h('div', 'strip-io');
@@ -354,6 +355,18 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     return menus;
   }
 
+  // W1: the extra outputs of the instrument plug-in on the track an Audio From names, as
+  // choices beside its taps ("Kontakt 3-4"); the one chosen stays listed while its plug-in
+  // hasn't said what it has (not loaded yet, or the browser build).
+  function plugOuts(input) {
+    const src = ui.tracks.find((x) => x.lane === input.from);
+    const p = src?.plugins?.find((x) => x.slot === -1);
+    const outs = song?.pluginBuses?.get(`${input.from}:-1`)?.outs || [];
+    const ks = outs.map((_, k) => k);
+    if (input.out != null && !ks.includes(input.out)) ks.push(input.out);
+    return p || input.out != null ? ks.map((k) => [`out:${k}`, L.plugOutName(p?.name, outs, k)]) : [];
+  }
+
   function trackStrip(t, returns, hidden) {
     const reach = L.routeReach(ui.tracks); // every choice from one walk of the routes
     const { named, instruments, groups: allGroups } = menusOf();
@@ -369,9 +382,11 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       input: 'Its tracks',
       inputs: t.group ? null : t.instrument ? midiFroms : audioFroms,
       inputValue: t.instrument ? t.midiFrom : t.input.from,
-      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => Promise.resolve(set('Audio From', { input: { from: v } })).then(() => actions.inputChanged?.(t.lane)),
-      taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' && t.input.from !== 'link' ? L.TAPS : null,
-      tap: t.input.tap, setTap: (tap) => set('Audio From tap', { input: { tap } }),
+      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => Promise.resolve(set('Audio From', { input: { from: v, out: null } })).then(() => actions.inputChanged?.(t.lane)),
+      // Where on that track it listens, or (W1) one of its instrument plug-in's other outputs.
+      taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' && t.input.from !== 'link' ? [...L.TAPS, ...plugOuts(t.input)] : null,
+      tap: t.input.out != null ? `out:${t.input.out}` : t.input.tap,
+      setTap: (v) => (String(v).startsWith('out:') ? set('Audio From', { input: { out: Number(v.slice(4)) } }) : set('Audio From tap', { input: { tap: v, out: null } })),
       midiTos: t.instrument ? midiTos : null, midiTo: t.midiTo, setMidiTo: (v) => set('MIDI To', { midiTo: v }),
       side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
       monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,

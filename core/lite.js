@@ -2561,8 +2561,17 @@ const alsoOf = (v) => (Array.isArray(v) ? v.map(laneOrNull).filter((l) => l != n
 export function inputOf(x) {
   // 'link': Link Audio's channel in the desktop app (an input of its own, not a track).
   const from = x?.from === 'master' || x?.from === 'link' ? x.from : laneOrNull(x?.from) ?? (isReturnLane(x?.from) ? x.from : null);
-  return { from, tap: TAPS.some(([k]) => k === x?.tap) ? x.tap : 'mixer' };
+  const out = { from, tap: TAPS.some(([k]) => k === x?.tap) ? x.tap : 'mixer' };
+  // W1: from a track, one of its instrument plug-in's extra outputs in place of the track
+  // (0: outs 3-4, as the plug-in lists them; ripple_engine::PLUGIN_OUTS of them).
+  if (laneOrNull(from) != null && Number.isInteger(x?.out) && x.out >= 0 && x.out < PLUGIN_OUTS) out.out = x.out;
+  return out;
 }
+// How many extra outputs of one plug-in other tracks can hear (ripple_engine::PLUGIN_OUTS).
+export const PLUGIN_OUTS = 15;
+// A plug-in's extra output's name for the Audio From menus: "Kontakt 3-4" (its label, as the
+// desktop app gives it, or worked out from its number when the plug-in hasn't said).
+export const plugOutName = (name, outs, k) => `${name || 'Plug-in'} ${outs?.[k]?.label || `${3 + 2 * k}-${4 + 2 * k}`}`;
 // What the engine takes for a track's Audio From: [lane (-1 none), tap code].
 export function audioFromLane(input) {
   if (input?.from == null || input.from === 'link') return [-1, 2];
@@ -2584,7 +2593,8 @@ export const SIDECHAIN_KINDS = ['comp', 'gate'];
 // The devices that can have a sidechain of their own: the compressor and gate (their key), the
 // Vocoder (its external carrier) and any registered device whose kind says `keyed` (the
 // Transient Shaper). Each that listens takes one of its track's SIDECHAINS.
-export const KEYED_KINDS = [...SIDECHAIN_KINDS, 'vocoder', ...Object.keys(DEVICE_MODULES).filter((k) => DEVICE_MODULES[k].kind?.keyed)];
+// A VST3 effect's entry (`plugin`) too (W1): its sidechain feeds the plug-in's sidechain input.
+export const KEYED_KINDS = [...SIDECHAIN_KINDS, 'vocoder', 'plugin', ...Object.keys(DEVICE_MODULES).filter((k) => DEVICE_MODULES[k].kind?.keyed)];
 // Whether a device listens to its sidechain now: a Vocoder only while its carrier is 'external'.
 const listens = (d) => KEYED_KINDS.includes(d.kind) && (d.kind !== 'vocoder' || d.carrier === 'external');
 // How many tracks one sidechain hears, and how many devices of one track can be keyed
@@ -2599,10 +2609,10 @@ export function sidechainOf(x) {
 // (racks' too), each with its engine sidechain (0..SIDECHAINS; the ones past that hear
 // themselves, or a Vocoder its noise).
 export function sidechainsOf(devices) {
-  return flatDevices(devices || []).filter((d) => listens(d) && d.sidechain?.from?.length).slice(0, SIDECHAINS);
+  return keyableDevices(devices || []).filter((d) => listens(d) && d.sidechain?.from?.length).slice(0, SIDECHAINS);
 }
 // Every track a track's sidechains listen to (any device's, and the track-level field's).
-export const allKeysOf = (t) => [...new Set([...keysOf(t, 'comp'), ...keysOf(t, 'gate'), ...flatDevices(t.devices || []).filter(listens).flatMap((d) => d.sidechain?.from || [])])];
+export const allKeysOf = (t) => [...new Set([...keysOf(t, 'comp'), ...keysOf(t, 'gate'), ...keyableDevices(t.devices || []).filter(listens).flatMap((d) => d.sidechain?.from || [])])];
 // The track-level field as the first compressor's and gate's sidechain; a device without one
 // of its own takes the field's (a song from before devices had them). Changes `t` in place.
 function syncSidechains(t) {
@@ -2633,7 +2643,7 @@ function legacySidechain(devices, sc, changes) {
 // What holds a track's sidechain sources, for checking routes: each keyed device's sidechain,
 // and the track-level field of a kind it has no device of. { get, set(lanes) }.
 function sidechainHolders(t) {
-  const out = flatDevices(t.devices || []).filter((d) => KEYED_KINDS.includes(d.kind) && d.sidechain).map((d) => ({
+  const out = keyableDevices(t.devices || []).filter((d) => KEYED_KINDS.includes(d.kind) && d.sidechain).map((d) => ({
     get: () => d.sidechain.from,
     set: (v) => { d.sidechain = { ...d.sidechain, from: v }; },
   }));
@@ -2656,7 +2666,7 @@ export function routeOf(t) {
   const used = sidechainsOf(t.devices);
   const keys = Array.from({ length: SIDECHAINS }, (_, i) => Array.from({ length: KEY_SOURCES }, (_, j) => used[i]?.sidechain.from[j] ?? -1));
   return {
-    from, tap, midiFrom: t.midiFrom ?? -1, midiTo: t.midiTo ?? -1,
+    from, tap, out: t.input?.out ?? -1, midiFrom: t.midiFrom ?? -1, midiTo: t.midiTo ?? -1,
     side: t.xfade === 'A' ? 1 : t.xfade === 'B' ? 2 : 0,
     keys, keyTaps: keys.map((_, i) => (used[i]?.sidechain.pre ? 1 : 2)),
   };
@@ -2933,7 +2943,7 @@ const sidechainedOf = new WeakMap();
 function hasSidechained(t) {
   const k = t.devices; // shared by the kept tracks made from one saved text
   let v = sidechainedOf.get(k);
-  if (v === undefined) sidechainedOf.set(k, (v = flatDevices(k).some((d) => d.sidechain)));
+  if (v === undefined) sidechainedOf.set(k, (v = keyableDevices(k).some((d) => d.sidechain)));
   return v;
 }
 // A fixed track to hand out again: its own top level, sidechain and input; the devices (frozen)
@@ -3026,7 +3036,7 @@ function remapLanes(world, roomId, to) {
     }
     if (Number.isInteger(t.input?.from)) { const from = move(t.input.from) ?? null; if (from !== t.input.from) set('input', { ...t.input, from }); }
     for (const k of ['midiFrom', 'midiTo']) if (k in t) set(k, move(t[k]) ?? null);
-    if (Array.isArray(t.devices) && flatDevices(t.devices).some((d) => Array.isArray(d.sidechain?.from))) {
+    if (Array.isArray(t.devices) && keyableDevices(t.devices).some((d) => Array.isArray(d.sidechain?.from))) {
       set('devices', mapDevices(t.devices, (d) => (Array.isArray(d.sidechain?.from) ? { ...d, sidechain: { ...d.sidechain, from: moveList(d.sidechain.from) } } : d)));
     }
     if (!changed) return t;
@@ -3316,7 +3326,7 @@ export function ungroup(world, roomId, lane) {
   for (const t of tracks) for (const k of ['compAlso', 'gateAlso']) if (t.sidechain[k].includes(lane)) setTrack(world, roomId, t.lane, { sidechain: { [k]: t.sidechain[k].filter((l) => l !== lane) } });
   for (const t of tracks) if (t.input.from === lane) setTrack(world, roomId, t.lane, { input: { from: null } });
   for (const t of tracksOf(world, roomId)) {
-    if (!flatDevices(t.devices).some((d) => d.sidechain?.from?.includes(lane))) continue;
+    if (!keyableDevices(t.devices).some((d) => d.sidechain?.from?.includes(lane))) continue;
     setTrack(world, roomId, t.lane, { devices: mapDevices(t.devices, (d) => (d.sidechain?.from?.includes(lane) ? { ...d, sidechain: { ...d.sidechain, from: d.sidechain.from.filter((l) => l !== lane) } } : d)) });
   }
   const room = roomOf(world, roomId);
@@ -5994,7 +6004,12 @@ function deviceBodyOf(d, wet, ids, depth) {
   const k = DEVICE_KINDS[d?.kind];
   if (!k || typeof d.id !== 'string' || !ID.test(d.id) || ids.has(d.id)) return null;
   ids.add(d.id);
-  if (d.kind === 'plugin') return { id: d.id, kind: 'plugin', on: d.on !== false, slot: clamp(Math.round(num(d.slot, 0)), 0, INSERTS - 1) };
+  if (d.kind === 'plugin') {
+    const out = { id: d.id, kind: 'plugin', on: d.on !== false, slot: clamp(Math.round(num(d.slot, 0)), 0, INSERTS - 1) };
+    // W1: the tracks its sidechain input hears (as a compressor's sidechain), if any.
+    if (d.sidechain && typeof d.sidechain === 'object') out.sidechain = sidechainOf(d.sidechain);
+    return out;
+  }
   if (CHAIN_RACKS.includes(d.kind)) return chainRackOf(d, wet, ids, depth);
   if (d.kind === 'rack') {
     if (depth >= RACK_DEPTH) return null;
@@ -6279,6 +6294,13 @@ export function randomizeMacros(world, roomId, lane, rackId, random = Math.rando
 export function flatDevices(list) {
   const out = [];
   const walk = (l) => { for (const d of l || []) { if (d.kind === 'plugin') continue; out.push(d); if (isRackKind(d.kind)) for (const c of subChains(d)) walk(c.devices); } };
+  walk(list);
+  return out;
+}
+// The same with the plug-ins' entries in their places (W1: a VST3 effect can be keyed).
+function keyableDevices(list) {
+  const out = [];
+  const walk = (l) => { for (const d of l || []) { out.push(d); if (isRackKind(d.kind)) for (const c of subChains(d)) walk(c.devices); } };
   walk(list);
   return out;
 }
@@ -6945,7 +6967,10 @@ export function devicesMessage(devices, slots, ctx = {}) {
   const chains = flat.filter((d) => isChainRack(d.kind) && slots.slot(d.id) != null).map((r) => ({
     slot: slots.slot(r.id), chains: r.chains.length, returns: (r.returns || []).length, floats: chainLayoutFloats(r, order),
   }));
-  return { units, order: order(devices), racks, chains };
+  // W1: the sidechain each insert slot's plug-in hears (-1 none), sent while any is keyed.
+  // (Only with plug-ins in the chain; an emptied slot's key is let go of with its plug-in.)
+  const plugKeys = Array.from({ length: INSERTS }, (_, s) => keyed.indexOf(plugs.find((p) => p.slot === s)?.id));
+  return { units, order: order(devices), racks, chains, ...(plugs.length ? { plugKeys } : {}) };
 }
 
 // Which engine slot each device of one owner has: kept while the device lives, so a device keeps
