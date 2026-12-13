@@ -520,3 +520,81 @@ pub extern "C" fn lanes_group_above(lane: u32) -> i32 {
 pub extern "C" fn lanes_clip_lane(lane: i32) -> i32 {
     with_lanes(|l, _| l.clip_lane(lane as f64).map_or(-1, |x| x as i32))
 }
+
+// ---- The device registry (M29: the device commands, docs/song.md "Devices") ----
+//
+// The page hands in its registry's data once (`song_devices`, core/song-devices.js
+// deviceSchema) and answers its questions while a command runs: Rust calls the module's one
+// import, `env.song_device_ask(ptr, len)` (the question as JSON), and the page writes the
+// answer through `song_device_answer(len)` (room for it, which Rust then reads), returning 1
+// (0: no answer).
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn song_device_ask(ptr: *const u8, len: usize) -> u32;
+}
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn song_device_ask(_ptr: *const u8, _len: usize) -> u32 {
+    0
+}
+
+thread_local! {
+    static ANSWER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Room for the answer to the question being asked (`len` bytes), which the page then fills.
+#[no_mangle]
+pub extern "C" fn song_device_answer(len: usize) -> *mut u8 {
+    ANSWER.with(|a| {
+        let mut a = a.borrow_mut();
+        a.clear();
+        a.resize(len, 0);
+        a.as_mut_ptr()
+    })
+}
+
+struct PageRegistry(ripple_song::devices::Schema);
+
+impl ripple_song::devices::Registry for PageRegistry {
+    fn schema(&self) -> &ripple_song::devices::Schema {
+        &self.0
+    }
+    fn ask(&self, req: &Value) -> Result<Value, ripple_song::Error> {
+        let q = req.to_json();
+        // SAFETY: the page reads the question while the call lasts and writes the answer into
+        // song_device_answer's buffer.
+        let ok = unsafe { song_device_ask(q.as_ptr(), q.len()) };
+        if ok == 0 {
+            return Err(ripple_song::Error(
+                "the device registry gave no answer".into(),
+            ));
+        }
+        let text = ANSWER.with(|a| String::from_utf8(a.borrow().clone()).unwrap_or_default());
+        json::parse(&text).map_err(|e| {
+            ripple_song::Error(format!("the device registry's answer isn't JSON: {e}"))
+        })
+    }
+}
+
+/// Hands in the device registry's data (deviceSchema's JSON at ptr). 1, or 0 with why.
+///
+/// # Safety
+/// See `take_text`.
+#[no_mangle]
+pub unsafe extern "C" fn song_devices(ptr: *mut u8, len: usize) -> u32 {
+    let text = take_text(ptr, len);
+    let schema = json::parse(&text)
+        .map_err(|e| ripple_song::Error(e.to_string()))
+        .and_then(|v| ripple_song::devices::Schema::from_value(&v));
+    match schema {
+        Ok(s) => {
+            ripple_song::devices::set_registry(std::rc::Rc::new(PageRegistry(s)));
+            1
+        }
+        Err(e) => {
+            answer(&e.to_string());
+            0
+        }
+    }
+}

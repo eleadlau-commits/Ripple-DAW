@@ -19,6 +19,7 @@ pub mod json;
 
 pub mod cmd;
 pub mod command;
+pub mod devices;
 pub mod format;
 pub mod js;
 pub mod lite;

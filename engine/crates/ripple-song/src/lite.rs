@@ -1555,3 +1555,11 @@ fn seq_of(x: Option<&Value>, keep: bool) -> Option<Value> {
     }
     Some(Value::Obj(seq))
 }
+
+// ---- Helpers for other families (M29) ----
+
+/// How many tracks the song shows (lite.js tracksOf's count: at least MIN_TRACKS, and every
+/// lane in use). For the device commands (devices/owner.rs).
+pub fn track_count(tx: &Tx) -> usize {
+    routes(tx).0
+}
