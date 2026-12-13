@@ -11,9 +11,10 @@
 //        shape: MELD_LFO_SHAPES }, mods: four { source: MELD_SOURCES, target: MELD_TARGETS,
 //        amount -1..1 } }
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
+import generated, { settingsOf, layout, floatsOf, params, LISTS } from './generated/meld.js';
 
 // Saved by name, sent by index: new engines go at the end (meld.rs Engine::ALL).
-export const MELD_ENGINES = ['analog', 'fm', 'fold', 'harmonic', 'noise', 'swarm', 'sync', 'pd', 'formant', 'chord', 'string', 'modal', 'particle', 'bit', 'ring', 'sub', 'shapes'];
+export const MELD_ENGINES = LISTS['a.engine'];
 export const MELD_ENGINE_NAMES = {
   analog: 'Analog', fm: 'FM', fold: 'Fold', harmonic: 'Harmonic', noise: 'Noise', swarm: 'Swarm', sync: 'Sync',
   pd: 'Phase Dist', formant: 'Formant', chord: 'Chord', string: 'String', modal: 'Modal', particle: 'Particle',
@@ -36,11 +37,11 @@ export const MELD_MACROS = {
   sub: ['Sub', 'Width'], shapes: ['Shape', 'Skew'],
 };
 // What a matrix slot listens to and moves (meld.rs Source::ALL, Target::ALL).
-export const MELD_SOURCES = ['none', 'velocity', 'key', 'pressure', 'slide', 'bend', 'wheel', 'lfo', 'filterEnv', 'random'];
+export const MELD_SOURCES = LISTS['mods.0.source'];
 export const MELD_SOURCE_NAMES = { none: 'None', velocity: 'Velocity', key: 'Key', pressure: 'Pressure (MPE)', slide: 'Slide (MPE)', bend: 'Note bend (MPE)', wheel: 'Mod wheel', lfo: 'LFO', filterEnv: 'Filter env', random: 'Random' };
-export const MELD_TARGETS = ['none', 'a.macro1', 'a.macro2', 'b.macro1', 'b.macro2', 'a.level', 'b.level', 'cutoff', 'resonance', 'pitch', 'b.pitch', 'amp'];
+export const MELD_TARGETS = LISTS['mods.0.target'];
 export const MELD_TARGET_NAMES = { none: 'None', 'a.macro1': 'Osc 1 macro 1', 'a.macro2': 'Osc 1 macro 2', 'b.macro1': 'Osc 2 macro 1', 'b.macro2': 'Osc 2 macro 2', 'a.level': 'Osc 1 level', 'b.level': 'Osc 2 level', cutoff: 'Cutoff', resonance: 'Resonance', pitch: 'Pitch', 'b.pitch': 'Osc 2 pitch', amp: 'Level' };
-export const MELD_LFO_SHAPES = ['sine', 'triangle', 'saw', 'square', 'random'];
+export const MELD_LFO_SHAPES = LISTS['lfo.shape'];
 export const MELD_LFO_NAMES = { sine: 'Sine', triangle: 'Triangle', saw: 'Saw', square: 'Square', random: 'Random' };
 // The scales (meld.rs SCALES, the same keys and steps as core/lite.js SCALES).
 export const MELD_SCALES = {
@@ -53,84 +54,14 @@ export const MELD_SCALES = {
 export const MELD_SCALE_MODES = Object.keys(MELD_SCALES);
 export const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const ROOTS = NOTE_NAMES.map((_, i) => i);
-const MODS = [
-  { source: 'slide', target: 'cutoff', amount: 0.5 },
-  { source: 'pressure', target: 'a.macro2', amount: 0.3 },
-  { source: 'none', target: 'none', amount: 0 },
-  { source: 'none', target: 'none', amount: 0 },
-];
-const OSC_A = { engine: 'analog', macro1: 0.3, macro2: 0.5, tune: 0, fine: 0, level: 0.8 };
-const OSC_B = { engine: 'harmonic', macro1: 0.5, macro2: 0.3, tune: 12, fine: 4, level: 0.4 };
-
-function oscOf(x, d) {
-  return {
-    engine: pick(MELD_ENGINES, x?.engine, d.engine),
-    macro1: clamp(num(x?.macro1, d.macro1), 0, 1),
-    macro2: clamp(num(x?.macro2, d.macro2), 0, 1),
-    tune: clamp(num(x?.tune, d.tune), -24, 24),
-    fine: clamp(num(x?.fine, d.fine), -100, 100),
-    level: clamp(num(x?.level, d.level), 0, 1),
-  };
-}
-
-export function meldOf(x) {
-  return {
-    a: oscOf(x?.a, OSC_A),
-    b: oscOf(x?.b, OSC_B),
-    cutoff: clamp(num(x?.cutoff, 2500), 20, 20000),
-    resonance: clamp(num(x?.resonance, 0.2), 0, 1),
-    filterEnv: clamp(num(x?.filterEnv, 2), -8, 8),
-    key: clamp(num(x?.key, 0.5), 0, 1),
-    attack: clamp(num(x?.attack, 5), 0.1, 20000),
-    decay: clamp(num(x?.decay, 400), 1, 20000),
-    sustain: clamp(num(x?.sustain, 0.7), 0, 1),
-    release: clamp(num(x?.release, 400), 1, 20000),
-    fAttack: clamp(num(x?.fAttack, 2), 0.1, 20000),
-    fDecay: clamp(num(x?.fDecay, 400), 1, 20000),
-    velocity: clamp(num(x?.velocity, 0.5), 0, 1),
-    gain: clamp(num(x?.gain, -12), -60, 12),
-    scale: {
-      on: !!x?.scale?.on,
-      root: Math.round(clamp(num(x?.scale?.root, 0), 0, 11)),
-      mode: pick(MELD_SCALE_MODES, x?.scale?.mode, 'major'),
-    },
-    lfo: { rate: clamp(num(x?.lfo?.rate, 4), 0.01, 40), shape: pick(MELD_LFO_SHAPES, x?.lfo?.shape, 'sine') },
-    mods: MODS.map((d, i) => {
-      const m = Array.isArray(x?.mods) ? x.mods[i] : null;
-      return { source: pick(MELD_SOURCES, m?.source, d.source), target: pick(MELD_TARGETS, m?.target, d.target), amount: clamp(num(m?.amount, d.amount), -1, 1) };
-    }),
-  };
-}
-
-const OSC_FIELDS = ['macro1', 'macro2', 'tune', 'fine', 'level'];
-const REST = ['cutoff', 'resonance', 'filterEnv', 'key', 'attack', 'decay', 'sustain', 'release', 'fAttack', 'fDecay', 'velocity', 'gain'];
+// Its settings, numbers, parameters and presets are its manifest's (engine src/kinds/meld.rs).
+export const meldOf = settingsOf;
+// The defaults, for the knobs' resets.
+const { a: OSC_A, b: OSC_B, mods: MODS } = settingsOf({});
 // meld.rs MeldSettings::from_floats, and the same numbers as the device kind's layout.
-export const MELD_LAYOUT = [
-  ...['a', 'b'].flatMap((o) => [[`${o}.engine`, MELD_ENGINES], ...OSC_FIELDS.map((k) => `${o}.${k}`)]), ...REST,
-  'scale.on', 'scale.root', ['scale.mode', MELD_SCALE_MODES], 'lfo.rate', ['lfo.shape', MELD_LFO_SHAPES],
-  ...[0, 1, 2, 3].flatMap((i) => [[`mods.${i}.source`, MELD_SOURCES], [`mods.${i}.target`, MELD_TARGETS], `mods.${i}.amount`]),
-];
-export const meldFloats = (s) => [
-  ...['a', 'b'].flatMap((o) => [MELD_ENGINES.indexOf(s[o].engine), ...OSC_FIELDS.map((k) => s[o][k])]),
-  ...REST.map((k) => s[k]),
-  s.scale.on ? 1 : 0, s.scale.root, MELD_SCALE_MODES.indexOf(s.scale.mode), s.lfo.rate, MELD_LFO_SHAPES.indexOf(s.lfo.shape),
-  ...s.mods.flatMap((m) => [MELD_SOURCES.indexOf(m.source), MELD_TARGETS.indexOf(m.target), m.amount]),
-];
-export const MELD_PARAMS = [
-  ...['a', 'b'].flatMap((o, i) => [
-    kp(`${o}.macro1`, `Meld osc ${i + 1} macro 1`, 0, 1), kp(`${o}.macro2`, `Meld osc ${i + 1} macro 2`, 0, 1),
-    kp(`${o}.tune`, `Meld osc ${i + 1} tune`, -24, 24, 'st'), kp(`${o}.fine`, `Meld osc ${i + 1} fine`, -100, 100, 'ct'),
-    kp(`${o}.level`, `Meld osc ${i + 1} level`, 0, 1),
-  ]),
-  kp('cutoff', 'Meld cutoff', 20, 20000, 'Hz', true), kp('resonance', 'Meld resonance', 0, 1),
-  kp('filterEnv', 'Meld filter envelope', -8, 8, 'oct'), kp('key', 'Meld key tracking', 0, 1),
-  kp('attack', 'Meld attack', 0.1, 20000, 'ms', true), kp('decay', 'Meld decay', 1, 20000, 'ms', true),
-  kp('sustain', 'Meld sustain', 0, 1), kp('release', 'Meld release', 1, 20000, 'ms', true),
-  kp('fAttack', 'Meld filter attack', 0.1, 20000, 'ms', true), kp('fDecay', 'Meld filter decay', 1, 20000, 'ms', true),
-  kp('velocity', 'Meld velocity', 0, 1), kp('gain', 'Meld volume', -60, 12, 'dB'),
-  kp('lfo.rate', 'Meld LFO rate', 0.01, 40, 'Hz', true),
-  ...[0, 1, 2, 3].map((i) => kp(`mods.${i}.amount`, `Meld mod ${i + 1} amount`, -1, 1)),
-];
+export const MELD_LAYOUT = layout;
+export const meldFloats = floatsOf;
+export const MELD_PARAMS = params;
 
 // One cycle of an oscillator's wave at phase p (0..1), as meld.rs draws it (without its
 // band-limiting; noise as a fixed scribble): for the card's pictures.
@@ -362,13 +293,11 @@ export const MELD_PRESETS = [
 ];
 
 export default registerInstrument({
-  key: 'meld', name: 'Meld', code: 14, order: 12,
-  about: 'Two macro oscillators, each one of seventeen sound engines with two macro knobs, into a resonant low pass with its own envelope. A scale keeps the oscillators in key. A four-slot matrix lets MPE pressure, slide and note bend, or LFOs and envelopes, move the sound.',
-  of: (x) => meldOf(x),
-  floats: (s) => meldFloats(s),
+  ...generated,
+  order: 12,
   deep: ['a', 'b'],
-  device: { code: 108, layout: MELD_LAYOUT, params: MELD_PARAMS },
   card,
   presets: MELD_PRESETS,
-  tags: 'instrument meld synth macro oscillator fm fold wavefolder harmonic additive noise swarm supersaw sync phase distortion formant vowel chord string pluck modal bell particle bit crush ring sub shapes scale mpe matrix', presetId: 'fpmd', presetTags: 'meld synth preset',
+  presetId: 'fpmd',
+  presetTags: 'meld synth preset',
 });

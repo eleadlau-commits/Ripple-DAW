@@ -12,6 +12,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::instrument::InstrumentInfo;
@@ -21,9 +22,47 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 87;
 pub const FLOATS: usize = CHANNEL_EQ_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/channelEq.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 87,
+    key: "channelEq",
+    name: "Channel EQ",
+    role: crate::chain::Role::Audio,
+    about: "A quick console-style EQ: an 80 Hz high pass, a low shelf at 100 Hz, a sweepable mid bell and a high shelf at 8 kHz, then an output gain. The mid narrows as you boost it. Use it for fast tone fixes on a track.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::flag("highPass", "High Pass", false),
+        Field::linear("low", "Low", -15.0, 15.0, 0.0, "dB")
+            .param("Channel EQ low"),
+        Field::linear("mid", "Mid", -12.0, 12.0, 0.0, "dB")
+            .param("Channel EQ mid"),
+        Field::log("midFreq", "Mid freq", 120.0, 7500.0, 1000.0, "Hz")
+            .param("Channel EQ mid freq"),
+        Field::linear("high", "High", -15.0, 15.0, 0.0, "dB")
+            .param("Channel EQ high"),
+        Field::linear("output", "Output", -12.0, 12.0, 0.0, "dB")
+            .param("Channel EQ output"),
+    ],
+    presets: &[
+        ("Vocal Clean", &[("highPass", Value::Flag(true)), ("low", Value::Num(-2.0)), ("mid", Value::Num(-3.0)), ("midFreq", Value::Num(350.0)), ("high", Value::Num(3.0))]),
+        ("Kick Weight", &[("low", Value::Num(6.0)), ("mid", Value::Num(-4.0)), ("midFreq", Value::Num(400.0))]),
+        ("Bright Guitar", &[("highPass", Value::Flag(true)), ("mid", Value::Num(2.0)), ("midFreq", Value::Num(2500.0)), ("high", Value::Num(4.0))]),
+        ("Dark Pad", &[("high", Value::Num(-10.0))]),
+        ("Telephone", &[("highPass", Value::Flag(true)), ("low", Value::Num(-15.0)), ("mid", Value::Num(9.0)), ("midFreq", Value::Num(1500.0)), ("high", Value::Num(-15.0))]),
+    ],
+    check: Check {
+        card: "channel-eq",
+        heard: &[("output", Value::Num(-12.0))],
+    },
+    round_trip: Some(|v| ChannelEqSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "channelEq", FLOATS, Role::Audio, |m| {
     Box::new(ChannelEqUnit(ChannelEq::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Channel EQ (high pass, every band moved)", || {
     ChannelEqSettings {
         high_pass: true,

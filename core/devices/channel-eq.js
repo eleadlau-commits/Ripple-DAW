@@ -6,23 +6,14 @@
 // Sources (published; no code copied): R. Bristow-Johnson, "Audio EQ Cookbook"; D. Self, Small
 // Signal Audio Design (proportional Q). See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/channelEq.js';
 
 const FS = 48000;
 
 // ---- Settings ----
 
-export function channelEqOf(x) {
-  return {
-    on: x?.on !== false,
-    highPass: !!x?.highPass,
-    low: clamp(num(x?.low, 0), -15, 15),
-    mid: clamp(num(x?.mid, 0), -12, 12),
-    midFreq: clamp(num(x?.midFreq, 1000), 120, 7500),
-    high: clamp(num(x?.high, 0), -15, 15),
-    output: clamp(num(x?.output, 0), -12, 12),
-  };
-}
+export const channelEqOf = settingsOf;
 
 // ---- Its picture as numbers (channel_eq.rs sections, cookbook biquads) ----
 
@@ -100,24 +91,6 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 }
 
 export default registerDevice({
-  key: 'channelEq',
-  about: 'A quick console-style EQ: an 80 Hz high pass, a low shelf at 100 Hz, a sweepable mid bell and a high shelf at 8 kHz, then an output gain. The mid narrows as you boost it. Use it for fast tone fixes on a track.',
-  kind: {
-    code: 87, name: 'Channel EQ', role: 'audio', settings: (x) => channelEqOf(x),
-    // ChannelEqSettings::from_floats order.
-    layout: ['on', 'highPass', 'low', 'mid', 'midFreq', 'high', 'output'],
-    params: [
-      kp('low', 'Channel EQ low', -15, 15, 'dB'), kp('mid', 'Channel EQ mid', -12, 12, 'dB'), kp('midFreq', 'Channel EQ mid freq', 120, 7500, 'Hz', true),
-      kp('high', 'Channel EQ high', -15, 15, 'dB'), kp('output', 'Channel EQ output', -12, 12, 'dB'),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'channel-eq', heard: { output: -12 } },
-  presets: [
-    ['Vocal Clean', { highPass: true, low: -2, mid: -3, midFreq: 350, high: 3 }],
-    ['Kick Weight', { low: 6, mid: -4, midFreq: 400 }],
-    ['Bright Guitar', { highPass: true, mid: 2, midFreq: 2500, high: 4 }],
-    ['Dark Pad', { high: -10 }],
-    ['Telephone', { highPass: true, low: -15, mid: 9, midFreq: 1500, high: -15 }],
-  ],
 });

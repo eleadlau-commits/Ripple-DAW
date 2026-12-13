@@ -10,6 +10,7 @@
 //! documentation describes it, and the MIDI Association's "MIDI Polyphonic Expression" 1.0
 //! specification (2018) for what the three dimensions are (no code).
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::kinds::expression_control::{shape, ModOut};
@@ -22,9 +23,52 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 43;
 pub const FLOATS: usize = MPE_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/mpeControl.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 43,
+    key: "mpeControl",
+    name: "MPE Control",
+    role: crate::chain::Role::Midi,
+    about: "Reshapes each note’s own expression on its way to the instrument: a curve and a range for MPE pressure and slide, and a scale for each note’s bend. It is also a modulator: the latest note’s expression can move mapped controls or send a CC.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("pressCurve", "Pressure curve", -1.0, 1.0, 0.0, "")
+            .param("MPE Control pressure curve"),
+        Field::linear("pressMin", "Pressure min", 0.0, 1.0, 0.0, "%")
+            .param("MPE Control pressure min"),
+        Field::linear("pressMax", "Pressure max", 0.0, 1.0, 1.0, "%")
+            .param("MPE Control pressure max"),
+        Field::linear("slideCurve", "Slide curve", -1.0, 1.0, 0.0, "")
+            .param("MPE Control slide curve"),
+        Field::linear("slideMin", "Slide min", 0.0, 1.0, 0.0, "%")
+            .param("MPE Control slide min"),
+        Field::linear("slideMax", "Slide max", 0.0, 1.0, 1.0, "%")
+            .param("MPE Control slide max"),
+        Field::linear("bend", "Bend", -2.0, 2.0, 1.0, "")
+            .param("MPE Control bend"),
+        Field::choice("source", "Source", &["pressure", "slide", "bend"], 1),
+        Field::linear("smooth", "Smooth", 0.0, 2000.0, 10.0, ""),
+        Field::int("cc", "Cc", 0.0, 127.0, 0.0),
+    ],
+    presets: &[
+        ("Gentle Pressure", &[("pressCurve", Value::Num(-0.5))]),
+        ("Slide Half Range", &[("slideMin", Value::Num(0.25)), ("slideMax", Value::Num(0.75))]),
+        ("No Bend", &[("bend", Value::Num(0.0))]),
+        ("Inverted Slide", &[("slideMin", Value::Num(1.0)), ("slideMax", Value::Num(0.0))]),
+    ],
+    check: Check {
+        card: "mpe-control",
+        heard: &[],
+    },
+    round_trip: Some(|v| MpeSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "mpeControl", FLOATS, Role::Midi, |m| {
     Box::new(MpeControlUnit::at_rate(m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

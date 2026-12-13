@@ -7,33 +7,13 @@
 // Sources (published; no code copied): R. Bristow-Johnson, "Audio EQ Cookbook"; D. Self, Small
 // Signal Audio Design (proportional Q). See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/consoleEq.js';
 import { biquad, responseDb, fmtDb as db, fmtHz as hz, fmtPct as pct } from './classic-math.js';
 
 // ---- Settings ----
 
-export function consoleEqOf(x) {
-  return {
-    on: x?.on !== false,
-    highPass: !!x?.highPass,
-    hpFreq: clamp(num(x?.hpFreq, 80), 20, 400),
-    lpFreq: clamp(num(x?.lpFreq, 20000), 3000, 20000),
-    low: clamp(num(x?.low, 0), -16, 16),
-    lowFreq: clamp(num(x?.lowFreq, 100), 30, 450),
-    lowBell: !!x?.lowBell,
-    lowMid: clamp(num(x?.lowMid, 0), -16, 16),
-    lowMidFreq: clamp(num(x?.lowMidFreq, 600), 200, 2500),
-    lowMidQ: clamp(num(x?.lowMidQ, 1), 0.4, 4),
-    highMid: clamp(num(x?.highMid, 0), -16, 16),
-    highMidFreq: clamp(num(x?.highMidFreq, 2500), 600, 7000),
-    highMidQ: clamp(num(x?.highMidQ, 1), 0.4, 4),
-    high: clamp(num(x?.high, 0), -16, 16),
-    highFreq: clamp(num(x?.highFreq, 8000), 1500, 16000),
-    highBell: !!x?.highBell,
-    drive: clamp(num(x?.drive, 0), 0, 1),
-    output: clamp(num(x?.output, 0), -18, 18),
-  };
-}
+export const consoleEqOf = settingsOf;
 
 // ---- Its picture as numbers (console_eq.rs sections) ----
 
@@ -94,31 +74,6 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 }
 
 export default registerDevice({
-  key: 'consoleEq',
-  about: 'A large British console’s channel EQ: high and low pass, low and high bands that are shelves or bells, and two sweepable mids that narrow as you boost. Its class A drive warms the sound with mostly even harmonics, and an output gain sets the level.',
-  kind: {
-    code: 122, name: 'Console EQ', role: 'audio', settings: (x) => consoleEqOf(x),
-    // ConsoleEqSettings::from_floats order.
-    layout: ['on', 'highPass', 'hpFreq', 'lpFreq', 'low', 'lowFreq', 'lowBell', 'lowMid', 'lowMidFreq', 'lowMidQ', 'highMid', 'highMidFreq', 'highMidQ', 'high', 'highFreq', 'highBell', 'drive', 'output'],
-    params: [
-      kp('low', 'Console EQ low', -16, 16, 'dB'), kp('lowFreq', 'Console EQ low freq', 30, 450, 'Hz', true),
-      kp('lowMid', 'Console EQ low mid', -16, 16, 'dB'), kp('lowMidFreq', 'Console EQ low mid freq', 200, 2500, 'Hz', true),
-      kp('highMid', 'Console EQ high mid', -16, 16, 'dB'), kp('highMidFreq', 'Console EQ high mid freq', 600, 7000, 'Hz', true),
-      kp('high', 'Console EQ high', -16, 16, 'dB'), kp('highFreq', 'Console EQ high freq', 1500, 16000, 'Hz', true),
-      kp('hpFreq', 'Console EQ high pass', 20, 400, 'Hz', true), kp('lpFreq', 'Console EQ low pass', 3000, 20000, 'Hz', true),
-      kp('drive', 'Console EQ drive', 0, 1), kp('output', 'Console EQ output', -18, 18, 'dB'),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'console-eq', heard: { output: -18 } },
-  presets: [
-    ['Vocal Presence', { highPass: true, hpFreq: 90, lowMid: -3, lowMidFreq: 300, highMid: 3, highMidFreq: 3500, high: 2, highFreq: 10000 }],
-    ['Kick Punch', { low: 5, lowFreq: 60, lowBell: true, lowMid: -5, lowMidFreq: 400, highMid: 3, highMidFreq: 3500 }],
-    ['Snare Crack', { highPass: true, hpFreq: 70, low: 2, lowFreq: 200, lowBell: true, lowMid: -3, lowMidFreq: 700, high: 4, highFreq: 6000 }],
-    ['Acoustic Air', { highPass: true, hpFreq: 60, lowMid: -2, lowMidFreq: 250, high: 3, highFreq: 12000 }],
-    ['Driven Bus', { drive: 0.6, low: 1.5, high: 1.5, output: -2 }],
-    ['Class A Drive', { drive: 0.75, output: -3 }],
-    ['Warm Console', { drive: 0.35, low: 1, lowFreq: 100, high: 1, highFreq: 12000 }],
-    ['Lo-Fi Band', { highPass: true, hpFreq: 300, lpFreq: 4000, highMid: 4, highMidFreq: 1800, drive: 0.5 }],
-  ],
 });

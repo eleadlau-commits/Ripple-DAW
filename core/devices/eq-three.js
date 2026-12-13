@@ -7,29 +7,17 @@
 // noncoincident drivers", JAES 24(1), 1976; D. Self, The Design of Active Crossovers (2011). See
 // THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/eqThree.js';
 
-export const EQ3_SLOPES = ['24', '48'];
+export const EQ3_SLOPES = LISTS.slope;
 // A gain at or below this is off (eq_three.rs KILL_DB).
 export const EQ3_KILL = -70;
 
 // ---- Settings ----
 
 const gain = (v) => clamp(num(v, 0), EQ3_KILL, 6);
-export function eqThreeOf(x) {
-  return {
-    on: x?.on !== false,
-    low: gain(x?.low),
-    mid: gain(x?.mid),
-    high: gain(x?.high),
-    freqLow: clamp(num(x?.freqLow, 250), 50, 5000),
-    freqHigh: clamp(num(x?.freqHigh, 2500), 200, 18000),
-    lowOn: x?.lowOn !== false,
-    midOn: x?.midOn !== false,
-    highOn: x?.highOn !== false,
-    slope: pick(EQ3_SLOPES, String(x?.slope ?? '24'), '24'),
-  };
-}
+export const eqThreeOf = settingsOf;
 
 // ---- Its picture as numbers ----
 
@@ -92,24 +80,6 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on,
 }
 
 export default registerDevice({
-  key: 'eqThree',
-  about: 'A DJ-style EQ with three bands: low, mid and high. Each band goes from fully off (a kill) to +6 dB and has its own switch. The crossovers set where the bands meet, at 24 or 48 dB per octave.',
-  kind: {
-    code: 88, name: 'EQ Three', role: 'audio', settings: (x) => eqThreeOf(x),
-    // EqThreeSettings::from_floats order; the slope goes as 0 (24 dB) or 1 (48 dB).
-    layout: ['on', 'low', 'mid', 'high', 'freqLow', 'freqHigh', 'lowOn', 'midOn', 'highOn', ['slope', EQ3_SLOPES]],
-    params: [
-      kp('low', 'EQ Three low', EQ3_KILL, 6, 'dB'), kp('mid', 'EQ Three mid', EQ3_KILL, 6, 'dB'), kp('high', 'EQ Three high', EQ3_KILL, 6, 'dB'),
-      kp('freqLow', 'EQ Three low freq', 50, 5000, 'Hz', true), kp('freqHigh', 'EQ Three high freq', 200, 18000, 'Hz', true),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'eq-three', heard: { low: EQ3_KILL, mid: EQ3_KILL } },
-  presets: [
-    ['Kill Lows', { low: EQ3_KILL, slope: '48' }],
-    ['Kill Mids', { mid: EQ3_KILL }],
-    ['Kill Highs', { high: EQ3_KILL }],
-    ['Bass Only', { mid: EQ3_KILL, high: EQ3_KILL, slope: '48' }],
-    ['Warm Lift', { low: 3, high: -2 }],
-  ],
 });

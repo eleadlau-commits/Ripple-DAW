@@ -15,7 +15,8 @@
 // Sources (published; no code copied): Ableton's public Live 12 manual ("External Audio
 // Effect", "External Instrument"); m-sequences: Golomb, Shift Register Sequences (1967).
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num, clamp, pick } from './registry.js';
+import generated, { settingsOf } from './generated/externalFx.js';
 import { cardOf, db, pct } from './kit6.js';
 
 export const SR = 48000;
@@ -96,16 +97,15 @@ export function pingReport(result) {
 // The device's meter in the desktop app's status (null in the browser or before one shows).
 export const meterOf = (status, key) => status?.external?.meters?.find((m) => m.key === key) ?? null;
 
+// The interface's channels (named, or null) and the unit its latency shows in are the page's
+// own; the rest are the manifest's fields.
 export function externalFxOf(x) {
+  const s = settingsOf(x);
   return {
-    on: x?.on !== false,
+    on: s.on,
     audioTo: choiceOf(x?.audioTo ?? null),
     audioFrom: choiceOf(x?.audioFrom ?? null),
-    gainOut: clamp(num(x?.gainOut, 0), GAIN_MIN, GAIN_MAX),
-    gainIn: clamp(num(x?.gainIn, 0), GAIN_MIN, GAIN_MAX),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-    invert: !!x?.invert,
-    latency: latencyOf(x?.latency),
+    ...s,
     latencyUnit: pick(LATENCY_UNITS, x?.latencyUnit, 'ms'),
   };
 }
@@ -262,26 +262,11 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'externalFx',
-  about: 'Sends the track’s sound out of your audio interface to a hardware effect and brings it back through the interface’s inputs. Set the gain each way, Dry/Wet and phase. Ping measures the round trip so delay compensation keeps the hardware in time. It works in the desktop app; in the browser the sound passes through.',
+  ...generated,
   kind: {
-    code: 69, name: 'External Audio Effect', role: 'audio', settings: (x) => externalFxOf(x),
-    // ExternalFxSettings::from_floats order (the choices, the ping and the key from `floats`).
-    layout: ['on', 'audioTo', 'audioTo', 'audioFrom', 'audioFrom', 'gainOut', 'gainIn', 'mix', 'invert', 'latency', 'id', 'id'],
-    params: [
-      kp('gainOut', 'External Audio Effect gain out', GAIN_MIN, GAIN_MAX, 'dB'),
-      kp('gainIn', 'External Audio Effect gain in', GAIN_MIN, GAIN_MAX, 'dB'),
-      kp('mix', 'External Audio Effect dry/wet', 0, 1),
-    ],
+    ...generated.kind,
+    settings: (x) => externalFxOf(x),
     floats: (d) => externalFxFloats(externalFxOf(d), d.uid || d.id),
   },
   card,
-  // The browser passes the sound through (late by its latency, 0 here), so check-lite only
-  // adds it, shows its card and takes it away.
-  check: { card: 'external-fx' },
-  presets: [
-    ['Outboard Compressor (3/4)', { audioTo: '3/4', audioFrom: '3/4' }],
-    ['Guitar Pedal (mono 3)', { audioTo: '3', audioFrom: '3', gainOut: -12, gainIn: 6 }],
-    ['Spring Reverb Send (50%)', { audioTo: '3/4', audioFrom: '3/4', mix: 0.5 }],
-  ],
 });

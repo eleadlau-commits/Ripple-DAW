@@ -6,16 +6,14 @@
 //
 //   cvEnvFollower { the Envelope Follower's fields (gain dB, rise, fall ms, amount, invert,
 //     maps), level (V), cvOffset (V), out }
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/cvEnvFollower.js';
 import { envFollowerOf } from '../sound4.js';
-import { channelOf, channelPick, volts, ms, pct, desktopNote, reading, boardSlot, lay } from './cv-card.js';
+import { channelPick, volts, ms, pct, desktopNote, reading, boardSlot, lay } from './cv-card.js';
 
-export function cvFollowerOf(x) {
-  return {
-    ...envFollowerOf(x), on: x?.on !== false,
-    level: clamp(num(x?.level, 5), 0, 10), cvOffset: clamp(num(x?.cvOffset, 0), -10, 10), out: channelOf(x?.out),
-  };
-}
+// The modulator's own settings and mappings (sound4.js envFollowerOf, shared with the legacy one), then
+// the manifest's fields.
+export const cvFollowerOf = (x) => ({ ...envFollowerOf(x), ...settingsOf(x) });
 
 // The voltage for a level heard (linear, before its gain; cv_follower.rs).
 export function cvFollowerVolts(s, level) {
@@ -44,24 +42,11 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'cvEnvFollower',
-  about: 'Follows how loud the track is and sends it to an interface output as a control voltage. Rise and Fall set how quickly it follows. The sound passes on untouched, and the value can also move mapped controls. Desktop app only.',
+  ...generated,
   kind: {
-    code: 116, name: 'CV Envelope Follower', role: 'audio', modulator: true, settings: (x) => cvFollowerOf(x),
-    // CvFollowerSettings::from_floats order; the board slot last.
-    layout: ['on', 'gain', 'rise', 'fall', 'amount', 'invert', 'level', 'cvOffset', 'out'],
-    params: [
-      kp('gain', 'CV Envelope Follower gain', -24, 24, 'dB'), kp('rise', 'CV Envelope Follower rise', 0.1, 1000, 'ms', true),
-      kp('fall', 'CV Envelope Follower fall', 1, 5000, 'ms', true), kp('level', 'CV Envelope Follower level', 0, 10, 'V'),
-      kp('cvOffset', 'CV Envelope Follower offset', -10, 10, 'V'),
-    ],
+    ...generated.kind,
+    settings: (x) => cvFollowerOf(x),
     floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
-  check: { card: 'cv-follower' },
-  presets: [
-    ['Drum Follower', { rise: 1, fall: 80, gain: 6, out: 3 }],
-    ['Slow Swell', { rise: 300, fall: 1500, out: 3 }],
-    ['Ducking CV', { invert: true, rise: 5, fall: 250, out: 3 }],
-  ],
 });

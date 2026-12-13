@@ -6,28 +6,19 @@
 //
 // Sources: the "Expression Control" section of Ableton's public Live 12 manual (no code).
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/expressionControl.js';
 import { modMapsOf } from '../sound4.js';
 import { cardOf, drawCurve, pct, ms, ccName, signed } from './kit6.js';
 
-export const EXPRESSION_SOURCES = ['velocity', 'modwheel', 'bend', 'pressure', 'key', 'random', 'slide', 'expression', 'sustain'];
+export const EXPRESSION_SOURCES = LISTS.source;
 const SOURCE_NAMES = {
   velocity: 'Velocity', modwheel: 'Mod Wheel', bend: 'Pitch Bend', pressure: 'Pressure', key: 'Key',
   random: 'Random', slide: 'Slide', expression: 'Expression', sustain: 'Sustain',
 };
 
-export function expressionControlOf(x) {
-  return {
-    on: x?.on !== false,
-    source: pick(EXPRESSION_SOURCES, x?.source, 'velocity'),
-    curve: clamp(num(x?.curve, 0), -1, 1),
-    min: clamp(num(x?.min, 0), 0, 1),
-    max: clamp(num(x?.max, 1), 0, 1),
-    smooth: clamp(num(x?.smooth, 20), 0, 2000),
-    cc: Math.round(clamp(num(x?.cc, 0), 0, 127)),
-    maps: modMapsOf(x?.maps),
-  };
-}
+// The manifest's fields, and the modulator's mappings (the page's own list).
+export const expressionControlOf = (x) => ({ ...settingsOf(x), maps: modMapsOf(x?.maps) });
 
 // A source's 0..1 shaped by `curve` and held to min..max (expression_control.rs shape).
 export function expressionShape(v, curve, min, max) {
@@ -51,20 +42,10 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'expressionControl',
-  about: 'Turns what you play into a value that moves other controls: velocity, mod wheel, pitch bend, pressure, the key, a random value per note, slide, expression or sustain. A curve shapes it and Min and Max hold it in range. It can also send a CC; the notes pass through.',
+  ...generated,
   kind: {
-    code: 44, name: 'Expression Control', role: 'midi', modulator: true, settings: (x) => expressionControlOf(x),
-    // ExprSettings::from_floats order.
-    layout: ['on', ['source', EXPRESSION_SOURCES], 'curve', 'min', 'max', 'smooth', 'cc'],
-    params: [kp('curve', 'Expression Control curve', -1, 1), kp('min', 'Expression Control min', 0, 1), kp('max', 'Expression Control max', 0, 1)],
+    ...generated.kind,
+    settings: (x) => expressionControlOf(x),
   },
   card,
-  check: { card: 'expression-control' },
-  presets: [
-    ['Velocity to Brightness', { source: 'velocity', curve: 0.3 }],
-    ['Mod Wheel Soft', { source: 'modwheel', curve: -0.4, smooth: 60 }],
-    ['Random Per Note', { source: 'random', min: 0.2, max: 0.8 }],
-    ['Key Tracking', { source: 'key' }],
-  ],
 });

@@ -12,6 +12,7 @@
 // holder gives the engine (the holder's numbers are laid over the instrument's).
 
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
+import generated from './generated/externalInstrument.js';
 import {
   GAIN_MIN, GAIN_MAX, LATENCY_UNITS, askPing, choiceOf, channelFloats, channelSelect, keyOf, keyFloats,
   latencyOf, latencyRow, nextPing, peakBar, watchMeter,
@@ -118,19 +119,19 @@ function card(kit) {
 }
 
 export default registerInstrument({
-  key: FIELD, name: 'External Instrument', short: 'External', code: 18, order: 40,
-  about: 'Plays a hardware synth from the track: notes and controllers go out over USB MIDI, and its sound comes back through the audio interface’s inputs. Ping times a note’s round trip so delay compensation keeps it in time. It plays in the desktop app only.',
+  ...generated,
+  short: 'External',
+  order: 40,
   of: (x) => externalInstrumentOf(x),
   // (With a device's id, the key its holder gives: instruments.test.mjs compares the two.)
   floats: (s, id) => externalInstrumentFloats(s, id),
+  card,
+  desktop: true,
+  presetId: 'fpei',
+  presetTags: 'external instrument preset',
   device: {
-    code: 112, layout: EXTERNAL_INSTRUMENT_LAYOUT,
-    params: [kp('gain', 'External Instrument gain', GAIN_MIN, GAIN_MAX, 'dB')],
+    ...generated.device,
     // The holder's numbers are the instrument's, with the key of the device's id.
     floats: (dv) => externalInstrumentFloats(externalInstrumentOf(dv), dv.uid || dv.id),
   },
-  card,
-  desktop: true,
-  tags: 'instrument external hardware synth midi out outboard', presetId: 'fpei', presetTags: 'external instrument preset',
-  presets: [['Hardware Synth (3/4, channel 1)', { audioFrom: '3/4', channel: 1 }]],
 });

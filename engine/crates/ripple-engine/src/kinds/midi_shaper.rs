@@ -10,6 +10,7 @@
 //! Sources: the behaviour follows the "MIDI Shaper" section of Ableton's public Live 12 manual
 //! (no code); the curve is a piecewise-linear breakpoint envelope ([`shape_at`]).
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::effects::synced_phase;
 use crate::instrument::InstrumentInfo;
@@ -22,9 +23,42 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 38;
 pub const FLOATS: usize = MIDI_SHAPER_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/midiShaper.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 38,
+    key: "midiShaper",
+    name: "MIDI Shaper",
+    role: crate::chain::Role::Midi,
+    about: "A MIDI effect that draws a shape over time and uses it to move other controls. It runs free, starts again with each note, or plays once per note. Map it to any parameter on the track, or send it to the instrument as a MIDI CC. The notes pass through.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("sync", "Sync", true).saved(Saved::Truthy),
+        Field::log("rate", "Rate", 0.01, 40.0, 1.0, "Hz")
+            .param("MIDI Shaper rate"),
+        Field::linear("beats", "Beats", 0.0625, 64.0, 4.0, ""),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "%")
+            .param("MIDI Shaper amount"),
+        Field::linear("offset", "Phase", 0.0, 1.0, 0.0, "%")
+            .param("MIDI Shaper phase"),
+        Field::linear("count", "Count", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("smooth", "Smooth", 0.0, 1.0, 0.0, ""),
+        Field::choice("trigger", "Trigger", &["free", "retrigger", "oneShot"], 1),
+        Field::int("cc", "Cc", 0.0, 127.0, 0.0),
+    ],
+    check: Check {
+        card: "midi-shaper",
+        heard: &[],
+    },
+    // No round trip: the page's `floats` puts the drawn points (the shaper's numbers past
+    // `smooth`) between these fields and the last ones, so the layout is not the struct's order.
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiShaper", FLOATS, Role::Midi, |m| {
     Box::new(MidiShaperUnit::at_rate(m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

@@ -7,28 +7,16 @@
 // Smith, "Simplified, physically-informed models of distortion and overdrive guitar effects
 // pedals", DAFx-07). See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/clipper.js';
 
-export const CLIP_CURVES = ['hard', 'soft', 'analog'];
-export const CLIP_OVERSAMPLE = [1, 2, 4];
+export const CLIP_CURVES = LISTS.curve;
+export const CLIP_OVERSAMPLE = LISTS.oversample;
 export const CLIPPER_FLOATS = 9;
 
 // ---- Settings: the saved fields, each held to its range ----
 
-export function clipperOf(x) {
-  return {
-    on: x?.on !== false,
-    curve: pick(CLIP_CURVES, x?.curve, 'soft'),
-    softness: clamp(num(x?.softness, 0.3), 0, 1),
-    input: clamp(num(x?.input, 0), -24, 36),
-    ceiling: clamp(num(x?.ceiling, -0.3), -36, 0),
-    output: clamp(num(x?.output, 0), -36, 12),
-    oversample: pick(CLIP_OVERSAMPLE, num(x?.oversample, 2), 2),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-    // Live 13's Delta: hear only what the clipping takes away.
-    delta: !!x?.delta,
-  };
-}
+export const clipperOf = settingsOf;
 
 // ---- Its picture as numbers ----
 
@@ -88,23 +76,6 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 }
 
 export default registerDevice({
-  key: 'clipper',
-  about: 'Holds peaks under a ceiling. Hard cuts them flat, Soft rounds them off, and Analog adds a slightly uneven curve. Oversampling keeps the clipping from adding harsh, unrelated tones. Input and Output set the levels, and Dry/Wet blends in the untouched sound.',
-  kind: {
-    code: 91, name: 'Clipper', role: 'audio', settings: (x) => clipperOf(x),
-    // ClipperSettings::from_floats order; the oversampling goes as its factor (1, 2, 4), Delta
-    // last.
-    layout: ['on', ['curve', CLIP_CURVES], 'softness', 'input', 'ceiling', 'output', 'oversample', 'mix', 'delta'],
-    params: [kp('input', 'Clipper input', -24, 36, 'dB'), kp('ceiling', 'Clipper ceiling', -36, 0, 'dB'), kp('output', 'Clipper output', -36, 12, 'dB'), kp('softness', 'Clipper softness', 0, 1), kp('mix', 'Clipper dry/wet', 0, 1)],
-  },
+  ...generated,
   card,
-  check: { card: 'clipper', heard: { ceiling: -24, curve: 'hard' } },
-  presets: [
-    ['Hard Ceiling', { curve: 'hard', ceiling: -1, oversample: 4 }],
-    ['Gentle Round', { curve: 'soft', softness: 0.7, input: 3 }],
-    ['Drum Smash', { curve: 'hard', input: 9, ceiling: -0.5, output: -3, oversample: 4 }],
-    ['Warm Analog', { curve: 'analog', softness: 0.8, input: 6, output: -2 }],
-    ['Parallel Bite', { curve: 'hard', input: 12, mix: 0.4 }],
-    ['Delta Listen', { curve: 'hard', input: 6, ceiling: -6, delta: true }],
-  ],
 });

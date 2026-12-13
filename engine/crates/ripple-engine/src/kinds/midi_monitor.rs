@@ -10,6 +10,7 @@
 //! controller value 0..1, bend −1..1, a note's bend in semitones), MPE channel plus one (0:
 //! none), the song's beat, the clock in ms.
 
+use ripple_device_sdk::{Check, Field, Manifest};
 use super::cv_io::{board_get, board_slot, board_write, BOARD_WORDS};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
@@ -22,9 +23,28 @@ pub const FLOATS: usize = 2;
 pub const WORDS: usize = 6;
 pub const ENTRIES: usize = (BOARD_WORDS - 1) / WORDS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/midiMonitor.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 46,
+    key: "midiMonitor",
+    name: "MIDI Monitor",
+    role: crate::chain::Role::Midi,
+    about: "Shows the MIDI that reaches it, newest first, with the time and bar.beat: notes, controllers, pitch bend and pressure, and MPE’s per-note messages by channel. Everything passes through unchanged. Freeze holds the list and Clear empties it.",
+    fields: &[
+        Field::flag("on", "On", true),
+    ],
+    check: Check {
+        card: "midi-monitor",
+        heard: &[],
+    },
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiMonitor", FLOATS, Role::Midi, |m| {
     Box::new(MidiMonitorUnit::at_rate(m.sample_rate))
-})];
+})
+.manifest(&MANIFEST)];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 /// An event's kind on the board: 0 a note-off, 1 a note-on, 2 a controller, 3 pitch bend,

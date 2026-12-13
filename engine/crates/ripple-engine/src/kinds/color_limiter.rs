@@ -18,6 +18,7 @@
 //!
 //! Everything is made with the device; nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::fx::{db_to_gain, gain_to_db};
@@ -30,9 +31,48 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 75;
 pub const FLOATS: usize = COLOR_LIMITER_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/colorLimiter.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 75,
+    key: "colorLimiter",
+    name: "Color Limiter",
+    role: crate::chain::Role::Audio,
+    about: "A look-ahead limiter with character. Gain pushes the sound into the Ceiling, Saturation rounds the peaks before the limiter catches them, and Color picks which end of the spectrum breaks up first.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("gain", "Gain", 0.0, 24.0, 0.0, "dB")
+            .param("Color Limiter gain"),
+        Field::linear("ceiling", "Ceiling", -24.0, 0.0, -0.3, "dB")
+            .param("Color Limiter ceiling"),
+        Field::log("release", "Release", 1.0, 1000.0, 80.0, "ms")
+            .param("Color Limiter release"),
+        Field::int("lookahead", "Lookahead", 0.0, 2.0, 1.0),
+        Field::linear("saturation", "Saturation", 0.0, 1.0, 0.3, "%")
+            .param("Color Limiter saturation"),
+        Field::linear("color", "Color", -1.0, 1.0, 0.0, "")
+            .param("Color Limiter color"),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Color Limiter dry/wet"),
+    ],
+    presets: &[
+        ("Loud and Warm", &[("gain", Value::Num(6.0)), ("saturation", Value::Num(0.5)), ("color", Value::Num(-0.3))]),
+        ("Bright Squash", &[("gain", Value::Num(10.0)), ("saturation", Value::Num(0.7)), ("color", Value::Num(0.5)), ("release", Value::Num(40.0))]),
+        ("Clean Ceiling", &[("gain", Value::Num(3.0)), ("saturation", Value::Num(0.0)), ("lookahead", Value::Num(2.0))]),
+        ("Drum Smash", &[("gain", Value::Num(14.0)), ("release", Value::Num(20.0)), ("saturation", Value::Num(0.6)), ("mix", Value::Num(0.6))]),
+    ],
+    check: Check {
+        card: "color-limiter",
+        heard: &[("ceiling", Value::Num(-24.0))],
+    },
+    round_trip: Some(|v| ColorLimiterSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "colorLimiter", FLOATS, Role::Audio, |m| {
     Box::new(ColorLimiterUnit(ColorLimiter::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Color Limiter (+12 dB, saturated, bright)", || {
     ColorLimiterSettings {
         gain_db: 12.0,

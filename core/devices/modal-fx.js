@@ -3,7 +3,8 @@
 // Rings' modal resonator, MIT), heard in stereo through its odd and even modes. Its settings,
 // pictures' arithmetic and presets live in core/drumsynth.js beside the Mallet instrument's,
 // which plays the same bank.
-import { registerDevice, kp } from './registry.js';
+import { registerDevice } from './registry.js';
+import generated from './generated/modalFx.js';
 import * as D from '../drumsynth.js';
 import { noteName } from '../notes.js';
 
@@ -43,20 +44,4 @@ function card({ device, fxKit, scope, grid, group, card: lay, on }) {
   };
 }
 
-export default registerDevice({
-  key: 'modalFx',
-  about: 'Lets any sound strike a bank of up to 64 resonating modes, shaped like a string, a beam, a marimba bar, a membrane, a plate or a pipe. Tune it to a note and drums or noise ring like a pitched instrument. Odd and even modes are spread to the left and right.',
-  kind: {
-    code: 94, name: 'Modal Resonator', role: 'audio', settings: (x) => D.modalFxOf(x),
-    layout: D.MODAL_FX_LAYOUT,
-    params: [
-      kp('note', 'Modal Resonator note', 12, 108, 'st'), kp('inharmonicity', 'Modal Resonator inharmonicity', -1, 1),
-      kp('material', 'Modal Resonator material', 0, 1), kp('brightness', 'Modal Resonator brightness', 0, 1),
-      kp('decay', 'Modal Resonator decay', 0, 1), kp('position', 'Modal Resonator position', 0, 1),
-      kp('spread', 'Modal Resonator spread', 0, 1), kp('mix', 'Modal Resonator dry/wet', 0, 1), kp('gain', 'Modal Resonator gain', -60, 24, 'dB'),
-    ],
-  },
-  card,
-  check: { card: 'modalfx', heard: { mix: 1, gain: -24 } },
-  presets: D.FACTORY_MODAL_FX,
-});
+export default registerDevice({ ...generated, card });

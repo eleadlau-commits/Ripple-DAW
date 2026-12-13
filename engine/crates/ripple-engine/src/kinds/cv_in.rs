@@ -5,6 +5,7 @@
 //!
 //! As Max for Live's CV In (CV Tools, studied through Ableton's public pages only).
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use super::cv_io::{self, board_slot, board_write, in_channel};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
@@ -13,9 +14,44 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 117;
 pub const FLOATS: usize = 8;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvIn.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 117,
+    key: "cvIn",
+    name: "CV In",
+    role: crate::chain::Role::Audio,
+    about: "Reads a control voltage from an interface input and uses it to move Ripple’s controls. Scale, offset and smoothing shape it, and its mappings carry it to any parameter on the track. The sound passes on untouched. Desktop app only.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::int("input", "Input", 0.0, 32.0, 0.0),
+        Field::linear("gain", "Gain", -2.0, 2.0, 1.0, "")
+            .param("CV In gain"),
+        Field::linear("offset", "Offset", -10.0, 10.0, 0.0, "V")
+            .param("CV In offset"),
+        Field::linear("smooth", "Smooth", 0.0, 2000.0, 0.0, "ms")
+            .param("CV In smooth"),
+        Field::flag("bipolar", "Bipolar", false),
+        Field::linear("range", "Range", 0.1, 10.0, 5.0, "V")
+            .param("CV In range"),
+    ],
+    presets: &[
+        ("Unipolar 0 to 5 V", &[("input", Value::Num(1.0)), ("range", Value::Num(5.0))]),
+        ("Bipolar ±5 V", &[("input", Value::Num(1.0)), ("range", Value::Num(5.0)), ("bipolar", Value::Flag(true))]),
+        ("Smoothed 0 to 10 V", &[("input", Value::Num(1.0)), ("range", Value::Num(10.0)), ("smooth", Value::Num(50.0))]),
+    ],
+    check: Check {
+        card: "cv-in",
+        heard: &[],
+    },
+    round_trip: Some(|v| CvInSettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvIn", FLOATS, Role::Audio, |m| {
     Box::new(CvInUnit::at_rate(m.max_block, m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()
 .bench("CV In (smoothed)", || {
     CvInSettings {

@@ -8,31 +8,19 @@
 //   cvTriggers { note0..note7, out0..out7 (outputs, 0 none), gate, length (ms), level (V),
 //     velocity }
 import { registerInstrument, kp, num, clamp } from './registry.js';
+import generated, { settingsOf, layout, floatsOf, params } from './generated/cvTriggers.js';
 import { channelOf, channelPick, volts, ms, desktopNote, lay } from './cv-card.js';
 import { noteName } from '../notes.js';
 
 export const TRIGGERS = 8;
 const NOTES = Array.from({ length: TRIGGERS }, (_, k) => `note${k}`);
-const OUTS = Array.from({ length: TRIGGERS }, (_, k) => `out${k}`);
 
-export function cvTriggersOf(x) {
-  const out = {};
-  NOTES.forEach((f, k) => { out[f] = clamp(Math.round(num(x?.[f], 36 + k)), 0, 127); });
-  OUTS.forEach((f) => { out[f] = channelOf(x?.[f]); });
-  out.gate = !!x?.gate;
-  out.length = clamp(num(x?.length, 10), 1, 200);
-  out.level = clamp(num(x?.level, 5), 0, 10);
-  out.velocity = !!x?.velocity;
-  return out;
-}
-
+// Its settings, numbers and parameters are its manifest's (engine src/kinds/cv_triggers.rs).
+export const cvTriggersOf = settingsOf;
 // cv_triggers.rs CvTriggersSettings::from_floats order (its board slot, unused here, last).
-export const CV_TRIGGERS_LAYOUT = [...NOTES, ...OUTS, 'gate', 'length', 'level', 'velocity', 'slot'];
-export const cvTriggersFloats = (s) => CV_TRIGGERS_LAYOUT.map((k) => (typeof s[k] === 'boolean' ? (s[k] ? 1 : 0) : num(s[k], 0)));
-export const CV_TRIGGERS_PARAMS = [
-  ...NOTES.map((f, k) => kp(f, `CV Triggers note ${k + 1}`, 0, 127)),
-  kp('length', 'CV Triggers length', 1, 200, 'ms'), kp('level', 'CV Triggers level', 0, 10, 'V'),
-];
+export const CV_TRIGGERS_LAYOUT = layout;
+export const cvTriggersFloats = floatsOf;
+export const CV_TRIGGERS_PARAMS = params;
 
 // The trigger(s) a note fires.
 export const triggersFor = (s, note) => NOTES.map((f, k) => (s[f] === note ? k : -1)).filter((k) => k >= 0);
@@ -64,16 +52,11 @@ function card(kit) {
 }
 
 export default registerInstrument({
-  key: 'cvTriggers', name: 'CV Triggers', short: 'CV Trig', code: 20, order: 41, desktop: true,
-  about: 'Plays modular drum modules from the track’s notes. Each of eight triggers answers one note with a pulse on an interface output: a short trigger, or a gate held as long as the note, at a level that can follow velocity. Desktop app only.',
-  of: (x) => cvTriggersOf(x),
-  floats: (s) => cvTriggersFloats(s),
-  device: { code: 128, layout: CV_TRIGGERS_LAYOUT, params: CV_TRIGGERS_PARAMS },
+  ...generated,
+  short: 'CV Trig',
+  order: 41,
+  desktop: true,
   card,
-  presets: [
-    ['Eight Triggers', Object.fromEntries(OUTS.map((f, k) => [f, 3 + k]))],
-    ['Three Drum Modules', { out0: 3, note1: 38, out1: 4, note2: 42, out2: 5 }],
-    ['Gates', { gate: true, out0: 3, out1: 4, out2: 5, out3: 6 }],
-  ],
-  tags: 'instrument cv modular eurorack trigger gate drums tools', presetId: 'fpct', presetTags: 'cv triggers preset',
+  presetId: 'fpct',
+  presetTags: 'cv triggers preset',
 });
