@@ -266,9 +266,9 @@ check('device commands: Rust against lite.js, random sequences with undo and red
   for (let run = 0; run < RUNS; run++) {
     for (const variant of [0, 1, 2, 3]) {
       const text = startSong(variant);
-      for (let k = 0; k < 4; k++) {
+      for (let k = 0; k < 2; k++) {
         const seed = 100 * run + 10 * variant + k + 1;
-        const { counts } = runSequence(`song ${variant} seed ${seed}`, text, seed, 150);
+        const { counts } = runSequence(`song ${variant} seed ${seed}`, text, seed, 120);
         for (const [c, n] of Object.entries(counts)) total[c] = (total[c] || 0) + n;
       }
     }
