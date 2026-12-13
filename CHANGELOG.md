@@ -5,6 +5,8 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 
 ## M29 · December 2026
 
+- Track Delay, as in Live: each track can be heard up to a second later or earlier, set in ms or samples under the mixer's In/Out.
+- Configure Mixer's ticked sections can be read, a focused automation lane no longer types into the next song, and undo history is kept.
 - Under the hood: the first effects, MIDI effects, racks, modulators and the built-in instruments' parameters are written once, in the engine, like every other device.
 
 ## M28 · December 2026

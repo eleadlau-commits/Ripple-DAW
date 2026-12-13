@@ -36,6 +36,54 @@ function ioSelect(choices, value, onChange, title) {
   return sel;
 }
 
+// Track Delay (M29 W1, as Live's mixer has it): a field under In/Out, in ms or, with the
+// toggle beside it (this computer's setting, as Live's "Show Delay in Samples"), in samples.
+// Enter or leaving the field sets it (Rust's setTrackDelay, one undo step); Escape puts it back;
+// Up/Down step it (Shift: ten times as much). Not automatable, as in Live.
+export const DELAY_UNIT_KEY = 'ripple-lite:trackDelaySamples';
+export function delayInSamples(storage = globalThis.localStorage) {
+  try { return storage?.getItem?.(DELAY_UNIT_KEY) === '1'; } catch { return false; }
+}
+function setDelayInSamples(on, storage = globalThis.localStorage) {
+  try { storage?.setItem?.(DELAY_UNIT_KEY, on ? '1' : '0'); } catch { /* private mode */ }
+}
+// What is typed in the field (in its unit) as ms, or null when it isn't a number.
+export function parseDelay(text, samples) {
+  const v = Number(String(text).replace(/(ms|smp|samples?)\s*$/i, '').trim().replace(',', '.'));
+  if (!Number.isFinite(v)) return null;
+  return L.trackDelayOf(samples ? L.trackDelayMs(Math.round(v)) : v);
+}
+function delayField(ms, onSet) {
+  const samples = delayInSamples();
+  const box = h('span', 'io-delay-box');
+  const input = h('input', 'io-delay-val');
+  input.type = 'text';
+  input.inputMode = 'decimal';
+  input.dataset.act = 'track-delay';
+  const shown = () => (samples ? String(Math.round(ms * 48)) : (Math.round(ms * 100) / 100).toFixed(2));
+  input.value = shown();
+  input.title = `Track Delay: heard later (+) or earlier (-) than the other tracks, ${samples ? 'in samples' : 'in milliseconds'}. Earlier is made up by delaying the others (delay compensation: up to 85 ms in the browser, 341 ms in the desktop app). Up/Down step it`;
+  input.onpointerdown = stop;
+  const commit = () => { const v = parseDelay(input.value, samples); if (v == null || v === L.trackDelayOf(ms)) { input.value = shown(); return; } onSet(v); };
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { input.onblur = null; commit(); input.blur(); } else if (e.key === 'Escape') { input.onblur = null; input.value = shown(); input.blur(); } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const step = (samples ? 1 : 0.1) * (e.shiftKey ? 10 : 1) * (e.key === 'ArrowUp' ? 1 : -1);
+      const now = Number(input.value) || 0;
+      input.value = samples ? String(Math.round(now + step)) : (Math.round((now + step) * 100) / 100).toFixed(2);
+    }
+  };
+  input.onblur = commit;
+  const unit = h('button', 'io-delay-unit', samples ? 'smp' : 'ms');
+  unit.dataset.act = 'track-delay-unit';
+  unit.title = samples ? 'Show Track Delays in milliseconds' : 'Show Track Delays in samples';
+  unit.onpointerdown = stop;
+  unit.onclick = (e) => { e.stopPropagation(); setDelayInSamples(!samples); onSet(null); };
+  box.append(input, unit);
+  return box;
+}
+
 const sendShort = (db) => (db <= -70 ? '-inf' : db.toFixed(1));
 const stop = (e) => e.stopPropagation();
 // The shortest fader the strips shrink to before the mixer scrolls instead (bug 2 of the M26
@@ -219,6 +267,12 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       row.append(h('small', null, 'To'), ioSelect(o.midiTos, o.midiTo, o.setMidiTo, 'MIDI To: where its notes go (its own instrument, or another instrument track while that is armed)'));
       io.append(row);
     }
+    // Track Delay.
+    if (o.setDelay) {
+      const row = h('label', 'io io-delay');
+      row.append(h('small', null, 'Dly'), delayField(o.delay || 0, o.setDelay));
+      io.append(row);
+    }
     if (shows('io')) s.append(section(io, 'io'));
 
     // Sends: a row per return, so the rows line up across strips.
@@ -389,6 +443,8 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       setTap: (v) => (String(v).startsWith('out:') ? set('Audio From', { input: { out: Number(v.slice(4)) } }) : set('Audio From tap', { input: { tap: v, out: null } })),
       midiTos: t.instrument ? midiTos : null, midiTo: t.midiTo, setMidiTo: (v) => set('MIDI To', { midiTo: v }),
       side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
+      // Track Delay through Rust (null: only the unit changed, so just draw again).
+      delay: t.trackDelay, setDelay: (ms) => (ms == null ? render() : song.setTrackDelay(t.lane, ms)),
       monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,
       inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, the master (Resampling), or Link Audio (the channel chosen in Sync); heard when armed',
       outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name]), ...extChoices()], output: t.extOut && t.output == null ? `ext:${t.extOut}` : t.output,

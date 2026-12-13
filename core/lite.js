@@ -2191,6 +2191,8 @@ function normTrackFields(saved, lane) {
     frozen: frozenOf(saved?.frozen),
     midiChain: midiChainOf(saved?.midiChain),
     ...Object.fromEntries(MIDI_FX.map((d) => [d.key, MIDI_FX_SETTINGS[d.key](saved?.[d.key])])),
+    // Track Delay (M29, as Live's mixer has it): ms, later (+) or earlier (-); 0 isn't stored.
+    trackDelay: trackDelayOf(saved?.trackDelay),
   };
 }
 
@@ -2640,7 +2642,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normCached(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'active', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', ...INSTRUMENT_FIELDS, 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'active', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', ...INSTRUMENT_FIELDS, 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices', 'trackDelay']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -6578,4 +6580,25 @@ export function araFileName(factory, bytes) {
   for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
   const safe = String(factory).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60) || 'ara';
   return `${safe}-${h.toString(16).padStart(8, '0')}.araarchive`;
+}
+
+// ---- Track Delay (M29; added here at the end, additively) ----
+
+// A track heard later (+) or earlier (-) than the rest, milliseconds, as Live's mixer has it:
+// the field `trackDelay` (not stored at 0). Set through ripple-song's `setTrackDelay` command
+// (engine/crates/ripple-song/src/cmd/trackdelay.rs); the engine takes it in frames
+// (ripple_engine::trackdelay: later in a line of the track's own, earlier through delay
+// compensation, so at most the compensation's room early). Not automatable, as in Live.
+export const TRACK_DELAY_MAX_MS = 1000;
+export function trackDelayOf(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v !== 0 ? clamp(v, -TRACK_DELAY_MAX_MS, TRACK_DELAY_MAX_MS) : 0;
+}
+// The delay in frames at 48 kHz (what the engine is sent), and back.
+export const trackDelayFrames = (t) => Math.round(trackDelayOf(t?.trackDelay) * 48);
+export const trackDelayMs = (frames) => frames / 48;
+// As the mixer shows it: in ms (two decimals) or, with the toggle, in samples.
+export function trackDelayText(ms, samples = false) {
+  const v = trackDelayOf(ms);
+  if (samples) return `${Math.round(v * 48)} smp`;
+  return `${(Math.round(v * 100) / 100).toFixed(2)} ms`;
 }

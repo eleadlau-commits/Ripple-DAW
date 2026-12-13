@@ -66,6 +66,7 @@ pub mod sampler;
 pub mod stretch;
 pub mod synth;
 pub mod taps;
+pub mod trackdelay;
 pub use kinds::vocoder;
 use routing::{Routing, RtView};
 pub use routing::{Side, Source, Tap};
@@ -913,6 +914,15 @@ pub enum Command {
     SetTrackSolo {
         track: usize,
         solo: bool,
+    },
+    /// Track Delay ([`trackdelay`]): the track (or return) heard `frames` later (positive) or
+    /// earlier (negative, through delay compensation) than the rest. `line`: left `None` by
+    /// the page; [`Controller::send`] puts in a line with room for a longer delay than the
+    /// track has, and the engine hands back the one it lets go of.
+    SetTrackDelay {
+        track: usize,
+        frames: i32,
+        line: Option<Box<trackdelay::Line>>,
     },
     /// Switches a track (or return) on or off ([`rings`]): off, it makes no sound and costs
     /// nothing, its voices let go of. `rings`: left `None` by the page; [`Controller::send`]
@@ -1932,6 +1942,8 @@ pub struct Controller {
     voices: usize,
     /// The most delay compensation a track can add ([`Config::max_latency`]): its rings' room.
     max_latency: usize,
+    /// Per track and return, the room of the Track Delay line handed over ([`trackdelay`]).
+    delay_room: Vec<usize>,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -1995,6 +2007,7 @@ impl Controller {
         }
         self.send(Command::Relane(Box::new(r.clone())))?;
         r.apply(&mut self.fx_memory[..self.tracks]);
+        r.apply(&mut self.delay_room[..self.tracks]);
         r.apply(&mut self.takes[..]);
         let lane = |l: usize| r.lane(l);
         self.renewals = self
@@ -2106,6 +2119,29 @@ impl Controller {
                             synth: Some(s),
                         }
                     }
+                }
+            }
+            // Track Delay: a later delay than the track's line has room for gets a longer line,
+            // made here; an earlier one is no more than delay compensation can hold.
+            Command::SetTrackDelay {
+                track,
+                frames,
+                line: None,
+            } if track < self.delay_room.len() => {
+                let frames = frames.clamp(
+                    -(self.max_latency.min(i32::MAX as usize) as i32),
+                    trackdelay::MAX_FRAMES as i32,
+                );
+                let need = trackdelay::split(frames).0;
+                let line = (need > self.delay_room[track]).then(|| {
+                    let room = trackdelay::room_for(need, trackdelay::MAX_FRAMES);
+                    self.delay_room[track] = room;
+                    Box::new(trackdelay::Line::new(room))
+                });
+                Command::SetTrackDelay {
+                    track,
+                    frames,
+                    line,
                 }
             }
             // A track's delay rings, made here: none while it is off, the room again when it
@@ -2270,6 +2306,7 @@ impl Controller {
             | C::SetTrackMute { track, .. }
             | C::SetTrackSendsOnly { track, .. }
             | C::SetTrackSolo { track, .. }
+            | C::SetTrackDelay { track, .. }
             | C::SetTrackActive { track, .. }
             | C::AddClip { track, .. }
             | C::RemoveClip { track, .. }
@@ -2504,6 +2541,8 @@ struct Track {
     insert_keys: [u8; INSERTS],
     /// Holds its sound back so it lines up with later paths (plug-in delay compensation).
     pdc: dsp::Delay,
+    /// Track Delay ([`trackdelay`]): later in its own line, earlier through compensation.
+    delay: trackdelay::TrackDelay,
     /// Smooths its clips' audio over a jump of the playhead.
     declick: dsp::Declick,
     /// Its clip in the session view.
@@ -3114,6 +3153,7 @@ impl Track {
     /// Its compensation delays drop what they hold.
     fn forget_delays(&mut self) {
         self.pdc.forget();
+        self.delay.forget();
         self.send_delay.forget();
         for d in &mut self.key_delay {
             d.forget();
@@ -3331,6 +3371,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             plugin_auto_count: 0,
             units: Box::new(chain::FreeChain::new(chain::SLOTS)),
             pdc: dsp::Delay::new(config.max_latency),
+            delay: Default::default(),
             declick: Default::default(),
             session: Default::default(),
         })
@@ -3428,6 +3469,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             unit_renewals: std::collections::HashMap::new(),
             voices: config.voices,
             max_latency: config.max_latency,
+            delay_room: vec![0; all],
             finished: Vec::new(),
             record_offset: 0,
             live: Some(live_tx),
@@ -4568,6 +4610,26 @@ impl Engine {
                     Some(t) => t.mute = mute,
                     None => self.refuse(),
                 },
+                Command::SetTrackDelay {
+                    track,
+                    frames,
+                    line,
+                } => match self.tracks.get_mut(track) {
+                    Some(t) => {
+                        let early = t.delay.early();
+                        let old = t.delay.set(frames, line);
+                        self.pdc_dirty |= early != t.delay.early();
+                        if let Some(old) = old {
+                            self.discard(Garbage::Any(old));
+                        }
+                    }
+                    None => {
+                        if let Some(l) = line {
+                            self.discard(Garbage::Any(l));
+                        }
+                        self.refuse();
+                    }
+                },
                 Command::SetTrackSendsOnly { track, on } => match self.tracks.get_mut(track) {
                     Some(t) => t.sends_only = on,
                     None => self.refuse(),
@@ -5672,6 +5734,7 @@ impl Engine {
             // A track that is off makes the song no later.
             for (t, track) in self.tracks.iter().enumerate() {
                 rt.own[t] = if track.active { track.latency() } else { 0 };
+                rt.early[t] = if track.active { track.delay.early() } else { 0 };
             }
             for (q, edges) in rt.rsend.iter_mut().enumerate() {
                 let ret = &self.tracks[nt + q];
@@ -6427,7 +6490,7 @@ fn render_lane(
     } else {
         track.chain.has(devices::Device::Plugins) && track.inserts.iter().any(Option::is_some)
     };
-    let holding = track.pdc.ringing() || track.send_delay.ringing();
+    let holding = track.pdc.ringing() || track.send_delay.ringing() || track.delay.ringing();
     let resting = match ret {
         // Off: once its fader and sends have ramped out.
         _ if off => track.current == [0.0, 0.0] && !sending,
@@ -6443,6 +6506,7 @@ fn render_lane(
         // delay grows.
         track.pdc.forget();
         track.send_delay.forget();
+        track.delay.forget();
         if track.instrument {
             track.skip_notes(rolling, from, n, cx.clock);
         }
@@ -6702,6 +6766,7 @@ fn render_lane(
         // just before, so a delay that grows (a plug-in's latency changing) must not read it.
         track.pdc.forget();
         track.send_delay.forget();
+        track.delay.forget();
         return Pending {
             run: true,
             sound: false,
@@ -6768,6 +6833,9 @@ fn render_lane(
         dsp::ramp_pair_in_place(kl, kr, track.current, target);
         rt.keep_late_tap(ti, n, Tap::PostMixer);
     }
+    // Track Delay: its output and its sends heard later (after the taps, which key other
+    // tracks from its sound as it is made).
+    track.delay.process(sl, sr, any);
     // Sends: a return's go to later returns; a track's wait to meet every other
     // track's at the returns, which is often just what its own compensation does.
     let split = sending && (ret.is_some() || rt.sdelay[ti] != rt.comp[ti]);
