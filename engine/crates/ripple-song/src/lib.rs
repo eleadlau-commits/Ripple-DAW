@@ -25,6 +25,7 @@ pub mod lite;
 pub mod model;
 pub mod song;
 pub mod tempo;
+pub mod tracks;
 
 pub use format::{OpenError, APPS, FORMAT, READS};
 pub use json::{Obj, Value};

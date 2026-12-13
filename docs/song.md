@@ -96,6 +96,40 @@ a group track) · `moveClip {id, at?, lane?}` · `trimClip {id, start, end}` ·
 Track families (`src/cmd/<family>.rs`, M29): `setTrackDelay {lane, ms}` (Track Delay: the
 track's `trackDelay`, ms within ±1000, later or earlier; not stored at 0; only that field of the
 track's entry is touched; checked against lite.js setTrack in `core/tests/trackdelay-rs.test.js`).
+From `core/lite.js` (Workspace's tracks, M29: `ripple-song/src/tracks.rs`):
+
+`setTrack {lane, changes}` (the mixer and routing fields only: name, color, gain, pan, mute, solo,
+active, sends, sendsPre, folded, output, extOut, input, midiFrom, midiTo, xfade, monitor,
+takeLanes; any other field is refused and still goes through lite.js's setTrack) ·
+`insertTrack {lane?, midi?, name?, group?}` · `insertTracks {lane, count}` ·
+`deleteTracks {lanes}` · `moveTracks {lanes, to}` · `groupTracks {lanes, name?}` · `ungroup {lane}`
+
+A track command that renumbers lanes answers `{ value, relanes }`: what the JS function returns,
+and the renumberings it made (`[{ n, map }]`, as lite.js noteRelane), which the page hands to
+relaneNow (song.js `trackAnswer`). A saved track is written as setTrack writes it: `lane`, the
+normalised mixer fields that differ from a new track's, in setTrack's order; the fields Rust
+doesn't normalise yet (devices, instruments, automation...) as saved; fields no app knows kept
+after them. Renumbering keeps the MIDI mappings and Session slots as saved (lite.js rewrote them
+normalised). Where Rust and lite.js write a track differently: a track whose devices come back to
+a new track's (a sidechain let go) keeps them in Rust (it doesn't know the devices' defaults yet:
+the devices family's); lite.js leaves them out. The song reads the same either way
+(`core/tests/lanes.test.js` compares those songs as tracksOf reads them, the rest byte for byte).
+
+### Lanes, groups and routing: one place (`lite.rs` `Lanes`)
+
+Every lane, group and routing rule lives in `ripple-song/src/lite.rs` (`Lanes`, `Route`): the
+routing fix (`fix`: a track sending into what isn't a group or round in a loop goes to the
+master; sidechains, Audio From and MIDI From/To from itself or a missing track let go; a loop
+the engine would refuse broken by putting each back in turn), `loops`, `reach`/`fits` (the route
+menus), `groups_of`, `hidden`, `with_members`, `group_members`, `frozen_group_above`,
+`group_above`, `clip_lane`, `track_count`. The commands ask them of the saved tracks
+(`Lanes::of_song`); the page's views of the tracks they show, through `core/lanes.js` and
+`ripple_song.wasm`'s `lanes_*` exports: lite.js hands the tracks over as a table of i32
+(`routeTable`, kept per tracks list, loaded once while the same tracks are asked about) and
+tracksOf's routing fix, routesLoop, routeReach, groupsOf, hiddenLanes, withMembers,
+groupMembers, frozenGroupAbove and clipLane answer from Rust. `core/song-lib.js` loads the module
+once for the page, its workers and Node. The JavaScript they replaced is kept only as the oracle
+of the differential tests (`core/tests/lanes-oracle.js`).
 
 Clip starts, loops and MIDI lengths land on the beat grid as `lite.js gridTime`/`gridSpan` put
 them (a millionth of a beat, through the room's tempo map: `ripple-song/src/tempo.rs`), not on
@@ -237,8 +271,10 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
 
 ### Phase 2: what is left
 
-1. Port lite.js's edits to commands, most used first (tracks, devices, automation, tempo,
-   session), each with its differential test in `song-rs.test.js`. Until then they go over as
+1. Port lite.js's edits to commands, most used first (tracks: done in M29 for the mixer,
+   routing, insert/move/delete/group; still in JS: returns and the master's fields, sidechain
+   choices (they live on the devices), freeze and flatten, a track's devices; then devices,
+   automation, tempo, session), each with its differential test in `song-rs.test.js`. Until then they go over as
    generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
    fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
    drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.

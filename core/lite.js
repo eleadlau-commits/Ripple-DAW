@@ -185,6 +185,7 @@ import * as TS from './tension.js';
 import { DEVICE_KINDS, DEVICE_MODULES } from './devices/index.js';
 // The legacy kinds' generated modules, by key (their manifests: M29, docs/device-sdk.md).
 import { LEGACY } from './devices/legacy.js';
+import * as Lanes from './lanes.js';
 import { LFO_SHAPES, INSTRUMENTS, registerInstrument, instrumentKeys } from './devices/registry.js';
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS };
 export { registerDevice, registerInstrument, instrumentFloats } from './devices/registry.js';
@@ -1884,14 +1885,10 @@ export function rendersHardware(room, tracks, lanes = null) {
 }
 
 // The frozen group a track is inside (the outermost, if several), or null.
-export function frozenGroupAbove(tracks, lane) {
-  let out = null;
-  for (const g of groupsOf(tracks, lane)) if (tracks[g]?.frozen) out = g;
-  return out;
-}
+export const frozenGroupAbove = (tracks, lane) => Lanes.frozenGroupAbove(routeTable(tracks), lane);
 
 // A group's tracks, nested groups' included (not the group itself).
-export const groupMembers = (tracks, lane) => (tracks[lane]?.group ? withMembers(tracks, [lane]).filter((l) => l !== lane) : []);
+export const groupMembers = (tracks, lane) => Lanes.groupMembers(routeTable(tracks), lane);
 
 // Why a group can't be frozen yet, or null: a frozen group plays its bus's recording in the
 // Arrangement, and its tracks rest, so their Session slots could not play.
@@ -2268,7 +2265,7 @@ export function sidechainsOf(devices) {
 export const allKeysOf = (t) => [...new Set([...keysOf(t, 'comp'), ...keysOf(t, 'gate'), ...keyableDevices(t.devices || []).filter(listens).flatMap((d) => d.sidechain?.from || [])])];
 // The track-level field as the first compressor's and gate's sidechain; a device without one
 // of its own takes the field's (a song from before devices had them). Changes `t` in place.
-function syncSidechains(t) {
+export function syncSidechains(t) {
   const sc = t.sidechain;
   for (const k of SIDECHAIN_KINDS) {
     const d = t.devices.find((x) => x.kind === k);
@@ -2295,14 +2292,16 @@ function legacySidechain(devices, sc, changes) {
 }
 // What holds a track's sidechain sources, for checking routes: each keyed device's sidechain,
 // and the track-level field of a kind it has no device of. { get, set(lanes) }.
-function sidechainHolders(t) {
+export function sidechainHolders(t) {
   const out = keyableDevices(t.devices || []).filter((d) => KEYED_KINDS.includes(d.kind) && d.sidechain).map((d) => ({
+    listens: listens(d),
     get: () => d.sidechain.from,
     set: (v) => { d.sidechain = { ...d.sidechain, from: v }; },
   }));
   for (const k of SIDECHAIN_KINDS) {
     if ((t.devices || []).some((d) => d.kind === k)) continue;
     out.push({
+      listens: true,
       get: () => keysOf(t, k),
       set: (v) => { t.sidechain[k] = v[0] ?? null; t.sidechain[`${k}Also`] = v.slice(1); },
     });
@@ -2325,50 +2324,55 @@ export function routeOf(t) {
   };
 }
 
-// Routes that can't be: a track sending into something that isn't a group, or round in a loop,
-// goes to the master; a sidechain from itself or a track that isn't there listens to itself.
-function fixRoutes(tracks) {
+// The tracks' routes as Rust's lane rules read them (core/lanes.js, ripple-song lite.rs
+// Lanes::decode): per track its flags (1 group, 2 folded, 4 frozen), Audio To, Audio From (-1
+// none, -2 the master or Link Audio), MIDI From and To, the track-level sidechain sources of the
+// kinds it has a device of (heard as routes, left for syncSidechains to set), and its sidechain
+// holders (sidechainHolders: whether each listens now, and its sources). Kept per tracks list.
+const tableKept = new WeakMap();
+const inputCode = (i) => (i?.from == null ? -1 : Number.isInteger(i.from) ? i.from : -2);
+function routeTable(tracks, holders = null) {
+  let out = holders ? null : tableKept.get(tracks);
+  if (out) return out;
+  const hs = holders || tracks.map(sidechainHolders);
+  out = [tracks.length];
+  tracks.forEach((t, i) => {
+    out.push((t.group ? 1 : 0) | (t.folded ? 2 : 0) | (t.frozen ? 4 : 0), t.output ?? -1, inputCode(t.input), t.midiFrom ?? -1, t.midiTo ?? -1);
+    const extra = SIDECHAIN_KINDS.filter((k) => (t.devices || []).some((d) => d.kind === k)).flatMap((k) => keysOf(t, k));
+    out.push(extra.length, ...extra, hs[i].length);
+    for (const h of hs[i]) { const v = h.get(); out.push(h.listens ? 1 : 0, v.length, ...v); }
+  });
+  out = Int32Array.from(out);
+  if (!holders) tableKept.set(tracks, out);
+  return out;
+}
+
+// Routes that can't be (Rust's Lanes::fix, lite.js fixRoutes before M29): a track sending into
+// something that isn't a group, or round in a loop, goes to the master; a sidechain from itself
+// or a track that isn't there listens to itself; a loop the engine would refuse is broken by
+// letting go of the sidechains, Audio and MIDI From/To that make it. Changes `tracks` in place.
+export function fixRoutes(tracks) {
   const holders = tracks.map(sidechainHolders);
-  for (const t of tracks) {
-    if (t.output != null && (t.output === t.lane || !tracks[t.output]?.group)) t.output = null;
-    for (const h of holders[t.lane]) { const v = h.get(); const ok = v.filter((l) => l !== t.lane && tracks[l]); if (ok.length !== v.length) h.set(ok); }
-    if (t.input && Number.isInteger(t.input.from) && (t.input.from === t.lane || (!isReturnLane(t.input.from) && !tracks[t.input.from]))) t.input = { ...t.input, from: null };
-    for (const k of ['midiFrom', 'midiTo']) if (t[k] != null && (t[k] === t.lane || !tracks[t[k]])) t[k] = null;
-  }
-  for (const t of tracks) {
-    const seen = new Set([t.lane]);
-    for (let g = t.output; g != null; g = tracks[g].output) {
-      if (seen.has(g)) { t.output = null; break; }
-      seen.add(g);
+  const fixed = Lanes.fix(routeTable(tracks, holders));
+  let i = 1;
+  tracks.forEach((t, j) => {
+    i++; // flags
+    const [out, from, mf, mt] = fixed.subarray(i, i + 4);
+    i += 4;
+    t.output = out < 0 ? null : out;
+    if (t.input && t.input.from != null && from === -1) t.input = { ...t.input, from: null };
+    t.midiFrom = mf < 0 ? null : mf;
+    t.midiTo = mt < 0 ? null : mt;
+    i += fixed[i] + 1;
+    const nh = fixed[i++];
+    for (let k = 0; k < nh; k++) {
+      const len = fixed[i + 1];
+      const v = [...fixed.subarray(i + 2, i + 2 + len)];
+      i += 2 + len;
+      const was = holders[j][k].get();
+      if (was.length !== v.length || was.some((l, m) => l !== v[m])) holders[j][k].set(v);
     }
-  }
-  // A sidechain that would loop (it listens to a track that plays after it) is let go, and only
-  // that one: with every sidechain off, each is put back in turn and kept if it makes no loop.
-  if (routesLoop(tracks)) {
-    const wanted = holders.map((hs) => hs.map((h) => h.get()));
-    const wantedIn = tracks.map((t) => ({ input: t.input, midiFrom: t.midiFrom, midiTo: t.midiTo }));
-    for (const t of tracks) {
-      for (const h of holders[t.lane]) h.set([]);
-      if (t.input) t.input = { ...t.input, from: null };
-      t.midiFrom = t.midiTo = null;
-    }
-    tracks.forEach((t, i) => {
-      holders[i].forEach((h, j) => {
-        for (const l of wanted[i][j]) {
-          h.set([...h.get(), l]);
-          if (routesLoop(tracks)) h.set(h.get().slice(0, -1));
-        }
-      });
-      if (wantedIn[i].input) {
-        t.input = wantedIn[i].input;
-        if (routesLoop(tracks)) t.input = { ...t.input, from: null };
-      }
-      for (const k of ['midiFrom', 'midiTo']) {
-        t[k] = wantedIn[i][k] ?? null;
-        if (routesLoop(tracks)) t[k] = null;
-      }
-    });
-  }
+  });
   for (const t of tracks) syncSidechains(t);
   return tracks;
 }
@@ -2376,60 +2380,14 @@ function fixRoutes(tracks) {
 // Whether the tracks' routes make a loop the engine would refuse: a track has to play after its
 // group's tracks, the tracks its sidechains listen to, the track its Audio From hears (a
 // return or the master is heard a block late, so never loops), and the tracks it gets MIDI from.
-export function routesLoop(tracks) {
-  const { n, edges } = routeEdges(tracks);
-  const indeg = new Array(n).fill(0);
-  for (const list of edges) for (const to of list) indeg[to]++;
-  const queue = indeg.flatMap((d, i) => (d === 0 ? [i] : []));
-  for (let i = 0; i < queue.length; i++) for (const to of edges[queue[i]]) if (--indeg[to] === 0) queue.push(to);
-  return queue.length < n;
-}
-// The routes as edges, from → to (from plays first): a track into its group, into its MIDI
-// To; the tracks its sidechains listen to, its Audio From (not a return) and MIDI From into it.
-function routeEdges(tracks) {
-  const n = tracks.length;
-  const after = (t) => [...allKeysOf(t), Number.isInteger(t.input?.from) && !isReturnLane(t.input.from) ? t.input.from : null, t.midiFrom].filter((k) => k != null);
-  const edges = Array.from({ length: n }, () => []);
-  for (const t of tracks) {
-    if (t.output != null && t.output < n) edges[t.lane].push(t.output);
-    if (t.midiTo != null && t.midiTo < n) edges[t.lane].push(t.midiTo);
-    for (const k of after(t)) if (k < n) edges[k].push(t.lane);
-  }
-  return { n, edges };
-}
+export const routesLoop = (tracks) => Lanes.loops(routeTable(tracks));
 
-// Which routes a track can take without a loop, for the route menus (as canRoute answers for
-// each, but one walk of the routes per track instead of one per choice: a 500-track mixer's
-// menus in milliseconds). fits(lane, kind, x): 'output' and 'midiTo' (lane → x) loop when x
+// Which routes a track can take without a loop, for the route menus (Rust walks the routes once
+// per track asked about). fits(lane, kind, x): 'output' and 'midiTo' (lane → x) loop when x
 // already reaches lane; 'input', 'midiFrom' and 'sidechain' (x → lane) when lane reaches x.
-// Replacing a route the track has already never matters: a path to the track doesn't leave
-// it, nor one from it come in. Kept per tracks list.
-const reachKept = new WeakMap();
 export function routeReach(tracks) {
-  let r = reachKept.get(tracks);
-  if (r) return r;
-  const { n, edges } = routeEdges(tracks);
-  const back = Array.from({ length: n }, () => []);
-  edges.forEach((list, from) => { for (const to of list) back[to].push(from); });
-  const walk = (adj, start) => {
-    const seen = new Set([start]);
-    const stack = [start];
-    while (stack.length) for (const x of adj[stack.pop()] || []) if (!seen.has(x)) { seen.add(x); stack.push(x); }
-    return seen;
-  };
-  const down = new Map(), up = new Map();
-  const downOf = (l) => down.get(l) || down.set(l, walk(edges, l)).get(l);
-  const upOf = (l) => up.get(l) || up.set(l, walk(back, l)).get(l);
-  r = {
-    fits(lane, kind, x) {
-      if (x == null) return true;
-      if (x === lane) return false;
-      if (x >= n || lane >= n) return true;
-      return kind === 'output' || kind === 'midiTo' ? !upOf(lane).has(x) : !downOf(lane).has(x);
-    },
-  };
-  reachKept.set(tracks, r);
-  return r;
+  const table = routeTable(tracks);
+  return { fits: (lane, kind, x) => Lanes.fits(table, lane, kind === 'output' || kind === 'midiTo', x) };
 }
 
 // Whether a track could take these route changes ({ output } or { sidechain: { comp } }) without
@@ -2440,16 +2398,10 @@ export function canRoute(tracks, lane, changes) {
 }
 
 // The group a track sends into, then that group's group, and so on.
-export function groupsOf(tracks, lane) {
-  const out = [];
-  for (let g = tracks[lane]?.output; g != null && !out.includes(g); g = tracks[g]?.output) out.push(g);
-  return out;
-}
+export const groupsOf = (tracks, lane) => Lanes.groupsOf(routeTable(tracks), lane);
 
 // Lanes folded out of sight: every track inside a folded group.
-export function hiddenLanes(tracks) {
-  return new Set(tracks.filter((t) => groupsOf(tracks, t.lane).some((g) => tracks[g].folded)).map((t) => t.lane));
-}
+export const hiddenLanes = (tracks) => new Set(Lanes.hidden(routeTable(tracks)));
 
 // The track on `lane`, or the return on RETURN_LANE + r.
 export function ownerOf(world, roomId, lane) {
@@ -2744,6 +2696,20 @@ function noteRelane(world, roomId, to) {
   for (let l = 0; l < n; l++) { const t = to(l); map[l] = Number.isInteger(t) && t >= 0 && t < MAX_TRACKS ? t : -1; }
   list.push({ roomId, n, map });
 }
+// Renumberings a Rust track command made (ripple-song tracks.rs: [{ n, map }], in order), noted
+// as remapLanes notes its own.
+export function noteRelanes(world, roomId, list) {
+  for (const m of list || []) {
+    let all = relanesOf.get(world);
+    if (!all) relanesOf.set(world, (all = []));
+    all.push({ roomId, n: m.n, map: Int32Array.from(m.map) });
+  }
+}
+// The fields Rust's setTrack takes (ripple-song tracks.rs MIXER_KEYS): a track's mixer and
+// routes. Others (devices, instruments, sidechains...) still go through setTrack here.
+export const MIXER_KEYS = new Set(['name', 'color', 'gain', 'pan', 'mute', 'solo', 'active', 'sends', 'sendsPre', 'folded', 'output', 'extOut', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'takeLanes']);
+export const isTrackLane = (lane) => Number.isInteger(lane) && lane >= 0 && lane < MAX_TRACKS;
+
 // The renumberings noted on `world` since last asked (null in the list: some were lost).
 export function takeRelanes(world) {
   const list = relanesOf.get(world) || [];
@@ -2798,11 +2764,7 @@ export function trackCount(world, roomId) {
 
 // The group a new or moved track at `lane` lands in, from the track above it: a group (open)
 // takes it in; a track in a group, that group.
-function groupAbove(tracks, lane) {
-  const above = tracks[lane - 1];
-  if (!above) return null;
-  return above.group && !above.folded ? above.lane : above.output ?? null;
-}
+const groupAbove = (tracks, lane) => Lanes.groupAbove(routeTable(tracks), lane);
 
 // Inserts a track at `lane` (Live's Insert Audio/MIDI Track: after the selected one), moving
 // the ones from there down. `midi`: an instrument track (the built-in synth). It joins the group
@@ -2845,15 +2807,7 @@ export function insertTrack(world, roomId, lane, { midi = false, name, group: in
 }
 
 // The lanes `lanes` stand for when moved or deleted: a group's tracks go with it (and theirs).
-export function withMembers(tracks, lanes) {
-  const out = new Set(lanes.filter((l) => tracks[l]));
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const t of tracks) if (t.output != null && out.has(t.output) && !out.has(t.lane)) { out.add(t.lane); grew = true; }
-  }
-  return [...out].sort((a, b) => a - b);
-}
+export const withMembers = (tracks, lanes) => Lanes.withMembers(routeTable(tracks), lanes.map(Number).filter((l) => Number.isInteger(l) && tracks[l]));
 
 // Moves tracks (with their groups' tracks) to just before the track now at `to` (past the
 // last: to the end), as a drop between two tracks does; they keep their order, and the rest
@@ -3239,12 +3193,7 @@ const isGroupLane = (world, roomId, lane) => !!tracksOf(world, roomId)[lane]?.gr
 
 // Where a new clip aimed at `lane` goes: the lane itself, or for a group, its first track (or
 // failing that the first ordinary track below it); null if there is none.
-export function clipLane(tracks, lane) {
-  if (!tracks[lane]?.group) return lane;
-  const child = tracks.find((t) => t.output === lane && !t.group);
-  if (child) return child.lane;
-  return tracks.find((t) => t.lane > lane && !t.group)?.lane ?? null;
-}
+export const clipLane = (tracks, lane) => (tracks[lane]?.group ? Lanes.clipLane(routeTable(tracks), lane) : lane);
 
 export function moveClip(world, itemId, { at, lane }) {
   const m = midiFind(world, itemId);

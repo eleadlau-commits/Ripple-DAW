@@ -522,7 +522,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
     if (t.ret) { /* a return goes to the master */ } else if (groups.length || t.output != null) {
       const to = routeSelect('Audio to', [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], t.output,
-        (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })));
+        (v) => song.setTrack('Audio to', t.lane, { output: v }));
       to.classList.add('audio-to');
       name.append(to);
     }
@@ -1252,7 +1252,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       if (!t || t.master || t.ret || t.group || !ui.tracks[t.lane]) return null;
       const reach = L.routeReach(ui.tracks);
       const choices = [[null, 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && x.instrument && reach.fits(t.lane, 'midiFrom', x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
-      const box = routeSelect(label, choices, ui.tracks[t.lane].midiFrom ?? null, (v) => change('MIDI From', (w, r) => L.setTrack(w, r, t.lane, { midiFrom: v })));
+      const box = routeSelect(label, choices, ui.tracks[t.lane].midiFrom ?? null, (v) => song.setTrack('MIDI From', t.lane, { midiFrom: v }));
       box.dataset.midiFrom = '';
       box.title = 'The instrument track whose notes it follows (this track’s MIDI From)';
       return box;
