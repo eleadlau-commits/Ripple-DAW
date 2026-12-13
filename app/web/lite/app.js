@@ -305,6 +305,9 @@ const session = createSession({
 // in Live): the notes are kept in beats. Session slots recording keep it too.
 const recordingAudio = () => !!ui.recording && [...ui.armed].some((l) => ui.tracks[l] && !ui.tracks[l].instrument && !ui.tracks[l].group);
 song.tempoLocked = () => recordingAudio() || session.recording;
+// Rust couldn't take a step back on the song as it is and dropped the history (M28 referee
+// bug 6): said, and counted in Report a problem.
+song.onHistoryReset = () => toast('Undo history was reset: the song had changed under it. Nothing in the song was lost');
 song.onTempoLocked = () => {
   $('bpm').value = song.tempo().bpm;
   toast(session.recording

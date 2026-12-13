@@ -46,6 +46,9 @@ function readable(world, roomId) {
 const LIVE_EMIT_MS = 50;
 
 const UNDO_LIMIT = 200;
+// The undo step an edit made outside any step becomes when it moved entries of a list
+// (keepQuiet): a plug-in's settings read back, a render setting.
+export const QUIET_STEP = 'Settings read back';
 
 // How long the page may spend redrawing in one turn before a burst's redraws wait (Song.emit).
 const EMIT_BUDGET_MS = 50;
@@ -327,7 +330,8 @@ export class Song {
     return tracks.map((t) => {
       const active = !resting.has(t.lane);
       if (this.freezing == null) return L.engineActive(L.frozenTrack(t), active);
-      const r = t.lane === this.freezing ? L.freezeRenderTrack(t) : L.frozenTrack(t);
+      // (Its Track Delay stays out of the recording: the frozen track plays it through its delay.)
+      const r = t.lane === this.freezing ? { ...L.freezeRenderTrack(t), trackDelay: 0 } : L.frozenTrack(t);
       const automation = t.lane === this.freezing ? Object.fromEntries(Object.entries(r.automation).filter(([k]) => k !== 'gain' && k !== 'pan')) : r.automation;
       return { ...r, solo: false, automation, active };
     });
@@ -414,6 +418,7 @@ export class Song {
 
   // The song from now on: `store`'s (its copy is `world`).
   useStore(store) {
+    this.replaced = (this.replaced || 0) + 1; // what's focused in the old song isn't in this one
     this.store?.close();
     this.store = store;
     this.world = store.world;
@@ -1443,17 +1448,26 @@ export class Song {
   // Edits made on the page's copy outside any step (a plug-in's settings read back, a render
   // setting) handed to Rust without making one.
   // Only the room's fields when `lists` is false (a quick look before a Rust command). An edit
-  // that moved entries of a list makes the undo history no longer apply: it is dropped.
+  // that moved entries of a list would make the steps before it no longer apply where they
+  // did, so it becomes an undo step of its own (QUIET_STEP): the history is kept.
   keepQuiet({ lists = true } = {}) {
     if (!this.store) return false;
     this.settle();
-    const done = this.store.push({ quiet: true, lists });
-    if (done === 'moved') {
-      this.store.clearHistory();
-      this.undos = [];
-      this.redos = [];
-    }
+    // (With no history yet, nothing can stop applying: it stays out of the history.)
+    const history = this.undos.length > 0 || this.redos.length > 0;
+    const done = this.store.push({ quiet: true, lists, stepIfMoved: history ? QUIET_STEP : null });
+    if (done === 'step') this.keepStep({ label: QUIET_STEP });
     return !!done;
+  }
+
+  // Rust found the history no longer applies to the song and dropped it (an undo or redo it
+  // couldn't make): none here either, and the person is told (onHistoryReset) and the count
+  // goes in Report a problem.
+  historyLost() {
+    this.undos = [];
+    this.redos = [];
+    this.historyResets = (this.historyResets || 0) + 1;
+    this.onHistoryReset?.();
   }
 
   // A tempo from outside (MIDI clock in, Ableton Link), as Live follows one: applied live and
@@ -1532,6 +1546,15 @@ export class Song {
       const result = fn(this.world, this.roomId);
       return { result, changed: this.store.push() };
     });
+  }
+
+  // Track Delay (M29 W1): track `lane` heard `ms` later (negative: earlier), as one undo step
+  // through Rust's setTrackDelay (nothing when it already has that delay).
+  async setTrackDelay(lane, ms) {
+    const t = this.tracks()[lane];
+    const v = L.trackDelayOf(ms);
+    if (!t || v === L.trackDelayOf(t.trackDelay)) return null;
+    return this.command('Track Delay', { cmd: 'setTrackDelay', lane, ms: v });
   }
 
   // A Rust command (docs/song.md; or a list of them) as one undoable step, the page's copy
@@ -1639,9 +1662,7 @@ export class Song {
     if (!s || !this.store) return null;
     const was = this.roomId ? this.tempo() : null;
     if ((undo ? this.store.undo() : this.store.redo()) == null) {
-      // The history no longer applies to the song (Rust dropped it): none here either.
-      this.undos = [];
-      this.redos = [];
+      this.historyLost();
       this.emit();
       return null;
     }
@@ -1813,7 +1834,7 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.engineTracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, active: t.active, ...(L.sendsOnly(t) ? { sendsOnly: true } : {}), sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
+    const tracks = this.engineTracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, active: t.active, ...(L.sendsOnly(t) ? { sendsOnly: true } : {}), ...(t.trackDelay ? { trackDelay: t.trackDelay } : {}), sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [], wavetables = [], zones = [], instruments = [];
     for (const t of this.engineTracks()) {
@@ -1915,6 +1936,7 @@ export class Song {
   async restoreVersion(v) {
     if (!v?.room || v.room.id !== this.roomId) return null;
     for (const [id, f] of Object.entries(v.files || {})) if (!this.files[id]) this.files[id] = f;
+    this.replaced = (this.replaced || 0) + 1;
     return this.change(`Restore version "${v.name || 'Version'}"`, (w, roomId) => {
       const room = structuredClone(v.room);
       w.rooms = w.rooms.map((r) => (r.id === roomId ? room : r));

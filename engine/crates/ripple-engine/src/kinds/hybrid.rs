@@ -922,3 +922,50 @@ mod tests {
         assert_eq!(HybridSettings::from_floats(&hybrid_floats(&h)), Some(h));
     }
 }
+/// M28 referee bug 4: a Hybrid Reverb rendered by M26 and M28 differed by up to 1.3e-5. The
+/// DSP moved without a change at 48 kHz (`new` and `new_at(48 kHz)` are the same bit for bit);
+/// the difference is the convolver's stagger, which comes from a process-wide count of the
+/// responses made (`STAGGER`), so it shifts where the big partitions' blocks begin and with it
+/// the rounding. Same stagger: bit-identical. Another stagger: the same sound to about -100 dB.
+#[cfg(test)]
+mod stagger_tests {
+    use super::*;
+
+    fn render(mem: HybridMemory) -> Vec<f32> {
+        let s = HybridSettings {
+            on: true,
+            mix: 0.5,
+            ..Default::default()
+        };
+        let mut h = Hybrid::at_rate(FS);
+        h.set(&s);
+        h.give(Box::new(mem));
+        let mut x = 1u32;
+        let mut l: Vec<f32> = (0..96_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32 - 0.5) * 0.5
+            })
+            .collect();
+        let mut r = l.clone();
+        for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            h.process(a, b);
+        }
+        l
+    }
+
+    #[test]
+    fn a_hybrid_at_48k_is_bit_identical_for_the_same_stagger_and_within_rounding_for_another() {
+        let key = IrKey::of(&HybridSettings::default());
+        let a = render(HybridMemory::new(&key, 0));
+        let b = render(HybridMemory::new_at(&key, 0, FS));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        for stagger in 1..4 {
+            let c = render(HybridMemory::new(&key, stagger));
+            let d = a.iter().zip(&c).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            assert!(d < 1e-4, "stagger {stagger}: {d}");
+        }
+    }
+}
