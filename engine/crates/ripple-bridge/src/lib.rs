@@ -30,8 +30,11 @@
 //! bridge.song_changed(&song, &change);
 //! ```
 
+pub mod devices;
+pub mod instruments;
 pub mod media;
 pub mod msg;
+pub mod registry;
 pub mod status;
 pub mod sync;
 pub mod web;

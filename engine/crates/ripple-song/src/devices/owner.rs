@@ -615,6 +615,72 @@ pub(super) fn saved_devices(reg: &Reg, saved: &Obj) -> Result<(Vec<Value>, Obj),
     Ok((devices, sc))
 }
 
+/// Every owner of devices as an engine plays them (tracksOf, returnsOf, masterOf), read without
+/// a change: what a client syncing an engine reads (ripple-bridge). The tracks' devices come
+/// without tracksOf's song-unique uids (nothing an engine plays depends on them).
+pub struct SongOwners {
+    pub tracks: Vec<Owner>,
+    pub returns: Vec<Owner>,
+    pub master: Owner,
+    /// The master as saved (its fixed chain's `eq`, `comp`, `limiter` for masterOf).
+    pub master_saved: Obj,
+}
+
+/// The song's owners ([`SongOwners`]), with the registry handed in ([`super::set_registry`]).
+pub fn song_owners(song: &crate::Song) -> Result<SongOwners, Error> {
+    let reg = Reg::get()?;
+    let room = song.room();
+    let count = lite::track_count(song);
+    let mut saved_of: HashMap<usize, &Obj> = HashMap::new();
+    for (i, t) in arr(room.get("tracks")).iter().enumerate() {
+        let _ = i;
+        if let (Some(l), Value::Obj(o)) = (is_int(t.get("lane")), t) {
+            if l >= 0.0 && l.fract() == 0.0 {
+                saved_of.entry(l as usize).or_insert(o);
+            }
+        }
+    }
+    let empty = Obj::new();
+    let mut tracks = Vec::with_capacity(count);
+    for lane in 0..count {
+        let saved = saved_of.get(&lane).copied().unwrap_or(&empty);
+        let (devices, mut sc) = saved_devices(&reg, saved)?;
+        let mut devices = fix_keys(&reg, &devices, lane as f64, count);
+        sync_sidechains(&mut devices, &mut sc);
+        let automation = automation_of(
+            &reg,
+            &saved
+                .get("automation")
+                .and_then(Value::as_obj)
+                .cloned()
+                .unwrap_or_default(),
+            &devices,
+        );
+        tracks.push(Owner {
+            who: Who::Track(lane),
+            lane: lane as f64,
+            devices,
+            plugins: plugins_of(saved.get("plugins")),
+            automation,
+            instrument: if truthy(saved.get("instrument")) {
+                saved.get("instrument").cloned().unwrap_or_default()
+            } else {
+                Value::Null
+            },
+            group: truthy(saved.get("group")),
+        });
+    }
+    let room_obj = room.as_obj().unwrap_or(&empty);
+    let returns = returns_in(room_obj, &reg)?.into_iter().map(|r| r.owner).collect();
+    let m = master_in(room_obj, &reg)?;
+    Ok(SongOwners {
+        tracks,
+        returns,
+        master: m.owner,
+        master_saved: m.saved,
+    })
+}
+
 fn track_devices(
     tx: &Tx,
     reg: &Reg,
@@ -962,7 +1028,12 @@ fn trimmed(v: Option<&Value>) -> Option<String> {
 
 /// lite.js returnsOf (each normReturn, then their uids).
 pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
-    let saved: Vec<Value> = match tx.room().get("returns") {
+    returns_in(tx.room(), reg)
+}
+
+/// [`returns`] of a room.
+fn returns_in(room: &Obj, reg: &Reg) -> Result<Vec<Ret>, Error> {
+    let saved: Vec<Value> = match room.get("returns") {
         Some(Value::Arr(r)) => r.iter().take(MAX_RETURNS).cloned().collect(),
         _ => vec![Value::Obj(Obj::new()), Value::Obj(Obj::new())],
     };
@@ -1224,8 +1295,12 @@ fn limiter_of(l: Option<&Value>) -> Value {
 }
 
 pub fn master(tx: &Tx, reg: &Reg) -> Result<Master, Error> {
-    let saved = tx
-        .room()
+    master_in(tx.room(), reg)
+}
+
+/// [`master`] of a room.
+fn master_in(room: &Obj, reg: &Reg) -> Result<Master, Error> {
+    let saved = room
         .get("master")
         .and_then(Value::as_obj)
         .cloned()

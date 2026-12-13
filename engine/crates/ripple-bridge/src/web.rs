@@ -71,13 +71,10 @@ struct Link<P: Port> {
 
 impl<P: Port> Link<P> {
     fn ready(&self, m: &EngineMsg) -> bool {
-        m.sample().is_none_or(|s| self.ids.contains_key(&s))
+        m.samples().iter().all(|s| self.ids.contains_key(s))
     }
     fn post_now(&mut self, m: EngineMsg) {
-        let mut v = m.to_json();
-        if let Some(s) = m.sample() {
-            v["sample"] = json!(self.ids[&s]);
-        }
+        let v = m.with_samples(&|s| self.ids[&s]);
         self.outbox.push(v);
     }
     fn flush(&mut self) {
@@ -195,10 +192,7 @@ impl<P: Port> WebBridge<P> {
         struct Rec<'a, P: Port>(&'a mut Link<P>, Vec<Value>);
         impl<P: Port> Sink for Rec<'_, P> {
             fn send(&mut self, m: EngineMsg) {
-                let mut v = m.to_json();
-                if let Some(s) = m.sample() {
-                    v["sample"] = json!(self.0.ids.get(&s).copied().unwrap_or(0));
-                }
+                let v = m.with_samples(&|s| self.0.ids.get(&s).copied().unwrap_or(0));
                 self.1.push(v);
             }
             fn add_sample(&mut self, audio: Audio) -> SampleId {

@@ -13,6 +13,8 @@
 //! VST3 plug-ins (desktop). Warped clips, frozen tracks, device chains, the other instruments,
 //! the Session view and ARA are reported in [`SongSync::skipped`] and not played yet.
 
+use crate::devices::{self as dev, DevCtx, DeviceSlots, Probes};
+use crate::instruments::{self as inst, InstMemory, Target};
 use crate::media::{self, Audio};
 use crate::msg::{EngineMsg, Synth};
 use crate::{SampleId, RATE};
@@ -32,9 +34,6 @@ pub const RETURN_LANE: usize = 0x1000;
 pub const MASTER_TRACK: usize = 0xffff;
 /// The most returns (ripple_engine::RETURNS).
 pub const RETURNS: usize = 8;
-/// A rack chain's first lane (core/lite.js CHAIN_LANE) and chains a track (CHAINS_PER_TRACK).
-const SIDECHAINS: usize = 2;
-const KEY_SOURCES: usize = 4;
 
 /// Where the sync's messages go: the bridge.
 pub trait Sink {
@@ -124,6 +123,24 @@ struct RouteKey {
     midi_from: i64,
     midi_to: i64,
     side: u32,
+    /// Its sidechains' sources and where each listens (core/lite.js routeOf keys, keyTaps).
+    keys: Vec<Vec<i64>>,
+    key_taps: Vec<u32>,
+}
+
+impl RouteKey {
+    fn none() -> RouteKey {
+        RouteKey {
+            output: -1,
+            from: -1,
+            tap: 2,
+            midi_from: -1,
+            midi_to: -1,
+            side: 0,
+            keys: vec![vec![-1; dev::KEY_SOURCES]; dev::SIDECHAINS],
+            key_taps: vec![2; dev::SIDECHAINS],
+        }
+    }
 }
 
 /// One track as the engine plays it (song.js engineTracks' fields the sync reads).
@@ -141,9 +158,15 @@ struct TrackView {
     route: RouteKey,
     monitor: String,
     ext_out: u8,
-    instrument: Option<(Synth, String)>,
+    /// What plays its notes, lane by lane (instrumentTargets).
+    targets: Vec<Target>,
+    /// Its devices as tracksOf gives them, and what their numbers need.
+    devices: Vec<Value>,
+    ctx: DevCtx,
     /// Mixer automation: (param, points in frames).
     automation: Vec<(usize, Vec<[f64; 3]>)>,
+    /// Its devices' parameters' automation: (key `dev:<id>:<field>`, points in frames).
+    dev_automation: Vec<(String, Vec<[f64; 3]>)>,
     plugins: Vec<PluginRef>,
 }
 
@@ -198,7 +221,14 @@ pub struct SongSync {
     route_placed: HashMap<usize, RouteKey>,
     monitor_placed: HashMap<usize, String>,
     ext_placed: HashMap<usize, u8>,
-    instruments: HashMap<usize, Option<(Synth, String)>>,
+    /// The instruments' messages as sent (engine.js instrument, sampled, wavetables...).
+    inst: InstMemory,
+    /// Each owner's device slots and its devices message as sent (engine.js devicesKey).
+    slots: HashMap<usize, DeviceSlots>,
+    devices_sent: HashMap<usize, String>,
+    probes: Probes,
+    /// The master's fixed chain as sent (engine.js masterKey).
+    master_fx: Option<String>,
     auto_placed: HashMap<(usize, usize), Vec<[f64; 3]>>,
     plugins_placed: HashMap<(usize, i32), String>,
     return_sent: Vec<ReturnView>,
@@ -883,7 +913,9 @@ impl SongSync {
         by_lane(&mut self.route_placed, to);
         by_lane(&mut self.monitor_placed, to);
         by_lane(&mut self.ext_placed, to);
-        by_lane(&mut self.instruments, to);
+        self.inst.relane(&|l| relane_lane(to, l));
+        by_lane(&mut self.slots, to);
+        by_lane(&mut self.devices_sent, to);
         self.auto_placed = self
             .auto_placed
             .drain()
@@ -1071,12 +1103,14 @@ impl SongSync {
         // MIDI clips live in the room: an items-only change has none to compare.
     }
 
-    /// The tracks as the engine plays them (song.js engineTracks).
-    fn tracks(&mut self, song: &Song) -> Vec<TrackView> {
+    /// The tracks as the engine plays them (song.js engineTracks), with their devices and
+    /// instruments as ripple-song reads them (`owners`).
+    fn tracks(&mut self, song: &Song, owners: &[ripple_song::devices::Owner]) -> Vec<TrackView> {
         let room = song.room();
         let n = track_count(song);
         let lanes = Lanes::of_song(song);
         let saved = lite::saved_tracks(room);
+        let scales = clip_scales(room);
         let mut out = Vec::with_capacity(n);
         for lane in 0..n {
             let s = saved.get(&lane).copied();
@@ -1101,20 +1135,20 @@ impl SongSync {
                 },
                 l => (l, tap_of(&input)),
             };
+            let o = owners.get(lane);
+            let devices = o.map(|o| o.devices.clone()).unwrap_or_default();
+            let instrument = o.map(|o| o.instrument.clone()).unwrap_or(Value::Null);
+            let automation = o.map(|o| o.automation.clone()).unwrap_or_default();
             let group = r.group;
-            let instrument = (!group && truthy(s.and_then(|s| s.get("instrument"))))
-                .then(|| instrument_of(s.unwrap_or(&Value::Null)));
-            if let Some((_, k)) = &instrument {
-                if k != "synth" {
-                    self.skipped.push(format!("the {k} on track {}", lane + 1));
-                }
+            let targets = inst::targets(lane, &devices, &instrument, group);
+            for k in dev::skipped_kinds(&devices) {
+                self.skipped.push(format!("the {k} on track {}", lane + 1));
             }
-            if s.and_then(|s| s.get("devices"))
-                .and_then(Value::as_arr)
-                .is_some_and(|d| !d.is_empty())
-            {
-                self.skipped.push(format!("devices on track {}", lane + 1));
-            }
+            let clip_scale = truthy(Some(&instrument))
+                .then(|| scales.get(&lane).cloned())
+                .flatten();
+            let ctx = DevCtx::of(&automation, clip_scale);
+            let (keys, key_taps) = dev::route_keys(&devices);
             out.push(TrackView {
                 lane,
                 gain: to_number(Some(&f("gain"))) as f32,
@@ -1132,11 +1166,16 @@ impl SongSync {
                     midi_from: r.midi_from.map_or(-1, |o| o as i64),
                     midi_to: r.midi_to.map_or(-1, |o| o as i64),
                     side: side_of(&f("xfade")),
+                    keys,
+                    key_taps,
                 },
                 monitor: f("monitor").as_str().unwrap_or("auto").to_string(),
                 ext_out: to_number(Some(&f("extOut"))) as u8,
-                instrument,
+                targets,
+                devices,
+                ctx,
                 automation: mixer_automation(s.and_then(|s| s.get("automation")), false),
+                dev_automation: device_automation(&automation),
                 plugins: plugins_of(s),
             });
         }
@@ -1156,18 +1195,14 @@ impl SongSync {
             delay: 0,
             sends: vec![0.0; RETURNS],
             sends_pre: vec![false; RETURNS],
-            route: RouteKey {
-                output: -1,
-                from: -1,
-                tap: 2,
-                midi_from: -1,
-                midi_to: -1,
-                side: 0,
-            },
+            route: RouteKey::none(),
             monitor: "auto".into(),
             ext_out: 0,
-            instrument: None,
+            targets: Vec::new(),
+            devices: base_devices(),
+            ctx: DevCtx::default(),
             automation: Vec::new(),
+            dev_automation: Vec::new(),
             plugins: Vec::new(),
         }
     }
@@ -1235,10 +1270,22 @@ impl SongSync {
         lane: usize,
         auto: &[(usize, Vec<[f64; 3]>)],
     ) {
+        // Mixer envelopes and devices' are brought in line apart (devices' after the devices).
+        self.send_envelopes(sink, lane, auto, false);
+    }
+
+    /// The envelopes of one owner's mixer (`units` false) or devices (true) brought in line.
+    fn send_envelopes(
+        &mut self,
+        sink: &mut dyn Sink,
+        lane: usize,
+        auto: &[(usize, Vec<[f64; 3]>)],
+        units: bool,
+    ) {
         let mut params: Vec<usize> = self
             .auto_placed
             .keys()
-            .filter(|(l, _)| *l == lane)
+            .filter(|(l, p)| *l == lane && (*p >= dev::UNIT_PARAMS_AT) == units)
             .map(|(_, p)| *p)
             .collect();
         params.extend(auto.iter().map(|(p, _)| *p));
@@ -1279,15 +1326,240 @@ impl SongSync {
         }
     }
 
-    fn send_route(sink: &mut dyn Sink, lane: usize, r: Option<&RouteKey>) {
-        let none = RouteKey {
-            output: -1,
-            from: -1,
-            tap: 2,
-            midi_from: -1,
-            midi_to: -1,
-            side: 0,
+    /// engine.js devices: an owner's device chain, sent when its message changed.
+    fn send_devices(&mut self, sink: &mut dyn Sink, lane: usize, devices: &[Value], ctx: &DevCtx) {
+        let slots = self.slots.entry(lane).or_default();
+        let body = dev::devices_message(devices, slots, &mut self.probes, ctx);
+        let key = body.to_string();
+        if self.devices_sent.get(&lane) == Some(&key) {
+            return;
+        }
+        self.devices_sent.insert(lane, key);
+        let mut m = serde_json::json!({ "type": "devices", "track": lane });
+        if let (Some(o), serde_json::Value::Object(b)) = (m.as_object_mut(), body) {
+            o.extend(b);
+        }
+        sink.send(EngineMsg::json(m, Vec::new()));
+    }
+
+    /// The devices' parameters' envelopes of an owner (song.js autoTargets' device keys, by
+    /// their engine slots): after its devices are in the engine; those whose device or slot
+    /// went are taken off (dropStaleUnits).
+    fn send_unit_automation(
+        &mut self,
+        sink: &mut dyn Sink,
+        lane: usize,
+        auto: &[(String, Vec<[f64; 3]>)],
+    ) {
+        let slots = self.slots.get(&lane);
+        let list: Vec<(usize, Vec<[f64; 3]>)> = auto
+            .iter()
+            .filter_map(|(k, pts)| {
+                let (id, field) = dev::dev_of_key(k)?;
+                let slot = slots.and_then(|s| s.slot(&id));
+                let p = dev::unit_param(slot, dev::kind_of_id(&id), &field)?;
+                Some((p, pts.clone()))
+            })
+            .collect();
+        self.send_envelopes(sink, lane, &list, true);
+    }
+
+    /// song.js syncInstruments and syncTarget: a track's instruments, each on its lane, with
+    /// their settings and samples; chain lanes it no longer plays let go of theirs.
+    fn sync_instruments(&mut self, song: &Song, sink: &mut dyn Sink, t: &TrackView) {
+        let mut out: Vec<EngineMsg> = Vec::new();
+        if t.targets.is_empty() {
+            out.extend(self.inst.instrument(t.lane, None, "synth").map(|m| EngineMsg::json(m, vec![])));
+        }
+        let mut lanes = Vec::new();
+        let bpm = num(ripple_song::time::tempo_of(song.room().get("tempo")).get("bpm"), 120.0);
+        for x in &t.targets {
+            lanes.push(x.lane);
+            if x.off {
+                out.extend(self.inst.instrument(x.lane, None, "synth").map(|m| EngineMsg::json(m, vec![])));
+                continue;
+            }
+            out.extend(
+                self.inst
+                    .instrument(x.lane, Some(&x.synth), &x.kind)
+                    .map(|m| EngineMsg::json(m, vec![])),
+            );
+            self.sync_target(song, sink, x, bpm, &mut out);
+        }
+        let was = self.inst.chain_lanes.get(&t.lane).cloned().unwrap_or_default();
+        for l in was {
+            if !lanes.contains(&l) {
+                out.extend(self.inst.instrument(l, None, "synth").map(|m| EngineMsg::json(m, vec![])));
+            }
+        }
+        self.inst
+            .chain_lanes
+            .insert(t.lane, lanes.into_iter().filter(|&l| l != t.lane).collect());
+        for m in out {
+            sink.send(m);
+        }
+    }
+
+    /// The engine's sample for a media id of the song (none: no such file, or none named).
+    fn media_of(&mut self, song: &Song, sink: &mut dyn Sink, id: Option<&Value>) -> Option<SampleId> {
+        let id = id.and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        match self.media(song, sink, id) {
+            Ok(s) => Some(s),
+            Err(why) => {
+                self.skipped.push(why);
+                None
+            }
+        }
+    }
+
+    /// A wavetable WAV's cycles as written (its first channel), handed over once.
+    fn wavetable_media(&mut self, song: &Song, sink: &mut dyn Sink, id: &str) -> Option<SampleId> {
+        let key = format!("wt:{id}");
+        if let Some(m) = self.media.get(&key) {
+            return m.clone().ok();
+        }
+        let f = song.files().get(id)?;
+        let got = f
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(media::base64)
+            .and_then(|b| media::decode(&b, "audio/wav").ok())
+            .map(|a| {
+                sink.add_sample(Audio {
+                    right: a.left.clone(),
+                    left: a.left,
+                })
+            })
+            .ok_or_else(|| format!("the wavetable {id} can't be read"));
+        self.media.insert(key, got.clone());
+        got.ok()
+    }
+
+    fn sync_target(
+        &mut self,
+        song: &Song,
+        sink: &mut dyn Sink,
+        x: &Target,
+        bpm: f64,
+        out: &mut Vec<EngineMsg>,
+    ) {
+        let lane = x.lane;
+        let s = &x.settings;
+        let one = |m: Option<serde_json::Value>, samples: Vec<SampleId>| m.map(|m| EngineMsg::json(m, samples));
+        match x.kind.as_str() {
+            "sampler" => {
+                let a = self.media_of(song, sink, s.get("media"));
+                out.extend(one(self.inst.sampled("sampler", lane, None, a, s), a.into_iter().collect()));
+                let zones = s.get("zones").and_then(Value::as_arr).cloned().unwrap_or_default();
+                for i in 0..inst::ZONES {
+                    let z = zones.get(i);
+                    let za = z.and_then(|z| self.media_of(song, sink, z.get("media")));
+                    let settings = z.cloned().unwrap_or(Value::Null);
+                    out.extend(one(
+                        self.inst.sampled("zone", lane, Some(i), za, &settings),
+                        za.into_iter().collect(),
+                    ));
+                }
+                let floats = inst::simpler_floats(s, bpm);
+                out.extend(one(self.inst.synth3(lane, "simpler", 1, floats), vec![]));
+            }
+            "drums" => {
+                for (i, p) in x.pads.iter().enumerate() {
+                    let a = self.media_of(song, sink, p.get("media"));
+                    out.extend(one(self.inst.sampled("pad", lane, Some(i), a, p), a.into_iter().collect()));
+                }
+            }
+            "wavetable" => {
+                let mut ids = Vec::new();
+                for o in s.get("osc").and_then(Value::as_arr).cloned().unwrap_or_default() {
+                    let user = o.get("table").and_then(Value::as_str) == Some("user");
+                    let m = o.get("media").and_then(Value::as_str).filter(|m| !m.is_empty());
+                    ids.push(match (user, m) {
+                        (true, Some(m)) => self.wavetable_media(song, sink, m),
+                        _ => None,
+                    });
+                }
+                let tables = inst::wavetable_tables(s, &ids);
+                let samples = ids.iter().flatten().copied().collect();
+                out.extend(one(
+                    self.inst.wavetable(lane, inst::wavetable_floats(s), tables),
+                    samples,
+                ));
+            }
+            "drift" => out.extend(one(self.inst.synth2(lane, "drift", inst::drift_floats(s)), vec![])),
+            "fm" => out.extend(one(self.inst.synth2(lane, "fm", inst::fm_floats(s)), vec![])),
+            "synth" => {}
+            k => {
+                let Some(i) = crate::registry::data().instrument(k).cloned() else {
+                    self.skipped.push(format!("the instrument {k}"));
+                    return;
+                };
+                if !i.synth3 {
+                    return;
+                }
+                if i.custom {
+                    self.skipped.push(format!("the {k} instrument"));
+                }
+                if i.media {
+                    let a = self.media_of(song, sink, s.get("media"));
+                    out.extend(one(self.inst.inst_sample(lane, i.code, a), a.into_iter().collect()));
+                }
+                if let Some(f) = inst::synth3_floats(k, s) {
+                    out.extend(one(self.inst.synth3(lane, k, i.code, f), vec![]));
+                }
+            }
+        }
+    }
+
+    /// engine.js masterFx: the master's fixed chain (sent when it changed), then its devices
+    /// (masterDevices) and their envelopes.
+    fn sync_master_fx(&mut self, o: &ripple_song::devices::SongOwners, sink: &mut dyn Sink) {
+        let devices = &o.master.devices;
+        let first = |k: &str| devices.iter().find(|d| d.get("kind").and_then(Value::as_str) == Some(k));
+        let reg = crate::registry::data();
+        let settings = |k: &str, v: Option<&Value>| {
+            crate::registry::merged(&reg.kind(k).map(|k| k.defaults.clone()).unwrap_or(Value::Null), v)
         };
+        let off = |mut v: Value| {
+            if let Value::Obj(o) = &mut v {
+                o.insert("on", false);
+            }
+            v
+        };
+        let saved = &o.master_saved;
+        let eq = match first("eq") {
+            Some(d) => settings("eq", Some(d)),
+            None => off(settings("eq", saved.get("eq"))),
+        };
+        let mut glue = settings("comp", None);
+        for (k, v) in [("threshold", -12.0), ("ratio", 2.0), ("attack", 10.0), ("release", 200.0), ("knee", 6.0), ("makeup", 0.0)] {
+            if let Value::Obj(g) = &mut glue {
+                g.insert(k, v);
+            }
+        }
+        let comp = match first("comp") {
+            Some(d) => settings("comp", Some(d)),
+            None => off(crate::registry::merged(&glue, saved.get("comp"))),
+        };
+        let limiter = match first("limiter") {
+            Some(d) => limiter_of(Some(d)),
+            None => off(limiter_of(saved.get("limiter"))),
+        };
+        let parse = |v: &Value| serde_json::from_str::<serde_json::Value>(&v.to_json()).unwrap_or_default();
+        let m = serde_json::json!({ "type": "masterfx", "eq": parse(&eq), "comp": parse(&comp), "limiter": parse(&limiter) });
+        let key = m.to_string();
+        if self.master_fx.as_ref() != Some(&key) {
+            self.master_fx = Some(key);
+            sink.send(EngineMsg::json(m, vec![]));
+        }
+        let auto = ripple_song::automation::automation_of(saved.get("automation"));
+        let ctx = DevCtx::of(&auto, None);
+        self.send_devices(sink, MASTER_TRACK, devices, &ctx);
+        self.send_unit_automation(sink, MASTER_TRACK, &device_automation(&auto));
+    }
+
+    fn send_route(sink: &mut dyn Sink, lane: usize, r: Option<&RouteKey>) {
+        let none = RouteKey::none();
         let r = r.unwrap_or(&none);
         sink.send(EngineMsg::Output {
             track: lane,
@@ -1300,8 +1572,8 @@ impl SongSync {
             midi_from: r.midi_from,
             midi_to: r.midi_to,
             side: r.side,
-            keys: vec![vec![-1; KEY_SOURCES]; SIDECHAINS],
-            key_taps: vec![2; SIDECHAINS],
+            keys: r.keys.clone(),
+            key_taps: r.key_taps.clone(),
         });
     }
 
@@ -1388,7 +1660,15 @@ impl SongSync {
             });
         }
         // Tracks, and the lanes past them a sync still sent a track to.
-        let mut tracks = self.tracks(song);
+        crate::registry::install();
+        let owners = match ripple_song::devices::song_owners(song) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                self.skipped.push(format!("the devices: {}", e.0));
+                None
+            }
+        };
+        let mut tracks = self.tracks(song, owners.as_ref().map_or(&[], |o| &o.tracks[..]));
         let count = tracks.len();
         let was = std::mem::replace(&mut self.lanes_synced, count);
         tracks.extend((count..was).map(Self::plain));
@@ -1438,19 +1718,9 @@ impl SongSync {
             self.send_automation(sink, t.lane, &t.automation);
             self.send_track(sink, t.lane, &sent);
             self.send_sends(sink, t.lane, &t.sends, &t.sends_pre);
-            let was = self.instruments.get(&t.lane).cloned().flatten();
-            if was != t.instrument {
-                let (synth, kind) = match &t.instrument {
-                    Some((s, k)) => (Some(s.clone()), k.clone()),
-                    None => (None, "synth".to_string()),
-                };
-                sink.send(EngineMsg::Instrument {
-                    track: t.lane,
-                    synth,
-                    kind,
-                });
-                self.instruments.insert(t.lane, t.instrument.clone());
-            }
+            self.send_devices(sink, t.lane, &t.devices, &t.ctx);
+            self.sync_instruments(song, sink, t);
+            self.send_unit_automation(sink, t.lane, &t.dev_automation);
         }
         // The lanes past the song are as a new track's now: forgotten, as a fresh engine's.
         if was > count {
@@ -1460,7 +1730,9 @@ impl SongSync {
             self.route_placed.retain(|l, _| !gone(l));
             self.monitor_placed.retain(|l, _| !gone(l));
             self.ext_placed.retain(|l, _| !gone(l));
-            self.instruments.retain(|l, _| !gone(l));
+            self.inst.forget_from(count);
+            self.slots.retain(|l, _| !gone(l));
+            self.devices_sent.retain(|l, _| !gone(l));
             self.auto_placed.retain(|(l, _), _| !gone(l));
         }
         if native {
@@ -1469,7 +1741,7 @@ impl SongSync {
             self.skipped.push("VST3 plug-ins (desktop only)".into());
         }
         // Returns.
-        self.sync_returns(room, sink);
+        self.sync_returns(room, owners.as_ref().map_or(&[], |o| &o.returns[..]), sink);
         // The master.
         let m = room.get("master");
         let gain = clamp(num(m.and_then(|m| m.get("gain")), 1.0), 0.0, 4.0) as f32;
@@ -1478,6 +1750,9 @@ impl SongSync {
         if self.master_gain != Some(gain) {
             sink.send(EngineMsg::Master { gain });
             self.master_gain = Some(gain);
+        }
+        if let Some(o) = &owners {
+            self.sync_master_fx(o, sink);
         }
         let xf = clamp(num(m.and_then(|m| m.get("crossfader")), 0.0), -1.0, 1.0) as f32;
         if self.crossfader != Some(xf) {
@@ -1527,7 +1802,12 @@ impl SongSync {
 
     /// engine.js returns: each return that changed sent as the track it is (lane
     /// `RETURN_LANE + r`); one taken away muted.
-    fn sync_returns(&mut self, room: &Value, sink: &mut dyn Sink) {
+    fn sync_returns(
+        &mut self,
+        room: &Value,
+        owners: &[ripple_song::devices::Owner],
+        sink: &mut dyn Sink,
+    ) {
         let saved: Vec<Value> = match room.get("returns") {
             Some(Value::Arr(a)) => a.iter().take(RETURNS).cloned().collect(),
             _ => vec![Value::Obj(Obj::new()), Value::Obj(Obj::new())],
@@ -1584,6 +1864,15 @@ impl SongSync {
                     self.ext_placed.insert(r.lane, r.ext_out);
                 }
             }
+            // Its devices (engine.js fx), then their envelopes.
+            if let Some(o) = owners.get(i) {
+                let ctx = DevCtx::of(&o.automation, None);
+                self.send_devices(sink, r.lane, &o.devices, &ctx);
+                self.send_unit_automation(sink, r.lane, &device_automation(&o.automation));
+                for k in dev::skipped_kinds(&o.devices) {
+                    self.skipped.push(format!("the {k} on return {}", i + 1));
+                }
+            }
         }
         for i in list.len()..self.return_sent.len() {
             let lane = RETURN_LANE + i;
@@ -1597,13 +1886,6 @@ impl SongSync {
             };
             self.send_track(sink, lane, &t);
             self.send_automation(sink, lane, &[]);
-        }
-        if saved.iter().any(|x| {
-            x.get("devices")
-                .and_then(Value::as_arr)
-                .is_some_and(|d| !d.is_empty())
-        }) {
-            self.skipped.push("devices on returns".into());
         }
         self.return_sent = list;
     }
@@ -1802,7 +2084,12 @@ impl SongSync {
             sorted(self.sends_sent.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
             sorted(self.route_placed.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
             sorted(self.monitor_placed.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
-            sorted(self.instruments.iter().filter(|(_, v)| v.is_some()).map(|(l, t)| format!("{l}:{t:?}")).collect()),
+            [
+                self.inst.memory(),
+                sorted(self.slots.iter().filter(|(_, v)| !v.sorted().is_empty()).map(|(l, t)| format!("{l}:{:?}", t.sorted())).collect()),
+                sorted(self.devices_sent.iter().map(|(l, t)| format!("{l}:{t}")).collect()),
+                vec![format!("{:?}", self.master_fx)],
+            ],
             sorted(self.auto_placed.iter().map(|(l, t)| format!("{l:?}:{t:?}")).collect()),
             self.return_sent,
             self.lanes_synced,
@@ -1815,29 +2102,76 @@ impl SongSync {
     }
 }
 
+/// The master's limiter (lite.js limiterOf).
+fn limiter_of(l: Option<&Value>) -> Value {
+    let g = |k: &str| l.and_then(|l| l.get(k));
+    let mut o = Obj::new();
+    o.insert("on", truthy(g("on")));
+    o.insert("gain", clamp(num(g("gain"), 0.0), 0.0, 24.0));
+    o.insert("ceiling", clamp(num(g("ceiling"), -1.0), -12.0, 0.0));
+    o.insert("release", clamp(num(g("release"), 100.0), 1.0, 1000.0));
+    Value::Obj(o)
+}
+
+/// Each lane's clip scale (core/lite.js clipScalesOf): its first MIDI clip with a scale on.
+fn clip_scales(room: &Value) -> HashMap<usize, (f64, String)> {
+    let mut out = HashMap::new();
+    for m in room.get("midi").and_then(Value::as_arr).into_iter().flatten() {
+        let Some(sc) = m.get("scale") else { continue };
+        if !truthy(m.get("id")) || !truthy(sc.get("on")) {
+            continue;
+        }
+        let lane = num(m.get("lane"), 0.0).max(0.0) as usize;
+        let root = clamp(round(num(sc.get("root"), 0.0)), 0.0, 11.0);
+        out.entry(lane)
+            .or_insert((root, dev::scale_mode(sc.get("mode"))));
+    }
+    out
+}
+
+/// An owner's device envelopes (`dev:<id>:<field>` keys) in frames.
+fn device_automation(auto: &Obj) -> Vec<(String, Vec<[f64; 3]>)> {
+    auto.iter()
+        .filter(|(k, _)| dev::dev_of_key(k).is_some())
+        .filter_map(|(k, v)| {
+            let pts: Vec<[f64; 3]> = v
+                .as_arr()?
+                .iter()
+                .filter_map(|p| {
+                    let a = p.as_arr()?;
+                    Some([
+                        round(to_number(a.first()) * RATE),
+                        to_number(a.get(1)),
+                        a.get(2).map(|c| to_number(Some(c))).unwrap_or(0.0),
+                    ])
+                })
+                .collect();
+            (!pts.is_empty()).then(|| (k.clone(), pts))
+        })
+        .collect()
+}
+
+thread_local! {
+    static BASE_DEVICES: Vec<Value> = {
+        crate::registry::install();
+        Some(Song::new_song("", 0.0, 1))
+            .and_then(|s| ripple_song::devices::song_owners(&s).ok())
+            .and_then(|o| o.tracks.into_iter().next())
+            .map(|t| t.devices)
+            .unwrap_or_default()
+    };
+}
+/// A new track's devices (what a lane past the song is reset to).
+fn base_devices() -> Vec<Value> {
+    BASE_DEVICES.with(|d| d.clone())
+}
+
 fn tap_of(input: &Value) -> u32 {
     match input.get("tap").and_then(Value::as_str) {
         Some("pre") => 0,
         Some("post") => 1,
         _ => 2,
     }
-}
-
-/// A track's built-in instrument (lite.js instrumentTargets for a track without racks): its
-/// first synth device's settings, or the track's own with its kind.
-fn instrument_of(s: &Value) -> (Synth, String) {
-    if let Some(d) = s.get("devices").and_then(Value::as_arr).and_then(|l| {
-        l.iter()
-            .find(|d| d.get("kind").and_then(Value::as_str) == Some("synth"))
-    }) {
-        return (synth_of(Some(d)), "synth".into());
-    }
-    let kind = s
-        .get("instrumentKind")
-        .and_then(Value::as_str)
-        .unwrap_or("synth")
-        .to_string();
-    (synth_of(s.get("instrument")), kind)
 }
 
 /// A saved track's VST3 plug-ins (lite.js pluginsOf: slot -1 the instrument, 0.. effects).
