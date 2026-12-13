@@ -113,6 +113,9 @@ export function applyReturns(w, list) {
     w.rl_track_pan(lane, r.pan);
     w.rl_track_mute(lane, r.mute ? 1 : 0);
     w.rl_track_solo(lane, r.solo ? 1 : 0);
+    // Track Delay (M30), in frames as a track's.
+    // (core/lite.js trackDelayFrames: this module is the worklet's too, which doesn't load lite.js.)
+    if (r.trackDelay) w.rl_track_delay?.(lane, Math.round(r.trackDelay * 48));
     applyTrackFx(w, lane, r);
   });
 }

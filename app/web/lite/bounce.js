@@ -263,6 +263,13 @@ export function placeSegments(world, roomId, { lane, kept, start, segments, warp
 
 const clipsOn = (song, lanes) => song.clips().filter((c) => lanes.has(c.lane));
 
+// Flatten inside a change (fn of song.change): ripple-song's flattenTrack (M30) through
+// song.rust, so the copy has its clip at once; lite.js's without Rust (Node tests).
+function flattenIn(song, w, r, lane, seconds) {
+  if (song.store) return song.rust({ cmd: 'flattenTrack', lane, ...(seconds != null ? { seconds } : {}) });
+  return L.flattenTrack(w, r, lane, seconds != null ? { seconds } : {});
+}
+
 // Bounce Track in Place (a group: Bounce Group in Place). Resolves with the clips made (or true
 // for a track with Session clips only), or null when there was nothing to bounce.
 export async function bounceInPlace(song, lane, progress = () => {}) {
@@ -278,7 +285,7 @@ export async function bounceInPlace(song, lane, progress = () => {}) {
     const f = t.frozen;
     return song.change(label, (w, r) => {
       const chain = bypassedChain(t);
-      const made = L.flattenTrack(w, r, lane, f.media ? { seconds: f.len } : {});
+      const made = flattenIn(song, w, r, lane, f.media ? f.len : null);
       if (!made) return null;
       L.setTrack(w, r, lane, chain);
       if (made === true) return true;
@@ -295,8 +302,9 @@ export async function bounceInPlace(song, lane, progress = () => {}) {
   const segments = made.render ? layoutSegments(spans, { start: 0, left: made.render.left, right: made.render.right }) : [];
   return song.change(label, (w, r) => {
     const chain = bypassedChain(t);
-    L.setFrozen(w, r, lane, f, made.members);
-    const flat = L.flattenTrack(w, r, lane, f.media ? { seconds: made.render.seconds } : {});
+    if (song.store) song.rust({ cmd: 'setFrozen', lane, frozen: f, members: made.members });
+    else L.setFrozen(w, r, lane, f, made.members);
+    const flat = flattenIn(song, w, r, lane, f.media ? made.render.seconds : null);
     if (!flat) return null;
     L.setTrack(w, r, lane, chain);
     if (flat === true) return true;
