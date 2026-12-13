@@ -60,3 +60,19 @@ test('the mixer view: sections hidden and shown, sliders, kept on this computer'
   assert.deepEqual(loadMixView(s), { hidden: [], sendsSliders: false });
   assert.deepEqual(loadMixView(null), { hidden: [], sendsSliders: false });
 });
+
+// M29 W1: Track Delay's field, typed in ms or samples (the toggle, kept on this computer).
+import { parseDelay, delayInSamples, DELAY_UNIT_KEY } from './mixer.js';
+test('Track Delay: typed in ms or samples, kept to a second either way', () => {
+  assert.equal(parseDelay('10', false), 10);
+  assert.equal(parseDelay('-2,5 ms', false), -2.5);
+  assert.equal(parseDelay('480', true), 10, '480 samples at 48 kHz');
+  assert.equal(parseDelay('-48 smp', true), -1);
+  assert.equal(parseDelay('99999', false), 1000);
+  assert.equal(parseDelay('fast', false), null);
+  const store = new Map();
+  const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  assert.equal(delayInSamples(storage), false);
+  storage.setItem(DELAY_UNIT_KEY, '1');
+  assert.equal(delayInSamples(storage), true);
+});

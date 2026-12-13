@@ -1545,6 +1545,15 @@ export class Song {
     });
   }
 
+  // Track Delay (M29 W1): track `lane` heard `ms` later (negative: earlier), as one undo step
+  // through Rust's setTrackDelay (nothing when it already has that delay).
+  async setTrackDelay(lane, ms) {
+    const t = this.tracks()[lane];
+    const v = L.trackDelayOf(ms);
+    if (!t || v === L.trackDelayOf(t.trackDelay)) return null;
+    return this.command('Track Delay', { cmd: 'setTrackDelay', lane, ms: v });
+  }
+
   // A Rust command (docs/song.md; or a list of them) as one undoable step, the page's copy
   // following what it changed. Returns what the command returns.
   async command(label, cmd) {
@@ -1822,7 +1831,7 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.engineTracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, active: t.active, ...(L.sendsOnly(t) ? { sendsOnly: true } : {}), sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
+    const tracks = this.engineTracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, active: t.active, ...(L.sendsOnly(t) ? { sendsOnly: true } : {}), ...(t.trackDelay ? { trackDelay: t.trackDelay } : {}), sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [], wavetables = [], zones = [], instruments = [];
     for (const t of this.engineTracks()) {
