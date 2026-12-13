@@ -2918,6 +2918,61 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForFunction(() => ripple.browser.preview.state.name === 'Cowbell');
     await page.waitForFunction(() => ripple.browser.preview.level() > 0.01);
     assert.equal(await page.textContent('.br-now'), '▶ Cowbell');
+
+    // Drum programming (M26 W2): an empty Drum Rack on track 7 ranks Ripple Kit first for
+    // "kit" (not the Drum Buss's Punchy Kit), with its name whole; its card loads a kit in one
+    // click; Ctrl+Shift+M opens a clip folded to the pads, named, the lowest (Kick) at the
+    // bottom; a hit drawn on the first row in view lands on that pad and is heard.
+    {
+      const undo0 = await page.evaluate(() => ripple.song.undos.length);
+      assert.ok(await page.evaluate(() => ripple.song.tracks().length > 6 && !ripple.song.tracks()[6].instrument), 'track 7 is an audio track');
+      await page.evaluate(() => { ripple.view.scrollY = 0; });
+      await page.locator('.head').nth(6).click({ position: { x: 30, y: 14 } });
+      await page.waitForFunction(() => ripple.ui.lane === 6);
+      await page.click('#devices .inst-choice[data-kind="drums"]');
+      await page.waitForSelector('#devices .device.drum-rack .drum-load-kit[data-kit="Ripple Kit"]', { timeout: 5000 });
+      await page.fill('.br-search', 'kit');
+      await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'fp-kit');
+      const first = page.locator('.br-row:not([hidden])').first().locator('.br-name');
+      assert.equal(await first.textContent(), 'Ripple Kit');
+      assert.ok(await first.evaluate((e) => e.scrollWidth <= e.clientWidth), 'the name is whole, the path gives way');
+      assert.ok(await page.evaluate(() => ripple.browser.rows.findIndex((r) => r.id === 'fp-kit') < ripple.browser.rows.findIndex((r) => r.id === 'fpx-drumBuss-Punchy Kit')), 'the kit before the Drum Buss preset');
+      await page.click('#devices .drum-load-kit[data-kit="Ripple Kit"]');
+      await page.waitForFunction(() => ripple.L.topInstrument(ripple.song.tracks()[6].devices)?.chains.length === 11 && ripple.engine.sampled?.get(`pad${ripple.L.CHAIN_LANE + 6 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
+      assert.equal(await page.evaluate(() => ripple.song.undos.length), undo0 + 2, 'the rack, then the kit in one step');
+      await page.locator('.head').nth(6).click({ position: { x: 30, y: 14 } });
+      await page.evaluate(() => ripple.engine.seek(0));
+      await page.keyboard.press('Control+Shift+M');
+      await page.waitForFunction(() => document.body.classList.contains('roll-open') && ripple.roll.fold === 'pads');
+      const shownRows = await page.evaluate(() => ripple.roll.rowsShown());
+      assert.ok(shownRows.length >= 4, `pads in view: ${JSON.stringify(shownRows)}`);
+      assert.deepEqual([shownRows.at(-1).p, shownRows.at(-1).name], [36, 'Kick'], 'the kick at the bottom');
+      assert.ok(shownRows.every((r, i) => i === 0 || r.p < shownRows[i - 1].p), 'the lowest at the bottom');
+      const kitNames = await page.evaluate(() => ripple.L.topInstrument(ripple.song.tracks()[6].devices).chains.map((c) => c.name));
+      assert.ok(shownRows.every((r) => kitNames.includes(r.name)), `each row named after its pad: ${shownRows.map((r) => r.name)}`);
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drum-roll.png') });
+      await page.keyboard.press('b');
+      await page.mouse.click(shownRows[0].x + 12, shownRows[0].y);
+      await page.keyboard.press('b');
+      await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id)?.notes.length === 1);
+      const hit = await page.evaluate(() => { const c = ripple.song.room.midi.find((x) => x.id === ripple.roll.id); return { p: c.notes[0].p, at: c.at }; });
+      assert.equal(hit.p, shownRows[0].p, 'the hit is on the first row\'s pad');
+      // Played from the clip's start, the pad is heard on the track (the peak measured).
+      await page.evaluate((at) => { ripple.engine.seek(Math.round(at * 48000)); ripple.engine.status.peaks[6] = 0; }, hit.at);
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Space');
+      const drumPeak = await page.evaluate(async () => {
+        let top = 0;
+        const t0 = performance.now();
+        while (performance.now() - t0 < 1200) { top = Math.max(top, ripple.engine.status.peaks[6] || 0); await new Promise((r) => setTimeout(r, 15)); }
+        return top;
+      });
+      await page.keyboard.press('Space');
+      assert.ok(drumPeak > 0.02, `the drawn hit is heard: peak ${drumPeak}`);
+      console.log(`  drum roll: rows ${shownRows.map((r) => r.name).join(', ')}; hit on ${shownRows[0].name}, peak ${drumPeak.toFixed(3)}`);
+      while ((await page.evaluate(() => ripple.song.undos.length)) > undo0) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[6].instrument);
+    }
     await page.locator('.head').nth(3).click({ position: { x: 30, y: 14 } });
     await page.click('.device.synth .dev-save');
     await page.waitForSelector('input.br-rename');
