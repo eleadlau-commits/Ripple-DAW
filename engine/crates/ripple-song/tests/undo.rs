@@ -226,6 +226,12 @@ fn a_failed_command_changes_nothing() {
     assert!(!s.can_undo());
     assert!(s.apply(&parse(r#"{"cmd":"nope"}"#).unwrap()).is_err());
     assert!(
+        s.apply(&parse(r#"{"cmd":"set","target":"room","path":[],"value":5}"#).unwrap())
+            .is_err(),
+        "the room stays an object"
+    );
+    assert_eq!(s.snapshot(), before);
+    assert!(
         s.apply(&parse(r#"{"cmd":"addMidiClip","lane":0}"#).unwrap())
             .is_err(),
         "len is needed"

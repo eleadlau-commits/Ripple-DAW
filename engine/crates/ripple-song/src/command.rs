@@ -109,7 +109,8 @@ fn path(c: &Obj) -> Result<Vec<Seg>, Error> {
 fn set_at(tx: &mut Tx, root: Root, p: &[Seg], value: Option<Value>) -> Result<(), Error> {
     let Some((last, head)) = p.split_last() else {
         return match value {
-            Some(v) => tx.set_root(root, v),
+            Some(v @ Value::Obj(_)) => tx.set_root(root, v),
+            Some(_) => err("an entry is an object"),
             None => err("can't unset a whole entry"),
         };
     };
