@@ -48,4 +48,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   writeFileSync(OUT, generate());
   console.log(`wrote ${OUT.pathname}`);
 }
-export const current = () => readFileSync(OUT, 'utf8') === generate();
+// Whether the file says what core/lite.js says (rustfmt may have laid it out its own way).
+const bare = (t) => t.replace(/\s+/g, '').replace(/,([\]\)])/g, '$1');
+export const current = () => bare(readFileSync(OUT, 'utf8')) === bare(generate());

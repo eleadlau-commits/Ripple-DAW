@@ -957,9 +957,52 @@ pub const MAX_RETURNS: f64 = 8.0;
 pub fn is_return_lane(lane: f64) -> bool {
     lane.fract() == 0.0 && lane >= RETURN_LANE && lane < RETURN_LANE + MAX_RETURNS
 }
-/// How many tracks the song shows (lite.js tracksOf's length).
+/// How many tracks the song shows (lite.js tracksOf's length; routes' count, without copying
+/// the tracks).
 pub fn track_count(tx: &Tx) -> usize {
-    routes(tx).0
+    let room = tx.room();
+    let mut count = MIN_TRACKS;
+    let mut used = |l: f64| {
+        if l + 1.0 > count {
+            count = l + 1.0;
+        }
+    };
+    let rid = tx.song.room_id();
+    for it in tx.song.items.iter() {
+        if it.get("room") == Some(&rid)
+            && it.get("kind") == Some(&s("memo"))
+            && it.get("at").is_some_and(|a| !a.is_null())
+        {
+            let l = it.get("lane");
+            used(if truthy(l) { to_number(l) } else { 0.0 });
+        }
+    }
+    if let Some(Value::Arr(ms)) = room.get("midi") {
+        for c in ms.iter().filter(|c| truthy(c.get("id"))) {
+            used(clamp(round(num(c.get("lane"), 0.0)), 0.0, MAX_TRACKS - 1.0));
+        }
+    }
+    if truthy(room.get("session")) {
+        if let Some(Value::Obj(slots)) = at(room.get("session"), "slots") {
+            for k in slots.keys() {
+                if let Ok(l) = k.parse::<f64>() {
+                    if l < MAX_TRACKS {
+                        used(l);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Arr(ts)) = room.get("tracks") {
+        for t in ts {
+            if let Some(Value::Num(l)) = t.get("lane") {
+                if l.fract() == 0.0 && l.is_finite() && *l >= 0.0 && *l < 1e9 {
+                    used(*l);
+                }
+            }
+        }
+    }
+    clamp(count, MIN_TRACKS, MAX_TRACKS) as usize
 }
 /// How many return tracks the song has (lite.js returnsOf's length).
 pub fn return_count(room: &Obj) -> usize {

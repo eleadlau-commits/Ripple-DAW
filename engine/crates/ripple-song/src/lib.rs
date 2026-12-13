@@ -20,6 +20,7 @@ pub mod json;
 pub mod automation;
 pub mod autoparams;
 pub mod command;
+pub mod fdlibm;
 pub mod format;
 pub mod js;
 pub mod lite;

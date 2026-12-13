@@ -190,7 +190,7 @@ fn map_of(tempo: &Obj) -> TempoMap {
 /// Sets the room's tempo to `next` (tempoOf's), keeping what follows the beat on its bars
 /// when the beats move (lite.js setTempoMap). Returns it.
 fn put_tempo(tx: &mut Tx, was: &Obj, next: Obj, now: f64) -> Result<Value, Error> {
-    update_room(tx, &obj![("tempo", next.clone())], &[], now)?;
+    set_room(tx, "tempo", Value::Obj(next.clone()), now)?;
     if tempo_key(&next) != tempo_key(was) {
         keep_beats(tx, was, &next, now)?;
     }
@@ -199,6 +199,108 @@ fn put_tempo(tx: &mut Tx, was: &Obj, next: Obj, now: f64) -> Result<Value, Error
 
 fn tempo_now(tx: &Tx) -> Obj {
     tempo_of(tx.room().get("tempo"))
+}
+
+/// model.js updateRoom of one field that it sets as given (not the title or the ruler):
+/// without update_room's copy of the room it returns.
+pub(crate) fn set_room(tx: &mut Tx, key: &str, value: Value, now: f64) -> Result<(), Error> {
+    tx.room_put(key, value)?;
+    tx.touch(now)
+}
+
+/// Makes the room's field `key` `value` (as [`set_room`]) by the fewest edits: only what
+/// differs is put, so a big field (the session) with one slot changed costs one slot, in Rust,
+/// in undo and in the page's copy. The result is the same, key order included.
+pub(crate) fn set_room_diff(tx: &mut Tx, key: &str, value: Value, now: f64) -> Result<(), Error> {
+    let mut plan: Vec<Plan> = Vec::new();
+    match tx.room().get(key) {
+        Some(old) if keys_fit(old, &value) => diff_plan(&mut plan, &mut vec![], key, old, &value),
+        _ => plan.push(Plan::Put(vec![], key.to_string(), value)),
+    }
+    for p in plan {
+        match p {
+            Plan::Put(path, k, v) => tx.put(Root::Room, &path, &k, v)?,
+            Plan::Del(path, k) => tx.del(Root::Room, &path, &k)?,
+            Plan::Set(path, i, v) => tx.arr_set(Root::Room, &path, i, v)?,
+        }
+    }
+    tx.touch(now)
+}
+
+/// An edit [`set_room_diff`] makes.
+enum Plan {
+    Put(Vec<Seg>, String, Value),
+    Del(Vec<Seg>, String),
+    Set(Vec<Seg>, usize, Value),
+}
+
+/// Whether editing `old` key by key gives `new`'s key order (kept keys keep their places, new
+/// ones go last), all the way down.
+fn keys_fit(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Obj(o), Value::Obj(n)) if same_keys(o, n) => o
+            .iter()
+            .zip(n.iter())
+            .all(|((_, a), (_, b))| keys_fit(a, b)),
+        (Value::Obj(o), Value::Obj(n)) => {
+            let at: std::collections::HashMap<&str, &Value> =
+                o.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let inn: std::collections::HashSet<&str> = n.keys().map(String::as_str).collect();
+            let kept = o.keys().filter(|k| inn.contains(k.as_str()));
+            let added = n.keys().filter(|k| !at.contains_key(k.as_str()));
+            if !kept.chain(added).eq(n.keys()) {
+                return false;
+            }
+            n.iter()
+                .all(|(k, v)| at.get(k.as_str()).is_none_or(|ov| keys_fit(ov, v)))
+        }
+        (Value::Arr(o), Value::Arr(n)) if o.len() == n.len() => {
+            o.iter().zip(n).all(|(a, b)| keys_fit(a, b))
+        }
+        _ => true,
+    }
+}
+
+fn same_keys(o: &Obj, n: &Obj) -> bool {
+    o.len() == n.len() && o.keys().zip(n.keys()).all(|(a, b)| a == b)
+}
+
+fn diff_plan(plan: &mut Vec<Plan>, path: &mut Vec<Seg>, key: &str, old: &Value, new: &Value) {
+    if old == new {
+        return;
+    }
+    match (old, new) {
+        (Value::Obj(o), Value::Obj(n)) if same_keys(o, n) => {
+            path.push(Seg::from(key));
+            for ((k, ov), (_, v)) in o.iter().zip(n.iter()) {
+                diff_plan(plan, path, k, ov, v);
+            }
+            path.pop();
+        }
+        (Value::Obj(o), Value::Obj(n)) => {
+            path.push(Seg::from(key));
+            for k in o.keys().filter(|k| !n.has(k)) {
+                plan.push(Plan::Del(path.clone(), k.clone()));
+            }
+            for (k, v) in n.iter() {
+                match o.get(k) {
+                    Some(ov) => diff_plan(plan, path, k, ov, v),
+                    None => plan.push(Plan::Put(path.clone(), k.clone(), v.clone())),
+                }
+            }
+            path.pop();
+        }
+        (Value::Arr(o), Value::Arr(n)) if o.len() == n.len() => {
+            path.push(Seg::from(key));
+            for (i, v) in n.iter().enumerate() {
+                if o[i] != *v {
+                    plan.push(Plan::Set(path.clone(), i, v.clone()));
+                }
+            }
+            path.pop();
+        }
+        _ => plan.push(Plan::Put(path.clone(), key.to_string(), new.clone())),
+    }
 }
 
 /// lite.js setTempo: `{ ...tempo, ...changes }`.
@@ -432,25 +534,30 @@ fn keep_beats(tx: &mut Tx, was: &Obj, now_tempo: &Obj, now: f64) -> Result<(), E
                     Value::Obj(o)
                 })
                 .collect();
-            update_room(tx, &obj![("markers", ms)], &[], now)?;
+            set_room(tx, "markers", Value::Arr(ms), now)?;
         }
     }
     if let Some(Value::Arr(cs)) = room.get("midi") {
-        let cs: Vec<Value> = cs
-            .iter()
-            .map(|c| {
-                if !truthy(c.get("id")) {
-                    return c.clone();
-                }
-                let s = num(c.get("at"), 0.0);
-                let a0 = at(s);
+        // Each clip's place in place (the same song as lite.js's new list).
+        for (i, c) in cs.iter().enumerate() {
+            if !truthy(c.get("id")) {
+                continue;
+            }
+            let st = num(c.get("at"), 0.0);
+            let a0 = at(st);
+            let len = at(st + num(c.get("len"), 0.0)) - a0;
+            if matches!(c, Value::Obj(_)) {
+                let path = [Seg::from("midi"), Seg::from(i)];
+                tx.put(Root::Room, &path, "at", Value::Num(a0))?;
+                tx.put(Root::Room, &path, "len", Value::Num(len))?;
+            } else {
                 let mut o = spread(Some(c));
                 o.insert("at", a0);
-                o.insert("len", at(s + num(c.get("len"), 0.0)) - a0);
-                Value::Obj(o)
-            })
-            .collect();
-        update_room(tx, &obj![("midi", cs)], &[], now)?;
+                o.insert("len", len);
+                tx.arr_set(Root::Room, &[Seg::from("midi")], i, Value::Obj(o))?;
+            }
+        }
+        tx.touch(now)?;
     }
     if let Some(Value::Arr(ts)) = room.get("tracks") {
         if ts.iter().any(|t| truthy(t.get("automation"))) {
@@ -505,7 +612,7 @@ fn keep_beats(tx: &mut Tx, was: &Obj, now_tempo: &Obj, now: f64) -> Result<(), E
             ("end", at(e)),
             ("on", truthy(l.get("on")))
         ];
-        update_room(tx, &obj![("loop", lp)], &[], now)?;
+        set_room(tx, "loop", Value::Obj(lp), now)?;
     }
     Ok(())
 }
@@ -618,7 +725,7 @@ pub fn set_loop(tx: &mut Tx, changes: &Obj, now: f64) -> Result<Value, Error> {
     if truthy(next.get("punchOut")) {
         l.insert("punchOut", true);
     }
-    update_room(tx, &obj![("loop", l)], &[], now)?;
+    set_room(tx, "loop", Value::Obj(l), now)?;
     Ok(Value::Obj(loop_of(tx.room())))
 }
 

@@ -10,7 +10,6 @@ use crate::lite::{
     cc_lanes, clip_envelopes_of, env_loop, groove_id, is_return_lane, lane_kind, note_of, seq,
     warp_of, MAX_TRACKS,
 };
-use crate::model::update_room;
 use crate::obj;
 use crate::song::{err, Error, Tx};
 use crate::time::{beats16, meter_beats, meter_unit, spread};
@@ -442,6 +441,15 @@ fn slot_lane(l: f64) -> bool {
     l.fract() == 0.0 && ((0.0..MAX_TRACKS).contains(&l) || is_return_lane(l))
 }
 
+/// `for (const [k, v] of Object.entries(x))` of an object or an array, by reference.
+fn for_each(x: Option<&Value>, mut f: impl FnMut(&str, &Value)) {
+    match x {
+        Some(Value::Obj(o)) => o.iter().for_each(|(k, v)| f(k, v)),
+        Some(Value::Arr(a)) => a.iter().enumerate().for_each(|(i, v)| f(&i.to_string(), v)),
+        _ => {}
+    }
+}
+
 /// lite.js sessionOf: `{ scenes, slots: { lane: { scene: slot } }, quant }`.
 pub fn session_of(room: &Obj) -> Obj {
     let saved = room.get("session");
@@ -470,30 +478,30 @@ pub fn session_of(room: &Obj) -> Obj {
     let ids: Vec<&Value> = scenes.iter().filter_map(|s| s.get("id")).collect();
     let mut slots = Obj::new();
     let rows = at(saved, "slots").filter(|v| matches!(v, Value::Obj(_) | Value::Arr(_)));
-    for (lane, row) in spread(rows).iter() {
+    for_each(rows, |lane, row| {
         let l = crate::js::str_to_number(lane);
         if !slot_lane(l) || !matches!(row, Value::Obj(_) | Value::Arr(_)) {
-            continue;
+            return;
         }
-        for (id, x) in spread(Some(row)).iter() {
-            if !ids.contains(&&s(id)) {
-                continue;
+        let key = num_to_string(l);
+        for_each(Some(row), |id, x| {
+            if !ids.iter().any(|i| i.as_str() == Some(id)) {
+                return;
             }
             let Some(slot) = slot_of(Some(x)) else {
-                continue;
+                return;
             };
             if (slot.get("kind") == Some(&s("env"))) != is_return_lane(l) {
-                continue;
+                return;
             }
-            let key = num_to_string(l);
             if !slots.has(&key) {
                 slots.insert(key.clone(), Obj::new());
             }
             if let Some(Value::Obj(r)) = slots.get_mut(&key) {
-                r.insert(id.clone(), slot);
+                r.insert(id.to_string(), slot);
             }
-        }
-    }
+        });
+    });
     let quant = at(saved, "quant");
     obj![
         ("scenes", scenes),
@@ -534,7 +542,7 @@ fn write_session(
     let Some(out) = f(tx, &mut ses) else {
         return Ok(Value::Null);
     };
-    update_room(tx, &obj![("session", ses)], &[], now)?;
+    crate::time::set_room_diff(tx, "session", Value::Obj(ses), now)?;
     Ok(out)
 }
 

@@ -173,13 +173,19 @@ pub fn set_automation(
     if range_of(key).is_none() {
         return Ok(Value::Null);
     }
-    let tracks: Vec<Value> = match tx.room().get("tracks") {
-        Some(Value::Arr(a)) => a.clone(),
-        _ => Vec::new(),
-    };
     let is_lane = |t: &Value| t.get("lane") == Some(&Value::Num(lane));
-    let at = tracks.iter().position(is_lane);
-    let cur = at.map(|i| tracks[i].clone()).unwrap_or(Value::Null);
+    let (at, more, cur) = match tx.room().get("tracks") {
+        Some(Value::Arr(a)) => {
+            let mine: Vec<usize> = (0..a.len()).filter(|&i| is_lane(&a[i])).collect();
+            let cur = mine.first().map(|&i| a[i].clone()).unwrap_or(Value::Null);
+            (
+                mine.first().copied(),
+                mine[mine.len().min(1)..].to_vec(),
+                cur,
+            )
+        }
+        _ => (None, Vec::new(), Value::Null),
+    };
     let devices: Vec<Value> = match cur.get("devices") {
         Some(Value::Arr(d)) => d.clone(),
         // A track saved without devices has a new track's: the EQ and the compressor.
@@ -201,12 +207,8 @@ pub fn set_automation(
         tx.room_put("tracks", Value::Arr(Vec::new()))?;
     }
     // A second entry for the lane goes (setTrack keeps one).
-    if let Some(i) = at {
-        for j in (i + 1..tracks.len()).rev() {
-            if is_lane(&tracks[j]) {
-                tx.arr_del(Root::Room, &tp, j)?;
-            }
-        }
+    for &j in more.iter().rev() {
+        tx.arr_del(Root::Room, &tp, j)?;
     }
     match (at, cur) {
         (Some(i), Value::Obj(o)) => {
@@ -283,9 +285,7 @@ mod tests {
         assert_eq!(range_of("plug:10:1"), None);
         assert_eq!(range_of("dev:eq-2:low"), Some((-24.0, 24.0)));
         assert_eq!(range_of("dev:eq:nope"), None);
-        assert!(!crate::js::truthy(Some(&Value::Arr(points_of(
-            None, "gain"
-        )))));
+        assert!(points_of(None, "gain").is_empty());
     }
 
     #[test]
