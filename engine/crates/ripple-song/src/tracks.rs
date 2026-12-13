@@ -209,14 +209,20 @@ fn put_tracks(tx: &mut Tx, list: Vec<Value>) -> Result<(), Error> {
 /// changes made, the track written as setTrack writes it. Returns the saved track (just its lane
 /// when it is a new track's).
 pub fn set_track(tx: &mut Tx, lane: usize, changes: &Obj, now: f64) -> Result<Value, Error> {
-    let list: Vec<Value> = saved_list(tx).cloned().unwrap_or_default();
     let here = Value::Num(lane as f64);
-    let current = list
-        .iter()
-        .find(|t| t.get("lane") == Some(&here))
-        .and_then(Value::as_obj)
+    let empty = Vec::new();
+    let list = saved_list(tx).unwrap_or(&empty);
+    let at = list.iter().position(|t| t.get("lane") == Some(&here));
+    let current = at
+        .and_then(|i| list[i].as_obj())
         .cloned()
         .unwrap_or_default();
+    // Where a new entry goes in tidy saved tracks (None: they aren't tidy, or there are none).
+    let tidy = tx.song().room().get("tracks").is_some() && tidy_list(list);
+    let ins = list
+        .iter()
+        .position(|t| to_number(t.get("lane")) > lane as f64)
+        .unwrap_or(list.len());
     let mut merged = current.clone();
     for (k, v) in changes.iter() {
         if k == "input" && truthy(Some(v)) {
@@ -234,10 +240,11 @@ pub fn set_track(tx: &mut Tx, lane: usize, changes: &Obj, now: f64) -> Result<Va
     let stored = stored_of(&merged, lane);
     let keep = stored.len() > 1;
     let out = Value::Obj(stored.clone());
-    if tx.song().room().get("tracks").is_none() || !tidy_list(&list) {
+    if !tidy {
         let mut next: Vec<Value> = list
-            .into_iter()
+            .iter()
             .filter(|t| t.get("lane") != Some(&here))
+            .cloned()
             .collect();
         if keep {
             next.push(Value::Obj(stored));
@@ -245,17 +252,10 @@ pub fn set_track(tx: &mut Tx, lane: usize, changes: &Obj, now: f64) -> Result<Va
         sort_by_lane(&mut next);
         tx.room_put("tracks", next)?;
     } else {
-        let at = list.iter().position(|t| t.get("lane") == Some(&here));
         match (at, keep) {
             (Some(i), true) => tx.arr_set(Root::Room, &tracks_path(), i, Value::Obj(stored))?,
             (Some(i), false) => tx.arr_del(Root::Room, &tracks_path(), i)?,
-            (None, true) => {
-                let i = list
-                    .iter()
-                    .position(|t| to_number(t.get("lane")) > lane as f64)
-                    .unwrap_or(list.len());
-                tx.arr_ins(Root::Room, &tracks_path(), i, Value::Obj(stored))?;
-            }
+            (None, true) => tx.arr_ins(Root::Room, &tracks_path(), ins, Value::Obj(stored))?,
             (None, false) => {}
         }
     }

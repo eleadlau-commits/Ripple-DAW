@@ -79,4 +79,33 @@ fn main() {
     time("open it", 1, || {
         Song::open(&text, NOW, 1).unwrap();
     });
+    tracks();
+}
+
+/// The track family (M29 songtracks) in a 500-track song: each a step of its own.
+fn tracks() {
+    let mut t = Song::new_song("Tracks", NOW, 1);
+    let named: Vec<String> = (0..500)
+        .map(|l| format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}"}}}}"#))
+        .collect();
+    time("500 tracks named, one step each", 500, || {
+        for c in &named {
+            t.apply_json(c).unwrap();
+        }
+    });
+    let run = |t: &mut Song, name: &str, cmd: &str, n: usize| {
+        let c = parse(cmd).unwrap();
+        time(name, n, || {
+            for _ in 0..n {
+                t.apply(&c).unwrap();
+                t.undo();
+            }
+        });
+    };
+    run(&mut t, "500 tracks: Volume (setTrack), and undo", r#"{"cmd":"setTrack","lane":40,"changes":{"gain":0.5}}"#, 100);
+    run(&mut t, "500 tracks: Audio To a group, and undo", r#"{"cmd":"setTrack","lane":40,"changes":{"output":20}}"#, 100);
+    run(&mut t, "500 tracks: insert a track, and undo", r#"{"cmd":"insertTrack","lane":10}"#, 20);
+    run(&mut t, "500 tracks: move a track, and undo", r#"{"cmd":"moveTracks","lanes":[3],"to":400}"#, 20);
+    run(&mut t, "500 tracks: group 10, and undo", r#"{"cmd":"groupTracks","lanes":[20,21,22,23,24,25,26,27,28,29]}"#, 20);
+    run(&mut t, "500 tracks: delete a track, and undo", r#"{"cmd":"deleteTracks","lanes":[100]}"#, 20);
 }
