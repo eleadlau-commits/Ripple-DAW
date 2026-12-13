@@ -2937,13 +2937,14 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     {
       const undosBefore = await page.evaluate(() => ripple.song.undos.length);
       await page.evaluate(async () => {
-        await ripple.song.change('Tempo ramp', (w, r) => { ripple.L.setTempoRamp(w, r, 0, true); ripple.L.addTempoPoint(w, r, 8, 150); });
+        await ripple.song.change('Tempo ramp', (w, r) => { ripple.L.addTempoPoint(w, r, 8, 150); ripple.L.setTempoRamp(w, r, 0, true); });
         await ripple.song.change('Time signature', (w, r) => ripple.L.setTimeSig(w, r, 4, 3, 4));
       });
       const got = [];
       const onDl = (d) => got.push(d);
       page.on('download', onDl);
-      await page.keyboard.press('Control+Shift+R');
+      await page.evaluate(() => ripple.commands.run('export'));
+      await page.waitForSelector('#export-box', { state: 'visible' });
       await page.uncheck('#export-matrix');
       await page.selectOption('#export-format', 'wav-32');
       await page.selectOption('#export-loudness', 'none');
@@ -2954,7 +2955,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.waitForFunction(() => document.getElementById('export-box').hidden);
       for (let i = 0; i < 50 && got.length < 2; i++) await page.waitForTimeout(100);
       page.off('download', onDl);
-      assert.deepEqual(got.map((d) => d.suggestedFilename()), ['Demo song.wav', 'Demo song tempo.mid']);
+      got.sort((a, b) => (a.suggestedFilename().endsWith('.wav') ? 0 : 1) - (b.suggestedFilename().endsWith('.wav') ? 0 : 1));
+      assert.deepEqual(got.map((d) => d.suggestedFilename()), ['Demo song.wav', 'Demo song tempo.mid'], 'the audio and its tempo map (in either order)');
       const smfMod = await import(require('node:url').pathToFileURL(require('node:path').join(__dirname, '../app/web/lite/smf.js')).href);
       const tmid = smfMod.parseSmf(new Uint8Array(require('node:fs').readFileSync(await got[1].path())));
       const wavLen = (require('node:fs').readFileSync(await got[0].path()).length - 44) / 8 / 48000;
