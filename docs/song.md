@@ -215,8 +215,9 @@ reads, as before.
   refuses a step that doesn't apply rather than panicking, and clears the history).
 - **The engine's sync follows what changed (step 5, for clips).** A step hands the sync what it
   touched (`SongStore.takeTouched`: whether the room changed, but for `updated`, and which items);
-  when only items did, only those clips (all of a track's, if it has a crossfade) are compared, found from the end of the items (where new clips go), with the tracks that have a crossfade kept from one sync to the next
-  (`Song.syncClips`), not the whole song. Syncs waiting their turn share one. `crossfadeNeighbours`
+  when only items did, only those clips (all of a track's, if it has a crossfade) are compared
+  (`Song.syncClips`: the items looked for from the end, where new clips go; the tracks with a
+  crossfade kept from one sync to the next), not the whole song. Syncs waiting their turn share one. `crossfadeNeighbours`
   is n log n (it was n² per track, on every sync).
 - **Redraws.** In a burst of changes in one turn of the page, once redraws have taken 50 ms the
   rest wait for one when the turn ends (`Song.emit`).
