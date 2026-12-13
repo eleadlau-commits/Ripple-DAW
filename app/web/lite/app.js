@@ -44,6 +44,7 @@ import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { createConvert } from './convert.js';
 import { createFirstRun } from './firstrun.js';
+import { createReporter, captureConsole, log as pageLog } from './report.js';
 import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
 import { createEmptyStates } from './empty.js';
 import * as A from '../../../core/arrange.js';
@@ -53,8 +54,10 @@ import * as handoff from './handoff.js';
 import { createLayout } from './layout.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
+import * as SB from './sandbox-mode.js';
 
 const $ = (id) => document.getElementById(id);
+captureConsole(window); // errors and warnings into the log a problem report keeps
 // The browser's AudioWorklet, or the native engine (ASIO, VST3) inside the desktop app.
 const engine = isNative() ? new NativeLink({ tracks: L.MAX_TRACKS }) : new EngineLink({ tracks: L.MAX_TRACKS });
 const song = new Song(engine);
@@ -384,7 +387,7 @@ const midi = createMidiInput({
   onClock: (data, device, t) => sync.feed(data, t),
   onChange: (m) => {
     const el = $('midi-status');
-    el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}${midi?.mpe ? ' · MPE' : ''}` : '';
+    el.textContent = m.computer ? `Keys ${L.noteName(m.octave)} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}${midi?.mpe ? ' · MPE' : ''}` : '';
     el.classList.toggle('on', m.computer);
   },
 });
@@ -430,14 +433,32 @@ if (engine.native) {
 }
 
 // Plug-in sandboxes on (the default) or off: every plug-in is loaded again, keeping its settings.
-function sandboxOn() { return localStorage.getItem('ripple-lite:sandbox') !== '0'; }
+// M26: or on for every plug-in but those marked stable (sandbox-mode.js).
+function sandboxOn() { return SB.sandboxesOn(); }
 async function togglePluginSandbox() {
   const on = !sandboxOn();
-  localStorage.setItem('ripple-lite:sandbox', on ? '1' : '0');
+  SB.setSandboxMode(on ? 'all' : 'off');
   engine.sandbox(on);
   await song.reloadPlugins();
   toast(on ? 'Plug-ins run in sandboxes: one that crashes is bypassed and the song plays on' : 'Plug-ins run in the app: a crashing plug-in can close it');
 }
+// The default for plug-ins marked stable: in a sandbox like every other, or in the app.
+async function toggleStableInApp() {
+  const stable = SB.sandboxMode() !== 'stable';
+  SB.setSandboxMode(stable ? 'stable' : 'all');
+  engine.sandbox(true);
+  await song.keepPluginStates();
+  await song.syncPlugins();
+  toast(stable ? 'Plug-ins marked stable run in the app; the rest in sandboxes. Mark one from its card' : 'Every plug-in runs in a sandbox, stable or not');
+  devices.render();
+}
+// Marks a plug-in stable (or not) on this computer: loaded again where that moves it.
+song.setPluginStable = async (p, on) => {
+  SB.setStable(p, on);
+  await song.keepPluginStates();
+  await song.syncPlugins();
+  devices.render();
+};
 
 // Isolated patches on or off (desktop): every patch moves while it plays, at the same latency.
 function patchesIsolated() { return localStorage.getItem('ripple-lite:pdisolate') === '1'; }
@@ -2113,7 +2134,7 @@ async function endRecording() {
   if (items?.length) {
     ui.sel = new Set(items.map((i) => i.id));
     const passes = items.filter((i) => i.takeGroup).reduce((n, i) => Math.max(n, i.takes.length), 0);
-    toast(passes ? `Recorded ${passes} takes: they show under the track (Ctrl+Shift+T). Drag across a take and press Enter to comp it` : items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
+    toast(passes ? `Recorded ${passes} takes: they show under the track (Ctrl+Alt+U). Drag across a take and press Enter to comp it` : items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
   }
 }
 
@@ -2424,7 +2445,7 @@ add({ id: 'end', name: 'Go to the end of the song', keys: ['End'], run: () => se
 add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: () => $('open-file').click() });
 add({ id: 'save', name: 'Save the song', keys: ['Ctrl+S'], run: saveFile });
 add({ id: 'add-audio', name: 'Add audio files at the playhead…', keys: ['Ctrl+I'], run: () => $('add-file').click() });
-add({ id: 'new', name: 'New song', keys: ['Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { autosave.saved(); song.newSong(); view.fit(0); } } });
+add({ id: 'new', name: 'New song', keys: ['Ctrl+N', 'Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { autosave.saved(); song.newSong(); view.fit(0); } } });
 add({ id: 'undo', name: 'Undo', keys: ['Ctrl+Z'], when: () => song.undos.length > 0, run: async () => toast(`Undid ${await song.undo()}`) });
 add({ id: 'redo', name: 'Redo', keys: ['Ctrl+Shift+Z', 'Ctrl+Y'], when: () => song.redos.length > 0, run: async () => toast(`Redid ${await song.redo()}`) });
 add({ id: 'zoom-in', name: 'Zoom in', keys: ['='], run: () => view.zoom(1.5, view.x(engine.position() / RATE)) });
@@ -2567,10 +2588,11 @@ add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['
 add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Alt+I'], run: () => toggleInstrument() });
 add({ id: 'freeze', name: 'Freeze or unfreeze the selected track or group (its sound as a recording; its instrument, devices and a group\'s tracks bypassed)', keys: ['Ctrl+Alt+Shift+F'], run: () => freeze() });
 add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (on: a crashing plug-in is bypassed instead of closing the app)', when: () => !!engine.native, run: () => togglePluginSandbox() });
+add({ id: 'plugin-stable-in-app', name: 'Run plug-ins marked stable in the app, or sandbox every plug-in', when: () => !!engine.native, run: () => toggleStableInApp() });
 add({ id: 'pd-isolate', name: 'Isolate patches on or off (each Pd patch in a process of its own: a crashing patch is bypassed)', when: () => !!engine.native, run: () => togglePatchIsolation() });
 add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)', run: () => flatten() });
 add({ id: 'deactivate', name: 'Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)', keys: ['Ctrl+Alt+0'], run: () => toggleActive() });
-add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleTakeLanes() });
+add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Alt+U'], run: () => toggleTakeLanes() });
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
 add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });
@@ -2886,6 +2908,7 @@ $('palette-input').onblur = closePalette;
 let toastTimer;
 window.addEventListener('ripple:toast', (e) => toast(e.detail));
 function toast(text) {
+  pageLog.add('note', text); // what the person saw, for a problem report
   const t = $('toast');
   t.classList.remove('has-action');
   t.textContent = text;
@@ -3070,6 +3093,9 @@ engine.start = async (...a) => { await startEngine(...a); await firstRun.applyOu
 add({ id: 'tour', name: 'Take the tour', run: () => firstRun.tour() });
 add({ id: 'whats-new', name: 'What’s new', run: () => firstRun.news() });
 add({ id: 'audio-setup', name: engine.native ? 'Audio and MIDI setup…' : 'Audio output and MIDI…', run: () => firstRun.open({ only: 'audio' }) });
+// Report a problem (report.js): a zip of the logs, settings, plug-ins and song, saved here.
+const reporter = createReporter({ song, engine, midi, toast: (t) => toast(t) });
+add({ id: 'report-problem', name: 'Report a problem: save a zip of the logs, settings, plug-ins and song', run: () => reporter.run() });
 add({ id: 'new-from-template', name: 'New song from a template…', run: () => firstRun.open({ at: 'start' }) });
 for (const t of TEMPLATES) add({ id: `template-${t.id}`, name: `New song: ${t.name}`, run: () => openTemplate(t.id, true) });
 const emptyStates = createEmptyStates({ song, commands, stage: $('stage'), session: $('session'), devices: $('devices'), browser: $('browser') });
@@ -3092,5 +3118,5 @@ if (new URLSearchParams(location.search).has('demo')) {
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
 window.ripple.layout = barLayout;

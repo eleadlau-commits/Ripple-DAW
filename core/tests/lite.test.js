@@ -855,7 +855,7 @@ test('mapping targets are named, read and set', () => {
   assert.equal(L.targetKind('track:1:plug:0:12'), 'continuous');
   assert.equal(L.targetKind(`track:${L.MAX_TRACKS}:gain`), null);
   assert.equal(L.messageName({ type: 'cc', number: 7, channel: 0 }), 'CC 7 · Ch 1');
-  assert.equal(L.messageName({ type: 'note', number: 60, channel: -1 }), 'Note C4');
+  assert.equal(L.messageName({ type: 'note', number: 60, channel: -1 }), 'Note C3');
   assert.ok(L.mapHears({ type: 'cc', number: 7, channel: -1 }, 'cc', 5, 7));
   assert.ok(!L.mapHears({ type: 'cc', number: 7, channel: 1 }, 'cc', 5, 7));
   assert.equal(L.mapPosition({ min: 0.2, max: 0.6 }, 0.5), 0.4);

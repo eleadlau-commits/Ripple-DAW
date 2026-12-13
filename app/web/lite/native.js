@@ -200,6 +200,8 @@ export class NativeLink extends EngineLink {
       // Isolated patches whose process crashed (their numbers, hex): told when the list changes.
       const pdCrashed = JSON.stringify(m.pdCrashed || []);
       if (pdCrashed !== (this.pdCrashedKey || '[]')) { this.pdCrashedKey = pdCrashed; this.onPatchesCrashed?.(m.pdCrashed || []); }
+      // Sandboxed plug-ins that came late (M26): [[track, slot, late blocks, blocks]].
+      this.pluginLate = m.late || [];
       // ARA plug-ins' edits so far (a count): one made in a plug-in's window changes the song.
       const araEdits = m.ara?.edits ?? 0;
       if (this.araEdits != null && araEdits > this.araEdits) this.onAraEdits?.();

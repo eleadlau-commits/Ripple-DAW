@@ -28,6 +28,132 @@ const offscreen = () => {
 
 const frames = (page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
+// A device panel that fits (M26): at these sizes (a small window last), the Beat template's Drum
+// Rack is whole in the panel, a device picked or added is scrolled into view, the Patch view and
+// the Patch editor are inside the window (the editor still after a drag past the corner), and
+// the piano roll's tool bar keeps every control on screen, the rest in its "⋯" menu.
+const PANEL_SIZES = [[1366, 768], [1600, 900], [1920, 1080], [1100, 700]];
+
+// The box of `sel` and whether it is inside the window and inside what its panel shows.
+const boxIn = ([sel, within]) => {
+  const el = document.querySelector(sel);
+  if (!el) return { missing: sel };
+  const r = el.getBoundingClientRect();
+  const p = within && document.querySelector(within);
+  const v = p ? (() => { const b = p.getBoundingClientRect(); return { l: b.left + p.clientLeft, t: b.top + p.clientTop, r: b.left + p.clientLeft + p.clientWidth, b: b.top + p.clientTop + p.clientHeight }; })() : { l: 0, t: 0, r: innerWidth, b: innerHeight };
+  const ok = r.width > 0 && r.left >= Math.max(0, v.l) - 0.5 && r.top >= Math.max(0, v.t) - 0.5 && r.right <= Math.min(innerWidth, v.r) + 0.5 && r.bottom <= Math.min(innerHeight, v.b) + 0.5;
+  return { ok, box: [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)], view: [Math.round(v.l), Math.round(v.t), Math.round(v.r), Math.round(v.b)] };
+};
+
+async function checkPanels(browser, url, errors, shots) {
+  for (const [width, height] of PANEL_SIZES) {
+    const tag = `panel ${width}×${height}`;
+    const ctx = await browser.newContext({ viewport: { width, height } });
+    await ctx.addInitScript(() => {
+      localStorage.setItem('ripple-lite:firstrun', 'done');
+      localStorage.setItem('ripple-lite:tour', 'done');
+    });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => errors.push(`${tag}: ${e.message}`));
+    page.on('console', (m) => { if (m.type() === 'error' && !/GL Driver/.test(m.text())) errors.push(`${tag}: ${m.text()}`); });
+    const inside = async (sel, what, within = '#devices') => {
+      const b = await page.evaluate(boxIn, [sel, within]);
+      assert.ok(b.ok, `${tag}: ${what} is in view (${JSON.stringify(b)})`);
+    };
+    try {
+      await page.goto(url);
+      await page.waitForFunction(() => window.ripple?.layout && document.getElementById('help-btn'), null, { timeout: 15000 });
+      // Beat: Drums is selected, its Drum Rack whole in the panel.
+      await page.evaluate(() => ripple.commands.run('template-beat'));
+      await page.waitForFunction(() => ripple.song.room?.title === 'New beat', null, { timeout: 15000 });
+      await page.click('.head >> nth=0 >> .name');
+      await page.waitForSelector('#devices .device.drum-rack');
+      await frames(page);
+      const cut = await page.evaluate(() => {
+        const p = document.getElementById('devices'), b = p.getBoundingClientRect().top + p.clientTop + p.clientHeight;
+        return [...p.children].filter((c) => c.matches('.device') && c.getBoundingClientRect().bottom > b + 0.5).map((c) => c.className);
+      });
+      assert.deepEqual(cut, [], `${tag}: the Drum Rack and every card are whole at the default height`);
+      // The pad's Drum Sampler picked: in view.
+      await page.click('#devices .drum-rack .device.drum-sampler .dev-title');
+      await frames(page);
+      await inside('#devices .drum-rack .device.drum-sampler', 'the picked Drum Sampler');
+      if (shots) await page.screenshot({ path: path.join(shots, `panel-${width}-drums.png`) });
+      // A device added at the end of the chain: in view.
+      await page.click('#devices > .add-device .add-device-btn');
+      await page.keyboard.type('reverb');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.at(-1)?.kind === 'reverb');
+      const rev = await page.evaluate(() => ripple.song.tracks()[0].devices.at(-1).id);
+      await page.waitForSelector(`#devices > .device[data-device="${rev}"]`);
+      await frames(page);
+      await inside(`#devices > .device[data-device="${rev}"]`, 'the Reverb just added');
+      // A Patch Effect, its Patch view, and its editor.
+      await page.click('#devices > .add-device .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="pdEffect"]');
+      await page.waitForSelector('#devices .device.pdpatch .pd-load');
+      await frames(page);
+      await inside('#devices .device.pdpatch', 'the Patch Effect just added');
+      await page.click('#devices .device.pdpatch .pd-tab >> text=Patch');
+      await page.waitForSelector('#devices .device.pdpatch .pdv-preview');
+      await frames(page);
+      await frames(page);
+      await inside('#devices .device.pdpatch', 'the Patch Effect showing its patch');
+      if (shots) await page.screenshot({ path: path.join(shots, `panel-${width}-patch.png`) });
+      await page.click('#devices .device.pdpatch .pd-open');
+      await page.waitForSelector('.pdv-panel');
+      await inside('.pdv-panel', 'the Patch editor', null);
+      const head = await page.locator('.pdv-head h2').boundingBox();
+      await page.mouse.move(head.x + 4, head.y + 4);
+      await page.mouse.down();
+      await page.mouse.move(width + 300, height + 300, { steps: 4 });
+      await page.mouse.up();
+      await inside('.pdv-panel', 'the Patch editor dragged past the corner', null);
+      if (shots) await page.screenshot({ path: path.join(shots, `panel-${width}-editor.png`) });
+      await page.click('.pdv-panel .pdv-close');
+      await page.waitForSelector('.pdv-overlay', { state: 'detached' });
+      // The piano roll on the Bassline: every control of its bar on screen, the rest in "⋯".
+      await page.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'Bassline'); ripple.ui.sel = new Set([c.id]); ripple.commands.run('piano-roll'); });
+      await page.waitForFunction(() => document.body.classList.contains('roll-open'));
+      await frames(page);
+      await frames(page);
+      const off = await page.evaluate(() => {
+        const bar = document.querySelector('#roll .roll-bar');
+        const b = bar.getBoundingClientRect();
+        const bad = [...bar.children].filter((c) => !c.classList.contains('spacer') && c.offsetWidth > 0).filter((c) => {
+          const r = c.getBoundingClientRect();
+          return r.left < b.left - 0.5 || r.right > Math.min(b.right, innerWidth) + 0.5;
+        }).map((c) => c.className || c.tagName);
+        const out = [...document.querySelectorAll('#roll .roll-more-row')].map((r) => r.dataset.item);
+        return { bad, scrolls: bar.scrollWidth > bar.clientWidth + 1, more: !document.querySelector('#roll .roll-overflow').hidden, out };
+      });
+      assert.deepEqual(off.bad, [], `${tag}: every control of the roll's bar is on screen`);
+      assert.ok(!off.scrolls, `${tag}: the roll's bar doesn't run past its end`);
+      if (width === 1920) assert.deepEqual(off.out.filter((id) => !['expr', 'edit'].includes(id)), [], `at 1920 little gives way: ${off.out}`);
+      if (width <= 1366) assert.ok(off.more, `${tag}: the roll's "⋯" holds what gave way`);
+      if (off.more) {
+        await page.click('#roll .roll-overflow');
+        await page.waitForSelector('#roll .roll-more-menu:not([hidden])');
+        await inside('#roll .roll-more-menu', 'the roll\'s "⋯" menu', null);
+        const rows = await page.evaluate(() => [...document.querySelectorAll('#roll .roll-more-row')].map((r) => { const b = r.getBoundingClientRect(); return b.right <= innerWidth + 0.5 && b.bottom <= innerHeight + 0.5 && b.left >= 0; }));
+        assert.ok(rows.length && rows.every(Boolean), `${tag}: its rows on screen`);
+        if (shots) await page.screenshot({ path: path.join(shots, `panel-${width}-roll-menu.png`) });
+        // A control in the menu works: Legato, if it gave way, is one undo step.
+        if (await page.isVisible('#roll .roll-more-row[data-item="edit"]')) {
+          const n = await page.evaluate(() => ripple.song.undos.length);
+          await page.click('#roll .roll-more-row[data-item="edit"] button >> text=Legato');
+          await page.waitForFunction((k) => ripple.song.undos.length === k + 1, n);
+        }
+        await page.click('#roll .roll-overflow');
+        assert.ok(await page.isHidden('#roll .roll-more-menu'), `${tag}: "⋯" closes it`);
+      }
+      if (shots) await page.screenshot({ path: path.join(shots, `panel-${width}-roll.png`) });
+    } finally {
+      await ctx.close();
+    }
+  }
+}
+
 module.exports = async function checkLayout(browser, url, errors, shots = null) {
   for (const width of WIDTHS) {
     const ctx = await browser.newContext({ viewport: { width, height: 900 } });
@@ -122,7 +248,9 @@ module.exports = async function checkLayout(browser, url, errors, shots = null) 
       await ctx.close();
     }
   }
+  await checkPanels(browser, url, errors, shots);
 };
+module.exports.checkPanels = checkPanels;
 
 if (require.main === module) {
   (async () => {

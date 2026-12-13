@@ -1,5 +1,6 @@
 // Inserting, moving and deleting tracks, as Live's: Ctrl+T inserts an audio track after the
-// selected one, Ctrl+Alt+Shift+T a MIDI track; Ctrl+Alt+Up/Down move the selected tracks;
+// selected one, Ctrl+Shift+T a MIDI track (Ctrl+Alt+T a return); Ctrl+Alt+Up/Down move the
+// selected tracks;
 // Ctrl+Delete deletes them (their recordings go to the bin); a track head dragged up or down
 // moves it there. Each is one undo step. The rules are core/lite.js's (insertTrack,
 // moveTracks, deleteTracks).
@@ -131,7 +132,7 @@ export function createTracks({ ui, change, toast, selectLane, disarmAll, rows, l
 
   const commands = [
     { id: 'insert-track', name: 'Insert an audio track (after the selected one)', keys: ['Ctrl+T'], run: () => insert(false) },
-    { id: 'insert-midi-track', name: 'Insert a MIDI track (after the selected one; plays the synth)', keys: ['Ctrl+Alt+Shift+T'], run: () => insert(true) },
+    { id: 'insert-midi-track', name: 'Insert a MIDI track (after the selected one; plays the synth)', keys: ['Ctrl+Shift+T', 'Ctrl+Alt+Shift+T'], run: () => insert(true) },
     { id: 'track-up', name: 'Move the selected tracks up', keys: ['Ctrl+Alt+ArrowUp'], run: () => move(-1) },
     { id: 'track-down', name: 'Move the selected tracks down', keys: ['Ctrl+Alt+ArrowDown'], run: () => move(1) },
     { id: 'delete-track', name: 'Delete the selected tracks (their recordings go to the bin)', keys: ['Ctrl+Delete', 'Ctrl+Backspace'], run: () => remove() },

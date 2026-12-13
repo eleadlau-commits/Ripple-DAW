@@ -85,11 +85,11 @@ module.exports = async function checkSurface(browser, url, errors) {
     await p.waitForFunction(() => ripple.song.room.surfaceLayouts?.length === 1);
     assert.deepEqual(await p.evaluate(() => ripple.song.room.surfaceLayouts[0].pads.slice(56)), [48, 50, 52, 53, 55, 57, 59, 60], 'the bottom row as Note mode plays it');
     await p.click('#surface-box [data-pad="56"]');
-    await p.fill('#surface-box .surface-pad-note', 'D#2');
+    await p.fill('#surface-box .surface-pad-note', 'D#1');
     await p.press('#surface-box .surface-pad-note', 'Enter');
     await p.waitForFunction(() => ripple.song.room.surfaceLayouts[0].pads[56] === 39);
-    assert.equal(await p.textContent('#surface-box [data-pad="56"]'), 'D#2');
-    // Custom on the controller (Layout: note, drum, steps, custom): the bottom left pad plays D#2.
+    assert.equal(await p.textContent('#surface-box [data-pad="56"]'), 'D#1');
+    // Custom on the controller (Layout: note, drum, steps, custom): the bottom left pad plays D#1 (39; 60 is C3).
     for (let i = 0; i < 3; i++) await tap([0xb0, 31, 127]);
     assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.state.mode), 'custom');
     await p.evaluate(() => { window.__notes.length = 0; });

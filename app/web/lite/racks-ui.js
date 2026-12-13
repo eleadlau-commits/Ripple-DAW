@@ -9,6 +9,7 @@
 import * as L from '../../../core/lite.js';
 import { macroPanel } from './macros-ui.js';
 import { swapButtons } from './swap.js';
+import { KITS, loadKit } from './drumpads.js';
 
 // kit: devices.js's pieces (h, device, param, toggle, change, engine, song, ui, render, root,
 // addDeviceButton(t, into), instrumentCard(t, d, lane, into, ck), midiCards(t, devices, ck,
@@ -366,11 +367,27 @@ export function rackCards(kit) {
     nav.append(up, h('small', 'dev-note', `${L.noteName(first)}–${L.noteName(Math.min(127, first + 15))}`), down);
     left.append(grid, nav);
     body.append(left);
-    body.append(padChain(t, r, ck, note), drumReturns(t, r, ck));
+    body.append(r.chains.length ? padChain(t, r, ck, note) : emptyRack(t), drumReturns(t, r, ck));
     el.append(body);
     if (mapping.get()?.rack === r.id) el.classList.add('mapping');
     markMapped(el, r);
     return el;
+  }
+
+  // An empty rack: a kit in one click (each sound on its pad), or samples dropped on the pads.
+  function emptyRack(t) {
+    const box = h('div', 'drum-pad-chain drum-empty');
+    box.append(h('small', 'dev-note', 'Empty rack. Load a kit, or drop samples on the pads.'));
+    const row = h('div', 'dev-buttons');
+    for (const p of KITS) {
+      const b = h('button', 'dev-btn drum-load-kit', p.name);
+      b.dataset.kit = p.name;
+      b.title = `Load ${p.name}: a sound on each pad`;
+      b.onclick = (e) => { e.stopPropagation(); loadKit(song, change, t.lane, p); };
+      row.append(b);
+    }
+    box.append(row);
+    return box;
   }
 
   // The selected pad's chain: its level, pan, mute, solo, choke group and sends, and devices.
