@@ -6,11 +6,12 @@
 //!
 //! Then a song: 32 tracks each with a clip through the test plug-in, in the app and in
 //! sandboxes, played by the engine as the desktop does (workers, tracks rendered ahead), paced
-//! like an interface, on a quiet machine and with two busy loops: the callback's time and the
-//! blocks the sandboxes missed (bypassed).
+//! like an interface, with 0 to 3 of the machine's cores kept busy by loops (M26: `busy=0,2`
+//! picks): the callback's time and the blocks the sandboxes missed (stood in for, M26: the
+//! plug-in's own last sound, mirrored).
 //!
 //! `cargo run --release -p ripple-native --example isolate_bench` (`-- song` for the song
-//! alone, `-- song chain` for its armed chain rows alone; `-- song rt` raises the audio thread and the workers as the desktop does: MMCSS on
+//! alone, `-- song chain` for its armed chain rows alone, `busy=1,3` for those busy cores; `-- song rt` raises the audio thread and the workers as the desktop does: MMCSS on
 //! Windows, where the sandboxes' children join it too; on Linux `SCHED_FIFO` for both, so the
 //! busy loops compete as a browser playing video does on Windows)
 
@@ -334,13 +335,14 @@ fn song(
     let budget = n as f64 * 1000.0 / 48.0;
     let (mean, p99, p999, worst, over, share) = dist(times, budget);
     println!(
-        "  {:15} {n:4} {busy:2} busy  {mean:7.1} {p99:7.1} {p999:7.1} {worst:8.1}  over budget {over:4}, over 70% {share:4}  late {late:5} of {}{}  ahead {} blocks{cores}",
+        "  {:15} {n:4} {busy:2} busy  {mean:7.1} {p99:7.1} {p999:7.1} {worst:8.1}  over budget {over:4}, over 70% {share:4}  late {late:5} of {} ({:4.1}%){}  ahead {} blocks{cores}",
         match (boxed, ahead) {
             (false, _) => "in app",
             (true, false) => "sandboxed, live",
             (true, true) => "sandboxed",
         },
         blocks as u64 * (tracks as u64 + if armed { 3 } else { 0 }),
+        100.0 * late as f64 / (blocks as f64 * (tracks + if armed { 3 } else { 0 }) as f64),
         if armed && boxed {
             format!(
                 " (armed chain {} of {}, {runs} blocks as one run)",
@@ -391,6 +393,16 @@ fn jiffies_per_second() -> f64 {
     100.0
 }
 
+/// The busy cores to play the song with (M26): `busy=0,1,2,3` (the default), or as given.
+fn busy_counts() -> Vec<usize> {
+    std::env::args()
+        .find_map(|a| {
+            a.strip_prefix("busy=")
+                .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+        })
+        .unwrap_or_else(|| vec![0, 1, 2, 3])
+}
+
 fn songs(path: &std::path::Path, module: &Arc<Module>) {
     let tracks = 32;
     let rt = std::env::args().any(|a| a == "rt");
@@ -406,7 +418,8 @@ fn songs(path: &std::path::Path, module: &Arc<Module>) {
         if rt { ", real time" } else { "" }
     );
     let only_chain = std::env::args().any(|a| a == "chain");
-    for busy in [0usize, 2] {
+    let busies = busy_counts();
+    for &busy in &busies {
         for n in [64usize, 128] {
             if only_chain {
                 break;
@@ -428,7 +441,7 @@ fn songs(path: &std::path::Path, module: &Arc<Module>) {
         }
     }
     println!("the same with track 0 armed, monitoring its input through four plug-ins in a row (every track then one block ahead):");
-    for busy in [0usize, 2] {
+    for &busy in &busies {
         for n in [64usize, 128] {
             song(path, module, tracks, n, (false, true), busy, true);
             song(path, module, tracks, n, (true, true), busy, true);

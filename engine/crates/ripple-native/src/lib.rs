@@ -2734,6 +2734,16 @@ impl Backend {
             .filter(|(_, p)| p.crashed())
             .map(|(&(t, sl), _)| [t as i64, sl as i64])
             .collect();
+        // Sandboxed plug-ins that have come late (M26): [track, slot, late blocks, blocks], so
+        // the page can show which one costs.
+        let late: Vec<[i64; 4]> = self
+            .plugins
+            .iter()
+            .filter_map(|(&(t, sl), p)| {
+                let (late, blocks) = p.late();
+                (late > 0).then_some([t as i64, sl as i64, late as i64, blocks as i64])
+            })
+            .collect();
         let mut peaks = Vec::with_capacity(self.tracks);
         let mut reductions = Vec::with_capacity(self.tracks);
         let mut pads = Vec::with_capacity(self.tracks);
@@ -2843,6 +2853,7 @@ impl Backend {
             "retimed": st.retimed(),
             "edits": std::mem::take(&mut self.edits),
             "crashed": crashed,
+            "late": late,
             // Isolated patches whose process crashed (by number): the page shows a card with
             // Restart on each of their devices.
             "pdCrashed": pd_crashed,
