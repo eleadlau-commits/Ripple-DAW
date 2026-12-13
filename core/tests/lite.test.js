@@ -72,7 +72,7 @@ test('moving a clip changes only where it sits', () => {
   const { w, room, a } = song();
   L.moveClip(w, a.id, { at: 4.12345, lane: 3 });
   const c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
-  assert.equal(c.at, 4.123);
+  assert.ok(Math.abs(c.at - 4.12345) < 1e-6, 'kept to the beat grid (a millionth of a beat), not the millisecond');
   assert.equal(c.lane, 3);
   assert.equal(c.len, 10);
 });
