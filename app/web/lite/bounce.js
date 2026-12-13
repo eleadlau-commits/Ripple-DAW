@@ -424,7 +424,7 @@ export async function pasteBounced(song, { copied, lane, at, takeGroup = null },
   const warp = spanWarp(song.tempo(), start, kept.seconds);
   const shift = at - segments[0].at;
   return song.change('Paste bounced audio', (w, roomId) => {
-    if (target.to === 'convert') L.setTrack(w, roomId, lane, { instrument: null });
+    if (target.to === 'convert') song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: null } });
     return placeSegments(w, roomId, { lane, kept, start, segments, warp, shift });
   });
 }

@@ -214,7 +214,13 @@ impl Ctx<'_> {
         )
     }
     /// setDevice; Null when there is no such device.
-    pub(super) fn set_device(&self, tx: &mut Tx, o: &Owner, id: &str, changes: &Obj) -> Result<Value, Error> {
+    pub(super) fn set_device(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        id: &str,
+        changes: &Obj,
+    ) -> Result<Value, Error> {
         match set_device_list(&o.devices, id, changes) {
             Some(l) => {
                 self.devices(tx, o, l)?;

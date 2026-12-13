@@ -272,7 +272,10 @@ fn drums_from_rack(reg: &Reg, rack: &Value) -> Result<Value, Error> {
 }
 
 /// lite.js instrumentFields.
-pub(super) fn instrument_fields(reg: &Reg, d: Option<&Value>) -> Result<Vec<(String, Value)>, Error> {
+pub(super) fn instrument_fields(
+    reg: &Reg,
+    d: Option<&Value>,
+) -> Result<Vec<(String, Value)>, Error> {
     let Some(d) = d else { return Ok(Vec::new()) };
     match kind_of(d) {
         "drumRack" => Ok(vec![
@@ -506,16 +509,26 @@ pub fn automation_of(reg: &Reg, saved: &Obj, devices: &[Value]) -> Obj {
 // ---- Reading ----
 
 /// The song's tracks' stored entries by lane (the first of each).
-fn stored_tracks(tx: &Tx) -> Vec<(usize, f64, Obj)> {
-    let mut out = Vec::new();
+fn stored_tracks<'t>(tx: &'t Tx) -> Vec<(usize, f64, &'t Obj)> {
+    let mut out: Vec<(usize, f64, &Obj)> = Vec::new();
     for (i, t) in arr(tx.room().get("tracks")).iter().enumerate() {
         if let (Some(l), Value::Obj(o)) = (is_int(t.get("lane")), t) {
-            if !out.iter().any(|x: &(usize, f64, Obj)| x.1 == l) {
-                out.push((i, l, o.clone()));
+            if !out.iter().any(|x| x.1 == l) {
+                out.push((i, l, o));
             }
         }
     }
     out
+}
+/// One lane's stored entry and its place in room.tracks (the first for that lane).
+fn stored_track(tx: &Tx, lane: usize) -> Option<(usize, Obj)> {
+    arr(tx.room().get("tracks"))
+        .iter()
+        .enumerate()
+        .find_map(|(i, t)| match (is_int(t.get("lane")), t) {
+            (Some(l), Value::Obj(o)) if l == lane as f64 => Some((i, o.clone())),
+            _ => None,
+        })
 }
 
 /// What a lane names.
@@ -605,13 +618,13 @@ fn track_devices(
     lane: usize,
     count: usize,
     saved: &Obj,
-    stored: &[(usize, f64, Obj)],
+    stored: &[(usize, f64, &Obj)],
 ) -> Result<Vec<Value>, Error> {
     let (devices, mut sc) = saved_devices(reg, saved)?;
     let mut devices = fix_keys(reg, &devices, lane as f64, count);
     sync_sidechains(&mut devices, &mut sc);
     // Song-unique uids (uidsFix over the tracks, in lane order).
-    let mut sorted: Vec<&(usize, f64, Obj)> =
+    let mut sorted: Vec<&(usize, f64, &Obj)> =
         stored.iter().filter(|x| x.1 < count as f64).collect();
     sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut seen = HashSet::new();
@@ -681,11 +694,7 @@ fn write_track(
 
 /// A track's saved entry (nothing saved: an empty one).
 pub(super) fn saved_track(tx: &Tx, lane: usize) -> Obj {
-    stored_tracks(tx)
-        .into_iter()
-        .find(|x| x.1 == lane as f64)
-        .map(|x| x.2)
-        .unwrap_or_default()
+    stored_track(tx, lane).map(|x| x.1).unwrap_or_default()
 }
 
 /// setTrack: the track written from `saved` (its saved entry when None; the instrument
@@ -699,9 +708,9 @@ pub(super) fn write_track_as(
     trusted: Vec<Value>,
     now: f64,
 ) -> Result<(), Error> {
-    let stored = stored_tracks(tx);
-    let at = stored.iter().find(|x| x.1 == lane as f64);
-    let saved = saved.unwrap_or_else(|| at.map(|x| x.2.clone()).unwrap_or_default());
+    let at = stored_track(tx, lane);
+    let saved = saved.unwrap_or_else(|| at.as_ref().map(|x| x.1.clone()).unwrap_or_default());
+    let at = at.map(|x| x.0);
     let sch = reg.s();
     let plugins = match &e.plugins {
         Some(p) => plugins_of(Some(&Value::Arr(p.clone()))),
@@ -787,7 +796,7 @@ pub(super) fn write_track_as(
             next.insert(k.clone(), v.clone());
         }
     }
-    put_track(tx, lane, at.map(|x| x.0), next)?;
+    put_track(tx, lane, at, next)?;
     tx.touch(now)
 }
 
@@ -795,7 +804,6 @@ pub(super) fn write_track_as(
 /// holds nothing but its lane.
 fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(), Error> {
     let empty = next.len() <= 1;
-    let tracks = arr(tx.room().get("tracks")).to_vec();
     let path: Vec<Seg> = vec!["tracks".into()];
     if !matches!(tx.room().get("tracks"), Some(Value::Arr(_))) {
         if !empty {
@@ -810,6 +818,7 @@ fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(
         }
         return Ok(());
     }
+    let tracks = arr(tx.room().get("tracks"));
     let dup = tracks
         .iter()
         .filter(|t| t.get("lane") == Some(&Value::Num(lane as f64)))
@@ -818,28 +827,35 @@ fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(
         .windows(2)
         .all(|w| num(w[0].get("lane"), f64::NAN) <= num(w[1].get("lane"), f64::NAN));
     if dup <= 1 && sorted {
+        // Only the entry that changes is read (the list may be long).
+        let was = at.and_then(|i| tracks.get(i).cloned());
+        let ins = tracks
+            .iter()
+            .position(|t| num(t.get("lane"), f64::NAN) > lane as f64)
+            .unwrap_or(tracks.len());
         match (at, empty) {
             (Some(i), true) => tx.arr_del(Root::Room, &path, i)?,
             (Some(i), false) => {
                 let mut p = path.clone();
                 p.push(Seg::Idx(i));
-                sync_value(tx, Root::Room, &p, &tracks[i], &Value::Obj(next))?;
+                sync_value(
+                    tx,
+                    Root::Room,
+                    &p,
+                    &was.unwrap_or_default(),
+                    &Value::Obj(next),
+                )?;
             }
             (None, true) => {}
-            (None, false) => {
-                let i = tracks
-                    .iter()
-                    .position(|t| num(t.get("lane"), f64::NAN) > lane as f64)
-                    .unwrap_or(tracks.len());
-                tx.arr_ins(Root::Room, &path, i, Value::Obj(next))?;
-            }
+            (None, false) => tx.arr_ins(Root::Room, &path, ins, Value::Obj(next))?,
         }
         return Ok(());
     }
     // As setTrack writes it: the others, this one, sorted by lane.
     let mut list: Vec<Value> = tracks
-        .into_iter()
+        .iter()
         .filter(|t| t.get("lane") != Some(&Value::Num(lane as f64)))
+        .cloned()
         .collect();
     if !empty {
         list.push(Value::Obj(next));

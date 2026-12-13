@@ -90,7 +90,9 @@ pub(super) fn drum_rack(
         used.insert(id.clone());
         id
     };
-    let mut chains: Vec<Value> = rack.map(|r| arr(r.get("chains")).to_vec()).unwrap_or_default();
+    let mut chains: Vec<Value> = rack
+        .map(|r| arr(r.get("chains")).to_vec())
+        .unwrap_or_default();
     for (i, p) in pads.iter().enumerate() {
         let note = FIRST_PAD + i as f64;
         let at = chains
@@ -306,10 +308,7 @@ fn instrument_changes(
                 o.insert("id", fresh_id(&all_ids(&rest), k));
                 o.insert("kind", k);
                 o.insert("on", true);
-                d = spread(
-                    &Value::Obj(o),
-                    &reg.instrument(k, merged.get(&field))?,
-                );
+                d = spread(&Value::Obj(o), &reg.instrument(k, merged.get(&field))?);
             }
         }
         _ => {
@@ -334,20 +333,33 @@ fn instrument_changes(
 /// each instrument's field, `drums`): merged as setTrack merges them, the instrument device
 /// changed with them, the track written as setTrack writes it.
 fn set_track_instrument(cx: &Ctx, tx: &mut Tx, lane: usize, changes: &Obj) -> Result<Value, Error> {
+    let t = Saved::read(tx, cx.reg, lane)?;
+    set_track_instrument_from(cx, tx, t, changes)
+}
+/// set_track_instrument with the track already read.
+fn set_track_instrument_from(
+    cx: &Ctx,
+    tx: &mut Tx,
+    t: Saved,
+    changes: &Obj,
+) -> Result<Value, Error> {
     let reg = cx.reg;
+    let lane = t.lane;
     if let Some(k) = changes.keys().find(|k| !is_inst_key(reg, k)) {
         return err(format!(
             "setTrackInstrument takes a track's instrument fields, not {k:?}"
         ));
     }
-    let t = Saved::read(tx, reg, lane)?;
     let mut merged = t.saved.clone();
     for (k, v) in changes.iter() {
         merged.insert(k.clone(), v.clone());
     }
     if truthy(changes.get("instrument")) {
         let now = t.field(reg, "instrument")?;
-        merged.insert("instrument", spread(&now, changes.get("instrument").unwrap_or(&Value::Null)));
+        merged.insert(
+            "instrument",
+            spread(&now, changes.get("instrument").unwrap_or(&Value::Null)),
+        );
     }
     for inst in &reg.s().instruments {
         if inst.field == "instrument" || inst.rack || !truthy(changes.get(&inst.field)) {
@@ -391,6 +403,14 @@ fn set_track_instrument(cx: &Ctx, tx: &mut Tx, lane: usize, changes: &Obj) -> Re
         cx.now,
     )?;
     Ok(done(lane as f64))
+}
+
+/// A track's lane that the song has (ownerOf's, without reading the track).
+fn track_lane(tx: &Tx, lane: f64) -> Option<usize> {
+    match owner::who(lane) {
+        Some(Who::Track(l)) if l < crate::lite::track_count(tx.song()) => Some(l),
+        _ => None,
+    }
 }
 
 /// The track on `lane` (a track's lane only: returns and the master play no instrument).
@@ -510,9 +530,15 @@ fn set_instrument_of(cx: &Ctx, tx: &mut Tx, lane: f64, kind: Option<&str>) -> Re
 }
 
 /// lite.js setPad: one of a track's 16 pads changed (`amp` merged).
-fn set_pad(cx: &Ctx, tx: &mut Tx, lane: f64, pad: Option<&Value>, changes: &Obj) -> Result<Value, Error> {
+fn set_pad(
+    cx: &Ctx,
+    tx: &mut Tx,
+    lane: f64,
+    pad: Option<&Value>,
+    changes: &Obj,
+) -> Result<Value, Error> {
     let reg = cx.reg;
-    let Some((l, _)) = track(tx, reg, lane)? else {
+    let Some(l) = track_lane(tx, lane) else {
         return Ok(Value::Null);
     };
     let Some(i) = is_int(pad).filter(|i| *i >= 0.0 && *i < PADS as f64) else {
@@ -531,17 +557,18 @@ fn set_pad(cx: &Ctx, tx: &mut Tx, lane: f64, pad: Option<&Value>, changes: &Obj)
         ),
     );
     pads[i as usize] = Value::Obj(reg.pad(Some(&x))?);
-    set_track_instrument(cx, tx, l, &changes_of(&[("drums", drums(pads))]))
+    set_track_instrument_from(cx, tx, t, &changes_of(&[("drums", drums(pads))]))
 }
 
 /// lite.js slicesToDrumRack: the Sampler's zones on the pads in order (one-shot), and the track
 /// plays the Drum Rack.
 fn slices_to_drum_rack(cx: &Ctx, tx: &mut Tx, lane: f64) -> Result<Value, Error> {
     let reg = cx.reg;
-    let Some((l, _)) = track(tx, reg, lane)? else {
+    let Some(l) = track_lane(tx, lane) else {
         return Ok(Value::Null);
     };
-    let sampler = Saved::read(tx, reg, l)?.field(reg, "sampler")?;
+    let t = Saved::read(tx, reg, l)?;
+    let sampler = t.field(reg, "sampler")?;
     let zones = arr(sampler.get("zones")).to_vec();
     if zones.is_empty() {
         return Ok(Value::Null);
@@ -561,14 +588,17 @@ fn slices_to_drum_rack(cx: &Ctx, tx: &mut Tx, lane: f64) -> Result<Value, Error>
         };
         pads.push(Value::Obj(p));
     }
-    set_track_instrument(cx, tx, l, &changes_of(&[("drums", drums(pads))]))?;
+    set_track_instrument_from(cx, tx, t, &changes_of(&[("drums", drums(pads))]))?;
     set_instrument_of(cx, tx, lane, Some("drums"))
 }
 
 /// The track's instrument plug-in (slot -1) taken out, when it has one.
 fn drop_instrument_plugin(cx: &Ctx, tx: &mut Tx, lane: f64) -> Result<(), Error> {
     if let Some(o) = owner::read(tx, cx.reg, lane)? {
-        if o.plugins.iter().any(|p| p.get("slot") == Some(&Value::Num(-1.0))) {
+        if o.plugins
+            .iter()
+            .any(|p| p.get("slot") == Some(&Value::Num(-1.0)))
+        {
             cx.set_plugin(tx, &o, -1.0, None)?;
         }
     }
@@ -578,7 +608,13 @@ fn drop_instrument_plugin(cx: &Ctx, tx: &mut Tx, lane: f64) -> Result<(), Error>
 /// presets.js applyPreset: an instrument preset becomes what the track plays (a VST3 instrument
 /// there makes way); an Instrument or Drum Rack too, a MIDI Effect Rack goes with its MIDI
 /// effects; a device preset comes in as a new device at the end of the chain.
-fn apply_preset(cx: &Ctx, tx: &mut Tx, lane: f64, kind: &str, settings: Option<&Value>) -> Result<Value, Error> {
+fn apply_preset(
+    cx: &Ctx,
+    tx: &mut Tx,
+    lane: f64,
+    kind: &str,
+    settings: Option<&Value>,
+) -> Result<Value, Error> {
     let reg = cx.reg;
     let sch = reg.s();
     let Some(o) = owner::read(tx, reg, lane)? else {
@@ -598,10 +634,27 @@ fn apply_preset(cx: &Ctx, tx: &mut Tx, lane: f64, kind: &str, settings: Option<&
         let mut st = obj(settings.unwrap_or(&Value::Null));
         // A sample-playing instrument's preset without a sample keeps the one playing.
         if inst.media && !truthy(st.get("media")) {
-            st.insert("media", was.get("media").filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null));
-            st.insert("name", was.get("name").filter(|v| !v.is_null()).cloned().unwrap_or(s("")));
+            st.insert(
+                "media",
+                was.get("media")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            st.insert(
+                "name",
+                was.get("name")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or(s("")),
+            );
         }
-        return set_track_instrument(cx, tx, l, &changes_of(&[(inst.field.as_str(), Value::Obj(st))]));
+        return set_track_instrument(
+            cx,
+            tx,
+            l,
+            &changes_of(&[(inst.field.as_str(), Value::Obj(st))]),
+        );
     }
     if sch.is_chain_rack(kind) {
         if o.ret() || o.master() {
@@ -632,7 +685,13 @@ fn mod_targets(reg: &Reg, devices: &[Value], id: &str) -> Vec<(String, String, f
         if id_of(d) == id || reg.s().is_rack(k) || k == "plugin" {
             continue;
         }
-        for p in reg.s().kinds.get(k).map(|x| x.params.as_slice()).unwrap_or(&[]) {
+        for p in reg
+            .s()
+            .kinds
+            .get(k)
+            .map(|x| x.params.as_slice())
+            .unwrap_or(&[])
+        {
             out.push((id_of(d).to_string(), p.0.clone(), p.1, p.2));
         }
     }
@@ -758,7 +817,10 @@ pub(super) fn exec(cx: &Ctx, tx: &mut Tx, name: &str, c: &Obj) -> Result<Value, 
         }
         "applyPreset" => {
             let p = c.get("preset");
-            let kind = at(p, "kind").and_then(Value::as_str).unwrap_or("").to_string();
+            let kind = at(p, "kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             apply_preset(cx, tx, lane, &kind, at(p, "settings"))
         }
         _ => mod_map(cx, tx, name, c),
