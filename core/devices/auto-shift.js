@@ -12,10 +12,11 @@
 // ICASSP 1993; Makhoul, "Linear prediction: a tutorial review", Proc. IEEE 63(4), 1975 (the
 // formants). See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num, clamp, pick } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/autoShift.js';
 
 // In the engine's order (auto_shift.rs SCALES), with each scale's notes from the root.
-export const AUTO_SHIFT_SCALES = ['chromatic', 'major', 'minor', 'harmonicMinor', 'melodicMinor', 'dorian', 'phrygian', 'lydian', 'mixolydian', 'majorPentatonic', 'minorPentatonic', 'blues'];
+export const AUTO_SHIFT_SCALES = LISTS.scale;
 export const SCALE_STEPS = {
   chromatic: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10],
   harmonicMinor: [0, 2, 3, 5, 7, 8, 11], melodicMinor: [0, 2, 3, 5, 7, 9, 11], dorian: [0, 2, 3, 5, 7, 9, 10],
@@ -31,25 +32,11 @@ const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
 // ---- Settings ----
 
+// The manifest's fields, with the high band held above the low one (the page's own rule).
 export function autoShiftOf(x) {
-  const low = clamp(num(x?.low, 70), 50, 500);
-  return {
-    on: x?.on !== false,
-    root: clamp(Math.round(num(x?.root, 0)), 0, 11),
-    scale: pick(AUTO_SHIFT_SCALES, x?.scale, 'chromatic'),
-    retune: clamp(num(x?.retune, 20), 0, 500),
-    amount: clamp(num(x?.amount, 1), 0, 1),
-    semis: clamp(Math.round(num(x?.semis, 0)), -12, 12),
-    cents: clamp(num(x?.cents, 0), -50, 50),
-    vibrato: clamp(num(x?.vibrato, 0), 0, 1),
-    vibratoRate: clamp(num(x?.vibratoRate, 5.5), 0.5, 12),
-    low,
-    high: clamp(num(x?.high, 1000), low * 1.5, 1500),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-    midi: !!x?.midi,
-    formant: clamp(num(x?.formant, 0), -12, 12),
-    keep: !!x?.keep,
-  };
+  const s = settingsOf(x);
+  s.high = clamp(num(x?.high, 1000), s.low * 1.5, 1500);
+  return s;
 }
 
 // ---- Its picture as numbers ----
@@ -132,26 +119,10 @@ function card({ h, device, fxKit, scope, group, buttons, card: lay, param, on, m
 }
 
 export default registerDevice({
-  key: 'autoShift',
-  about: 'Pitch correction for voices and lead lines. It follows the pitch, finds the nearest note of a scale and moves the sound there, at once for the hard stepped effect or over a retune time. It can follow the notes held on another track instead of a scale, and Formant keeps the voice’s character when it moves.',
+  ...generated,
   kind: {
-    code: 90, name: 'Auto Shift', role: 'audio', settings: (x) => autoShiftOf(x),
-    // AutoShiftSettings::from_floats order; the scale goes as its index.
-    layout: ['on', 'root', ['scale', AUTO_SHIFT_SCALES], 'retune', 'amount', 'semis', 'cents', 'vibrato', 'vibratoRate', 'low', 'high', 'mix', 'midi', 'formant', 'keep'],
-    params: [
-      kp('amount', 'Auto Shift amount', 0, 1), kp('retune', 'Auto Shift retune', 0, 500, 'ms'), kp('semis', 'Auto Shift transpose', -12, 12, 'st'),
-      kp('vibrato', 'Auto Shift vibrato', 0, 1, 'st'), kp('mix', 'Auto Shift dry/wet', 0, 1), kp('formant', 'Auto Shift formant', -12, 12, 'st'),
-    ],
+    ...generated.kind,
+    settings: (x) => autoShiftOf(x),
   },
   card,
-  check: { card: 'auto-shift' },
-  presets: [
-    ['Hard Tune', { retune: 0, scale: 'major' }],
-    ['Natural Correction', { retune: 80, amount: 0.8, scale: 'chromatic' }],
-    ['Minor Robot', { retune: 0, scale: 'minorPentatonic', root: 9 }],
-    ['Octave Down Voice', { semis: -12, amount: 0.5 }],
-    ['Wide Vibrato', { retune: 40, vibrato: 0.5, vibratoRate: 5 }],
-    ['Natural Octave Down', { semis: -12, keep: true }],
-    ['Played Harmony', { midi: true, retune: 0 }],
-  ],
 });

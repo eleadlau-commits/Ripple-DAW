@@ -74,6 +74,13 @@ The step sequencer (**Steps** in the piano roll, or **Alt+S**) shows a clip as a
 - Alt-drag the line between two points to curve it.
 - **B** (Draw mode) draws steps on the grid.
 
+**From the keyboard**, as in Live 12.2: click a lane (or Alt+click a point to select it) and the lane takes the keys. A dashed line marks its insert marker.
+
+- **Left/Right** move the insert marker along the grid (**Shift**: a bar). **Alt+Left/Right** jump it to the previous or next point.
+- **Enter** selects the point at the insert marker, or makes one there on the line. **Tab** and **Shift+Tab** select the next and previous point.
+- With a point selected: **Left/Right** move it along the grid, **Up/Down** change its value (**Shift**: finer), and typing a number sets it (dB for volume and sends, 25L or -25 for pan). **Delete** deletes it. **Enter** keeps the change as one undo step, **Escape** cancels it. **Ctrl+Z** right after puts it back and selects it again.
+- Without a point selected, **Up/Down** go to the lane above or below. **Alt+Up/Down** show the track's next automated parameter, **Shift+Alt+Up/Down** any of its parameters. **Escape** leaves the lane.
+
 To record automation, turn on the Automation Arm (**Alt+A**) and record. Every control you move is written. Moving an automated control by hand while playing overrides its envelope until **Re-enable Automation** (**Alt+Shift+A**). **Ctrl+Alt+A** (Capture Automation) turns the moves you just made, without recording, into automation.
 
 ## Freeze, flatten and switching tracks off
@@ -101,4 +108,4 @@ Bounces render through the track's own chain: the instrument and devices before 
 
 ## Audio to stems and MIDI
 
-Right-click an audio clip for **Separate to Stems**, which splits it into vocals, drums, bass and other on new tracks. **Convert Harmony**, **Melody** or **Drums to New MIDI Track** writes what the clip plays as notes on a new track.
+Right-click an audio clip for **Separate to Stems**, which splits what it plays (between its start and end) into vocals, drums, bass and other on new tracks, and mutes the original track. With a time selection over audio clips, **Separate Stems for Time Selection** separates only that part: the stems' clips cover the selection, and the original's part is split off and silenced while the rest of it plays on. In the dialog, tick the stems to make; with two or three ticked, **Merge to Single Track** sums them into one clip on one track (Drums + Bass + Other makes an instrumental). **Convert Harmony**, **Melody** or **Drums to New MIDI Track** writes what the clip plays as notes on a new track.

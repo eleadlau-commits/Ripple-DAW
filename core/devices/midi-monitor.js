@@ -4,6 +4,7 @@
 // through. Freeze holds the list; Clear empties it. As Max for Live's MIDI Monitor (behaviour
 // studied through Ableton's public manual only). Its board: cv-card.js.
 import { registerDevice } from './registry.js';
+import generated, { settingsOf } from './generated/midiMonitor.js';
 import { boardSlot, monitorEntries, monitorLine, poll } from './cv-card.js';
 
 export const midiMonitorOf = (x) => ({ on: x?.on !== false });
@@ -47,14 +48,10 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'midiMonitor',
-  about: 'Shows the MIDI that reaches it, newest first, with the time and bar.beat: notes, controllers, pitch bend and pressure, and MPE’s per-note messages by channel. Everything passes through unchanged. Freeze holds the list and Clear empties it.',
+  ...generated,
   kind: {
-    code: 46, name: 'MIDI Monitor', role: 'midi', settings: (x) => midiMonitorOf(x),
-    // on, then its board slot.
-    layout: ['on'],
+    ...generated.kind,
     floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
-  check: { card: 'midi-monitor' },
 });

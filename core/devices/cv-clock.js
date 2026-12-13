@@ -7,24 +7,15 @@
 //
 //   cvClockOut { out, ppqn (1..48), width (0.01..0.99), level (V), reset, run (outputs) }
 //   cvClockIn { input, ppqn, threshold (V), follow }
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
-import { channelOf, channelPick, volts, pct, desktopNote, reading, boardSlot, lay, PPQN, followClocks } from './cv-card.js';
+import { registerDevice } from './registry.js';
+import generated, { settingsOf } from './generated/cvClockOut.js';
+import clockIn, { settingsOf as clockInOf } from './generated/cvClockIn.js';
+import { channelPick, volts, pct, desktopNote, reading, boardSlot, lay, PPQN, followClocks } from './cv-card.js';
 
 const PPQN_NAMES = Object.fromEntries(PPQN.map((p) => [p, `${p} PPQN`]));
 
-export function cvClockOutOf(x) {
-  return {
-    on: x?.on !== false, out: channelOf(x?.out), ppqn: pick(PPQN, Number(x?.ppqn), 24),
-    width: clamp(num(x?.width, 0.5), 0.01, 0.99), level: clamp(num(x?.level, 5), 0, 10),
-    reset: channelOf(x?.reset), run: channelOf(x?.run),
-  };
-}
-export function cvClockInOf(x) {
-  return {
-    on: x?.on !== false, input: channelOf(x?.input), ppqn: pick(PPQN, Number(x?.ppqn), 24),
-    threshold: clamp(num(x?.threshold, 1), 0.1, 10), follow: x?.follow !== false,
-  };
-}
+export const cvClockOutOf = settingsOf;
+export const cvClockInOf = clockInOf;
 
 // The frames between pulses at `bpm` (48 kHz).
 export const pulseFrames = (bpm, ppqn) => (48000 * 60) / (bpm * ppqn);
@@ -62,35 +53,19 @@ function inCard(kit) {
 }
 
 registerDevice({
-  key: 'cvClockIn',
-  about: 'Listens to a clock pulse from a modular on an interface input. When it follows, the song’s tempo follows the clock. A rising edge past the threshold counts as a pulse. Desktop app only.',
+  ...clockIn,
   kind: {
-    code: 118, name: 'CV Clock In', role: 'audio', settings: (x) => cvClockInOf(x),
-    // ClockInSettings::from_floats order; the board slot last.
-    layout: ['on', 'input', ['ppqn', PPQN], 'threshold', 'follow'],
-    params: [kp('threshold', 'CV Clock In threshold', 0.1, 10, 'V')],
+    ...clockIn.kind,
     floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card: inCard,
-  check: { card: 'cv-clock-in' },
-  presets: [['24 PPQN', { input: 1, ppqn: 24 }], ['Quarter Notes', { input: 1, ppqn: 1 }], ['Sixteenths', { input: 1, ppqn: 4 }]],
 });
 
 export default registerDevice({
-  key: 'cvClockOut',
-  about: 'Sends the song’s beat to a modular as clock pulses on an interface output, with a reset pulse when playback starts and a run gate while it plays. Set the pulses per quarter note and their width. Desktop app only.',
+  ...generated,
   kind: {
-    code: 119, name: 'CV Clock Out', role: 'audio', settings: (x) => cvClockOutOf(x),
-    // ClockOutSettings::from_floats order; the board slot last.
-    layout: ['on', 'out', ['ppqn', PPQN], 'width', 'level', 'reset', 'run'],
-    params: [kp('width', 'CV Clock Out width', 0.01, 0.99), kp('level', 'CV Clock Out level', 0, 10, 'V')],
+    ...generated.kind,
     floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card: outCard,
-  check: { card: 'cv-clock-out' },
-  presets: [
-    ['24 PPQN Clock', { out: 3, ppqn: 24 }],
-    ['Sixteenths, Reset and Run', { out: 3, ppqn: 4, reset: 4, run: 5 }],
-    ['Quarter Note Triggers', { out: 3, ppqn: 1, width: 0.05 }],
-  ],
 });

@@ -8,33 +8,11 @@
 // Creative Extensions); Zölzer (ed.), *DAFX*, ch. 6 (delay-line pitch shifting). See
 // THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/pitchLoop89.js';
 import { cardOf, timeKnob, pct, ms, st } from './kit6.js';
 
-export function pitchLoopOf(x) {
-  const beats = (v, d) => clamp(num(v, d), 1 / 32, 4);
-  const time = (v, d) => clamp(num(v, d), 5, 2000);
-  const pitch = (v, d) => clamp(num(v, d), -24, 24);
-  const fb = (v, d) => clamp(num(v, d), 0, 0.98);
-  return {
-    on: x?.on !== false,
-    sync: x?.sync !== false,
-    beatsL: beats(x?.beatsL, 0.5),
-    beatsR: beats(x?.beatsR, 0.75),
-    msL: time(x?.msL, 250),
-    msR: time(x?.msR, 375),
-    pitchL: pitch(x?.pitchL, 12),
-    pitchR: pitch(x?.pitchR, 7),
-    feedbackL: fb(x?.feedbackL, 0.4),
-    feedbackR: fb(x?.feedbackR, 0.4),
-    cross: clamp(num(x?.cross, 0), 0, 0.9),
-    flutter: clamp(num(x?.flutter, 0.1), 0, 1),
-    lofi: clamp(num(x?.lofi, 0), 0, 1),
-    freeze: !!x?.freeze,
-    window: clamp(num(x?.window, 60), 20, 200),
-    mix: clamp(num(x?.mix, 0.4), 0, 1),
-  };
-}
+export const pitchLoopOf = settingsOf;
 
 // The read speed for `semis` (pitch_loop.rs ratio).
 export const loopRatio = (semis) => 2 ** (clamp(semis, -24, 24) / 12);
@@ -59,24 +37,6 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'pitchLoop89',
-  about: 'Two pitch-shifting delays, one left and one right, after the early digital delays that could transpose their loop. Each voice has its own time, pitch and feedback. Cross feeds each into the other, Flutter wobbles the time, Lo-Fi darkens and crushes, and Freeze holds the loop.',
-  kind: {
-    code: 76, name: 'PitchLoop89', role: 'audio', settings: (x) => pitchLoopOf(x),
-    // LoopSettings::from_floats order.
-    layout: ['on', 'sync', 'beatsL', 'beatsR', 'msL', 'msR', 'pitchL', 'pitchR', 'feedbackL', 'feedbackR', 'cross', 'flutter', 'lofi', 'freeze', 'window', 'mix'],
-    params: [
-      kp('pitchL', 'PitchLoop89 left pitch', -24, 24, 'st'), kp('pitchR', 'PitchLoop89 right pitch', -24, 24, 'st'),
-      kp('feedbackL', 'PitchLoop89 left feedback', 0, 0.98), kp('feedbackR', 'PitchLoop89 right feedback', 0, 0.98),
-      kp('cross', 'PitchLoop89 cross', 0, 0.9), kp('flutter', 'PitchLoop89 flutter', 0, 1), kp('lofi', 'PitchLoop89 lo-fi', 0, 1), kp('mix', 'PitchLoop89 dry/wet', 0, 1),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'pitch-loop', heard: { mix: 1, msL: 2000, msR: 2000, sync: false } },
-  presets: [
-    ['Octave Cascade', { pitchL: 12, pitchR: 12, feedbackL: 0.6, feedbackR: 0.6 }],
-    ['Falling Fifths', { pitchL: -7, pitchR: -5, feedbackL: 0.55, feedbackR: 0.5, cross: 0.3 }],
-    ['Warped Tape', { pitchL: 0.3, pitchR: -0.3, flutter: 0.6, lofi: 0.5 }],
-    ['Shimmer Loop', { pitchL: 12, pitchR: 19, feedbackL: 0.7, feedbackR: 0.7, mix: 0.3 }],
-  ],
 });

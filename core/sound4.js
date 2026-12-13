@@ -32,18 +32,14 @@
 //                slices: [starts as shares of the sample, in order] (up to MAX_SLICES) }
 
 import { DEVICE_KINDS } from './devices/registry.js';
+import * as analog from './devices/generated/analog.js';
+import * as electric from './devices/generated/electric.js';
 import { noteName } from './notes.js';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const pick = (list, v, d) => (list.includes(v) ? v : d);
 const flag = (v, d) => (v == null ? d : !!v);
-const adsr = (a, d) => ({
-  attack: clamp(num(a?.attack, d.attack), 0.1, 20000),
-  decay: clamp(num(a?.decay, d.decay), 1, 20000),
-  sustain: clamp(num(a?.sustain, d.sustain), 0, 1),
-  release: clamp(num(a?.release, d.release), 1, 20000),
-});
 
 export const PEDAL_KINDS = ['overdrive', 'distortion', 'fuzz'];
 export const PEDAL_MIDS = ['low', 'mid', 'high'];
@@ -219,96 +215,24 @@ export function modLfoAt(s, phase) {
 
 // ---- Instruments ----
 
-export const ANALOG_WAVES = ['sine', 'saw', 'pulse', 'noise'];
-export const ANALOG_FILTERS = ['lp12', 'lp24', 'bp', 'hp12', 'hp24', 'notch'];
-export const ANALOG_ROUTINGS = ['serial', 'parallel', 'split'];
-export const ANALOG_LFO_WAVES = ['sine', 'triangle', 'saw', 'square', 'random'];
-export const ANALOG_LFO_DESTS = ['pitch', 'filter1', 'filter2', 'filters', 'width', 'amp'];
-const OSC_DEFAULTS = [{ wave: 'saw', detune: 0, level: 0.7 }, { wave: 'pulse', detune: 7, level: 0.5 }];
-const FILTER_DEFAULTS = [{ type: 'lp24', cutoff: 1800, key: 0.5, env: 2 }, { type: 'hp12', cutoff: 120, key: 0, env: 0 }];
-const LFO_DEFAULTS = [{ wave: 'sine', rate: 5, dest: 'pitch' }, { wave: 'triangle', rate: 0.5, dest: 'filter1' }];
-const two = (list, i) => (Array.isArray(list) ? list[i] : null);
-export function analogOf(x) {
-  return {
-    osc: OSC_DEFAULTS.map((d, i) => {
-      const o = two(x?.osc, i);
-      return {
-        wave: pick(ANALOG_WAVES, o?.wave, d.wave),
-        oct: clamp(Math.round(num(o?.oct, 0)), -3, 3),
-        semi: clamp(Math.round(num(o?.semi, 0)), -12, 12),
-        detune: clamp(num(o?.detune, d.detune), -100, 100),
-        width: clamp(num(o?.width, 0.5), 0.05, 0.95),
-        level: clamp(num(o?.level, d.level), 0, 1),
-      };
-    }),
-    noise: clamp(num(x?.noise, 0), 0, 1),
-    noiseColor: clamp(num(x?.noiseColor, 0.5), 0, 1),
-    filter: FILTER_DEFAULTS.map((d, i) => {
-      const f = two(x?.filter, i);
-      return {
-        type: pick(ANALOG_FILTERS, f?.type, d.type),
-        cutoff: clamp(num(f?.cutoff, d.cutoff), 20, 20000),
-        res: clamp(num(f?.res, 0.25), 0, 1),
-        drive: clamp(num(f?.drive, 0), 0, 1),
-        key: clamp(num(f?.key, d.key), 0, 1),
-        env: clamp(num(f?.env, d.env), -8, 8),
-      };
-    }),
-    routing: pick(ANALOG_ROUTINGS, x?.routing, 'serial'),
-    filter2: !!x?.filter2,
-    filterEnv: adsr(x?.filterEnv, { attack: 2, decay: 600, sustain: 0.3, release: 400 }),
-    amp: adsr(x?.amp, { attack: 2, decay: 800, sustain: 0.8, release: 300 }),
-    lfo: LFO_DEFAULTS.map((d, i) => {
-      const l = two(x?.lfo, i);
-      return {
-        wave: pick(ANALOG_LFO_WAVES, l?.wave, d.wave),
-        rate: clamp(num(l?.rate, d.rate), 0.01, 40),
-        dest: pick(ANALOG_LFO_DESTS, l?.dest, d.dest),
-        amount: clamp(num(l?.amount, 0), 0, 1),
-      };
-    }),
-    mono: !!x?.mono,
-    glide: clamp(num(x?.glide, 0), 0, 5000),
-    velAmp: clamp(num(x?.velAmp, 0.6), 0, 1),
-    velFilter: clamp(num(x?.velFilter, 0.2), 0, 1),
-    gain: clamp(num(x?.gain, -12), -60, 12),
-  };
-}
+// Analog's and Electric's settings, numbers and layouts are their manifests' (engine analog.rs and
+// electric.rs), generated into devices/generated/analog.js and electric.js.
+export const ANALOG_WAVES = analog.LISTS['osc.0.wave'];
+export const ANALOG_FILTERS = analog.LISTS['filter.0.type'];
+export const ANALOG_ROUTINGS = analog.LISTS.routing;
+export const ANALOG_LFO_WAVES = analog.LISTS['lfo.0.wave'];
+export const ANALOG_LFO_DESTS = analog.LISTS['lfo.0.dest'];
+export const analogOf = (x) => analog.settingsOf(x);
 // Analog's numbers for the engine (analog.rs AnalogSettings::from_floats), and the same numbers
 // as its device kind's layout (its parameters' holder, code 102).
-const ADSR = (p) => ['attack', 'decay', 'sustain', 'release'].map((k) => `${p}.${k}`);
-export const ANALOG_LAYOUT = [
-  ...[0, 1].flatMap((i) => [[`osc.${i}.wave`, ANALOG_WAVES], `osc.${i}.oct`, `osc.${i}.semi`, `osc.${i}.detune`, `osc.${i}.width`, `osc.${i}.level`]),
-  'noise', 'noiseColor',
-  ...[0, 1].flatMap((i) => [[`filter.${i}.type`, ANALOG_FILTERS], `filter.${i}.cutoff`, `filter.${i}.res`, `filter.${i}.drive`, `filter.${i}.key`, `filter.${i}.env`]),
-  ['routing', ANALOG_ROUTINGS], 'filter2', ...ADSR('filterEnv'), ...ADSR('amp'),
-  ...[0, 1].flatMap((i) => [[`lfo.${i}.wave`, ANALOG_LFO_WAVES], `lfo.${i}.rate`, [`lfo.${i}.dest`, ANALOG_LFO_DESTS], `lfo.${i}.amount`]),
-  'mono', 'glide', 'velAmp', 'velFilter', 'gain',
-];
-export function analogFloats(s) {
-  const a = (e) => [e.attack, e.decay, e.sustain, e.release];
-  return [
-    ...s.osc.flatMap((o) => [ANALOG_WAVES.indexOf(o.wave), o.oct, o.semi, o.detune, o.width, o.level]),
-    s.noise, s.noiseColor,
-    ...s.filter.flatMap((f) => [ANALOG_FILTERS.indexOf(f.type), f.cutoff, f.res, f.drive, f.key, f.env]),
-    ANALOG_ROUTINGS.indexOf(s.routing), s.filter2 ? 1 : 0,
-    ...a(s.filterEnv), ...a(s.amp),
-    ...s.lfo.flatMap((l) => [ANALOG_LFO_WAVES.indexOf(l.wave), l.rate, ANALOG_LFO_DESTS.indexOf(l.dest), l.amount]),
-    s.mono ? 1 : 0, s.glide, s.velAmp, s.velFilter, s.gain,
-  ];
-}
+export const ANALOG_LAYOUT = analog.layout;
+export const analogFloats = (s) => analog.floatsOf(s);
 
-const ELECTRIC_FIELDS = [['stiffness', 0.4], ['force', 0.6], ['noise', 0.2], ['decay', 0.5], ['color', 0.4], ['bar', 0.5], ['barDecay', 0.6], ['damper', 0.5], ['damperNoise', 0.2], ['symmetry', 0.35], ['distance', 0.4]];
-export function electricOf(x) {
-  const out = {};
-  for (const [k, d] of ELECTRIC_FIELDS) out[k] = clamp(num(x?.[k], d), k === 'symmetry' ? -1 : 0, 1);
-  out.gain = clamp(num(x?.gain, -6), -60, 12);
-  return out;
-}
+export const electricOf = (x) => electric.settingsOf(x);
 // Electric's numbers for the engine (electric.rs ElectricSettings::from_floats).
-export const electricFloats = (s) => [...ELECTRIC_FIELDS.map(([k]) => s[k]), s.gain];
+export const electricFloats = (s) => electric.floatsOf(s);
 // The same numbers as its device kind's layout (its parameters' holder, code 103).
-export const ELECTRIC_LAYOUT = [...ELECTRIC_FIELDS.map(([k]) => k), 'gain'];
+export const ELECTRIC_LAYOUT = electric.layout;
 
 // ---- The Sampler's Simpler modes ----
 

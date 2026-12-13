@@ -68,6 +68,55 @@ fn a_job_reports_progress_and_hands_back_four_stems_once() {
 }
 
 #[test]
+fn a_part_job_hands_back_only_the_part_and_it_adds_up_to_the_mix_there() {
+    // Live 12.4: only a clip's audible part, or a time selection, is separated. The page sends
+    // the part with a second of context each side and asks for the part alone.
+    onnxruntime();
+    let jobs = Jobs::new(Source::Model(tiny_model()));
+    let (l, r) = mix(4.0);
+    let keep = 48_000..120_000;
+    let id = jobs.start_part(l.clone(), r.clone(), Quality::Fast, Some(keep.clone()));
+    let t = Instant::now();
+    loop {
+        let s = jobs.status(id).expect("the job");
+        if s["phase"] == "done" {
+            break;
+        }
+        assert_ne!(s["phase"], "error", "{s}");
+        assert!(t.elapsed() < Duration::from_secs(120));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stems = unpack(&jobs.take(id).expect("the stems"));
+    assert_eq!(stems.len(), 4);
+    assert!(stems
+        .iter()
+        .all(|s| s.left.len() == keep.len() && s.right.len() == keep.len()));
+    for (ch, x) in [(0, &l), (1, &r)] {
+        let part = &x[keep.clone()];
+        let sum: Vec<f32> = (0..keep.len())
+            .map(|i| {
+                stems
+                    .iter()
+                    .map(|s| if ch == 0 { s.left[i] } else { s.right[i] })
+                    .sum()
+            })
+            .collect();
+        assert!(error_db(&sum, part) < -60.0, "the part adds up");
+        // Each stem is its share of the part, the same as the whole recording's separation
+        // gives there (the context hides the cut).
+        for (k, s) in stems.iter().enumerate() {
+            let y = if ch == 0 { &s.left } else { &s.right };
+            let want: Vec<f32> = part.iter().map(|v| v * SHARE[k]).collect();
+            let db = error_db(y, &want);
+            assert!(
+                db < -35.0,
+                "stem {k} is {db:.1} dB off its share of the part"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_cancelled_job_is_forgotten() {
     onnxruntime();
     let jobs = Jobs::new(Source::Model(tiny_model()));

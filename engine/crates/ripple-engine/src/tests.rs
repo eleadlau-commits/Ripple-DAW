@@ -4313,6 +4313,7 @@ fn commands_stay_small_in_the_queue() {
     );
 }
 
+mod plugbuses;
 mod routing;
 
 /// M25: plug-ins that can run together ([`Plugin::process_run`]) are handed their runs, empty

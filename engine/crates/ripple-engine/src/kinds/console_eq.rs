@@ -18,6 +18,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::instrument::InstrumentInfo;
@@ -27,9 +28,69 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 122;
 pub const FLOATS: usize = CONSOLE_EQ_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/consoleEq.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 122,
+    key: "consoleEq",
+    name: "Console EQ",
+    role: crate::chain::Role::Audio,
+    about: "A large British console’s channel EQ: high and low pass, low and high bands that are shelves or bells, and two sweepable mids that narrow as you boost. Its class A drive warms the sound with mostly even harmonics, and an output gain sets the level.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::flag("highPass", "High Pass", false),
+        Field::log("hpFreq", "High pass", 20.0, 400.0, 80.0, "Hz")
+            .param("Console EQ high pass"),
+        Field::log("lpFreq", "Low pass", 3000.0, 20000.0, 20000.0, "Hz")
+            .param("Console EQ low pass"),
+        Field::linear("low", "Low", -16.0, 16.0, 0.0, "dB")
+            .param("Console EQ low"),
+        Field::log("lowFreq", "Low freq", 30.0, 450.0, 100.0, "Hz")
+            .param("Console EQ low freq"),
+        Field::flag("lowBell", "Low Bell", false),
+        Field::linear("lowMid", "Low mid", -16.0, 16.0, 0.0, "dB")
+            .param("Console EQ low mid"),
+        Field::log("lowMidFreq", "Low mid freq", 200.0, 2500.0, 600.0, "Hz")
+            .param("Console EQ low mid freq"),
+        Field::linear("lowMidQ", "Low Mid Q", 0.4, 4.0, 1.0, ""),
+        Field::linear("highMid", "High mid", -16.0, 16.0, 0.0, "dB")
+            .param("Console EQ high mid"),
+        Field::log("highMidFreq", "High mid freq", 600.0, 7000.0, 2500.0, "Hz")
+            .param("Console EQ high mid freq"),
+        Field::linear("highMidQ", "High Mid Q", 0.4, 4.0, 1.0, ""),
+        Field::linear("high", "High", -16.0, 16.0, 0.0, "dB")
+            .param("Console EQ high"),
+        Field::log("highFreq", "High freq", 1500.0, 16000.0, 8000.0, "Hz")
+            .param("Console EQ high freq"),
+        Field::flag("highBell", "High Bell", false),
+        Field::linear("drive", "Drive", 0.0, 1.0, 0.0, "%")
+            .param("Console EQ drive"),
+        Field::linear("output", "Output", -18.0, 18.0, 0.0, "dB")
+            .param("Console EQ output"),
+    ],
+    param_order: &["low", "lowFreq", "lowMid", "lowMidFreq", "highMid", "highMidFreq", "high", "highFreq", "hpFreq", "lpFreq", "drive", "output"],
+    presets: &[
+        ("Vocal Presence", &[("highPass", Value::Flag(true)), ("hpFreq", Value::Num(90.0)), ("lowMid", Value::Num(-3.0)), ("lowMidFreq", Value::Num(300.0)), ("highMid", Value::Num(3.0)), ("highMidFreq", Value::Num(3500.0)), ("high", Value::Num(2.0)), ("highFreq", Value::Num(10000.0))]),
+        ("Kick Punch", &[("low", Value::Num(5.0)), ("lowFreq", Value::Num(60.0)), ("lowBell", Value::Flag(true)), ("lowMid", Value::Num(-5.0)), ("lowMidFreq", Value::Num(400.0)), ("highMid", Value::Num(3.0)), ("highMidFreq", Value::Num(3500.0))]),
+        ("Snare Crack", &[("highPass", Value::Flag(true)), ("hpFreq", Value::Num(70.0)), ("low", Value::Num(2.0)), ("lowFreq", Value::Num(200.0)), ("lowBell", Value::Flag(true)), ("lowMid", Value::Num(-3.0)), ("lowMidFreq", Value::Num(700.0)), ("high", Value::Num(4.0)), ("highFreq", Value::Num(6000.0))]),
+        ("Acoustic Air", &[("highPass", Value::Flag(true)), ("hpFreq", Value::Num(60.0)), ("lowMid", Value::Num(-2.0)), ("lowMidFreq", Value::Num(250.0)), ("high", Value::Num(3.0)), ("highFreq", Value::Num(12000.0))]),
+        ("Driven Bus", &[("drive", Value::Num(0.6)), ("low", Value::Num(1.5)), ("high", Value::Num(1.5)), ("output", Value::Num(-2.0))]),
+        ("Class A Drive", &[("drive", Value::Num(0.75)), ("output", Value::Num(-3.0))]),
+        ("Warm Console", &[("drive", Value::Num(0.35)), ("low", Value::Num(1.0)), ("lowFreq", Value::Num(100.0)), ("high", Value::Num(1.0)), ("highFreq", Value::Num(12000.0))]),
+        ("Lo-Fi Band", &[("highPass", Value::Flag(true)), ("hpFreq", Value::Num(300.0)), ("lpFreq", Value::Num(4000.0)), ("highMid", Value::Num(4.0)), ("highMidFreq", Value::Num(1800.0)), ("drive", Value::Num(0.5))]),
+    ],
+    check: Check {
+        card: "console-eq",
+        heard: &[("output", Value::Num(-18.0))],
+    },
+    round_trip: Some(|v| ConsoleEqSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "consoleEq", FLOATS, Role::Audio, |m| {
     Box::new(ConsoleEqUnit(ConsoleEq::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Console EQ (filters, four bands, drive)", || {
     ConsoleEqSettings {
         high_pass: true,

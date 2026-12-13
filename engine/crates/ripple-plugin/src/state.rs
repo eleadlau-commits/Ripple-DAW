@@ -3,7 +3,7 @@
 //! the page's `id`), so a device's settings can go between Ripple and a plug-in as they are.
 //! Read and written on the control side only.
 
-use crate::spec::{PluginInfo, Shape};
+use crate::spec::{PluginInfo, Saved, Shape};
 
 /// The state's format.
 pub const FORMAT: &str = "ripple-plugin";
@@ -25,10 +25,21 @@ pub fn write(info: &PluginInfo, values: &[f64]) -> Vec<u8> {
         for f in dev.fields {
             let v = f.hold(values.get(i).copied().unwrap_or(f.default));
             i += 1;
+            // A number the page works out itself is not one of its settings.
+            if !f.is_saved() {
+                continue;
+            }
             s.push_str(&format!(",{}:", json_str(f.key)));
             match f.shape {
                 Shape::Bool => s.push_str(if v >= 0.5 { "true" } else { "false" }),
-                Shape::Choice(names) => s.push_str(&json_str(names[v as usize])),
+                Shape::Choice(names) => {
+                    let name = names[v as usize];
+                    // A numeric choice is saved as its number (24, not "24").
+                    match name.parse::<f64>() {
+                        Ok(n) if f.saved == Saved::NumericChoice => s.push_str(&json_num(n)),
+                        _ => s.push_str(&json_str(name)),
+                    }
+                }
                 _ => s.push_str(&json_num(v)),
             }
         }
@@ -59,6 +70,15 @@ pub fn read(info: &PluginInfo, bytes: &[u8]) -> Option<Vec<f64>> {
                     (_, serde_json::Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
                     (Shape::Choice(names), serde_json::Value::String(s)) => {
                         names.iter().position(|n| n == s).map(|p| p as f64)
+                    }
+                    (Shape::Choice(names), serde_json::Value::Number(x))
+                        if f.saved == Saved::NumericChoice =>
+                    {
+                        let x = x.as_f64();
+                        names
+                            .iter()
+                            .position(|n| n.parse::<f64>().ok() == x)
+                            .map(|p| p as f64)
                     }
                     (_, v) => v.as_f64(),
                 };

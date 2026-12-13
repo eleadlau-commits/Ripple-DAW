@@ -14,6 +14,7 @@
 //!
 //! Nothing allocates while it plays: the held notes are a fixed array.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::KindInfo;
 use crate::drift::poly_blep;
 use crate::fx2::Noise;
@@ -26,12 +27,81 @@ pub const CODE: u8 = 17;
 /// Its parameters' holder's code ([`KindInfo::instrument_params`]).
 pub const PARAMS: u16 = 111;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/bass.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 111,
+    key: "bass",
+    name: "Bass",
+    role: crate::chain::Role::Params,
+    about: "A mono bass synth: a saw-to-square oscillator, a detuned second saw, a sub and noise into a resonant ladder filter with its own decay. Notes played harder than 100 accent, and overlapping notes slide with glide. Drive adds grit.",
+    tags: &["instrument", "bass", "synth", "mono", "monophonic", "acid", "303", "sub", "reese", "ladder", "glide", "slide", "accent"],
+    fields: &[
+        Field::linear("wave", "Wave", 0.0, 1.0, 0.0, "%")
+            .param("Bass wave"),
+        Field::linear("width", "Width", 0.0, 1.0, 0.0, "%")
+            .param("Bass width"),
+        Field::linear("sub", "Sub", 0.0, 1.0, 0.5, "%")
+            .param("Bass sub"),
+        Field::linear("osc2", "Osc 2", 0.0, 1.0, 0.0, "%")
+            .param("Bass osc 2"),
+        Field::linear("detune", "Detune", 0.0, 50.0, 7.0, "ct")
+            .param("Bass detune"),
+        Field::linear("noise", "Noise", 0.0, 1.0, 0.0, "%")
+            .param("Bass noise"),
+        Field::int("octave", "Octave", -2.0, 1.0, -1.0),
+        Field::log("cutoff", "Cutoff", 20.0, 20000.0, 400.0, "Hz")
+            .param("Bass cutoff"),
+        Field::linear("resonance", "Resonance", 0.0, 1.0, 0.4, "%")
+            .param("Bass resonance"),
+        Field::linear("env", "Filter envelope", 0.0, 1.0, 0.5, "%")
+            .param("Bass filter envelope"),
+        Field::log("fDecay", "Filter decay", 10.0, 5000.0, 300.0, "ms")
+            .param("Bass filter decay"),
+        Field::linear("accent", "Accent", 0.0, 1.0, 0.5, "%")
+            .param("Bass accent"),
+        Field::linear("drive", "Drive", 0.0, 1.0, 0.2, "%")
+            .param("Bass drive"),
+        Field::linear("glide", "Glide", 0.0, 2000.0, 60.0, "ms")
+            .param("Bass glide"),
+        Field::flag("legato", "Legato", true),
+        Field::log("attack", "Attack", 0.5, 20000.0, 2.0, "ms")
+            .param("Bass attack"),
+        Field::log("decay", "Decay", 1.0, 20000.0, 800.0, "ms")
+            .param("Bass decay"),
+        Field::linear("sustain", "Sustain", 0.0, 1.0, 0.8, "%")
+            .param("Bass sustain"),
+        Field::log("release", "Release", 1.0, 20000.0, 80.0, "ms")
+            .param("Bass release"),
+        Field::linear("key", "Key tracking", 0.0, 1.0, 0.3, "%")
+            .param("Bass key tracking"),
+        Field::linear("velocity", "Velocity", 0.0, 1.0, 0.4, "%")
+            .param("Bass velocity"),
+        Field::linear("gain", "Volume", -60.0, 12.0, -10.0, "dB")
+            .param("Bass volume"),
+    ],
+    presets: &[
+        ("Rubber Bass", &[]),
+        ("Acid Line", &[("wave", Value::Num(0.0)), ("sub", Value::Num(0.0)), ("cutoff", Value::Num(300.0)), ("resonance", Value::Num(0.85)), ("env", Value::Num(0.6)), ("fDecay", Value::Num(220.0)), ("accent", Value::Num(0.9)), ("drive", Value::Num(0.4)), ("glide", Value::Num(70.0)), ("sustain", Value::Num(0.9)), ("octave", Value::Num(-1.0))]),
+        ("Square Acid", &[("wave", Value::Num(1.0)), ("sub", Value::Num(0.0)), ("cutoff", Value::Num(250.0)), ("resonance", Value::Num(0.8)), ("env", Value::Num(0.65)), ("fDecay", Value::Num(180.0)), ("accent", Value::Num(0.9)), ("drive", Value::Num(0.5)), ("glide", Value::Num(70.0))]),
+        ("Sub Bass", &[("wave", Value::Num(1.0)), ("width", Value::Num(0.0)), ("sub", Value::Num(1.0)), ("cutoff", Value::Num(180.0)), ("resonance", Value::Num(0.1)), ("env", Value::Num(0.1)), ("drive", Value::Num(0.0)), ("glide", Value::Num(0.0)), ("release", Value::Num(120.0))]),
+        ("Reese", &[("wave", Value::Num(0.0)), ("osc2", Value::Num(1.0)), ("detune", Value::Num(22.0)), ("sub", Value::Num(0.3)), ("cutoff", Value::Num(900.0)), ("resonance", Value::Num(0.2)), ("env", Value::Num(0.15)), ("fDecay", Value::Num(900.0)), ("drive", Value::Num(0.35)), ("glide", Value::Num(40.0))]),
+        ("Pluck Bass", &[("wave", Value::Num(0.3)), ("sub", Value::Num(0.4)), ("cutoff", Value::Num(250.0)), ("resonance", Value::Num(0.3)), ("env", Value::Num(0.7)), ("fDecay", Value::Num(120.0)), ("decay", Value::Num(350.0)), ("sustain", Value::Num(0.2)), ("glide", Value::Num(0.0)), ("legato", Value::Flag(false))]),
+        ("Growl", &[("wave", Value::Num(0.6)), ("width", Value::Num(0.6)), ("osc2", Value::Num(0.5)), ("detune", Value::Num(9.0)), ("noise", Value::Num(0.05)), ("cutoff", Value::Num(600.0)), ("resonance", Value::Num(0.6)), ("env", Value::Num(0.4)), ("fDecay", Value::Num(400.0)), ("drive", Value::Num(0.9))]),
+    ],
+    // The order the page writes its settings in.
+    saved_order: &["wave", "width", "sub", "osc2", "detune", "noise", "octave", "cutoff", "resonance", "env", "fDecay", "accent", "drive", "glide", "attack", "decay", "sustain", "release", "key", "velocity", "gain", "legato"],
+    round_trip: Some(|v| BassSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "bassParams",
     CODE,
     BASS_FLOATS,
 )
+.manifest(&MANIFEST)
 .bench(
     "Bass (saw and sub, resonant ladder, accent, a hit every 1/16)",
     || {
@@ -45,6 +115,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     },
 )];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "bass",
     floats: BASS_FLOATS,

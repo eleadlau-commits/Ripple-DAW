@@ -14,6 +14,7 @@
 //!
 //! The lines' rings are made with the device (control side); nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx2::flush;
 use crate::instrument::InstrumentInfo;
@@ -24,9 +25,75 @@ use crate::vocoder::band_q;
 pub const CODE: u16 = 30;
 pub const FLOATS: usize = FILTER_DELAY_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/filterDelay.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 30,
+    key: "filterDelay",
+    name: "Filter Delay",
+    role: crate::chain::Role::Audio,
+    about: "Three delays, each behind its own band-pass filter. Line 1 hears the left input, line 2 both, and line 3 the right. Each line has its own time (on the beat or in ms), feedback through its filter, pan and level; the dry sound has its own level too.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("dry", "Dry", 0.0, 1.0, 1.0, "%")
+            .param("Filter Delay dry"),
+        Field::flag("on1", "On 1", true).saved(Saved::Truthy),
+        Field::flag("sync1", "Sync 1", true),
+        Field::int("time1", "Time 1", 1.0, 16.0, 3.0),
+        Field::linear("ms1", "Ms 1", 1.0, 3000.0, 250.0, ""),
+        Field::linear("feedback1", "L feedback", 0.0, 0.95, 0.5, "")
+            .param("Filter Delay L feedback"),
+        Field::log("freq1", "L freq", 50.0, 18000.0, 800.0, "Hz")
+            .param("Filter Delay L freq"),
+        Field::linear("width1", "Width 1", 0.2, 6.0, 2.0, ""),
+        Field::linear("pan1", "Pan 1", -1.0, 1.0, -1.0, ""),
+        Field::linear("volume1", "L volume", 0.0, 1.0, 0.8, "%")
+            .param("Filter Delay L volume"),
+        Field::flag("on2", "On 2", false).saved(Saved::Truthy),
+        Field::flag("sync2", "Sync 2", true),
+        Field::int("time2", "Time 2", 1.0, 16.0, 4.0),
+        Field::linear("ms2", "Ms 2", 1.0, 3000.0, 250.0, ""),
+        Field::linear("feedback2", "L+R feedback", 0.0, 0.95, 0.5, "")
+            .param("Filter Delay L+R feedback"),
+        Field::log("freq2", "L+R freq", 50.0, 18000.0, 1500.0, "Hz")
+            .param("Filter Delay L+R freq"),
+        Field::linear("width2", "Width 2", 0.2, 6.0, 2.0, ""),
+        Field::linear("pan2", "Pan 2", -1.0, 1.0, 0.0, ""),
+        Field::linear("volume2", "L+R volume", 0.0, 1.0, 0.8, "%")
+            .param("Filter Delay L+R volume"),
+        Field::flag("on3", "On 3", true).saved(Saved::Truthy),
+        Field::flag("sync3", "Sync 3", true),
+        Field::int("time3", "Time 3", 1.0, 16.0, 5.0),
+        Field::linear("ms3", "Ms 3", 1.0, 3000.0, 250.0, ""),
+        Field::linear("feedback3", "R feedback", 0.0, 0.95, 0.5, "")
+            .param("Filter Delay R feedback"),
+        Field::log("freq3", "R freq", 50.0, 18000.0, 2500.0, "Hz")
+            .param("Filter Delay R freq"),
+        Field::linear("width3", "Width 3", 0.2, 6.0, 2.0, ""),
+        Field::linear("pan3", "Pan 3", -1.0, 1.0, 1.0, ""),
+        Field::linear("volume3", "R volume", 0.0, 1.0, 0.8, "%")
+            .param("Filter Delay R volume"),
+    ],
+    param_order: &["dry", "freq1", "feedback1", "volume1", "freq2", "feedback2", "volume2", "freq3", "feedback3", "volume3"],
+    presets: &[
+        ("Ping Pong Bands", &[("time1", Value::Num(3.0)), ("time3", Value::Num(6.0)), ("feedback1", Value::Num(0.6)), ("feedback3", Value::Num(0.6))]),
+        ("Telephone Echo", &[("on2", Value::Flag(true)), ("on1", Value::Flag(false)), ("on3", Value::Flag(false)), ("freq2", Value::Num(1500.0)), ("width2", Value::Num(1.0)), ("time2", Value::Num(4.0)), ("feedback2", Value::Num(0.55))]),
+        ("Dub Spread", &[("on2", Value::Flag(true)), ("freq1", Value::Num(400.0)), ("freq2", Value::Num(1200.0)), ("freq3", Value::Num(3000.0)), ("time1", Value::Num(3.0)), ("time2", Value::Num(4.0)), ("time3", Value::Num(6.0)), ("feedback1", Value::Num(0.7)), ("feedback2", Value::Num(0.6)), ("feedback3", Value::Num(0.7)), ("dry", Value::Num(0.8))]),
+        ("Slapback Lows", &[("sync1", Value::Flag(false)), ("ms1", Value::Num(90.0)), ("sync3", Value::Flag(false)), ("ms3", Value::Num(120.0)), ("freq1", Value::Num(300.0)), ("freq3", Value::Num(300.0)), ("feedback1", Value::Num(0.2)), ("feedback3", Value::Num(0.2))]),
+        ("Shimmer Tails", &[("freq1", Value::Num(5000.0)), ("freq3", Value::Num(7000.0)), ("width1", Value::Num(1.0)), ("width3", Value::Num(1.0)), ("feedback1", Value::Num(0.8)), ("feedback3", Value::Num(0.8)), ("time1", Value::Num(6.0)), ("time3", Value::Num(8.0))]),
+    ],
+    check: Check {
+        card: "filter-delay",
+        heard: &[("dry", Value::Num(0.0)), ("on1", Value::Flag(false)), ("on3", Value::Flag(false))],
+    },
+    round_trip: Some(|v| FilterDelaySettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "filterDelay", FLOATS, Role::Audio, |m| {
     Box::new(FilterDelayUnit(FilterDelay::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Filter Delay (three lines, synced, feedback)", || {
     let mut s = FilterDelaySettings::default();
     for l in &mut s.lines {

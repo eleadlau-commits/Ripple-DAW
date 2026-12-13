@@ -171,7 +171,8 @@ export async function renderFrozen(song, lane, progress = () => {}, { title = 'F
   if (freezeMode(song, lane) === 'realtime' && typeof document !== 'undefined') {
     const panel = realtimePanel({ title: `${title} ${t.name || `Track ${lane + 1}`}`, onCancel: () => song.engine.cancelRender?.() });
     try {
-      return await freezeRendered(song, lane, t, (p) => { panel.progress(p); progress(p); }, folder, name);
+      // The panel goes once the interface has played it, before the track shows frozen.
+      return await freezeRendered(song, lane, t, (p) => { panel.progress(p); progress(p); }, folder, name, () => panel.close());
     } finally {
       panel.close();
     }
@@ -179,7 +180,7 @@ export async function renderFrozen(song, lane, progress = () => {}, { title = 'F
   return freezeRendered(song, lane, t, progress, folder, name);
 }
 
-async function freezeRendered(song, lane, t, progress, folder = 'Frozen', fileName = frozenName) {
+async function freezeRendered(song, lane, t, progress, folder = 'Frozen', fileName = frozenName, rendered = () => {}) {
   const tempo = song.tempo();
   const hasSlots = Object.keys(L.sessionOf(song.room).slots[lane] || {}).length > 0;
   const r = await renderFreeze(song, lane, hasSlots ? (p) => progress(p / 2) : progress);
@@ -201,6 +202,7 @@ async function freezeRendered(song, lane, t, progress, folder = 'Frozen', fileNa
     await save(kept.media, fileName(t).replace(/ \((frozen|Bounce)\)\.wav$/, ` scene ${n} ($1).wav`));
     (frozen.slots ||= {})[id] = { media: kept.media, len: x.seconds, bpm: x.bpm, key: x.key };
   }
+  rendered();
   if (!frozen.media && !frozen.slots) return null;
   return { frozen, members, render: r?.left.length ? r : null };
 }

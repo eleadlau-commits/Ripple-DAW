@@ -19,6 +19,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction};
 use ripple_dsp::smooth::coef_ms_at;
@@ -29,9 +30,47 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 124;
 pub const FLOATS: usize = FET_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/fetComp.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 124,
+    key: "fetComp",
+    name: "FET Compressor",
+    role: crate::chain::Role::Audio,
+    about: "A fast, aggressive peak compressor. Input drives into a fixed threshold, and Output sets the level. Attack goes from 20 µs to 0.8 ms and release follows the music. Ratios run from 4 to 20, and Crush gives a steep curve that overshoots.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("input", "FET input", -24.0, 36.0, 0.0, "dB")
+            .param("FET input"),
+        Field::linear("output", "FET output", -24.0, 24.0, 0.0, "dB")
+            .param("FET output"),
+        Field::linear("attack", "FET attack", 0.0, 1.0, 0.3, "%")
+            .param("FET attack"),
+        Field::linear("release", "FET release", 0.0, 1.0, 0.4, "%")
+            .param("FET release"),
+        Field::choice("ratio", "Ratio", &["4", "8", "12", "20", "crush"], 0).saved(Saved::TextChoice),
+        Field::linear("mix", "FET dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("FET dry/wet"),
+    ],
+    presets: &[
+        ("Vocal Grab", &[("input", Value::Num(14.0)), ("output", Value::Num(-6.0)), ("attack", Value::Num(0.4)), ("release", Value::Num(0.35)), ("ratio", Value::Name("4"))]),
+        ("Bass Even", &[("input", Value::Num(16.0)), ("output", Value::Num(-8.0)), ("attack", Value::Num(0.6)), ("release", Value::Num(0.5)), ("ratio", Value::Name("8"))]),
+        ("Drum Room Crush", &[("input", Value::Num(26.0)), ("output", Value::Num(-12.0)), ("attack", Value::Num(0.1)), ("release", Value::Num(0.15)), ("ratio", Value::Name("crush"))]),
+        ("Parallel Drums", &[("input", Value::Num(24.0)), ("output", Value::Num(-6.0)), ("attack", Value::Num(0.2)), ("release", Value::Num(0.3)), ("ratio", Value::Name("crush")), ("mix", Value::Num(0.4))]),
+        ("Peak Catcher", &[("input", Value::Num(8.0)), ("attack", Value::Num(0.0)), ("release", Value::Num(0.5)), ("ratio", Value::Name("20"))]),
+    ],
+    check: Check {
+        card: "fet-comp",
+        heard: &[("input", Value::Num(30.0)), ("ratio", Value::Name("20"))],
+    },
+    round_trip: Some(|v| FetSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "fetComp", FLOATS, Role::Audio, |m| {
     Box::new(FetUnit(FetComp::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("FET Compressor (+18 dB in, 8:1, fast)", || {
     FetSettings {
         input_db: 18.0,

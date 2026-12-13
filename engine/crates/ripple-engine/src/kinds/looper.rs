@@ -14,6 +14,7 @@
 //! Its buffer (a little over 21 s of stereo) is made with the device, on the control side;
 //! nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::Clock;
 use crate::fx::db_to_gain;
@@ -24,9 +25,50 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 31;
 pub const FLOATS: usize = LOOPER_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/looper.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 31,
+    key: "looper",
+    name: "Looper",
+    role: crate::chain::Role::Audio,
+    about: "Records what passes through it into a loop and plays it back, adding layers on top, like a looper pedal. While the song plays, Record, Overdub, Play and Stop wait for the next beat or bar. Speed, Reverse, Double, Half and Clear change the loop. The loop is not saved with the song.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::choice("state", "State", &["stop", "record", "play", "overdub"], 0),
+        Field::int("bars", "Bars", 0.0, 16.0, 0.0).saved(Saved::OneOf(&[0.0, 1.0, 2.0, 4.0, 8.0, 16.0])),
+        Field::choice("quantize", "Quantize", &["none", "beat", "bar"], 2),
+        Field::linear("feedback", "Feedback", 0.0, 1.0, 1.0, "%")
+            .param("Looper feedback"),
+        Field::linear("speed", "Speed", -12.0, 12.0, 0.0, "st")
+            .param("Looper speed"),
+        Field::flag("reverse", "Reverse", false),
+        Field::choice("monitor", "Monitor", &["always", "never", "recording"], 0),
+        Field::int("clear", "Clear", 0.0, 16777216.0, 0.0).saved(Saved::Counter),
+        Field::int("double", "Double", 0.0, 16777216.0, 0.0).saved(Saved::Counter),
+        Field::int("half", "Half", 0.0, 16777216.0, 0.0).saved(Saved::Counter),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, "dB")
+            .param("Looper output"),
+    ],
+    presets: &[
+        ("Free Looper", &[("bars", Value::Num(0.0)), ("quantize", Value::Name("bar"))]),
+        ("Four Bar Phrase", &[("bars", Value::Num(4.0)), ("quantize", Value::Name("bar"))]),
+        ("One Bar Overdub", &[("bars", Value::Num(1.0)), ("quantize", Value::Name("bar")), ("feedback", Value::Num(0.9))]),
+        ("Loop Only", &[("monitor", Value::Name("never"))]),
+        ("Half Speed Reverse", &[("speed", Value::Num(-12.0)), ("reverse", Value::Flag(true))]),
+    ],
+    check: Check {
+        card: "looper",
+        heard: &[("monitor", Value::Name("never"))],
+    },
+    round_trip: Some(|v| LooperSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "looper", FLOATS, Role::Audio, |_| {
     Box::new(LooperUnit(Looper::new()))
 })
+.manifest(&MANIFEST)
 .bench("Looper (overdubbing a 1-bar loop at 1.5x)", || {
     LooperSettings {
         state: State::Overdub,

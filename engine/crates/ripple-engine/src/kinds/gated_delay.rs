@@ -11,6 +11,7 @@
 //!
 //! Its rings are made with the device; nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::Clock;
 use crate::fx2::{flush, read_ring};
@@ -22,9 +23,47 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 74;
 pub const FLOATS: usize = GATED_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/gatedDelay.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 74,
+    key: "gatedDelay",
+    name: "Gated Delay",
+    role: crate::chain::Role::Audio,
+    about: "A delay fed through a step gate. Each lit step lets the sound into the delay for that step, and the echoes then ring on through feedback. Use it for rhythmic echoes that follow a pattern you set.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::flag("sync", "Sync", true),
+        Field::linear("beats", "Beats", 0.015625, 8.0, 0.75, ""),
+        Field::linear("ms", "Ms", 1.0, 2500.0, 300.0, ""),
+        Field::linear("feedback", "Feedback", 0.0, 0.95, 0.5, "")
+            .param("Gated Delay feedback"),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 0.5, "%")
+            .param("Gated Delay dry/wet"),
+        Field::int("steps", "Steps", 1.0, 16.0, 16.0),
+        Field::linear("rate", "Rate", 0.03125, 4.0, 0.25, ""),
+        Field::int("pattern", "Pattern", 0.0, 65535.0, 5193.0),
+        Field::log("fade", "Fade", 0.5, 50.0, 3.0, "ms")
+            .param("Gated Delay fade"),
+    ],
+    presets: &[
+        ("Off-Beat Throws", &[("pattern", Value::Num(17476.0)), ("beats", Value::Num(0.75)), ("feedback", Value::Num(0.55))]),
+        ("Snare Catcher", &[("pattern", Value::Num(4112.0)), ("beats", Value::Num(0.5)), ("feedback", Value::Num(0.4))]),
+        ("Stutter Trail", &[("pattern", Value::Num(65535.0)), ("rate", Value::Num(0.125)), ("steps", Value::Num(8.0)), ("beats", Value::Num(0.25)), ("feedback", Value::Num(0.7))]),
+        ("Sparse Dub", &[("pattern", Value::Num(32896.0)), ("beats", Value::Num(1.5)), ("feedback", Value::Num(0.75)), ("mix", Value::Num(0.35))]),
+    ],
+    check: Check {
+        card: "gated-delay",
+        heard: &[("mix", Value::Num(1.0)), ("sync", Value::Flag(false)), ("ms", Value::Num(2000.0))],
+    },
+    round_trip: Some(|v| GatedSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "gatedDelay", FLOATS, Role::Audio, |m| {
     Box::new(GatedDelayUnit(GatedDelay::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Gated Delay (3/16, 16 steps, feedback)", || {
     GatedSettings {
         feedback: 0.6,

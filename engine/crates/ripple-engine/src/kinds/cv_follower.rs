@@ -6,6 +6,7 @@
 //! As Max for Live's CV Envelope Follower (CV Tools, studied through Ableton's public pages
 //! only). The follower: U. Zölzer, ed., *DAFX*, 2nd ed., Wiley 2011, ch. 4.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use super::cv_io::{self, board_slot, board_write, out_channel, slew_step_at};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
@@ -15,6 +16,43 @@ use crate::modulators::{follower_value, FollowerSettings, FOLLOWER_N};
 pub const CODE: u16 = 116;
 pub const FLOATS: usize = FOLLOWER_N + 4;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvEnvFollower.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 116,
+    key: "cvEnvFollower",
+    name: "CV Envelope Follower",
+    role: crate::chain::Role::Audio,
+    about: "Follows how loud the track is and sends it to an interface output as a control voltage. Rise and Fall set how quickly it follows. The sound passes on untouched, and the value can also move mapped controls. Desktop app only.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("gain", "Gain", -24.0, 24.0, 0.0, "dB")
+            .param("CV Envelope Follower gain"),
+        Field::log("rise", "Rise", 0.1, 1000.0, 10.0, "ms")
+            .param("CV Envelope Follower rise"),
+        Field::log("fall", "Fall", 1.0, 5000.0, 200.0, "ms")
+            .param("CV Envelope Follower fall"),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, ""),
+        Field::flag("invert", "Invert", false),
+        Field::linear("level", "Level", 0.0, 10.0, 5.0, "V")
+            .param("CV Envelope Follower level"),
+        Field::linear("cvOffset", "Offset", -10.0, 10.0, 0.0, "V")
+            .param("CV Envelope Follower offset"),
+        Field::int("out", "Out", 0.0, 32.0, 0.0),
+    ],
+    presets: &[
+        ("Drum Follower", &[("rise", Value::Num(1.0)), ("fall", Value::Num(80.0)), ("gain", Value::Num(6.0)), ("out", Value::Num(3.0))]),
+        ("Slow Swell", &[("rise", Value::Num(300.0)), ("fall", Value::Num(1500.0)), ("out", Value::Num(3.0))]),
+        ("Ducking CV", &[("invert", Value::Flag(true)), ("rise", Value::Num(5.0)), ("fall", Value::Num(250.0)), ("out", Value::Num(3.0))]),
+    ],
+    check: Check {
+        card: "cv-follower",
+        heard: &[],
+    },
+    round_trip: Some(|v| CvFollowerSettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(
     CODE,
     "cvEnvFollower",
@@ -22,6 +60,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     Role::Audio,
     |m| Box::new(CvFollowerUnit::at_rate(m.max_block, m.sample_rate)),
 )
+.manifest(&MANIFEST)
 .modulator()
 .bench("CV Envelope Follower", || {
     CvFollowerSettings {

@@ -249,6 +249,14 @@ const MERGED = {
     ['W8 Docs and lessons', /lesson, Beat from Empty/],
   ],
   M28: [
+    ['W5 The mixer as Live 13', /Unsolo on the master/],
+    ['legacy-b Effects rounds two to four on any rate', /Nineteen effects \(Echo to Tuner\)/],
+    ['legacy-a Legacy kinds in files of their own', /MIDI effects, racks and modulators each live in a file of their own/],
+    ['manifests', /written once, in the engine/],
+    ['plugbuses (referee W1) Plug-in sidechains and outputs', /sidechain input can be keyed by any track/],
+    ['W6 Automation from the keyboard', /Automation from the keyboard/],
+    ['W6 Export Tempo and Time Signatures', /Export Tempo and Time Signatures/],
+    ['W3 Stem separation as in Live 12.4', /Separate Stems for Time Selection/],
     ['W2 The bounce family', /Bounce Track in Place/],
   ],
 };

@@ -11,61 +11,25 @@
 //                gain (dB) }
 //   a rack's     split?: { kind: SPLIT_KINDS, bands (2..4), crossovers: [Hz, in order] }
 //                (absent: the chains run in parallel as before)
+import * as tension from './devices/generated/tension.js';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const pick = (list, v, d) => (list.includes(v) ? v : d);
 
-export const TENSION_EXCITERS = ['bow', 'hammer', 'plectrum'];
-export const TENSION_BODIES = ['off', 'guitar', 'violin', 'cello', 'piano'];
-export const TENSION_TUNINGS = ['open', 'fifths'];
+// Its settings, numbers, layout and parameters are its manifest's (engine src/kinds/tension.rs).
+export const TENSION_EXCITERS = tension.LISTS.exciter;
+export const TENSION_BODIES = tension.LISTS.body;
+export const TENSION_TUNINGS = tension.LISTS.symTuning;
+export const TENSION_FLOATS = tension.layout.length;
 
-// [field, default, min, max] in the engine's order (TensionSettings::from_floats); the three
-// choices sit at their places as indexes.
-const TENSION_FIELDS = [
-  ['exciter', 'bow'],
-  ['position', 0.2, 0, 1], ['velocity', 0.6, 0, 1],
-  ['bowPressure', 0.5, 0, 1], ['bowSpeed', 0.5, 0, 1], ['bowAttack', 0.3, 0, 1],
-  ['hammerMass', 0.4, 0, 1], ['hammerStiffness', 0.5, 0, 1],
-  ['pickProtrusion', 0.5, 0, 1], ['pickStiffness', 0.5, 0, 1],
-  ['decay', 0.5, 0, 1], ['damping', 0.4, 0, 1], ['inharmonic', 0.1, 0, 1], ['termination', 0.6, 0, 1],
-  ['octave', 0, -3, 3], ['fine', 0, -100, 100],
-  ['pickup', 0.3, 0, 1], ['damper', 0.5, 0, 1], ['damperTone', 0.5, 0, 1],
-  ['body', 'guitar'],
-  ['bodySize', 0.5, 0, 1], ['bodyDecay', 0.4, 0, 1], ['bodyMix', 0.4, 0, 1],
-  ['vibRate', 5, 0, 12], ['vibDepth', 0, 0, 100], ['vibDelay', 0.3, 0, 2],
-  ['sympathetic', 0, 0, 1],
-  ['symTuning', 'open'],
-  ['mpePressure', 0.7, 0, 1], ['mpeSlide', 0.5, 0, 1],
-  ['gain', -6, -60, 12],
-];
-const CHOICES = { exciter: TENSION_EXCITERS, body: TENSION_BODIES, symTuning: TENSION_TUNINGS };
-export const TENSION_FLOATS = TENSION_FIELDS.length;
-
-export function tensionOf(x) {
-  const out = {};
-  for (const [k, d, lo, hi] of TENSION_FIELDS) {
-    if (CHOICES[k]) out[k] = pick(CHOICES[k], x?.[k], d);
-    else out[k] = clamp(num(x?.[k], d), lo, hi);
-  }
-  out.octave = Math.round(out.octave);
-  return out;
-}
-
+export const tensionOf = (x) => tension.settingsOf(x);
 // Tension's numbers for the engine.
-export const tensionFloats = (s) => TENSION_FIELDS.map(([k]) => (CHOICES[k] ? CHOICES[k].indexOf(s[k]) : s[k]));
+export const tensionFloats = (s) => tension.floatsOf(s);
 // The same numbers as its device kind's layout (its parameters' holder, code 105), and what
-// automation, macros, clip envelopes and knob surfaces move: [field, name, min, max, unit].
-export const TENSION_LAYOUT = TENSION_FIELDS.map(([k]) => (CHOICES[k] ? [k, CHOICES[k]] : k));
-const TENSION_NAMES = {
-  position: 'excite position', velocity: 'excite force', bowPressure: 'bow pressure', bowSpeed: 'bow speed', bowAttack: 'bow attack',
-  hammerMass: 'hammer mass', hammerStiffness: 'hammer stiffness', pickProtrusion: 'pick protrusion', pickStiffness: 'pick stiffness',
-  decay: 'decay', damping: 'damping', inharmonic: 'inharmonicity', termination: 'termination', fine: 'fine tune', pickup: 'pickup',
-  damper: 'damper', damperTone: 'damper tone', bodySize: 'body size', bodyDecay: 'body decay', bodyMix: 'body mix',
-  vibRate: 'vibrato rate', vibDepth: 'vibrato depth', sympathetic: 'sympathetic', gain: 'volume',
-};
-const TENSION_UNITS = { fine: 'ct', vibRate: 'Hz', vibDepth: 'ct', gain: 'dB' };
-export const TENSION_PARAMS = TENSION_FIELDS.filter(([k]) => TENSION_NAMES[k]).map(([k, , lo, hi]) => [k, `Tension ${TENSION_NAMES[k]}`, lo, hi, TENSION_UNITS[k] || '']);
+// automation, macros, clip envelopes and knob surfaces move: [field, name, min, max, unit, log].
+export const TENSION_LAYOUT = tension.layout;
+export const TENSION_PARAMS = tension.params.map((p) => [p.field, p.name, p.min, p.max, p.unit, p.log]);
 
 // Where the exciter and the pickup sit on the string, fractions of it from the bridge (engine
 // TensionSettings::excite_at, and the pickup's reach in Tension::block).

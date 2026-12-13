@@ -6,6 +6,7 @@
 //!
 //! As Max for Live's CV LFO (CV Tools, studied through Ableton's public pages only).
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use super::cv_io::{self, board_slot, board_write, out_channel};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::synced_phase;
@@ -17,9 +18,55 @@ use crate::modulators::{lfo_value, lfo_wave, LfoSettings, LFO_N};
 pub const CODE: u16 = 114;
 pub const FLOATS: usize = LFO_N + 5;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvLfo.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 114,
+    key: "cvLfo",
+    name: "CV LFO",
+    role: crate::chain::Role::Audio,
+    about: "An LFO sent to an interface output as a control voltage, to move a modular synth. It runs free in hertz or on the song’s beat, with seven waves, a level and an offset. Its value can also move mapped controls. Desktop app only.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::choice("wave", "Wave", &["sine", "triangle", "sawUp", "sawDown", "square", "random", "smooth"], 0),
+        Field::flag("sync", "Sync", false),
+        Field::log("rate", "Rate", 0.01, 40.0, 1.0, "Hz")
+            .param("CV LFO rate"),
+        Field::linear("beats", "Beats", 0.0625, 64.0, 1.0, ""),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "%")
+            .param("CV LFO amount"),
+        Field::linear("offset", "Phase", 0.0, 1.0, 0.0, "%")
+            .param("CV LFO phase"),
+        Field::linear("jitter", "Jitter", 0.0, 1.0, 0.0, "%")
+            .param("CV LFO jitter"),
+        Field::linear("smooth", "Smooth", 0.0, 1.0, 0.0, "%")
+            .param("CV LFO smooth"),
+        Field::flag("invert", "Invert", false),
+        Field::linear("level", "Level", 0.0, 10.0, 5.0, "V")
+            .param("CV LFO level"),
+        Field::linear("cvOffset", "Offset", -10.0, 10.0, 0.0, "V")
+            .param("CV LFO offset"),
+        Field::flag("bipolar", "Bipolar", true),
+        Field::int("out", "Out", 0.0, 32.0, 0.0),
+    ],
+    presets: &[
+        ("Slow Sine", &[("wave", Value::Name("sine")), ("rate", Value::Num(0.2)), ("level", Value::Num(5.0)), ("out", Value::Num(3.0))]),
+        ("Synced Triangle", &[("wave", Value::Name("triangle")), ("sync", Value::Flag(true)), ("beats", Value::Num(4.0)), ("level", Value::Num(5.0)), ("bipolar", Value::Flag(false)), ("out", Value::Num(3.0))]),
+        ("Sample and Hold", &[("wave", Value::Name("random")), ("sync", Value::Flag(true)), ("beats", Value::Num(0.25)), ("level", Value::Num(3.0)), ("out", Value::Num(3.0))]),
+        ("Drifting Random", &[("wave", Value::Name("smooth")), ("rate", Value::Num(0.5)), ("jitter", Value::Num(0.5)), ("smooth", Value::Num(0.3)), ("level", Value::Num(2.0)), ("out", Value::Num(3.0))]),
+    ],
+    check: Check {
+        card: "cv-lfo",
+        heard: &[],
+    },
+    round_trip: Some(|v| CvLfoSettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvLfo", FLOATS, Role::Audio, |m| {
     Box::new(CvLfoUnit::at_rate(m.max_block, m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()
 .bench("CV LFO (smooth random, synced)", || {
     CvLfoSettings {

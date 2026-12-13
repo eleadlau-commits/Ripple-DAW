@@ -9,6 +9,12 @@
 // desktop app in the song's Stems folder too), and the original track is muted; one undo step.
 // Fast is one pass, Best two (about twice as long).
 //
+// As Live 12.4: only the audible part of a clip is separated (what its start and end play), and
+// Separate Stems for Time Selection separates only what a time selection covers (the original's
+// part is then split off and silenced by a flat gain envelope, the rest of it plays on). The
+// dialog picks which stems to make; with two or three picked, Merge to Single Track sums them
+// into one clip on one new track. The rules are in stemrange.js.
+//
 // Convert to MIDI: the part of the recording the clip plays is transcribed in the worker
 // (harmony: Basic Pitch; melody and drums: tomidi.js) and the notes land, in the song's beats
 // through the clip's warp and the tempo map, in a new MIDI clip over the same span on a new
@@ -25,9 +31,14 @@ import { FILES, NEEDS, missing, megabytes, modelBase, agreed, agree } from './ml
 import { FACTORY, FACTORY_KIT, applyPreset } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId } from './kit.js';
 import { nativeMissing, separateNative } from './stems-native.js';
+import { contextRange, mergeStems } from './demucs.js';
+import * as M from '../../../core/model.js';
+import { stemPart, stemFields, placeStem, silencePart, clipsInRange, canMerge, stemRows as rowsOf, RATE } from './stemrange.js';
 
 export const STEMS = [['vocals', 'Vocals'], ['drums', 'Drums'], ['bass', 'Bass'], ['other', 'Other']]; // track order, top down
 const QUALITY_KEY = 'ripple:stems-quality';
+const PICK_KEY = 'ripple:stems-pick'; // the stems last picked, as 'vocals,drums,...'
+
 const KINDS = {
   harmony: { name: 'Harmony', preset: () => FACTORY.find((p) => p.name === 'Keys') },
   melody: { name: 'Melody', preset: () => FACTORY.find((p) => p.name === 'Lead') },
@@ -67,13 +78,44 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
   // Resolves with { quality } or null (cancelled). `stems`: offers Fast / Best.
-  async function ask(job, title, { stems = false } = {}) {
+  async function ask(job, title, { stems = false, subject = 'the recording' } = {}) {
     const need = job === 'separate' && song.engine.native ? await nativeMissing() : await missing(job, base());
     const bytes = need.reduce((a, k) => a + FILES[k].size, 0);
-    if (!stems && (!need.length || agreed(job))) return { quality: 'fast' };
+    if (!stems && (!need.length || agreed(job))) return { quality: 'fast', keys: STEMS.map(([k]) => k), merge: false };
     return new Promise((resolve) => {
       const box = dialog(title);
       let quality = null;
+      let picks = null, merge = null;
+      if (stems) {
+        const saved = (safeGet(PICK_KEY) || '').split(',').filter((k) => STEMS.some(([x]) => x === k));
+        const fieldset = el('div', 'row ml-stems');
+        picks = STEMS.map(([key, name]) => {
+          const l = el('label', null, ` ${name}`);
+          const box = el('input', 'ml-stem');
+          box.type = 'checkbox';
+          box.dataset.stem = key;
+          box.checked = saved.length ? saved.includes(key) : true;
+          l.prepend(box);
+          fieldset.append(l);
+          return box;
+        });
+        const ml = el('label', null, ' Merge to Single Track');
+        merge = el('input', 'ml-merge');
+        merge.type = 'checkbox';
+        merge.title = 'Sums the picked stems into one clip on one new track (two or three stems)';
+        ml.prepend(merge);
+        const keysOf = () => picks.filter((b) => b.checked).map((b) => b.dataset.stem);
+        const sync = () => {
+          const keys = keysOf();
+          merge.disabled = !canMerge(keys);
+          if (merge.disabled) merge.checked = false;
+          if (go) go.disabled = !keys.length;
+        };
+        for (const b of picks) b.onchange = sync;
+        box.append(fieldset, ml);
+        queueMicrotask(sync);
+        picks.keysOf = keysOf;
+      }
       if (stems) {
         const label = el('label', null, 'Quality');
         quality = el('select', 'ml-quality');
@@ -86,9 +128,11 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
         const what = [...new Set(need.map((k) => FILES[k].what))].join(' and ');
         box.append(el('p', 'hint', `This downloads ${what} once (${megabytes(bytes)}), then keeps ${need.length > 1 ? 'them' : 'it'} on this computer.`));
       }
-      if (job === 'separate') box.append(el('p', 'hint', 'Demucs v4 by Meta (MIT licence) splits the recording into vocals, drums, bass and other, on four new tracks.'));
+      if (job === 'separate') box.append(el('p', 'hint', `Demucs v4 by Meta (MIT licence) splits ${subject} into vocals, drums, bass and other; the stems picked go on new tracks.`));
       const row = el('div', 'row');
-      const no = el('button', 'ghost', 'Cancel'), go = el('button', 'on ml-go', need.length ? `Download and ${stems ? 'separate' : 'convert'}` : 'Separate');
+      let go = null;
+      const no = el('button', 'ghost', 'Cancel');
+      go = el('button', 'on ml-go', need.length ? `Download and ${stems ? 'separate' : 'convert'}` : 'Separate');
       row.append(no, go);
       box.append(row);
       const done = (v) => { box.remove(); document.removeEventListener('keydown', key, true); resolve(v); };
@@ -98,7 +142,10 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
       go.onclick = () => {
         if (need.length) agree(job);
         if (quality) safeSet(QUALITY_KEY, quality.value);
-        done({ quality: quality?.value || 'fast' });
+        const keys = picks ? picks.keysOf() : STEMS.map(([k]) => k);
+        if (!keys.length) return;
+        if (picks) safeSet(PICK_KEY, keys.join(','));
+        done({ quality: quality?.value || 'fast', keys, merge: !!merge?.checked && canMerge(keys) });
       };
       go.focus();
     });
@@ -153,55 +200,79 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
 
   // ---- Separate to Stems ----
 
-  async function separateClips(list = audioClips()) {
+  // Separates the audible part of each clip in `list`, or with `range` ({ start, end } on the
+  // time scale) only what of it the range covers.
+  async function separateClips(list = audioClips(), { range = null } = {}) {
     if (busy) { toast('Wait for the separation or conversion that is running'); return false; }
-    if (!list.length) { toast('Select an audio clip to separate'); return false; }
-    const lanes = [...new Set(list.map((c) => c.lane))];
-    if (ui.tracks.length + 4 * lanes.length > L.MAX_TRACKS) { toast(`No room for ${4 * lanes.length} more tracks`); return false; }
-    const answer = await ask('separate', 'Separate to stems', { stems: true });
+    const parts = list.map((c) => ({ c, part: stemPart(c, range) })).filter((x) => x.part);
+    if (!parts.length) { toast(range ? 'No audio clip plays in the time selection' : 'Select an audio clip to separate'); return false; }
+    const lanes = [...new Set(parts.map((x) => x.c.lane))];
+    const answer = await ask('separate', range ? 'Separate stems for time selection' : 'Separate to stems', { stems: true, subject: range ? 'the selected part' : 'the part of the clip that plays' });
     if (!answer) return false;
-    const medias = [...new Set(list.map((c) => c.media))];
-    const kept = new Map(); // media → { vocals: { media, seconds }, ... }
+    const rows = rowsOf(STEMS, answer.keys, answer.merge);
+    if (ui.tracks.length + rows.length * lanes.length > L.MAX_TRACKS) { toast(`No room for ${rows.length * lanes.length} more tracks`); return false; }
+    // One separation per distinct part of a recording.
+    const jobs = new Map(); // `${media}:${from}:${to}` → { media, from, to, name }
+    for (const { c, part } of parts) {
+      const k = `${c.media}:${part.from}:${part.to}`;
+      if (!jobs.has(k)) jobs.set(k, { media: c.media, from: part.from, to: part.to, name: c.name });
+    }
+    const kept = new Map(); // key → { [row key]: { media, seconds } }
     try {
-      for (const [i, media] of medias.entries()) {
-        const { left, right } = await audioOf(media);
-        const title = medias.length > 1 ? `Separating ${i + 1} of ${medias.length}…` : 'Separating…';
-        const out = await run({ job: 'separate', left, right, quality: answer.quality }, title);
+      const sources = new Map();
+      for (const [i, [k, j]] of [...jobs].entries()) {
+        if (!sources.has(j.media)) sources.set(j.media, await audioOf(j.media));
+        const { left, right } = sources.get(j.media);
+        const ctx = contextRange(left.length, j.from, j.to);
+        const title = jobs.size > 1 ? `Separating ${i + 1} of ${jobs.size}…` : 'Separating…';
+        const msg = { job: 'separate', left: left.slice(ctx.start, ctx.end), right: right.slice(ctx.start, ctx.end), keep: ctx.keep, quality: answer.quality };
+        const out = await run(msg, title);
         if (!out) { toast('Separation cancelled'); return false; }
         const stems = {};
-        const name = list.find((c) => c.media === media)?.name || 'Recording';
-        for (const [key, label] of STEMS) {
-          stems[key] = await song.keepAudio(out[key].left, out[key].right);
-          await saveToFolder(stems[key].media, `${name} (${label}).wav`);
+        for (const [key, label] of rows) {
+          const audio = key === 'merged' ? mergeStems(out, answer.keys) : out[key];
+          const s = await song.keepAudio(audio.left, audio.right);
+          stems[key] = { media: s.media, seconds: audio.left.length / RATE };
+          await saveToFolder(s.media, `${j.name} (${label}).wav`);
         }
-        kept.set(media, stems);
+        kept.set(k, stems);
       }
     } catch (err) {
       toast(`Separation failed: ${err.message}`);
       return false;
     }
-    const made = await change(list.length > 1 ? 'Separate clips to stems' : 'Separate to stems', (w, roomId) => {
+    const label = range ? 'Separate stems for time selection' : parts.length > 1 ? 'Separate clips to stems' : 'Separate to stems';
+    const made = await change(label, (w, roomId) => {
       const ids = [];
       // Bottom track first, so inserting below one track doesn't move the ones still to do.
       for (const lane of [...lanes].sort((a, b) => b - a)) {
-        const at = L.insertTracks(w, roomId, lane, STEMS.length);
+        const at = L.insertTracks(w, roomId, lane, rows.length);
         if (at == null) continue;
         const name = L.tracksOf(w, roomId)[lane].name;
-        STEMS.forEach(([, label], k) => L.setTrack(w, roomId, at + k, { name: `${name} ${label}`.slice(0, 40) }));
-        for (const c of list.filter((x) => x.lane === lane)) {
-          STEMS.forEach(([key, label], k) => {
-            const s = kept.get(c.media)[key];
-            const item = L.stemItem(w, c.id, { lane: at + k, media: s.media, seconds: s.seconds, text: `${c.name} (${label})` });
-            if (item) ids.push(item.id);
+        rows.forEach(([, l], k) => L.setTrack(w, roomId, at + k, { name: `${name} ${l}`.slice(0, 40) }));
+        const here = parts.filter((x) => x.c.lane === lane);
+        for (const { c, part } of here) {
+          const item = M.itemOf(w, c.id);
+          const fields = stemFields(item, c, part);
+          rows.forEach(([key, l], k) => {
+            const s = kept.get(`${c.media}:${part.from}:${part.to}`)[key];
+            const stem = L.stemItem(w, c.id, { lane: at + k, media: s.media, seconds: s.seconds, text: `${c.name} (${l})` });
+            if (!stem) return;
+            placeStem(w, stem.id, fields);
+            ids.push(stem.id);
           });
         }
-        L.setTrack(w, roomId, lane, { mute: true });
+        // The original stops playing what the stems now play: the whole track muted (Live mutes
+        // the clip), or for a time selection only its part, split off and silenced.
+        if (!range) L.setTrack(w, roomId, lane, { mute: true });
+        else for (const { c, part } of here) silencePart(w, c, part);
       }
       return ids;
     });
     if (made?.length) {
       ui.sel = new Set(made);
-      toast(`Separated to ${STEMS.length * lanes.length} new tracks; the original is muted`);
+      const tracks = rows.length * lanes.length;
+      toast(`Separated to ${tracks} new track${tracks === 1 ? '' : 's'}; ${range ? 'the selected part of the original is silenced' : 'the original is muted'}`);
     }
     return !!made?.length;
   }
@@ -271,19 +342,24 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
     menu = el('div', 'br-menu ml-menu');
     const item = (text, fn) => { const b = el('button', 'br-mi', text); b.onclick = () => { closeMenu(); fn(); }; menu.append(b); };
     item(list.length > 1 ? `Separate ${list.length} Clips to Stems…` : 'Separate to Stems…', () => separateClips(list));
+    const inRange = rangeClips();
+    if (inRange.length) { const r = { start: ui.range.start, end: ui.range.end }; item('Separate Stems for Time Selection…', () => separateClips(inRange, { range: r })); }
     item('Convert Harmony to New MIDI Track', () => convertClip('harmony', list[0]));
     item('Convert Melody to New MIDI Track', () => convertClip('melody', list[0]));
     item('Convert Drums to New MIDI Track', () => convertClip('drums', list[0]));
     menu.style.position = 'fixed';
     menu.style.left = `${Math.min(e.clientX, innerWidth - 240)}px`;
-    menu.style.top = `${Math.min(e.clientY, innerHeight - 140)}px`;
+    menu.style.top = `${Math.min(e.clientY, innerHeight - 170)}px`;
     document.body.append(menu);
     return true;
   }
 
   const one = () => audioClips().length > 0 && !busy;
+  // The audio clips the time selection covers (any, selected or not, on its tracks).
+  const rangeClips = () => clipsInRange(ui.clips, ui.range);
   const commands = [
-    { id: 'separate-stems', name: 'Separate to stems: vocals, drums, bass and other on new tracks (selected audio clips)', when: one, run: () => separateClips() },
+    { id: 'separate-stems', name: 'Separate to stems: vocals, drums, bass and other on new tracks (the audible part of the selected audio clips)', when: one, run: () => separateClips() },
+    { id: 'separate-stems-selection', name: 'Separate stems for time selection: only what the time selection covers of its audio clips, on new tracks', when: () => !busy && rangeClips().length > 0, run: () => separateClips(rangeClips(), { range: { start: ui.range.start, end: ui.range.end } }) },
     { id: 'convert-harmony', name: 'Convert harmony to a new MIDI track (selected audio clip)', when: one, run: () => convertClip('harmony') },
     { id: 'convert-melody', name: 'Convert melody to a new MIDI track (selected audio clip)', when: one, run: () => convertClip('melody') },
     { id: 'convert-drums', name: 'Convert drums to a new MIDI track (selected audio clip)', when: one, run: () => convertClip('drums') },

@@ -16,6 +16,7 @@
 //!
 //! Its rings are made with the device; nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx2::{flush, read_ring, Noise};
 use crate::instrument::InstrumentInfo;
@@ -27,9 +28,50 @@ use crate::kinds::pitch_loop::ratio;
 pub const CODE: u16 = 73;
 pub const FLOATS: usize = PITCH_HACK_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/pitchHack.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 73,
+    key: "pitchHack",
+    name: "Pitch Hack",
+    role: crate::chain::Role::Audio,
+    about: "A delay whose echoes are cut into grains and transposed. Random sometimes jumps an echo by an interval, and Reverse sometimes plays one backwards. Feedback turns a single note into a rising or falling trail.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::flag("sync", "Sync", true),
+        Field::linear("beats", "Beats", 0.03125, 4.0, 0.5, ""),
+        Field::linear("ms", "Ms", 10.0, 2000.0, 250.0, ""),
+        Field::linear("transpose", "Transpose", -36.0, 36.0, 0.0, "st")
+            .param("Pitch Hack transpose"),
+        Field::linear("interval", "Interval", -24.0, 24.0, 12.0, "st")
+            .param("Pitch Hack interval"),
+        Field::linear("random", "Random", 0.0, 1.0, 0.0, "%")
+            .param("Pitch Hack random"),
+        Field::linear("reverse", "Reverse", 0.0, 1.0, 0.0, "%")
+            .param("Pitch Hack reverse"),
+        Field::linear("feedback", "Feedback", 0.0, 0.95, 0.3, "")
+            .param("Pitch Hack feedback"),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 0.5, "%")
+            .param("Pitch Hack dry/wet"),
+    ],
+    presets: &[
+        ("Octave Scatter", &[("random", Value::Num(0.5)), ("interval", Value::Num(12.0)), ("feedback", Value::Num(0.5))]),
+        ("Backwards Echo", &[("reverse", Value::Num(1.0)), ("beats", Value::Num(0.75))]),
+        ("Fifth Climb", &[("transpose", Value::Num(7.0)), ("feedback", Value::Num(0.6))]),
+        ("Glitch Grains", &[("sync", Value::Flag(true)), ("beats", Value::Num(0.125)), ("random", Value::Num(0.7)), ("reverse", Value::Num(0.4)), ("interval", Value::Num(-12.0))]),
+    ],
+    check: Check {
+        card: "pitch-hack",
+        heard: &[("mix", Value::Num(1.0)), ("sync", Value::Flag(false)), ("ms", Value::Num(2000.0))],
+    },
+    round_trip: Some(|v| PitchHackSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pitchHack", FLOATS, Role::Audio, |m| {
     Box::new(PitchHackUnit(PitchHack::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Pitch Hack (octave jumps, half reversed, feedback)", || {
     PitchHackSettings {
         random: 0.5,

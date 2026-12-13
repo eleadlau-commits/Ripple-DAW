@@ -2186,6 +2186,82 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     assert.ok(bent[0] !== bent[1], 'the middle moved off the straight line');
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => !ripple.song.tracks()[1].automation.gain[0][2]);
+
+    // Automation from the keyboard (Live 12.2): Alt+click a breakpoint selects it and focuses
+    // the lane; Escape cancels; Left/Right walk the insert marker along the grid; Enter makes a
+    // breakpoint on the line there, Up raises it (pending until Enter, one undo step); Shift+Tab
+    // selects the one before, Right moves it a grid step, Ctrl+Z puts it back and selects it
+    // again; a typed value sets it; Delete deletes it; Shift+Alt+Down shows the next parameter.
+    {
+      const gainBefore = await page.evaluate(() => JSON.stringify(ripple.song.tracks()[1].automation.gain));
+      const undosBefore = await page.evaluate(() => ripple.song.undos.length);
+      const p0 = await page.evaluate(() => ripple.song.tracks()[1].automation.gain[0]);
+      pt = await spot(p0[0], 1, await page.evaluate((v) => ripple.L.autoY('gain', v), p0[1]));
+      await page.waitForTimeout(600);
+      await page.keyboard.down('Alt');
+      await page.mouse.click(pt.x, pt.y);
+      await page.keyboard.up('Alt');
+      let fc = await page.evaluate(() => ripple.ui.autoFocus && { lane: ripple.ui.autoFocus.lane, at: ripple.ui.autoFocus.at, sel: ripple.ui.autoFocus.sel });
+      assert.deepEqual(fc, { lane: 1, at: p0[0], sel: 0 }, 'Alt+click selects the breakpoint');
+      assert.equal(await page.evaluate(() => JSON.stringify(ripple.song.tracks()[1].automation.gain)), gainBefore, 'Alt+click adds nothing');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.evaluate(() => ripple.ui.autoFocus.sel), null, 'Escape deselects');
+      // The marker a grid step on: later, on a grid line (a 1/16 of a beat or coarser), at most a bar on.
+      await page.keyboard.press('ArrowRight');
+      const step = await page.evaluate((t0) => {
+        const map = ripple.L.tempoMapOf(ripple.song.room), at = ripple.ui.autoFocus.at, b = ripple.L.beatAt(map, at);
+        return { at, onGrid: Math.abs(b * 16 - Math.round(b * 16)) < 1e-6, beats: b - ripple.L.beatAt(map, t0) };
+      }, p0[0]);
+      assert.ok(step.at > p0[0] && step.onGrid && step.beats <= 4 + 1e-9, `the marker steps along the grid: ${JSON.stringify(step)}`);
+      await page.keyboard.press('ArrowRight');
+      const at2 = await page.evaluate(() => ripple.ui.autoFocus.at);
+      const line = await page.evaluate((t) => ripple.L.autoY('gain', ripple.L.valueAt(ripple.song.tracks()[1].automation.gain, t)), at2);
+      await page.keyboard.press('Enter');
+      assert.equal(await page.evaluate(() => ripple.ui.autoFocus.sel), 1, 'Enter makes a breakpoint and selects it');
+      for (let i = 0; i < 5; i++) await page.keyboard.press('ArrowUp');
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[1].automation.gain.length), 2, 'pending until Enter');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain.length === 3);
+      const made = await page.evaluate(() => ripple.song.tracks()[1].automation.gain[1]);
+      assert.ok(Math.abs(made[0] - at2) < 0.001, `at the marker: ${made[0]} vs ${at2}`);
+      const rose = (await page.evaluate((v) => ripple.L.autoY('gain', v), made[1])) - line;
+      assert.ok(Math.abs(rose - 0.05) < 1e-6, `five steps of 1% up: ${rose}`);
+      assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Edit automation point');
+      assert.equal(await page.evaluate(() => ripple.song.undos.length), undosBefore + 1, 'one undo step');
+      await page.waitForFunction(() => JSON.parse(ripple.song.autoPlaced.get('1:0') || '[]').length === 3, null, { timeout: 3000 });
+      // Shift+Tab: the breakpoint before the marker; Right moves it a grid step; Enter commits.
+      await page.keyboard.press('Shift+Tab');
+      fc = await page.evaluate(() => ({ sel: ripple.ui.autoFocus.sel, at: ripple.ui.autoFocus.at }));
+      assert.deepEqual(fc, { sel: 0, at: p0[0] });
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction((t) => ripple.song.tracks()[1].automation.gain[0][0] > t, p0[0]);
+      const moved = await page.evaluate(() => ripple.song.tracks()[1].automation.gain[0]);
+      assert.ok(Math.abs(moved[0] - step.at) < 0.001 && moved[1] === p0[1], `moved a grid step, value kept: ${moved} vs ${step.at}`);
+      // Ctrl+Z: back where it was, and selected again.
+      await page.keyboard.press('Control+Z');
+      await page.waitForFunction((t) => ripple.song.tracks()[1].automation.gain[0][0] === t, p0[0]);
+      assert.equal(await page.evaluate(() => ripple.ui.autoFocus.sel), 0, 'undo selects the breakpoint again');
+      // A typed value: -6 dB.
+      await page.keyboard.type('-6');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => Math.abs(ripple.song.tracks()[1].automation.gain[0][1] - 10 ** (-6 / 20)) < 1e-9);
+      // Delete: the selected one goes.
+      await page.keyboard.press('Tab');
+      assert.equal(await page.evaluate(() => ripple.ui.autoFocus.sel), 1, 'Tab from the marker on a breakpoint: the next one');
+      await page.keyboard.press('Delete');
+      await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain.length === 2);
+      assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Delete automation point');
+      // The lane's parameter from the keys: the next of all of them (pan), then back.
+      await page.keyboard.press('Shift+Alt+ArrowDown');
+      assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(1)), 'pan');
+      await page.keyboard.press('Shift+Alt+ArrowUp');
+      assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(1)), 'gain');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.evaluate(() => ripple.ui.autoFocus), null, 'Escape leaves the lane');
+      while (await page.evaluate((n) => ripple.song.undos.length > n, undosBefore)) { await page.keyboard.press('Control+Z'); await page.waitForTimeout(60); }
+      assert.equal(await page.evaluate(() => JSON.stringify(ripple.song.tracks()[1].automation.gain)), gainBefore, 'all undone');
+    }
     await page.keyboard.press('Shift+A');
 
     // Automation recording: Automation Arm on, record (no track armed: automation only), drag
@@ -2853,6 +2929,53 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     assert.ok(await page.isChecked('#export-matrix') && await page.isChecked(`#export-mx-ranges input[data-key="${secKey}"]`));
     await page.uncheck('#export-matrix');
     await page.click('#export-cancel');
+
+    // Export Tempo and Time Signatures (Live 13): with a tempo ramp and a 3/4 bar in the song,
+    // the master comes with "<name> tempo.mid": no notes, the meter and tempo map over the
+    // range, each bar line in it where the audio has that bar (within a millisecond), as long
+    // as the audio. The choice is kept for the next export.
+    {
+      const undosBefore = await page.evaluate(() => ripple.song.undos.length);
+      await page.evaluate(async () => {
+        await ripple.song.change('Tempo ramp', (w, r) => { ripple.L.addTempoPoint(w, r, 8, 150); ripple.L.setTempoRamp(w, r, 0, true); });
+        await ripple.song.change('Time signature', (w, r) => ripple.L.setTimeSig(w, r, 4, 3, 4));
+      });
+      const got = [];
+      const onDl = (d) => got.push(d);
+      page.on('download', onDl);
+      await page.evaluate(() => ripple.commands.run('export'));
+      await page.waitForSelector('#export-box', { state: 'visible' });
+      await page.uncheck('#export-matrix');
+      await page.selectOption('#export-format', 'wav-32');
+      await page.selectOption('#export-loudness', 'none');
+      await page.uncheck('#export-draft');
+      await page.check('#export-tempo');
+      await page.click('#export-go');
+      await page.waitForFunction(() => ripple.lastExport?.tempo, null, { timeout: 60000 });
+      await page.waitForFunction(() => document.getElementById('export-box').hidden);
+      for (let i = 0; i < 50 && got.length < 2; i++) await page.waitForTimeout(100);
+      page.off('download', onDl);
+      got.sort((a, b) => (a.suggestedFilename().endsWith('.wav') ? 0 : 1) - (b.suggestedFilename().endsWith('.wav') ? 0 : 1));
+      assert.deepEqual(got.map((d) => d.suggestedFilename()), ['Demo song.wav', 'Demo song tempo.mid'], 'the audio and its tempo map (in either order)');
+      const smfMod = await import(require('node:url').pathToFileURL(require('node:path').join(__dirname, '../app/web/lite/smf.js')).href);
+      const tmid = smfMod.parseSmf(new Uint8Array(require('node:fs').readFileSync(await got[1].path())));
+      const wavLen = (require('node:fs').readFileSync(await got[0].path()).length - 44) / 8 / 48000;
+      const secs = (tick) => { let sec = 0, at = 0, u = 500000; for (const e of tmid.tempos) { if (e.tick >= tick) break; sec += ((e.tick - at) / tmid.ppq) * u / 1e6; at = e.tick; u = e.uspq; } return sec + ((tick - at) / tmid.ppq) * u / 1e6; };
+      assert.equal(tmid.tracks[0].events.length, 0, 'no notes');
+      assert.ok(Math.abs(secs(tmid.tracks[0].end) - wavLen) < 0.002, `as long as the audio: ${secs(tmid.tracks[0].end)} vs ${wavLen} s`);
+      const bars = await page.evaluate(() => {
+        const map = ripple.L.tempoMapOf(ripple.song.room), b0 = ripple.L.beatAt(map, 0), out = [];
+        for (let bar = 0; bar < 12; bar++) { const b = ripple.L.barBeatOf(map, bar); out.push({ b: b - b0, t: ripple.L.timeAt(map, b) }); }
+        return out;
+      });
+      const worst = Math.max(...bars.map((x) => Math.abs(secs(Math.round(x.b * tmid.ppq)) - x.t)));
+      assert.ok(worst < 0.001, `every bar where the audio has it: off by up to ${(worst * 1000).toFixed(3)} ms`);
+      assert.ok(tmid.tempos.length > 8, `the ramp as steps: ${tmid.tempos.length} tempo events`);
+      assert.deepEqual(tmid.sigs.map((g) => [g.num, g.den]), [[4, 4], [3, 4]], 'the meter, then the 3/4 bar');
+      assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:export-tempo')), '1', 'kept for the next export');
+      await page.evaluate(() => localStorage.setItem('ripple-lite:export-tempo', '0'));
+      while (await page.evaluate((n) => ripple.song.undos.length > n, undosBefore)) { await page.keyboard.press('Control+Z'); await page.waitForTimeout(60); }
+    }
 
     // MIDI files: the song's MIDI as a type 1 file with its tempo map, then imported back as
     // new MIDI tracks (one undo takes the import away).
@@ -4534,41 +4657,95 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.match(await q.textContent('.ml-box'), /MB/, 'the download size is shown');
       await q.click('.ml-box button:has-text("Cancel")');
       assert.equal(await q.evaluate(() => document.querySelector('.ml-box')), null);
+      // Only what the clip plays is separated: trim it to its middle first.
+      await q.evaluate(() => ripple.song.change('Trim', (w) => ripple.L.trimClip(w, ripple.song.clips().find((c) => c.name === 'Bass').id, { start: 0.5, end: 3.5 })));
+      const trimmed = await q.evaluate(() => ripple.song.snapshot());
       // Separate (Best: two passes).
       await menu('Bass', 'Separate to Stems');
       await q.selectOption('.ml-box .ml-quality', 'best');
       await q.click('.ml-box .ml-go');
       await q.waitForFunction(() => ripple.song.clips().length === 7, null, { timeout: 60000 });
+      // Heard, not just placed: the stems' tracks rendered together against the original's
+      // track alone over the clip (its mute lifted for the render).
+      const heard = (lanes, a, b) => q.evaluate(async ([lanes, a, b]) => {
+        const { render } = await import('./lite/render.js');
+        const job = await ripple.song.renderJob(a, b);
+        for (const t of job.tracks) t.mute = !lanes.includes(t.lane);
+        return Array.from(render(ripple.engine.wasm, job).left);
+      }, [lanes, a, b]);
       const sep = await q.evaluate(async () => {
         const tracks = ripple.song.tracks();
         const stems = ripple.song.clips().filter((c) => / \((Vocals|Drums|Bass|Other)\)$/.test(c.name));
         const src = ripple.song.clips().find((c) => c.name === 'Bass');
-        const a = (await ripple.song.media(src.media)).buffer.getChannelData(0);
-        const sum = new Float32Array(a.length);
-        for (const c of stems) {
-          const b = (await ripple.song.media(c.media)).buffer;
-          const x = b.getChannelData(0);
-          for (let i = 0; i < a.length; i++) sum[i] += x[i];
-        }
-        let worst = 0;
-        for (let i = 2000; i < a.length - 2000; i++) worst = Math.max(worst, Math.abs(sum[i] - a[i]));
+        const media = (await ripple.song.media(stems[0].media)).buffer.length;
         const wav = ripple.song.files[stems[0].media];
         return {
           lanes: stems.map((c) => [c.name, c.lane, c.at, c.len]), names: tracks.slice(2, 6).map((t) => t.name), muted: tracks[1].mute,
-          pad: ripple.song.clips().find((c) => c.name === 'Pad').lane, worst, src: [src.at, src.len], wav: wav.mime, label: ripple.song.undos.at(-1).label,
+          pad: ripple.song.clips().find((c) => c.name === 'Pad').lane, src: [src.at, src.len], wav: wav.mime, label: ripple.song.undos.at(-1).label,
+          media, part: Math.round((src.src[1] - src.src[0]) * 48000),
         };
       });
+      assert.ok(Math.abs(sep.media - sep.part) <= 2, `only the audible part is separated (${sep.media} frames for ${sep.part})`);
+      {
+        const [a, b] = [sep.src[0], sep.src[0] + sep.src[1]];
+        const orig = await heard([1], a, b), stems = await heard([2, 3, 4, 5], a, b);
+        let e = 0, p = 0;
+        for (let i = 0; i < orig.length; i++) { e += (stems[i] - orig[i]) ** 2; p += orig[i] ** 2; }
+        assert.ok(p > 1 && 10 * Math.log10(e / p) < -40, `the stems played add up to the clip played (${(10 * Math.log10(e / p)).toFixed(1)} dB)`);
+      }
       assert.deepEqual(sep.lanes.map((x) => x[1]), [2, 3, 4, 5]);
       assert.deepEqual(sep.lanes.map((x) => x[0]), ['Bass (Vocals)', 'Bass (Drums)', 'Bass (Bass)', 'Bass (Other)']);
       for (const x of sep.lanes) assert.deepEqual(x.slice(2), sep.src, 'each stem lines up with the clip');
       assert.ok(sep.names.every((n) => / (Vocals|Drums|Bass|Other)$/.test(n)), `stem tracks named (${sep.names})`);
       assert.ok(sep.muted, 'the original track is muted');
       assert.equal(sep.pad, 6, 'the tracks below moved down');
-      assert.ok(sep.worst < 0.01, `the stems add up to the clip (${sep.worst})`);
       assert.equal(sep.wav, 'audio/wav');
       assert.equal(sep.label, 'Separate to stems');
       await q.evaluate(() => ripple.song.undo());
-      assert.equal(await q.evaluate(() => ripple.song.snapshot()), before, 'one undo takes it all back');
+      assert.equal(await q.evaluate(() => ripple.song.snapshot()), trimmed, 'one undo takes it all back');
+      // Separate Stems for Time Selection (Live 12.4), three stems merged to one track: only
+      // the selected part is separated, the merged clip plays three quarters of it (the mocked
+      // network gives each stem a quarter), the original's part falls silent and the rest of it
+      // plays on, on a track that isn't muted.
+      {
+        const src = await q.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'Bass'); return { at: c.at, len: c.len, lane: c.lane }; });
+        const r = { start: src.at + src.len * 0.25, end: src.at + src.len * 0.6 };
+        const whole = await heard([1], src.at, src.at + src.len);
+        await q.evaluate(([r, lane]) => { ripple.ui.range = { ...r, lanes: new Set([lane]) }; }, [r, src.lane]);
+        await menu('Bass', 'Separate Stems for Time Selection');
+        await q.waitForSelector('.ml-box .ml-stem');
+        assert.ok(await q.isDisabled('.ml-box .ml-merge'), 'Merge needs two or three stems');
+        await q.uncheck('.ml-box .ml-stem[data-stem="vocals"]');
+        assert.ok(!(await q.isDisabled('.ml-box .ml-merge')));
+        await q.check('.ml-box .ml-merge');
+        await q.click('.ml-box .ml-go');
+        await q.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Separate stems for time selection', null, { timeout: 60000 });
+        const got = await q.evaluate(() => {
+          const t = ripple.song.tracks();
+          const m = ripple.song.clips().filter((c) => c.lane === 2);
+          return { names: t.slice(1, 4).map((x) => x.name), mute: t[1].mute, merged: m.map((c) => [c.name, c.at, c.len]), bass: ripple.song.clips().filter((c) => c.lane === 1).length };
+        });
+        assert.match(got.names[1], / Drums \+ Bass \+ Other$/, `one merged track (${got.names})`);
+        assert.equal(got.merged.length, 1);
+        assert.ok(Math.abs(got.merged[0][1] - r.start) < 1e-4 && Math.abs(got.merged[0][2] - (r.end - r.start)) < 1e-3, `over the selection only (${got.merged[0]})`);
+        assert.ok(!got.mute, 'the original track still plays');
+        assert.equal(got.bass, 3, 'the original split around the selection');
+        const after = await heard([1], src.at, src.at + src.len), merged = await heard([2], src.at, src.at + src.len);
+        const i0 = Math.ceil((r.start - src.at) * 48000) + 200, i1 = Math.floor((r.end - src.at) * 48000) - 200;
+        let e = 0, p = 0, inside = 0, outside = 0, base = 0, mergedOut = 0;
+        for (let i = 0; i < whole.length; i++) {
+          if (i >= i0 && i < i1) { e += (merged[i] - 0.75 * whole[i]) ** 2; p += (0.75 * whole[i]) ** 2; inside = Math.max(inside, Math.abs(after[i])); }
+          else if (i < i0 - 400 || i >= i1 + 400) { outside += (after[i] - whole[i]) ** 2; base += whole[i] ** 2; mergedOut = Math.max(mergedOut, Math.abs(merged[i])); }
+        }
+        assert.ok(p > 0.1 && 10 * Math.log10(e / p) < -40, `the merged stems are three quarters of the part (${(10 * Math.log10(e / p)).toFixed(1)} dB)`);
+        assert.ok(inside < 1e-4, `the original's part is silent (${inside})`);
+        assert.ok(base > 0.1 && outside / base < 1e-6, `the rest of the original plays as before (${outside / base})`);
+        assert.ok(mergedOut < 1e-4, `the merged track is silent outside the selection (${mergedOut})`);
+        await q.evaluate(() => { ripple.song.undo(); ripple.ui.range = null; });
+        assert.equal(await q.evaluate(() => ripple.song.snapshot()), trimmed, 'one undo takes it back');
+        await q.evaluate(() => ripple.song.undo()); // the trim
+        assert.equal(await q.evaluate(() => ripple.song.snapshot()), before);
+      }
       // Cancel while it runs.
       await menu('Bass', 'Separate to Stems');
       await q.click('.ml-box .ml-go');
@@ -4842,6 +5019,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // A layout that fits (M25): the top bar and the tour's targets on screen from 1280 px, the
     // "⋯" menu, the Bin hidden while empty, the folded Plug-ins card.
     await require('./check-layout.cjs')(browser, url, errors);
+
+    // The mixer as Live 13 (M28 W5: Unsolo, sends as sliders, Configure Mixer) and at 1280 × 800.
+    await require('./check-mixer.cjs')(browser, url, errors);
 
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);

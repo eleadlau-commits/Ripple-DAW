@@ -6,6 +6,7 @@
 //
 //   pdInstrument { patch: { name, text }, p1..p16 (0..1) }  (core/devices/pd-patch.js)
 import { registerInstrument } from './registry.js';
+import generated from './generated/pdInstrument.js';
 import { HASH_FIELDS, PARAM_FIELDS, PATCH_PARAMS, patchSettingsOf, hashFloats, factory, patchParamName, withPatch, num } from './pd-patch.js';
 import { libraryFor } from './pd-library.js';
 
@@ -19,15 +20,18 @@ export const pdInstrumentOf = (x) => patchSettingsOf(x, DEFAULT.patch);
 export const pdInstrumentFloats = (s) => [...hashFloats(s.patch), ...PARAM_FIELDS.map((f) => num(s[f], 0))];
 
 export default registerInstrument({
-  key: 'pdInstrument', name: 'Patch Instrument', short: 'Patch', code: 15, order: 30,
-  about: 'A Pure Data patch as the track’s instrument. Notes and controllers go into the patch, and its audio output is the track’s sound. Its param receivers become the device’s knobs. It plays in the browser and the desktop app.',
+  ...generated,
+  short: 'Patch',
+  order: 30,
   of: (x) => pdInstrumentOf(x),
   floats: (s) => pdInstrumentFloats(s),
+  presetId: 'fpp',
+  presetTags: 'patch pure data preset',
+  presets: [['Mono Synth', DEFAULT], ...libraryPresets('pdInstrument')],
   device: {
-    code: 109, layout: [...HASH_FIELDS, ...PARAM_FIELDS], params: PATCH_PARAMS, paramName: patchParamName,
+    ...generated.device,
+    paramName: patchParamName,
     // The holder's numbers start with the patch's number, as the instrument's do.
     floats: (d, ctx, v) => { v.splice(0, 4, ...hashFloats(pdInstrumentOf(d).patch)); return v; },
   },
-  tags: 'instrument patch pure data pd max for live synth', presetId: 'fpp', presetTags: 'patch pure data preset',
-  presets: [['Mono Synth', DEFAULT], ...libraryPresets('pdInstrument')],
 });

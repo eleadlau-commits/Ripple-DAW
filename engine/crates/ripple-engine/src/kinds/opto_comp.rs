@@ -26,6 +26,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction, Coefs};
 use ripple_dsp::smooth::coef_ms_at;
@@ -36,9 +37,47 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 125;
 pub const FLOATS: usize = OPTO_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/optoComp.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 125,
+    key: "optoComp",
+    name: "Opto Compressor",
+    role: crate::chain::Role::Audio,
+    about: "A smooth, warm leveller of the optical tube kind, for vocals, bass and guitar. Peak Reduction sets how much it works and Gain makes up the level through a tube stage; Compress or Limit picks the curve. Its release is fast, then slow, and grows longer the longer it works. Emphasis makes it react more to the upper mids.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("reduction", "Opto peak reduction", 0.0, 100.0, 0.0, "")
+            .param("Opto peak reduction"),
+        Field::linear("gain", "Opto gain", 0.0, 40.0, 0.0, "dB")
+            .param("Opto gain"),
+        Field::flag("limit", "Limit", false),
+        Field::linear("emphasis", "Opto emphasis", 0.0, 1.0, 0.0, "%")
+            .param("Opto emphasis"),
+        Field::linear("mix", "Opto dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Opto dry/wet"),
+    ],
+    presets: &[
+        ("Smooth Vocal", &[("reduction", Value::Num(55.0)), ("gain", Value::Num(8.0))]),
+        ("Bass Leveller", &[("reduction", Value::Num(65.0)), ("gain", Value::Num(10.0))]),
+        ("Guitar Sustain", &[("reduction", Value::Num(70.0)), ("gain", Value::Num(12.0))]),
+        ("Clean Guitar Even", &[("reduction", Value::Num(40.0)), ("gain", Value::Num(5.0)), ("emphasis", Value::Num(0.3))]),
+        ("Gentle Mix", &[("reduction", Value::Num(30.0)), ("gain", Value::Num(3.0)), ("mix", Value::Num(0.7))]),
+        ("De-Essy Limit", &[("reduction", Value::Num(60.0)), ("gain", Value::Num(9.0)), ("limit", Value::Flag(true)), ("emphasis", Value::Num(0.8))]),
+        ("Squeezed Room", &[("reduction", Value::Num(90.0)), ("gain", Value::Num(18.0)), ("limit", Value::Flag(true))]),
+    ],
+    check: Check {
+        card: "opto-comp",
+        heard: &[("reduction", Value::Num(100.0)), ("limit", Value::Flag(true))],
+    },
+    round_trip: Some(|v| OptoSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "optoComp", FLOATS, Role::Audio, |m| {
     Box::new(OptoUnit(OptoComp::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Opto Compressor (peak reduction 70, emphasis)", || {
     OptoSettings {
         reduction: 70.0,

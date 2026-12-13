@@ -24,6 +24,17 @@ test('separate (mocked network): four stems as long as the clip that add up to i
   assert.ok(seen.includes('run') && !seen.includes('download'));
 });
 
+test('separate a part (the worker\'s job, as the page sends it): only the part comes back', async () => {
+  const n = 48000 * 3;
+  const left = Float32Array.from({ length: n }, (_, i) => 0.4 * Math.sin(i * 0.02));
+  const out = await runJob({ job: 'separate', left, right: left, mock: true, keep: [48000, 96000] });
+  for (const k of ['bass', 'drums', 'other', 'vocals']) assert.equal(out[k].left.length, 48000);
+  for (let i = 0; i < 48000; i += 997) {
+    const s = out.vocals.left[i] + out.drums.left[i] + out.bass.left[i] + out.other.left[i];
+    assert.ok(Math.abs(s - left[48000 + i]) < 1e-5, `sample ${i}`);
+  }
+});
+
 test('harmony (mocked network), melody and drums give notes', async () => {
   const n = 48000 * 2;
   const x = Float32Array.from({ length: n }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 220 * i) / 48000));

@@ -6,6 +6,7 @@
 //!
 //! As Max for Live's CV Shaper (CV Tools, studied through Ableton's public pages only).
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved};
 use super::cv_io::{self, board_slot, board_write, out_channel};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::synced_phase;
@@ -17,9 +18,46 @@ use crate::NoteEvent;
 pub const CODE: u16 = 115;
 pub const FLOATS: usize = SHAPER_N + 6;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvShaper.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 115,
+    key: "cvShaper",
+    name: "CV Shaper",
+    role: crate::chain::Role::Audio,
+    about: "A shape you draw, sent to an interface output as a control voltage. It runs free, starts again with each note, or plays once per note and holds its end, which makes a multi-stage envelope for a modular voice. Desktop app only.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::flag("sync", "Sync", true).saved(Saved::Truthy),
+        Field::log("rate", "Rate", 0.01, 40.0, 1.0, "Hz")
+            .param("CV Shaper rate"),
+        Field::linear("beats", "Beats", 0.0625, 64.0, 4.0, ""),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "%")
+            .param("CV Shaper amount"),
+        Field::linear("offset", "Phase", 0.0, 1.0, 0.0, "%")
+            .param("CV Shaper phase"),
+        Field::linear("count", "Count", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("smooth", "Smooth", 0.0, 1.0, 0.0, "%")
+            .param("CV Shaper smooth"),
+        Field::choice("trigger", "Trigger", &["free", "retrigger", "oneShot"], 0),
+        Field::linear("level", "Level", 0.0, 10.0, 5.0, ""),
+        Field::linear("cvOffset", "Cv Offset", -10.0, 10.0, 0.0, ""),
+        Field::flag("bipolar", "Bipolar", false),
+        Field::int("out", "Out", 0.0, 32.0, 0.0),
+    ],
+    check: Check {
+        card: "cv-shaper",
+        heard: &[],
+    },
+    // No round trip: the page's `floats` puts the drawn points (the shaper's numbers past
+    // `smooth`) between these fields and the last ones, so the layout is not the struct's order.
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvShaper", FLOATS, Role::Audio, |m| {
     Box::new(CvShaperUnit::at_rate(m.max_block, m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()
 .notes()
 .bench("CV Shaper (synced, 3 points)", || {

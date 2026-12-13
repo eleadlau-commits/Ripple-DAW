@@ -20,6 +20,7 @@
 //! track's hits shape this one (a kick's attack opening up a pad, say): the gain still moves
 //! this track's sound. Nothing is allocated: the delay line lives in the device.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, fast_db, fast_gain};
 use crate::instrument::InstrumentInfo;
@@ -32,6 +33,45 @@ pub const CODE: u16 = 92;
 /// Its settings, then the track sidechain it hears (`1 +` its index, 0 its own sound).
 pub const FLOATS: usize = TRANSIENT_FLOATS + 1;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/transientShaper.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 92,
+    key: "transientShaper",
+    name: "Transient Shaper",
+    role: crate::chain::Role::Audio,
+    about: "Makes attacks sharper or softer, and the sustain after them longer or shorter, whatever the level. A 2 ms lookahead lets it catch the very start of a hit. With a sidechain it listens to other tracks and shapes this one by their hits.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("attack", "Transient attack", -1.0, 1.0, 0.0, "")
+            .param("Transient attack"),
+        Field::linear("sustain", "Transient sustain", -1.0, 1.0, 0.0, "")
+            .param("Transient sustain"),
+        Field::log("speed", "Transient speed", 1.0, 100.0, 20.0, "ms")
+            .param("Transient speed"),
+        Field::log("length", "Transient length", 20.0, 2000.0, 300.0, "ms")
+            .param("Transient length"),
+        Field::flag("lookahead", "Lookahead", false),
+        Field::linear("output", "Transient output", -24.0, 24.0, 0.0, "dB")
+            .param("Transient output"),
+        Field::linear("mix", "Transient dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Transient dry/wet"),
+    ],
+    presets: &[
+        ("Punchy Drums", &[("attack", Value::Num(0.6)), ("sustain", Value::Num(-0.2))]),
+        ("Tight Room", &[("sustain", Value::Num(-0.7)), ("length", Value::Num(200.0))]),
+        ("Soft Attack", &[("attack", Value::Num(-0.6)), ("speed", Value::Num(30.0))]),
+        ("Long Sustain", &[("sustain", Value::Num(0.6)), ("length", Value::Num(800.0))]),
+        ("Snap (lookahead)", &[("attack", Value::Num(0.8)), ("speed", Value::Num(10.0)), ("lookahead", Value::Flag(true))]),
+    ],
+    check: Check {
+        card: "transient",
+        heard: &[("attack", Value::Num(-1.0)), ("sustain", Value::Num(-1.0)), ("output", Value::Num(-12.0))],
+    },
+    round_trip: Some(|v| TransientSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 /// Its kind, with its row in the bench and the speed gate.
 pub const KINDS: &[KindInfo] = &[KindInfo::new(
     CODE,
@@ -40,6 +80,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     Role::Audio,
     |m| Box::new(TransientUnit(TransientShaper::at_rate(m.sample_rate), None)),
 )
+.manifest(&MANIFEST)
 .bench("Transient Shaper (attack and sustain, lookahead)", || {
     TransientSettings {
         attack: 0.6,

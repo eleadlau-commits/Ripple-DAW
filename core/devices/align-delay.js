@@ -6,29 +6,15 @@
 // Sources (published; no code copied): Ableton's public Live 12 manual ("Align Delay"); the
 // speed of sound in dry air, 331.3 √(1 + T/273.15) m/s. See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/alignDelay.js';
 import { cardOf } from './kit6.js';
 
-export const ALIGN_MODES = ['time', 'samples', 'distance'];
+export const ALIGN_MODES = LISTS.mode;
 const MODE_NAMES = { time: 'Time', samples: 'Samples', distance: 'Distance' };
 const FEET = 0.3048;
 
-export function alignDelayOf(x) {
-  return {
-    on: x?.on !== false,
-    mode: pick(ALIGN_MODES, x?.mode, 'time'),
-    link: !!x?.link,
-    celsius: clamp(num(x?.celsius, 20), -20, 50),
-    leftMs: clamp(num(x?.leftMs, 0), 0, 1000),
-    rightMs: clamp(num(x?.rightMs, 0), 0, 1000),
-    leftSamples: clamp(Math.round(num(x?.leftSamples, 0)), 0, 48000),
-    rightSamples: clamp(Math.round(num(x?.rightSamples, 0)), 0, 48000),
-    leftDist: clamp(num(x?.leftDist, 0), 0, 300),
-    rightDist: clamp(num(x?.rightDist, 0), 0, 300),
-    // Distances shown in feet (they are kept in metres).
-    feet: !!x?.feet,
-  };
-}
+export const alignDelayOf = settingsOf;
 
 // The speed of sound (m/s) and each side's delay in frames (align_delay.rs frames).
 export const soundSpeed = (c) => 331.3 * Math.sqrt(Math.max(0, 1 + c / 273.15));
@@ -62,21 +48,6 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'alignDelay',
-  about: 'Delays the left and right channels apart to line up sources that arrive at different times. Set the delay in milliseconds, in samples, or as a distance in metres or feet. With a distance the speed of sound follows the temperature you set.',
-  kind: {
-    code: 70, name: 'Align Delay', role: 'audio', settings: (x) => alignDelayOf(x),
-    // AlignSettings::from_floats order; `feet` is the card's alone.
-    layout: ['on', ['mode', ALIGN_MODES], 'link', 'celsius', 'leftMs', 'rightMs', 'leftSamples', 'rightSamples', 'leftDist', 'rightDist'],
-    // With Link the engine reads the left for both.
-    params: [kp('leftMs', 'Align Delay left', 0, 1000, 'ms'), kp('rightMs', 'Align Delay right', 0, 1000, 'ms'), kp('leftDist', 'Align Delay left distance', 0, 300, 'm'), kp('rightDist', 'Align Delay right distance', 0, 300, 'm')],
-  },
+  ...generated,
   card,
-  check: { card: 'align-delay', heard: { leftMs: 1000, rightMs: 1000 } },
-  presets: [
-    ['Haas Widen', { leftMs: 0, rightMs: 15 }],
-    ['Sub to Mains 3 m', { mode: 'distance', link: true, leftDist: 3, rightDist: 3 }],
-    ['Delay Tower 25 m', { mode: 'distance', link: true, leftDist: 25, rightDist: 25 }],
-    ['Mic Spill Fix', { mode: 'samples', leftSamples: 0, rightSamples: 42 }],
-  ],
 });

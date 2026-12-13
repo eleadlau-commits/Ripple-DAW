@@ -4,7 +4,9 @@
 // it with the Ripple Stems plug-in, and runs the same pipeline as demucs.js, so the stems are
 // the same as the browser's. The page:
 //   GET /stems/model           { present, size, name }: is the model here yet?
-//   POST /stems?quality=        the recording as POST /sample's body; answers { job }
+//   POST /stems?quality=&from=&to=  the recording as POST /sample's body; answers { job }.
+//                               from/to (frames, optional): only that part of the stems comes
+//                               back (the rest is context, demucs.js contextRange)
 //   GET /stems?job=             { phase: 'download' | 'load' | 'run' | 'done' | 'error' | 'cancelled', share, error? }
 //   GET /stems/result?job=      [frames: u32][4: u32] then drums, bass, other, vocals: left, right (f32 each)
 //   DELETE /stems?job=          cancels it
@@ -36,14 +38,16 @@ export function unpackStems(buf) {
 
 // Separates a recording in the app: { promise, cancel }. `progress({ phase, share })` as the
 // worker reports it; the promise resolves with the stems, or null when cancelled.
-export function separateNative({ left, right, quality = 'fast' }, progress = () => {}, { get = fetch, every = 150 } = {}) {
+// With `keep` [a, b) only those frames of the stems come back.
+export function separateNative({ left, right, quality = 'fast', keep = null }, progress = () => {}, { get = fetch, every = 150 } = {}) {
   let job = null, stopped = false;
   const cancel = () => {
     stopped = true;
     if (job != null) get(`/stems?job=${job}`, { method: 'DELETE' }).catch(() => {});
   };
   const promise = (async () => {
-    const r = await get(`/stems?quality=${encodeURIComponent(quality)}`, { method: 'POST', body: packSample(left, right || left) });
+    const part = keep ? `&from=${keep[0]}&to=${keep[1]}` : '';
+    const r = await get(`/stems?quality=${encodeURIComponent(quality)}${part}`, { method: 'POST', body: packSample(left, right || left) });
     if (!r.ok) throw new Error(`the app couldn't start the separation (${r.status})`);
     job = (await r.json()).job;
     if (stopped) { cancel(); return null; }
@@ -58,7 +62,9 @@ export function separateNative({ left, right, quality = 'fast' }, progress = () 
     }
     const res = await get(`/stems/result?job=${job}`);
     if (!res.ok) throw new Error("the app's stems are gone");
-    return unpackStems(await res.arrayBuffer());
+    const out = unpackStems(await res.arrayBuffer());
+    if (keep && out.vocals.left.length !== keep[1] - keep[0]) throw new Error("the app's stems aren't the part asked for");
+    return out;
   })();
   return { promise, cancel };
 }
