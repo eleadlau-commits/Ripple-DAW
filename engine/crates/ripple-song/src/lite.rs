@@ -955,7 +955,7 @@ pub const RETURN_LANE: f64 = 4096.0;
 pub const MAX_RETURNS: f64 = 8.0;
 /// lite.js isReturnLane.
 pub fn is_return_lane(lane: f64) -> bool {
-    lane.fract() == 0.0 && lane >= RETURN_LANE && lane < RETURN_LANE + MAX_RETURNS
+    lane.fract() == 0.0 && (RETURN_LANE..RETURN_LANE + MAX_RETURNS).contains(&lane)
 }
 /// How many tracks the song shows (lite.js tracksOf's length; routes' count, without copying
 /// the tracks).

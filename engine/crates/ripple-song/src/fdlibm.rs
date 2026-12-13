@@ -9,7 +9,11 @@
 //! Developed at SunPro, a Sun Microsystems, Inc. business.
 //! Permission to use, copy, modify, and distribute this software is freely granted, provided
 //! that this notice is preserved.
-#![allow(clippy::excessive_precision, clippy::many_single_char_names)]
+#![allow(
+    clippy::excessive_precision,
+    clippy::many_single_char_names,
+    clippy::approx_constant
+)]
 
 fn high(x: f64) -> i32 {
     (x.to_bits() >> 32) as i32
@@ -196,14 +200,13 @@ pub fn expm1(x: f64) -> f64 {
         }
         return y - 1.0;
     }
-    let y = if k < 20 {
+    if k < 20 {
         let t = f64::from_bits(((0x3ff0_0000 - (0x20_0000 >> k)) as u64) << 32);
         (t - (e - x)) * twopk
     } else {
         let t = f64::from_bits(((0x3ff - k) as u64) << 52);
         ((x - (e + t)) + 1.0) * twopk
-    };
-    y
+    }
 }
 
 #[cfg(test)]

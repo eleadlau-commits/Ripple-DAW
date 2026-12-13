@@ -26,7 +26,7 @@ export function generate() {
 //! What automation can move and each value's range, as core/lite.js has them (AUTOMATABLE,
 //! kindParams of every device kind), and the saved track fields that come after \`automation\`
 //! (lite.js setTrack's order).
-#![allow(clippy::approx_constant, clippy::excessive_precision)]
+#![allow(clippy::approx_constant, clippy::excessive_precision, clippy::type_complexity)]
 
 /// lite.js AUTOMATABLE in order: (key, min, max, device kind or "", field or "").
 pub const AUTOMATABLE: &[(&str, f64, f64, &str, &str)] = &[
