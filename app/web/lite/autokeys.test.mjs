@@ -4,10 +4,11 @@ import { createAutoKeys } from './autokeys.js';
 
 // M28 referee bug 2: a lane focused in one song must not take keys (or write) in the next.
 function setup() {
-  const song = { replaced: 1, room: { tempo: 120 }, undos: [] };
+  const writes = [];
+  // Automation edits go through Rust's setAutomation (song.writeAutomation, M29 songtime).
+  const song = { replaced: 1, room: { tempo: 120 }, undos: [], writeAutomation: (label) => { writes.push(label); return label; } };
   const track = () => ({ lane: 1, automation: { gain: [[1, 0.5]] }, gain: 0.8 });
   const ui = { auto: true, tracks: [track(), track()], autoKeys: new Map(), autoFocus: null, gridPx: 12 };
-  const writes = [];
   const keys = createAutoKeys({
     ui, song, view: { pps: 100 }, toast: () => {}, autoKey: () => 'gain', selectLane: () => {},
     renderHeads: () => {}, lastKey: () => null, dirty: () => {},

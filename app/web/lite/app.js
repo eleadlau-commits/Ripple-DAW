@@ -574,6 +574,8 @@ $('midimap-btn').onclick = () => midimap.toggle();
 // app), and in the desktop app its pads and buttons are swallowed like mapped messages.
 // Sync (sync.js): following MIDI clock with a phase lock, sending it, and Ableton Link with
 // phase. Outside tempos never fill the undo history. Not saved with the song.
+// Link Follow Only: the session starts and stops the transport (sync.js).
+const FOLLOWING = 'Link Follow Only is on: the Link session starts and stops the transport';
 const sync = createSync({ engine, song, ui, playStop: () => playStop(), seek: (t) => seek(t), toast: (t) => toast(t), connect: () => midi.connect() });
 sync.mountSettings($('audio-box'));
 engine.onMidiClock = (m) => sync.feed(m.data, m.t / 1e9, m.beat ?? null); // the app stamps its own beat
@@ -2157,6 +2159,7 @@ async function record() {
     await endRecording();
     return;
   }
+  if (!ui.playing && sync.following()) return toast(FOLLOWING);
   // With the Automation Arm on, Live records automation even with no track armed.
   if (!ui.armed.size && !autorec.armed) await toggleArm(ui.lane);
   if (!ui.armed.size && !autorec.armed) return;
@@ -2600,7 +2603,12 @@ add({ id: 'midi-clock-out', name: 'Send MIDI clock to every MIDI output (desktop
 add({ id: 'link', name: 'Ableton Link on or off (desktop app)', run: () => {
   if (!engine.native) return toast('Link needs the desktop app');
   sync.setLink(!sync.state.link);
-  toast(sync.state.link ? `Link on: tempo, start/stop and the beat (a quantum of ${sync.state.quantum}) shared with the apps on this network` : 'Link off');
+  toast(sync.state.link ? `Link on: tempo, ${sync.state.startStop || sync.state.arrange ? 'start/stop ' : ''}and the beat (a quantum of ${sync.state.quantum}) shared with the apps on this network${sync.state.followOnly ? ', following only' : ''}` : 'Link off');
+} });
+add({ id: 'link-follow-only', name: 'Link Follow Only on or off: follow the session, never change it (desktop app)', run: () => {
+  if (!engine.native) return toast('Link needs the desktop app');
+  sync.setFollowOnly(!sync.state.followOnly);
+  toast(sync.state.followOnly ? 'Link Follow Only: the session sets the tempo and the transport' : 'Link Follow Only off');
 } });
 add({ id: 'punchin', name: 'Punch-In on or off (record from the loop start)', run: () => togglePunch('punchIn') });
 add({ id: 'punchout', name: 'Punch-Out on or off (stop recording at the loop end)', run: () => togglePunch('punchOut') });
@@ -3151,6 +3159,7 @@ async function openTemplate(id, ask = false) {
 // Arrangement; anything played or launched first takes its place.
 let sceneOnPlay = null;
 function playOrScene() {
+  if (sync.following()) return toast(FOLLOWING);
   const s = sceneOnPlay;
   sceneOnPlay = null;
   if (s && !ui.playing && song.room?.id === s.room && L.sessionOf(song.room).scenes.some((x) => x.id === s.scene)) return session.launchSceneOf(s.scene);

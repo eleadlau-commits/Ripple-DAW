@@ -73,6 +73,7 @@
   {"id":"midi-clock-in","name":"Follow MIDI clock (tempo, start, stop and position from a MIDI input)","keys":[]},
   {"id":"midi-clock-out","name":"Send MIDI clock to every MIDI output (desktop app)","keys":[]},
   {"id":"link","name":"Ableton Link on or off (desktop app)","keys":[]},
+  {"id":"link-follow-only","name":"Link Follow Only on or off: follow the session, never change it (desktop app)","keys":[]},
   {"id":"punchin","name":"Punch-In on or off (record from the loop start)","keys":[]},
   {"id":"punchout","name":"Punch-Out on or off (stop recording at the loop end)","keys":[]},
   {"id":"loop-sel","name":"Loop the selection (or 4 bars)","keys":["Ctrl+Shift+L"]},

@@ -95,6 +95,12 @@ impl Sync {
                 if let Some(on) = v["arrange"].as_bool() {
                     self.link.set_arrange(on);
                 }
+                if let Some(on) = v["startStop"].as_bool() {
+                    self.link.set_start_stop(on);
+                }
+                if let Some(on) = v["followOnly"].as_bool() {
+                    self.link.set_follow_only(on);
+                }
                 if let Some(on) = v["link"].as_bool() {
                     self.link.set_enabled(on);
                 }
@@ -237,6 +243,12 @@ mod tests {
         assert_eq!(sync.status()["link"]["arrange"], false);
         assert!(sync.handle(&json!({ "type": "sync", "arrange": true })));
         assert_eq!(sync.status()["link"]["arrange"], true);
+        // Start Stop Sync (on unless set) and Follow Only (off unless set), in the status.
+        assert_eq!(sync.status()["link"]["startStop"], true);
+        assert_eq!(sync.status()["link"]["followOnly"], false);
+        assert!(sync.handle(&json!({ "type": "sync", "startStop": false, "followOnly": true })));
+        assert_eq!(sync.status()["link"]["startStop"], false);
+        assert_eq!(sync.status()["link"]["followOnly"], true);
         // Link's tempo before it is on, and its state for the page.
         assert!(sync.handle(&json!({ "type": "linktempo", "bpm": 128.0 })));
         assert_eq!(sync.status()["link"]["enabled"], false);
