@@ -96,6 +96,7 @@ a group track) · `moveClip {id, at?, lane?}` · `trimClip {id, start, end}` ·
 Track families (`src/cmd/<family>.rs`, M29): `setTrackDelay {lane, ms}` (Track Delay: the
 track's `trackDelay`, ms within ±1000, later or earlier; not stored at 0; only that field of the
 track's entry is touched; checked against lite.js setTrack in `core/tests/trackdelay-rs.test.js`).
+
 From `core/lite.js` (Workspace's tracks, M29: `ripple-song/src/tracks.rs`):
 
 `setTrack {lane, changes}` (the mixer and routing fields only: name, color, gain, pan, mute, solo,
@@ -130,6 +131,7 @@ tracksOf's routing fix, routesLoop, routeReach, groupsOf, hiddenLanes, withMembe
 groupMembers, frozenGroupAbove and clipLane answer from Rust. `core/song-lib.js` loads the module
 once for the page, its workers and Node. The JavaScript they replaced is kept only as the oracle
 of the differential tests (`core/tests/lanes-oracle.js`).
+
 Clip and time edits (M29, `src/cmd/clips.rs` and `src/cmd/time.rs`, from `core/lite.js` and
 `core/arrange.js`; differential test `core/tests/song-clips.test.js`):
 
@@ -147,6 +149,7 @@ Clip and time edits (M29, `src/cmd/clips.rs` and `src/cmd/time.rs`, from `core/l
 Where a clip may land on a group track, `lite.rs` says where it goes (`clip_lane`, `is_group`).
 Differences from the JS on purpose: `cropMidi` normalises the clip it crops (the JS left that
 to the clip's next edit), and unknown fields on a clip, its notes and its warp are kept.
+
 From `core/lite.js` (M29: the song's time, Session View and automation; `ripple-song/src/time.rs`,
 `session.rs`, `automation.rs`; differential tests in `core/tests/song-rs-time.test.js`):
 
@@ -177,6 +180,7 @@ From `core/lite.js` (M29: the song's time, Session View and automation; `ripple-
   fields as saved (the same track to tracksOf; tested). Return tracks' and the master's lanes
   are refused: lite.js rebuilds their whole settings on every edit, which isn't ported yet, so
   the page edits those in JS (`song.writeAutomation` picks).
+
 The groove pool (M29, `src/cmd/groove.rs`; the arithmetic in `src/groove.rs`; the page reads it
 through `core/groove.js`):
 
