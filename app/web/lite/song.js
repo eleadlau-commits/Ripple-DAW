@@ -18,14 +18,8 @@ import * as A from '../../../core/arrange.js';
 import { araLanes, araTracks } from './ara.js';
 import { pdJobOf } from './pd-web.js';
 import { runsInApp } from './sandbox-mode.js';
-import { loadSong } from '../../../core/song-wasm.js';
+import { songLib } from '../../../core/song-lib.js';
 import { SongStore } from './songstore.js';
-
-// The song's Rust module (app/web/ripple_song.wasm), loaded once.
-const SONG_WASM = new URL('../ripple_song.wasm', import.meta.url);
-const songLib = await loadSong(globalThis.process?.versions?.node
-  ? (await import('node:fs')).readFileSync(SONG_WASM)
-  : await fetch(SONG_WASM).then((r) => { if (!r.ok) throw new Error('Build the song module first: scripts/build-web.sh'); return r; }));
 
 // A new track as the engine plays it (Song.goneLanes), made once.
 let plainTrack = null;
@@ -1529,17 +1523,46 @@ export class Song {
   async change(label, fn) {
     if (!this.store) return fn(this.world, this.roomId);
     return this.step1(label, true, () => {
+      this.ranRust = false;
       const result = fn(this.world, this.roomId);
-      return { result, changed: this.store.push() };
+      return { result, changed: this.store.push() || this.ranRust };
     });
   }
+
+  // A Rust command inside a change (`fn` of change()): what the change edited in JS so far goes
+  // to Rust first, then the command runs in the same step and the copy follows it. Returns its
+  // answer (a track command's, unwrapped: trackAnswer).
+  rust(cmd) {
+    this.store.push();
+    this.ranRust = true;
+    return this.trackAnswer(this.store.apply(cmd));
+  }
+
+  // A track command's answer ({ value, relanes }: ripple-song tracks.rs) as the page takes it:
+  // its renumberings noted (relaneNow moves the engine's tracks with them), its value returned.
+  trackAnswer(r) {
+    if (Array.isArray(r)) return r.map((x) => this.trackAnswer(x));
+    if (!r || typeof r !== 'object' || !('relanes' in r) || !('value' in r)) return r;
+    L.noteRelanes(this.world, this.roomId, r.relanes);
+    return r.value;
+  }
+
+  // Mixer and routing fields of tracks (`list`: [[lane, changes], ...]) as one step: Rust's
+  // setTrack; a return, the master or other fields through lite.js's setTrack.
+  async setTracks(label, list) {
+    if (!this.store || !list.every(([lane, c]) => L.isTrackLane(lane) && Object.keys(c).every((k) => L.MIXER_KEYS.has(k)))) {
+      return this.change(label, (w, r) => { let out = null; for (const [lane, c] of list) out = L.setTrack(w, r, lane, c); return out; });
+    }
+    return this.command(label, list.map(([lane, changes]) => ({ cmd: 'setTrack', lane, changes })));
+  }
+  setTrack(label, lane, changes) { return this.setTracks(label, [[lane, changes]]); }
 
   // A Rust command (docs/song.md; or a list of them) as one undoable step, the page's copy
   // following what it changed. Returns what the command returns.
   async command(label, cmd) {
     return this.step1(label, false, () => {
       const result = this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label });
-      return { result, changed: true };
+      return { result: this.trackAnswer(result), changed: true };
     });
   }
 
@@ -1785,7 +1808,7 @@ export class Song {
         return item;
       }),
       ...looped.map((g, i) => {
-        L.setTrack(w, roomId, g.lane, { takeLanes: true });
+        this.rust({ cmd: 'setTrack', lane: g.lane, changes: { takeLanes: true } });
         return L.addTakeGroup(w, roomId, { lane: g.lane, at: g.at, takes: g.takes, text: `Recording ${count + placed.length + i + 1}`, bpm });
       }),
     ]);

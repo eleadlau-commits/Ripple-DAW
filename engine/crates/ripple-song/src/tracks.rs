@@ -123,6 +123,18 @@ fn norm(k: &str, x: &Obj, lane: usize) -> Value {
     }
 }
 
+/// A new track's track-level sidechain (lite.js normTrackFields with nothing saved).
+fn no_sidechain() -> Value {
+    Value::Obj(obj![
+        ("comp", Value::Null),
+        ("gate", Value::Null),
+        ("compPre", false),
+        ("gatePre", false),
+        ("compAlso", Vec::<Value>::new()),
+        ("gateAlso", Vec::<Value>::new()),
+    ])
+}
+
 fn is_norm_key(k: &str) -> bool {
     k == "group" || MIXER_KEYS.contains(&k)
 }
@@ -139,6 +151,10 @@ fn stored_of(merged: &Obj, lane: usize) -> Obj {
                 out.insert(*k, v);
             }
         } else if let Some(v) = merged.get(k) {
+            // A track-level sidechain that hears nothing is a new track's (setTrack leaves it out).
+            if *k == "sidechain" && *v == no_sidechain() {
+                continue;
+            }
             out.insert(*k, v.clone());
         }
     }
