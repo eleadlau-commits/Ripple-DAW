@@ -394,7 +394,10 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
             out.push(Action::Seek(t));
             a.time.follow(t, w);
         }
-        "deselect" => a.sel.time = None,
+        "deselect" => {
+            a.sel.time = None;
+            a.colours = None;
+        }
         "loop" | "loop-sel" => {
             let room = mirror.song().room().as_obj().cloned().unwrap_or_default();
             let lp = loop_of(&room);

@@ -266,7 +266,7 @@ impl Index {
 }
 
 /// The saved form of an entry.
-pub fn source<'a>(song: &'a Song, src: Src) -> &'a Value {
+pub fn source(song: &Song, src: Src) -> &Value {
     static NULL: Value = Value::Null;
     match src {
         Src::Item(i) => song.items().get(i).unwrap_or(&NULL),

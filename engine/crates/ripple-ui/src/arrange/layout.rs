@@ -189,8 +189,10 @@ mod tests {
 
     #[test]
     fn zooms_around_the_pointer_and_keeps_its_limits() {
-        let mut v = TimeView::default();
-        v.scroll_x = 10.0;
+        let mut v = TimeView {
+            scroll_x: 10.0,
+            ..Default::default()
+        };
         let t = v.time(300.0);
         v.zoom(2.0, 300.0);
         assert_eq!(v.pps, 120.0);

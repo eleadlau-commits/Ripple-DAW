@@ -101,6 +101,11 @@ pub fn show(
         });
     }
 
+    // A gesture whose widget went away (scrolled off, a dialog over it) ends with the button.
+    if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+        a.drag = None;
+    }
+
     // ---- Layout ----
     let full = ui.max_rect();
     let left = full.min.x;
