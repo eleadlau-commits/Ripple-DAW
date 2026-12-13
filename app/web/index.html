@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ripple Workspace</title>
 <link rel="icon" href="brand/favicon.svg" type="image/svg+xml">
+<!-- The song module (lite/song.js) waits on it at startup: fetched while the scripts load. -->
+<link rel="preload" href="ripple_song.wasm" as="fetch" type="application/wasm" crossorigin>
 <link rel="stylesheet" href="lite/lite.css">
 <link rel="stylesheet" href="lite/firstrun.css">
 </head>

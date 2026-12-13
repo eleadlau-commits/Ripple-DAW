@@ -322,18 +322,22 @@ impl Cabinet {
             if s.position == MicPosition::Far {
                 let a = self.room_a;
                 let ring = self.room[0].len();
+                let mask = ring - 1;
                 for i in 0..len {
+                    let at = self.at & mask;
                     for (c, x) in [&mut l[i], &mut r[i]].into_iter().enumerate() {
-                        let buf = &mut self.room[c];
-                        buf[self.at] = *x;
+                        // Exactly the ring, every index masked: no bounds checks per tap (its
+                        // length follows the rate since M28; M28 performance referee).
+                        let buf = &mut self.room[c][..=mask];
+                        buf[at] = *x;
                         let mut e = 0.0;
                         for &(d, g) in &self.taps {
-                            e += g * buf[(self.at + ring - d) & (ring - 1)];
+                            e += g * buf[(at + ring - d) & mask];
                         }
                         self.room_lp[c] += a * (e - self.room_lp[c]);
                         *x = 0.85 * *x + self.room_lp[c];
                     }
-                    self.at = (self.at + 1) & (ring - 1);
+                    self.at = (at + 1) & mask;
                 }
             }
             for i in 0..len {

@@ -298,8 +298,8 @@ pub struct EchoVerb {
     /// The lines' and allpasses' lengths (frames) and their rings (powers of two).
     lens: [usize; 4],
     ap_lens: [usize; 2],
-    lines: Vec<Vec<f32>>,
-    ap: Vec<Vec<f32>>,
+    lines: [Vec<f32>; 4],
+    ap: [Vec<f32>; 2],
     pos: usize,
     ap_pos: usize,
     lp: [f32; 4],
@@ -321,8 +321,8 @@ impl EchoVerb {
             fs,
             lens: VERB_LINES.map(|l| frames_at(l, fs)),
             ap_lens: VERB_AP.map(|l| frames_at(l, fs)),
-            lines: vec![vec![0.0; ring_for(VERB_LEN, fs)]; 4],
-            ap: vec![vec![0.0; ring_for(AP_LEN, fs)]; 2],
+            lines: std::array::from_fn(|_| vec![0.0; ring_for(VERB_LEN, fs)]),
+            ap: std::array::from_fn(|_| vec![0.0; ring_for(AP_LEN, fs)]),
             pos: 0,
             ap_pos: 0,
             lp: [0.0; 4],
@@ -346,31 +346,36 @@ impl EchoVerb {
     /// One frame in (mono), two out.
     #[inline]
     fn tick(&mut self, x: f32) -> (f32, f32) {
+        // Each ring is taken as a slice of exactly its length (mask + 1) and every index is
+        // masked, so the frame has no bounds checks (the rings' lengths follow the rate since
+        // M28; with them fixed the compiler knew; M28 performance referee).
         // Diffusion: two Schroeder allpasses (g 0.6).
         let mut v = x;
         let ap_mask = self.ap[0].len() - 1;
-        for (k, &len) in self.ap_lens.iter().enumerate() {
-            let buf = &mut self.ap[k];
-            let d = buf[(self.ap_pos + ap_mask + 1 - len) & ap_mask];
+        let ap_pos = self.ap_pos & ap_mask;
+        for (buf, &len) in self.ap.iter_mut().zip(&self.ap_lens) {
+            let buf = &mut buf[..=ap_mask];
+            let d = buf[(ap_pos + ap_mask + 1 - len) & ap_mask];
             let w = v + 0.6 * d;
-            buf[self.ap_pos] = w;
+            buf[ap_pos] = w;
             v = d - 0.6 * w;
         }
-        self.ap_pos = (self.ap_pos + 1) & ap_mask;
+        self.ap_pos = (ap_pos + 1) & ap_mask;
         let mask = self.lines[0].len() - 1;
+        let pos = self.pos & mask;
         let mut out = [0.0f32; 4];
-        for (k, &len) in self.lens.iter().enumerate() {
-            let o = self.lines[k][(self.pos + mask + 1 - len) & mask];
+        for k in 0..4 {
+            let o = self.lines[k][..=mask][(pos + mask + 1 - self.lens[k]) & mask];
             // Damping: a gentle low pass in each line.
             self.lp[k] += self.damp * (o - self.lp[k]);
             out[k] = self.lp[k] * self.gains[k];
         }
         // Householder: each line gets every other line, mixed losslessly.
         let sum = 0.5 * (out[0] + out[1] + out[2] + out[3]);
-        for (k, o) in out.iter().enumerate() {
-            self.lines[k][self.pos] = o - sum + v;
+        for (line, o) in self.lines.iter_mut().zip(out) {
+            line[..=mask][pos] = o - sum + v;
         }
-        self.pos = (self.pos + 1) & mask;
+        self.pos = (pos + 1) & mask;
         for l in &mut self.lp {
             flush(l);
         }
@@ -523,6 +528,8 @@ impl Echo {
         let [tl, tr] = tape;
         let len = tl.len();
         let mask = len - 1;
+        // The longest a head reads back, once per block (a usize to f32 is not one instruction).
+        let longest = (len - 8) as f32;
         for i in 0..n {
             let t = (i + 1) as f32 / n as f32;
             let g = |k: usize| from[k] + (to[k] - from[k]) * t;
@@ -552,7 +559,7 @@ impl Echo {
                     + wow_depth * (1.0 + w)
                     + flutter_depth * (1.0 + f + 4.0 * self.jitter[c]);
                 let buf = if c == 0 { &*tl } else { &*tr };
-                heads[c] = read_ring(buf, self.write, d.clamp(4.0, (len - 8) as f32));
+                heads[c] = read_ring(buf, self.write, d.clamp(4.0, longest));
             }
             self.phase[0] = (self.phase[0] + wow_step).fract();
             self.phase[1] = (self.phase[1] + flutter_step).fract();
