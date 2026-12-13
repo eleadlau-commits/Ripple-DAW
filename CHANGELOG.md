@@ -3,6 +3,11 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- Plug-ins with a sidechain input can be keyed by any track, as the Compressor can, in the app or in a sandbox.
+- Instruments with more outputs play each pair on its own track: Audio From picks the track, then "Kit 3-4".
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.

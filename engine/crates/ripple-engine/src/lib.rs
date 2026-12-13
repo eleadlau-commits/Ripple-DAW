@@ -551,7 +551,30 @@ pub trait Plugin: Send {
         let _ = (rest, transport, left, right);
         false
     }
+    /// Its sidechain input (a VST3 plug-in's first aux input bus, W1): the key it hears in the
+    /// next [`Plugin::process`] (or [`Plugin::process_run`]), `None` for silence. Called on the
+    /// audio thread before each block of an insert keyed with [`Command::SetPluginKey`]; copy
+    /// what it needs (the slices last only for the call). A plug-in not called hears silence.
+    fn set_key(&mut self, key: Option<(&[f32], &[f32])>) {
+        let _ = key;
+    }
+    /// Its extra stereo outputs past the main one (a multi-output instrument's outs 3-4,
+    /// 5-6 and so on: its aux output buses, W1). At most [`PLUGIN_OUTS`] are heard.
+    fn extra_outs(&self) -> usize {
+        0
+    }
+    /// Extra output `k` (0: outs 3-4) as its last [`Plugin::process`] left it, `n` frames, if
+    /// it has one and made it (a track whose Audio From is it hears it,
+    /// [`Command::SetPluginOut`]). Real-time safe: a getter.
+    fn extra_out(&self, k: usize, n: usize) -> Option<(&[f32], &[f32])> {
+        let _ = (k, n);
+        None
+    }
 }
+
+/// The most extra outputs of one plug-in other tracks can hear ([`Plugin::extra_out`]): outs
+/// 3-4 up to 31-32.
+pub const PLUGIN_OUTS: usize = 15;
 
 /// Processes the plug-ins of insert slots `slots` (in that order, empty slots skipped) over a
 /// block: runs of plug-ins that can go together ([`Plugin::process_run`]) at once, the rest one
@@ -1348,6 +1371,21 @@ pub enum Command {
     SetAudioFrom {
         track: usize,
         from: Option<(usize, Tap)>,
+    },
+    /// W1: with an Audio From naming a track (not a return or the master), whether the track
+    /// hears that track's instrument plug-in's extra output `out` (0: outs 3-4,
+    /// [`Plugin::extra_out`]; up to [`PLUGIN_OUTS`]) in place of the track at its tap, as
+    /// Live's "Audio From: <track> | <plug-in> 3/4". `None`: the track itself again.
+    SetPluginOut {
+        track: usize,
+        out: Option<usize>,
+    },
+    /// W1: which of a track's sidechains (0..[`routing::SIDECHAINS`]) the plug-in in insert
+    /// `slot` hears on its sidechain input ([`Plugin::set_key`]), or none (silence).
+    SetPluginKey {
+        track: usize,
+        slot: usize,
+        key: Option<usize>,
     },
     /// MIDI From: an instrument track also plays what another track's notes (its clips and its
     /// live input, after its MIDI effects) while it listens (armed, or monitoring In). Refused
@@ -2295,6 +2333,8 @@ impl Controller {
             | C::SetMidiFrom { track, .. }
             | C::SetMidiTo { track, .. }
             | C::SetCrossfade { track, .. }
+            | C::SetPluginOut { track, .. }
+            | C::SetPluginKey { track, .. }
             | C::SetTrackExtOut { track, .. } => *track = self.lane(*track),
             C::SetAudioFrom { track, from } => {
                 *track = self.lane(*track);
@@ -2461,6 +2501,9 @@ struct Track {
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
+    /// Per insert: the sidechain its plug-in's sidechain input hears, plus one (0: none;
+    /// [`Command::SetPluginKey`]).
+    insert_keys: [u8; INSERTS],
     /// Holds its sound back so it lines up with later paths (plug-in delay compensation).
     pdc: dsp::Delay,
     /// Smooths its clips' audio over a jump of the playhead.
@@ -2663,6 +2706,14 @@ impl Track {
         cpu: Option<&[AtomicU64]>,
         io: external::Io,
     ) {
+        // Keyed plug-ins hear their sidechain (W1): before either chain runs them.
+        if self.insert_keys != [0; INSERTS] {
+            for (p, &k) in self.inserts.iter_mut().zip(&self.insert_keys) {
+                if let (Some(p), Some(d)) = (p.as_mut(), (k as usize).checked_sub(1)) {
+                    p.set_key(keys.get(d).copied().flatten());
+                }
+            }
+        }
         if self.units.on {
             let ctx = chain::Ctx {
                 clock: effects::Clock {
@@ -3266,6 +3317,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             chain_player_count: 0,
             player: None,
             inserts: Default::default(),
+            insert_keys: [0; INSERTS],
             live: Vec::with_capacity(LIVE),
             midifx: Box::default(),
             timed: Vec::with_capacity(LIVE),
@@ -4622,6 +4674,22 @@ impl Engine {
                         self.routing.hearing(track, |r| r.from[track] = source);
                         self.tracks[track].routed = source.is_some();
                         self.routing.dirty = true;
+                    }
+                }
+                Command::SetPluginOut { track, out } => {
+                    let fits = track < self.config.tracks && out.is_none_or(|k| k < PLUGIN_OUTS);
+                    if fits {
+                        self.routing.from_out[track] = out.map(|k| k as u8);
+                        self.routing.dirty = true;
+                    } else {
+                        self.refuse();
+                    }
+                }
+                Command::SetPluginKey { track, slot, key } => {
+                    let fits = slot < INSERTS && key.is_none_or(|k| k < routing::SIDECHAINS);
+                    match self.tracks.get_mut(track) {
+                        Some(t) if fits => t.insert_keys[slot] = key.map_or(0, |k| k as u8 + 1),
+                        _ => self.refuse(),
                     }
                 }
                 Command::SetMidiFrom { track, from } => {
@@ -6531,6 +6599,8 @@ fn render_lane(
                 p.release_all(); // at the block's start: a plug-in takes no frame for it
             }
             p.process(&transport, events, sl, sr);
+            // Its extra outputs, to the tracks whose Audio From hears them (W1).
+            rt.give_outs(ti, &**p, n);
             any = true;
         }
         let mut pos = 0;
@@ -7373,6 +7443,7 @@ fn ahead_eligible(t: &Track, rt: &Routing, ti: usize) -> bool {
         && rt.midi_ins[ti].iter().all(Option::is_none)
         && rt.keys[ti].iter().all(Option::is_none)
         && rt.heard[ti].iter().all(|&h| h == 0)
+        && rt.plug_heard[ti] == 0
         && !t
             .inserts
             .iter()

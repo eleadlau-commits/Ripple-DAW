@@ -248,6 +248,9 @@ const MERGED = {
     ['W7 The Live user\'s first song as a check', /Drum Synth's default level/],
     ['W8 Docs and lessons', /lesson, Beat from Empty/],
   ],
+  M28: [
+    ['plugbuses (referee W1) Plug-in sidechains and outputs', /sidechain input can be keyed by any track/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {

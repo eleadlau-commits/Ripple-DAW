@@ -229,6 +229,7 @@ export class Song {
     this.pluginPlaced = new Map(); // `${lane}:${slot}` → `${path}|${cid}` as the engine holds it
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
+    this.pluginBuses = new Map(); // W1: `${lane}:${slot}` → its sidechain input and extra outputs
     this.pluginCrashed = new Set(); // `${lane}:${slot}` whose sandbox crashed (bypassed until restarted)
     this.pdCrashed = new Set(); // isolated patches (hex numbers) whose process crashed (bypassed until restarted)
     this.pluginAra = new Map(); // `${lane}:${slot}` → the ARA factory its plug-in joined (ara.js)
@@ -411,6 +412,9 @@ export class Song {
     this.pluginErrors = new Map();
     this.pluginEditors = new Set();
     this.pluginCrashed = new Set();
+    // W1: each loaded plug-in's sidechain input and extra outputs, as the desktop app says
+    // (`${lane}:${slot}` → { key: name|null, outs: [{ name, label, first, channels }] }).
+    this.pluginBuses = new Map();
     // ARA: the plug-ins' documents go with them; the next song's archives are read afresh.
     this.pluginAra = new Map();
     this.araKey = null;
@@ -1122,6 +1126,7 @@ export class Song {
       this.pluginCrashed.delete(key);
       if (r?.editor) this.pluginEditors.add(key);
       else this.pluginEditors.delete(key);
+      this.keepBuses(key, r);
       changed = true;
     }
     for (const key of [...this.pluginPlaced.keys()]) {
@@ -1131,12 +1136,20 @@ export class Song {
       this.pluginErrors.delete(key);
       this.pluginEditors.delete(key);
       this.pluginCrashed.delete(key);
+      this.pluginBuses.delete(key);
       if (!this.offline) this.pluginAra.delete(key);
       await this.engine.setPlugin(lane, slot);
       changed = true;
     }
     // What the engine said (errors, editors) shows once it has answered.
     if (changed) this.emit();
+  }
+
+  // W1: what a loaded plug-in said of its buses (an export's recorder answers nothing).
+  keepBuses(key, r) {
+    if (this.offline || !r) return;
+    if (r.error || (!r.key && !r.outs?.length)) this.pluginBuses.delete(key);
+    else this.pluginBuses.set(key, { key: r.key || null, outs: Array.isArray(r.outs) ? r.outs : [] });
   }
 
   // The plug-ins whose sandbox crashed, as the engine says ([[lane, slot]]): shown as
@@ -1160,6 +1173,7 @@ export class Song {
     const state = kept?.length ? kept : p.state ? fromBase64(p.state) : null;
     const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, state, runsInApp(p));
     this.pluginCrashed.delete(key);
+    this.keepBuses(key, r);
     if (r?.error) this.pluginErrors.set(key, r.error);
     else this.pluginErrors.delete(key);
     this.emit();

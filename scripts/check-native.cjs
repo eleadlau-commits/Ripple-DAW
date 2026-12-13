@@ -151,7 +151,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         const answer = {
           plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', vendor: 'O', categories: 'Instrument|Synth', instrument: true }, { path: 'C:/x/Tune.vst3', cid: '22'.repeat(16), name: 'Tune', vendor: 'T', categories: 'Fx', instrument: false }] },
           // An ARA plug-in (Tune) joins its factory's document when it loads.
-          plugin: m.path === 'C:/x/Tune.vst3' ? { type: 'plugin', track: m.track, slot: m.slot, name: 'Tune', editor: true, ara: 'org.example.tune' } : { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true, sandboxed: !m.inApp },
+          plugin: m.path === 'C:/x/Tune.vst3' ? { type: 'plugin', track: m.track, slot: m.slot, name: 'Tune', editor: true, ara: 'org.example.tune' }
+            // W1: Organ has outs 3-4 and 5 (a multi-output instrument); Verb a sidechain input.
+            : m.path === 'C:/x/Organ.vst3' ? { type: 'plugin', track: m.track, slot: m.slot, name: 'Organ', instrument: true, editor: false, sandboxed: !m.inApp, key: null, outs: [{ name: 'Drums', label: '3-4', first: 3, channels: 2 }, { name: 'Click', label: '5', first: 5, channels: 1 }] }
+            : { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true, sandboxed: !m.inApp, key: 'Sidechain', outs: [] },
           araarchive: { type: 'araarchive', list: window.__araList || [] },
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
@@ -867,6 +870,54 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.selectOption('#mixer .strip.track select[title^="Where its sound goes"] >> nth=0', { label: 'Master' });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'extout' && m.track === 0 && m.pair === 0));
     await page.evaluate(() => { ripple.mixer.setOpen(false); window.__outputs = 2; localStorage.removeItem('ripple.cueOut'); });
+
+    // W1: a multi-output instrument (Organ: outs 3-4 and 5) on track 6 lists its outputs on its
+    // plug-in row; track 7's Audio From picks track 6, then "Organ 3-4" beside the taps: the
+    // route tells the engine (out 0), the song keeps it, the row names the track that plays
+    // it. A plug-in with a sidechain input (Verb) on track 2 picks track 1 as its key: the
+    // devices message names the sidechain its slot hears, the route its source. Undone, both go.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.evaluate(() => { window.__sent.length = 0; if (ripple.ui.playing) ripple.commands.run('play'); });
+      await page.evaluate(() => ripple.song.change('Organ', (w, r) => { ripple.L.setInstrument(w, r, 5, 'synth'); return ripple.L.setPlugin(w, r, 5, -1, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', instrument: true }); }));
+      await page.waitForFunction(() => ripple.song.pluginBuses.get('5:-1')?.outs.length === 2, null, { timeout: 5000 });
+      await page.evaluate(() => { ripple.ui.lane = 5; ripple.ui.sel = new Set(); ripple.ui.master = false; ripple.ui.ret = null; });
+      await page.waitForSelector('#devices .plug-outs[data-slot="-1"] .plug-out[data-out="0"]');
+      assert.match(await page.locator('#devices .plug-out[data-out="0"]').innerText(), /^Out 3-4 Drums: not used$/);
+      await page.evaluate(() => { if (!ripple.mixer.open) ripple.commands.run('mixer'); });
+      const from = page.locator('#mixer .strip[data-lane="6"] .io-in select');
+      await from.waitFor();
+      const six = await from.evaluate((s) => [...s.options].find((o) => o.text.startsWith('6 ')).text);
+      await from.selectOption({ label: six });
+      await page.waitForFunction(() => ripple.song.tracks()[6].input?.from === 5);
+      const tap = page.locator('#mixer .strip[data-lane="6"] .io-tap select');
+      await page.waitForFunction(() => [...document.querySelectorAll('#mixer .strip[data-lane="6"] .io-tap select option')].some((o) => o.text === 'Organ 3-4'));
+      assert.deepEqual(await tap.evaluate((s) => [...s.options].map((o) => o.text)), ['Pre FX', 'Post FX', 'Post Mixer', 'Organ 3-4', 'Organ 5']);
+      await tap.selectOption({ label: 'Organ 3-4' });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'route' && m.track === 6 && m.from === 5 && m.out === 0), null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[6].input), { from: 5, tap: 'mixer', out: 0 }, 'kept in the song');
+      await page.waitForFunction(() => /^Out 3-4 Drums: 7 /.test(document.querySelector('#devices .plug-out[data-out="0"]')?.textContent || ''));
+      // Back to a tap: the track itself again.
+      await page.locator('#mixer .strip[data-lane="6"] .io-tap select').selectOption({ label: 'Post FX' });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'route' && m.track === 6 && m.from === 5 && m.out === -1 && m.tap === 1), null, { timeout: 5000 });
+      await page.evaluate(() => { if (ripple.mixer.open) ripple.commands.run('mixer'); });
+      // The sidechain key of Verb in track 2's first slot.
+      await page.evaluate(() => ripple.song.change('Verb', (w, r) => ripple.L.setPlugin(w, r, 1, 0, { path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb' })));
+      await page.waitForFunction(() => ripple.song.pluginBuses.get('1:0')?.key === 'Sidechain', null, { timeout: 5000 });
+      await page.evaluate(() => { ripple.ui.lane = 1; });
+      const key = page.locator('#devices .plug-key[data-slot="0"] select');
+      await key.waitFor();
+      const one = await key.evaluate((s) => [...s.options].find((o) => o.text.startsWith('1 ')).text);
+      await key.selectOption({ label: one });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 1 && m.plugKeys?.[0] === 0), null, { timeout: 5000 });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'route' && m.track === 1 && m.keys?.[0]?.[0] === 0), null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[1].devices.find((d) => d.kind === 'plugin').sidechain), { from: [0], pre: false });
+      await page.evaluate(() => { window.__sent.length = 0; });
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'route' && m.track === 6 && m.from === -1), null, { timeout: 5000 });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.track === 1 && m.slot === 0 && !m.path), null, { timeout: 5000 });
+      assert.ok(await page.evaluate(() => !ripple.song.pluginBuses.has('5:-1') && !ripple.song.pluginBuses.has('1:0')), 'their buses go with them');
+    }
 
     // Sync (M17): MIDI clock out to the app's outputs; MIDI clock in from its inputs moves the
     // tempo and starts the transport; Link sends the song's tempo and follows the session's.

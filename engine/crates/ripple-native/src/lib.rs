@@ -921,6 +921,9 @@ pub enum Msg {
         /// Instrument, Drum and MIDI Effect Racks' chains.
         #[serde(default)]
         chains: Vec<devices::ChainsJson>,
+        /// W1: the sidechain each insert slot's plug-in hears (0..SIDECHAINS, -1 none).
+        #[serde(default, rename = "plugKeys")]
+        plug_keys: Option<Vec<i64>>,
     },
     Midi {
         track: usize,
@@ -1376,6 +1379,8 @@ pub struct Backend {
     tracks: usize,
     /// Plug-ins on tracks, by (track, slot).
     plugins: HashMap<(usize, i32), plugin::Control>,
+    /// W1: each owner's insert slots' sidechains as last sent.
+    plug_keys: HashMap<usize, [Option<usize>; ripple_engine::INSERTS]>,
     /// Plug-ins loaded from now on run in a sandbox, each in a child process of its own
     /// (`sandbox`): a crash takes only the plug-in down.
     sandbox: bool,
@@ -1442,6 +1447,7 @@ impl Backend {
             seq: 0,
             tracks,
             plugins: HashMap::new(),
+            plug_keys: HashMap::new(),
             sandbox: plugin::SANDBOX_BY_DEFAULT,
             plug_auto: HashMap::new(),
             followed: std::time::Instant::now(),
@@ -1874,7 +1880,11 @@ impl Backend {
                 order,
                 racks,
                 chains,
+                plug_keys,
             } => {
+                if let Some(keys) = plug_keys {
+                    self.set_plug_keys(track, &keys);
+                }
                 let mut out = Vec::new();
                 self.devices
                     .apply(&self.ctl, track, units, order, racks, chains, |c| {
@@ -2415,6 +2425,22 @@ impl Backend {
         Ok(m)
     }
 
+    /// W1: the sidechain each insert slot's plug-in hears (from the page's devices message),
+    /// sending only the slots that changed.
+    fn set_plug_keys(&mut self, track: usize, keys: &[i64]) {
+        let want: [Option<usize>; ripple_engine::INSERTS] = std::array::from_fn(|i| {
+            keys.get(i)
+                .and_then(|&k| usize::try_from(k).ok())
+                .filter(|&k| k < ripple_engine::routing::SIDECHAINS)
+        });
+        let had = self.plug_keys.insert(track, want).unwrap_or_default();
+        for (slot, (&key, was)) in want.iter().zip(had).enumerate() {
+            if key != was {
+                self.send(Command::SetPluginKey { track, slot, key });
+            }
+        }
+    }
+
     fn plugin_list(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
         for path in ripple_vst3::find(&self.folders) {
@@ -2463,6 +2489,19 @@ impl Backend {
             });
             self.plugins.remove(&(track, slot));
             self.plug_auto.retain(|k, _| (k.0, k.1) != (track, slot));
+            // Its sidechain goes with it (W1): a plug-in put there later hears none until keyed.
+            if let Some(k) = usize::try_from(slot)
+                .ok()
+                .and_then(|i| self.plug_keys.get_mut(&track)?.get_mut(i))
+            {
+                if k.take().is_some() {
+                    self.send(Command::SetPluginKey {
+                        track,
+                        slot: slot as usize,
+                        key: None,
+                    });
+                }
+            }
             return Ok(json!({ "type": "plugin", "track": track, "slot": slot, "name": null }));
         };
         let module = self.module(&path)?;
@@ -2514,6 +2553,7 @@ impl Backend {
         let instrument = control.info().is_instrument();
         let sandboxed = control.sandboxed();
         let editor = control.has_editor();
+        let buses = control.buses();
         self.send(Command::SetPlugin {
             track,
             slot: s,
@@ -2533,7 +2573,10 @@ impl Backend {
             self.sync_ara();
         }
         Ok(
-            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument, "sandboxed": sandboxed, "editor": editor, "ara": ara }),
+            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument, "sandboxed": sandboxed, "editor": editor, "ara": ara,
+                // W1: its sidechain input's name, and its extra outputs (Audio From picks them).
+                "key": buses.key,
+                "outs": buses.outs.iter().map(|o| json!({ "name": o.name, "label": o.label(), "first": o.first, "channels": o.channels })).collect::<Vec<_>>() }),
         )
     }
 

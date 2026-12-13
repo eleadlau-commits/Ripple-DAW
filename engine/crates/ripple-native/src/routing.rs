@@ -13,6 +13,9 @@ pub struct Route {
     pub from: Option<i64>,
     /// 0 pre FX, 1 post FX, 2 post mixer.
     pub tap: Option<u32>,
+    /// W1: with `from` a track, the extra output of its instrument plug-in it hears (0: outs
+    /// 3-4), -1 the track itself. Sent with `from` (absent then: the track itself).
+    pub out: Option<i64>,
     pub midi_from: Option<i64>,
     pub midi_to: Option<i64>,
     /// 0 none, 1 A, 2 B.
@@ -38,6 +41,10 @@ impl Route {
             out.push(Command::SetAudioFrom {
                 track,
                 from: lane(from).map(|l| (l, tap)),
+            });
+            out.push(Command::SetPluginOut {
+                track,
+                out: self.out.and_then(|k| usize::try_from(k).ok()),
             });
         }
         if let Some(from) = self.midi_from {
@@ -104,6 +111,8 @@ mod tests {
                 from: Some((ripple_engine::MASTER_TRACK, Tap::PostFx))
             }
         ));
+        assert!(matches!(c[1], Command::SetPluginOut { out: None, .. }));
+        let c = &c[1..];
         assert!(matches!(c[1], Command::SetMidiFrom { from: None, .. }));
         assert!(matches!(c[2], Command::SetMidiTo { to: Some(2), .. }));
         assert!(matches!(
@@ -134,6 +143,16 @@ mod tests {
             }
         ));
         assert_eq!(c.len(), 10);
+        // An instrument's outs 3-4 on track 0 (W1).
+        let r: Route = serde_json::from_str(r#"{"track":2,"from":0,"tap":2,"out":0}"#).unwrap();
+        let c = r.commands();
+        assert!(matches!(
+            c[1],
+            Command::SetPluginOut {
+                track: 2,
+                out: Some(0)
+            }
+        ));
         // A return's crossfader side alone.
         let r: Route = serde_json::from_str(r#"{"track":4096,"side":2}"#).unwrap();
         assert_eq!(r.commands().len(), 1);
