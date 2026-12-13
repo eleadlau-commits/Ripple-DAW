@@ -3271,7 +3271,34 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.deepEqual([looped[0].at, looped[0].len], [0, 2], 'over the loop');
       assert.deepEqual(looped[0].notes.map((n) => n.p).sort(), [60, 67], 'a note from each pass');
       assert.ok(looped[0].notes.every((n) => Math.abs(n.t * 2 - Math.round(n.t * 2)) < 1e-6), 'on the eighths (record quantisation)');
+      // The take is one undo step, ripple-song's recordMidi (M30 songrec).
+      assert.equal(await m.evaluate(() => ripple.song.undos.at(-1).label), 'Loop record MIDI');
       await barSelect(m, '#rec-quant', 'none');
+
+      // A tempo followed from outside (MIDI clock, Link): no undo step while it follows (quiet
+      // setTempo commands); when following ends, one step (ripple-song's endFollow) whose undo is
+      // the tempo following began at, and its redo the tempo followed to.
+      const follow = await m.evaluate(async () => {
+        const s = ripple.song;
+        const bpm = s.tempo().bpm, n = s.undos.length;
+        for (const b of [bpm + 3, bpm + 5.5, bpm + 7.25]) s.followTempo(b, 'Tempo (sync)');
+        const during = s.undos.length, now = s.tempo().bpm;
+        s.endFollow();
+        const after = s.undos.length, label = s.undos.at(-1)?.label;
+        await s.step(true);
+        const undone = s.tempo().bpm;
+        await s.step(false);
+        const redone = s.tempo().bpm;
+        await s.step(true); // the song goes on at its own tempo
+        return { bpm, n, during, now, after, label, undone, redone };
+      });
+      assert.equal(follow.during, follow.n, `following makes no undo step (${JSON.stringify(follow)})`);
+      assert.equal(follow.now, follow.bpm + 7.25);
+      assert.equal(follow.after, follow.n + 1, 'ending it makes one');
+      assert.equal(follow.label, 'Tempo (sync)');
+      assert.equal(follow.undone, follow.bpm, 'undone: the tempo it began at');
+      assert.equal(follow.redone, follow.now, 'redone: the tempo followed to');
+      console.log(`  a followed tempo: ${follow.bpm} → ${follow.now} bpm with no undo step, one when it ends`);
 
       // An arpeggiator on a synth track plays a held chord at its rate: its meter pulses at
       // each sixteenth (a short, plucked synth, gate 30%).
