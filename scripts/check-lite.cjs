@@ -5083,6 +5083,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // Track Delay in the mixer (M29 W1) and the keyboard-automation focus across songs (M28 bug 2).
     await require('./check-trackdelay.cjs')(browser, url, errors);
 
+    // Returns, the master, Freeze and Flatten as ripple-song commands (M30 songreturns).
+    await require('./check-lite-returns.cjs')(browser, url, errors);
+
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);
 

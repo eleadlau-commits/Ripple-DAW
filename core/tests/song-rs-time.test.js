@@ -11,12 +11,15 @@ import { pack, unpack } from '../bundle.js';
 import { tidyBundle } from '../tidy.js';
 import { loadSong } from '../song-wasm.js';
 import { rng, richSong } from './random-song.js';
+import { deviceSchema, deviceHook } from '../song-devices.js';
 import { current as paramsCurrent } from '../../scripts/gen-song-params.mjs';
 
 const WASM = new URL('../../app/web/ripple_song.wasm', import.meta.url);
 const have = existsSync(WASM);
 if (!have && process.env.CI) throw new Error('app/web/ripple_song.wasm is missing: run scripts/build-web.sh');
 const lib = have ? await loadSong(readFileSync(WASM)) : null;
+// Returns' and the master's automation (M30) are written with their devices: the registry.
+lib?.useDevices(deviceSchema(), deviceHook);
 const check = have ? test : (name) => test(`${name} (skipped: no app/web/ripple_song.wasm; run scripts/build-web.sh)`, () => {});
 
 const NOW = 1765000000000;
@@ -223,10 +226,7 @@ function jsExec(w, r, c, now) {
       const x = c.kind === 'midi' ? L.emptyMidiSlot(room) : c.kind === 'env' ? L.emptyEnvSlot(room) : undefined;
       return L.setSlot(w, r, c.lane, c.scene, x);
     }
-    case 'setAutomation': {
-      if (Number.isInteger(c.lane) && c.lane >= L.MAX_TRACKS) return 'refused';
-      return L.setAutomation(w, r, c.lane, c.key, c.points);
-    }
+    case 'setAutomation': return L.setAutomation(w, r, c.lane, c.key, c.points);
     default: throw new Error(`no JS for ${c.cmd}`);
   }
 }

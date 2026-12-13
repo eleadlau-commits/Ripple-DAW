@@ -3386,6 +3386,8 @@ function normReturnFields(x, i) {
     xfade: XFADE_SIDES.includes(x?.xfade) ? x.xfade : null,
     // Ext. Out, as a track's.
     extOut: extOutOf(x?.extOut),
+    // Track Delay, as a track's (M30: not stored at 0).
+    trackDelay: trackDelayOf(x?.trackDelay),
     // What a track has that a return doesn't, so code for tracks can take either.
     output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false, compAlso: [], gateAlso: [] }, instrument: null, group: false,
     input: { from: null, tap: 'mixer' }, midiFrom: null, midiTo: null,
@@ -3398,6 +3400,7 @@ function storedReturn(r) {
   const { index, key, lane, ret, automation, output, sidechain, instrument, group, input, midiFrom, midiTo, ...rest } = r;
   if (rest.xfade == null) delete rest.xfade;
   if (!rest.extOut) delete rest.extOut;
+  if (!rest.trackDelay) delete rest.trackDelay;
   for (const k of ['autoFilter', 'chorus', 'phaser', 'multiband', 'glue', 'limiter', 'eq8', 'redux']) if (same(rest[k], DEVICE_SETTINGS[k](null))) delete rest[k];
   // Automation only once there is some, so songs without it are saved as before.
   if (Object.keys(automation || {}).length) rest.automation = automation;
@@ -3452,9 +3455,15 @@ export function removeReturn(world, roomId, index) {
     }
     return out;
   };
+  // Audio From a return follows it: from the one taken away, nothing (M30).
+  const gone = RETURN_LANE + index;
   for (const t of tracksOf(world, roomId)) {
-    if (!t.sends.some((v) => v > 0) && !t.sendsPre.some(Boolean) && !keys.some((a) => t.automation[a.key])) continue;
-    setTrack(world, roomId, t.lane, { sends: drop(t.sends), sendsPre: drop(t.sendsPre), automation: moveAuto(t.automation) });
+    const from = isReturnLane(t.input.from) && t.input.from >= gone ? { input: { from: t.input.from === gone ? null : t.input.from - 1 } } : {};
+    if (!t.sends.some((v) => v > 0) && !t.sendsPre.some(Boolean) && !keys.some((a) => t.automation[a.key])) {
+      if (from.input) setTrack(world, roomId, t.lane, from);
+      continue;
+    }
+    setTrack(world, roomId, t.lane, { sends: drop(t.sends), sendsPre: drop(t.sendsPre), automation: moveAuto(t.automation), ...from });
   }
   const rest = list.filter((_, j) => j !== index).map((r) => ({ ...r, sends: drop(r.sends), sendsPre: drop(r.sendsPre), automation: moveAuto(r.automation) }));
   writeReturns(world, roomId, rest);

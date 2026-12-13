@@ -151,7 +151,7 @@ pub fn input_of(x: Option<&Value>) -> Obj {
 
 /// One mixer or routing field of a track on `lane` as lite.js normTrackFields reads it from
 /// `x` (the saved track with the changes made).
-fn norm(k: &str, x: &Obj, lane: usize) -> Value {
+pub(crate) fn norm(k: &str, x: &Obj, lane: usize) -> Value {
     let g = |k: &str| x.get(k);
     match k {
         "name" => match g("name") {
@@ -285,6 +285,18 @@ fn put_tracks(tx: &mut Tx, list: Vec<Value>) -> Result<(), Error> {
 /// changes made, the track written as setTrack writes it. Returns the saved track (just its lane
 /// when it is a new track's).
 pub fn set_track(tx: &mut Tx, lane: usize, changes: &Obj, now: f64) -> Result<Value, Error> {
+    set_track_unset(tx, lane, changes, &[], now)
+}
+
+/// [`set_track`], and the fields `unset` taken off (setTrack's `{ [k]: null }` for a field
+/// a new track doesn't have: `frozen`, `automation`...).
+pub fn set_track_unset(
+    tx: &mut Tx,
+    lane: usize,
+    changes: &Obj,
+    unset: &[&str],
+    now: f64,
+) -> Result<Value, Error> {
     let here = Value::Num(lane as f64);
     let empty = Vec::new();
     let list = saved_list(tx).unwrap_or(&empty);
@@ -312,6 +324,9 @@ pub fn set_track(tx: &mut Tx, lane: usize, changes: &Obj, now: f64) -> Result<Va
         } else {
             merged.insert(k.clone(), v.clone());
         }
+    }
+    for k in unset {
+        merged.remove(k);
     }
     let stored = stored_of(&merged, lane);
     let keep = stored.len() > 1;

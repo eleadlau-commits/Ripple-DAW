@@ -153,7 +153,7 @@ export const frozenName = (t) => `${(t.name || `Track ${t.lane + 1}`).replace(/[
 export async function freezeTrack(song, lane, progress = () => {}) {
   const made = await renderFrozen(song, lane, progress);
   if (!made) return null;
-  await song.change('Freeze track', (w, roomId) => L.setFrozen(w, roomId, lane, made.frozen, made.members));
+  await song.setFrozen('Freeze track', lane, made.frozen, made.members);
   return song.tracks()[lane].frozen;
 }
 
@@ -235,7 +235,7 @@ const withGroup = (song, lane) => L.frozenGroupAbove(song.tracks(), lane) != nul
 
 export async function unfreezeTrack(song, lane) {
   if (!song.tracks()[lane]?.frozen || withGroup(song, lane)) return false;
-  await song.change('Unfreeze track', (w, roomId) => L.setFrozen(w, roomId, lane, null));
+  await song.setFrozen('Unfreeze track', lane, null);
   return true;
 }
 
@@ -245,5 +245,5 @@ export async function flattenTrack(song, lane, progress = () => {}) {
   if (!t || withGroup(song, lane) || (t.group && !t.frozen && L.groupFreezeBlock(song.world, song.roomId, lane))) return null;
   if (!t.frozen && !(await freezeTrack(song, lane, progress))) return null;
   t = song.tracks()[lane];
-  return song.change('Flatten track', (w, roomId) => L.flattenTrack(w, roomId, lane, t.frozen.media ? { seconds: t.frozen.len } : {}));
+  return song.flattenTrack('Flatten track', lane, t.frozen.media ? t.frozen.len : null);
 }

@@ -59,7 +59,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     cell.style.setProperty('--c', t.color);
     cell.dataset.lane = t.lane;
     cell.onpointerdown = (e) => { if (e.button === 0) { if (t.ret) actions.selectReturn?.(t.index); else actions.selectLane?.(t.lane); } };
-    const set = (label, c) => (t.ret ? change(`Return ${label.toLowerCase()}`, (w, r) => L.setReturn(w, r, t.index, c)) : song.setTrack(label, t.lane, c));
+    const set = (label, c) => (t.ret ? song.setReturn(`Return ${label.toLowerCase()}`, t.index, c) : song.setTrack(label, t.lane, c));
     // Sends, a row per return (a return's only to the returns after it).
     const view = mixView();
     const sends = h('div', 'sm-sends');
@@ -124,7 +124,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     const cell = h('div', 'ses-mix master');
     const m = L.masterOf(song.room);
     cell.append(h('div', 'sm-name', 'Master'));
-    const vol = volume(() => m.gain, (g) => engine.master(g), (g) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: g })), 'master:gain', true);
+    const vol = volume(() => m.gain, (g) => engine.master(g), (g) => song.setMaster('Master volume', { gain: g }), 'master:gain', true);
     meters.push({ covers: vol.covers, peak: (st, ch) => st.master?.[ch] || 0 });
     const impact = impactMeter();
     impacts.push({ set: impact.set, cpu: (st) => st.cpu?.master || 0 });

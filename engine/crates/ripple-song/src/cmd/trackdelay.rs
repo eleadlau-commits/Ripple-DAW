@@ -27,11 +27,19 @@ pub fn delay_of(v: Option<&Value>) -> f64 {
 /// Sets track `lane`'s delay (`ms`; 0 or anything that isn't a number takes it off). A lane
 /// that isn't a track's changes nothing. Returns the delay now set.
 pub fn set_track_delay(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
+    let ms = delay_of(c.get("ms"));
     let lane = match c.get("lane") {
         Some(Value::Num(l)) if l.fract() == 0.0 && *l >= 0.0 && *l < MAX_TRACKS => *l,
+        // A return's (M30): its entry in room.returns, as setReturn writes it.
+        Some(Value::Num(l)) if crate::lite::is_return_lane(c.get("lane")) => {
+            let reg = crate::devices::schema::Reg::get()?;
+            let i = (*l - crate::devices::RETURN_LANE) as usize;
+            let ch = crate::obj![("trackDelay", ms)];
+            let r = crate::cmd::returns::set_return(tx, &reg, i, &ch, now)?;
+            return Ok(if r.is_null() { r } else { Value::Num(ms) });
+        }
         _ => return Ok(Value::Null),
     };
-    let ms = delay_of(c.get("ms"));
     let list: Option<Vec<Option<f64>>> = tx.room().get("tracks").and_then(Value::as_arr).map(|a| {
         a.iter()
             .map(|t| match t.get("lane") {

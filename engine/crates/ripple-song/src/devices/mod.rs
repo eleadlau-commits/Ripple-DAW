@@ -18,9 +18,9 @@
 
 mod cmd;
 mod inst;
-mod norm;
-mod owner;
-mod schema;
+pub(crate) mod norm;
+pub(crate) mod owner;
+pub(crate) mod schema;
 #[doc(hidden)]
 pub mod simple;
 
