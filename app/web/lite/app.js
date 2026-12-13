@@ -5,7 +5,7 @@ import { NativeLink, isNative } from './native.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, gridStep, tempoRange, tempoY, tempoAtY } from './view.js';
-import { Commands } from './commands.js';
+import { Commands, keyName } from './commands.js';
 import { rankCommands, matchedAt, keyLabel, loadOverrides, loadRecent, saveRecent, pushRecent } from './keymap.js';
 import { createKeysEditor } from './keys-ui.js';
 import { createTracks } from './tracks-ui.js';
@@ -15,6 +15,7 @@ import { createAutoRec } from './autorec.js';
 import { createAutoCapture, writePasses, CAPTURE_BARS } from './autocap.js';
 import { createDevices } from './devices.js';
 import { syncPatchFolder } from './pd-card.js'; // also gives the patch devices their cards
+import { createAutoKeys } from './autokeys.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom, EXPR_CODE } from './midi-input.js';
@@ -267,6 +268,11 @@ new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
 const clipenv = createClipEnv({ root: $('clipenv'), song, change, ui, onClose: () => closeClipEnv() });
 new ResizeObserver(() => { if (clipenv.id) clipenv.resize(); }).observe($('clipenv'));
 const arrange = createArrange({ song, engine, change, ui, toast: (t) => toast(t), now: () => engine.position() / RATE });
+// Automation from the keyboard (Live 12.2): the focused lane's insert marker and breakpoint.
+const autokeys = createAutoKeys({
+  ui, song, view, change, toast: (t) => toast(t), autoKey: (lane) => autoKey(lane), selectLane: (l) => selectLane(l),
+  renderHeads: () => renderHeads(), lastKey: () => lastKey, dirty: () => { timeline.dirty = true; }, sessionOpen: () => !!session.open,
+});
 // Separate to Stems and Convert to MIDI (convert.js): the audio clip's right-click menu.
 const convert = createConvert({ song, change, ui, toast: (t) => toast(t), selectLane: (l) => selectLane(l) });
 function openClipEnv(id = [...ui.sel][0]) {
@@ -1133,7 +1139,7 @@ function timelineKey(pos, tempo, loop, sections) {
     view.scrollX, view.scrollY, view.pps, view.width, view.height, devicePixelRatio, ui.recording ? pos : 0,
     JSON.stringify(tempo), ui.gridPx, ui.lane, ui.recording, ui.auto, ui.tempoLane, ui.tempoSel, ui.tempoHot,
     ui.warpSel ? `${ui.warpSel.clip}:${ui.warpSel.i}` : '', ui.warpHot ? `${ui.warpHot.clip}:${ui.warpHot.i}` : '',
-    ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
+    ui.autoHot?.lane, ui.autoHot?.point, autokeys.stamp(), [...ui.sel].join(), [...ui.armed].join(),
     loop.on, loop.start, loop.end, ui.range ? `${ui.range.start}-${ui.range.end}:${[...ui.range.lanes].join()}` : '', sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
     ui.takeSel ? JSON.stringify(ui.takeSel) : '', [...song.rendering].join(),
   ].join('|');
@@ -1185,7 +1191,8 @@ function frame() {
     sections: d?.kind === 'section' && d.moved ? sections.map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : sections,
     auto: ui.auto ? {
       key: autoKey,
-      points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : autorec.preview(t.lane, autoKey(t.lane)) || t.automation[autoKey(t.lane)] || []),
+      points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : autokeys.pending(t.lane) || autorec.preview(t.lane, autoKey(t.lane)) || t.automation[autoKey(t.lane)] || []),
+      focus: autokeys.shown(),
       hot: d?.kind === 'auto' && d.hot != null ? { lane: d.lane, point: d.hot } : ui.autoHot,
       overridden: (lane) => autorec.overridden(lane, autoKey(lane)),
     } : null,
@@ -1645,6 +1652,7 @@ function insertAutoShape(kind) {
 }
 
 function toggleAutomation() {
+  if (ui.auto) autokeys.blur();
   ui.auto = !ui.auto;
   document.body.classList.toggle('automation', ui.auto);
   renderHeads();
@@ -1659,6 +1667,10 @@ function startAuto(lane, x, y, e) {
   const key = autoKey(lane);
   const base = ui.tracks[lane].automation[key] || [];
   const g = grabAuto(base, view, lane, key, x, y);
+  // The lane takes the keys (autokeys.js): its insert marker where it was pressed; Alt+click on
+  // a breakpoint selects it there, as Live's does.
+  if (e.altKey && g?.point != null && !ui.drawMode) { autokeys.pressed(lane, base[g.point][0], g.point); return; }
+  autokeys.pressed(lane, g?.point != null ? base[g.point][0] : snapped(view.time(x), e));
   const d = { kind: 'auto', lane, key, x0: x, y0: y, moved: false, points: base };
   if (ui.drawMode && g?.point == null) {
     // Draw mode: a step per grid cell under the pointer, at its value (Alt: off the grid,
@@ -1812,6 +1824,7 @@ ink.addEventListener('pointerdown', (e) => {
   // Automation mode: below a clip's header band, presses edit the lane's envelope.
   const lane = autoLane(x, y);
   if (lane != null) return startAuto(lane, x, y, e);
+  autokeys.pressed(null);
   const g = grab(ui.clips, view, x, y);
   if (!g) { roll.blur(); return startDrag('box', null, x, y, e); }
   const c = g.clip;
@@ -2714,6 +2727,9 @@ add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'B
 const selectedSlotId = () => { const id = session.open && session.sel.col === 'track' ? L.sessionOf(song.room).scenes[session.sel.scene]?.id : null; return id && L.sessionSlot(song.room, session.sel.lane, id) ? `slot:${session.sel.lane}:${id}` : null; };
 add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip or slot', keys: ['Alt+E'], when: () => hasSel() || !!selectedSlotId(), run: () => openClipEnv(selectedSlotId() || undefined) });
 
+// Automation lanes from the keyboard (autokeys.js): added late, so they win while a lane is focused.
+for (const c of autokeys.commands) add(c);
+
 // The piano roll's own commands, in the palette while it is open (its keys work while it has focus).
 for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, ref: { commands: roll.registry, id: c.id }, when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });
 
@@ -2743,6 +2759,11 @@ function onKey(e) {
   if (clipenv.key(e)) { e.preventDefault(); return; }
   if (session.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
+  // A breakpoint's pending keyboard edit goes into the song before any other command runs.
+  if (ui.autoFocus?.points) {
+    const next = (commands.allByKey.get(keyName(e)) || []).findLast((c) => commands.available(c));
+    if (next && !next.id.startsWith('auto-key-')) autokeys.commit();
+  }
   if (commands.key(e)) e.preventDefault();
 }
 function onKeyUp(e) {
@@ -3124,5 +3145,5 @@ if (new URLSearchParams(location.search).has('demo')) {
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
 window.ripple.layout = barLayout;

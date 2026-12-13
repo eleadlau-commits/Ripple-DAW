@@ -3,7 +3,7 @@
 // nothing), type 1 written with the tempo map, and back again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSmf, smfToSong, partClip, writeSmf, tempoEvents, controllerSteps, clipPart, midiExport, PPQ } from './smf.js';
+import { parseSmf, smfToSong, partClip, writeSmf, tempoEvents, controllerSteps, clipPart, midiExport, PPQ, writeTempoSmf, tempoFileName, fileTempo } from './smf.js';
 import * as L from '../../../core/lite.js';
 
 const vlq = (v) => { const o = [v & 0x7f]; while ((v >>= 7) > 0) o.unshift((v & 0x7f) | 0x80); return o; };
@@ -178,4 +178,55 @@ test('importing a file adds its parts as MIDI tracks on free lanes, with its tem
   assert.equal(exportMidi(song, tracks, { kind: 'clip', id: bass.id }).name, 'Bass.mid');
   assert.equal(exportMidi(song, tracks, { kind: 'track', lane: 0 }), null, 'no MIDI on the audio track');
   assert.deepEqual(freeLanes([{}, { group: true }, {}], [{ lane: 0 }], 0, 2), [2, 3]);
+});
+
+// Seconds from the file's start to `tick`, by its tempo events (500000 µs a beat before the first).
+function fileSeconds(smf, tick) {
+  let s = 0, at = 0, u = 500000;
+  for (const e of smf.tempos) {
+    if (e.tick >= tick) break;
+    s += ((e.tick - at) / smf.ppq) * u / 1e6;
+    at = e.tick;
+    u = e.uspq;
+  }
+  return s + ((tick - at) / smf.ppq) * u / 1e6;
+}
+
+test('Export Tempo and Time Signatures: the range\'s tempo map and meters, no notes, lined up with the audio', () => {
+  // 120 bpm from a 0.25 s start offset, a ramp from beat 8 to 140 at beat 16, then steady; 3/4
+  // from bar 5, 7/8 from bar 9.
+  const tempo = { bpm: 120, beats: 4, startOffset: 0.25, points: [{ b: 8, bpm: 120, ramp: true }, { b: 16, bpm: 140 }], sigs: [{ bar: 5, beats: 3 }, { bar: 9, beats: 7, unit: 8 }] };
+  const map = L.tempoMap(L.tempoOf({ tempo }));
+  for (const [start, end] of [[0, 30], [1.3, 20], [L.timeAt(map, 16), L.timeAt(map, 40)]]) {
+    const bytes = writeTempoSmf({ name: 'Song', tempo, start, end });
+    const smf = parseSmf(bytes);
+    assert.equal(smf.format, 1);
+    assert.equal(smf.tracks.length, 1);
+    assert.equal(smf.tracks[0].name, 'Song');
+    assert.equal(smf.tracks[0].events.length, 0, 'no notes');
+    const b0 = L.beatAt(map, start), b1 = L.beatAt(map, end);
+    // The file lasts as long as the audio.
+    assert.ok(Math.abs(fileSeconds(smf, smf.tracks[0].end) - (end - start)) < 0.002, `${start}..${end}: lasts ${fileSeconds(smf, smf.tracks[0].end)}`);
+    // Every bar line in the range falls in the file where the audio has it (within a millisecond).
+    let worst = 0;
+    for (let bar = 0; L.barBeatOf(map, bar) < b1; bar++) {
+      const b = L.barBeatOf(map, bar);
+      if (b < b0) continue;
+      const tk = Math.round((b - b0) * PPQ);
+      worst = Math.max(worst, Math.abs(fileSeconds(smf, tk) - (L.timeAt(map, b) - start)));
+    }
+    assert.ok(worst < 0.001, `${start}..${end}: bars off by up to ${(worst * 1000).toFixed(3)} ms`);
+    // The meter in force at the start at tick 0, then each change in the range where its bar is.
+    const want = [{ tick: 0, ...(({ num, unit }) => ({ num, den: unit }))(L.barAt(map, b0 + 1e-9)) }];
+    for (const g of tempo.sigs) {
+      const b = L.barBeatOf(map, g.bar - 1);
+      if (b > b0 && b < b1) want.push({ tick: Math.round((b - b0) * PPQ), num: g.beats, den: g.unit || 4 });
+    }
+    assert.deepEqual(smf.sigs, want, `${start}..${end}: meters`);
+  }
+  // From bar one, the file reads back as the song's own tempo map (the ramp and all).
+  const whole = parseSmf(writeTempoSmf({ name: 'Song', tempo: { ...tempo, startOffset: 0 }, start: 0, end: 40 }));
+  const back = fileTempo(whole.tempos.map((e) => ({ b: e.tick / whole.ppq, uspq: e.uspq })));
+  assert.deepEqual(back, [{ b: 0, bpm: 120 }, { b: 8, bpm: 120, ramp: true }, { b: 16, bpm: 140 }]);
+  assert.equal(tempoFileName('Demo song'), 'Demo song tempo.mid');
 });
