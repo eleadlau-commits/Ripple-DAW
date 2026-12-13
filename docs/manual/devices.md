@@ -29,7 +29,7 @@ Racks hold devices in parallel chains:
 
 - An **Audio Effect Rack** runs up to eight chains of effects side by side and mixes them. It can also split the sound by frequency band or into mid and side.
 - An **Instrument Rack** layers or splits instruments, each chain played by its key and velocity zones.
-- A **Drum Rack** has a pad for each note, each with its own sample or instrument and effects. An empty rack's card offers **Load a kit**: one click fills its pads with the Ripple Kit. Pads are named by note, from C1 (36) up.
+- A **Drum Rack** has a pad for each note, each with its own sample or instrument and effects. An empty rack's card offers its kits, **Ripple Kit** and **Drum Synth Kit**: one click fills its pads. Pads are named by note, from C1 (36) up.
 - A **MIDI Effect Rack** runs chains of MIDI effects.
 
 Every rack has macros: knobs that move many parameters inside it at once. Map a macro by clicking Map, then the control. Variations store the macros' settings to recall later, and Randomize tries new ones.

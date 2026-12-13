@@ -115,7 +115,7 @@ export const LESSONS = [
         show: (r, cmds) => { r.ui.lane = r.ui.lane ?? r.song.tracks()[0]?.lane ?? 0; cmds.run('drum-rack'); },
       },
       {
-        id: 'load-a-kit', at: ['#devices'], cmd: 'browser', done: (s) => s.pads > 0,
+        id: 'load-a-kit', at: ['#devices .drum-load-kit@0', '#devices'], cmd: 'browser', done: (s) => s.pads > 0,
         show: (r) => { const lane = drumLane(r); r.ui.lane = lane; return r.browser.load('fp-kit', { type: 'track', lane }); },
       },
       {

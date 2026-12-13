@@ -33,15 +33,12 @@ Each plug-in runs in a sandbox: a process of its own. If it crashes, it goes sil
 
 - **In app** on a plug-in's row runs that one plug-in inside the app instead. A crash can then close the app. Click it again to put the plug-in back in a sandbox. The choice is kept in the song and can be undone.
 - **Run plug-ins in sandboxes** (palette) turns sandboxes off or on for every plug-in on this computer. Each plug-in is loaded again with its settings.
-- A setting picks where new plug-ins go: a sandbox for every one, or the app for plug-ins marked stable.
 - ARA plug-ins always run in the app.
 - **Run plug-ins marked stable in the app, or sandbox every plug-in** (palette) lets the plug-ins you trust skip the sandbox. While it is on, a plug-in's row shows **Stable** in place of **In app**: marking a plug-in stable runs it in the app on this computer, in every song.
 
-When the computer is busy, a sandboxed plug-in sometimes answers too late for a block. Ripple then plays the plug-in's own last sound for that block, blended in and out so it doesn't click, instead of making the whole app wait. A plug-in that is late often shows a card under its slot with how often, and **Run in the app** (or **Mark stable**).
+When the computer is busy, a sandboxed plug-in sometimes answers too late for a block. Ripple then plays the plug-in's own last sound for that block, blended in and out so it doesn't click, instead of making the whole app wait. A plug-in that is late often shows a card under its slot with how often, and **Run in the app** (or **Mark stable**). The one whose count keeps climbing is the one that costs: pick a bigger buffer, or run it in the app.
 
 A sandboxed plug-in adds a little work to each block, so a song with many of them takes more of the CPU. Sandboxed plug-ins next to each other in a chain play each block in one round trip, each handing its sound straight to the next, so a chain of them costs little more than one. Tracks with sandboxed plug-ins render a few blocks ahead while the song plays; when the computer falls behind, Ripple renders a block or two further ahead for a while.
-
-The song never waits for a sandbox. If one is late with a block, its plug-ins play their last block again, and the count of late blocks on that plug-in's row goes up. A plug-in whose count keeps climbing is the one that costs: pick a bigger buffer, or run it in the app.
 
 ### Isolate patches
 
@@ -66,7 +63,9 @@ A track's or return's **Out** can be a pair of the interface's outputs, and the 
 
 ## Report a problem
 
-If something goes wrong, open the palette (**Ctrl+K**) and pick **Report a problem**. It saves one zip file holding the app's log, your audio and MIDI settings, the plug-ins with their sandbox state and late counts, and the song. Send the zip with a few words on what you did and what happened.
+If something goes wrong, press **Ctrl+K** and run **Report a problem**. It saves one zip file holding the app's log, your audio and MIDI settings, the plug-ins with their sandbox state and late counts, and the song. Send the zip with a few words on what you did and what happened.
+
+For your first sessions on a studio PC, [Testing on your hardware](testing.md) is a checklist to work through.
 
 ## MIDI and sync
 

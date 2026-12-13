@@ -8,7 +8,7 @@ Click the first track's name. Then press **Ctrl+K** and run **Play the selected 
 
 ## Load a kit
 
-The rack starts empty. Click **Load a kit** on its card, or drag Ripple Kit from the browser onto the track.
+The rack starts empty. Click **Ripple Kit** on its card, or drag Ripple Kit from the browser onto the track.
 
 ## Make a clip
 

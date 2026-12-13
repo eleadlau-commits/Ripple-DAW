@@ -80,7 +80,7 @@ Every edit can be undone with **Ctrl+Z** and redone with **Ctrl+Shift+Z**.
 
 ## Save and open
 
-- `Ctrl+N` starts a new song, as in Live (**Alt+N** works too). It asks first if your song isn't saved.
+- **Ctrl+N** starts a new song, as in Live (**Alt+N** works too). It asks first if your song isn't saved.
 - **Ctrl+S** saves the song as one `.ripple` file, with its audio inside. Flowstate opens it too.
 - **Ctrl+O** opens a `.ripple` file, or a `.briktion` file from Flowstate.
 - **Ctrl+Alt+S** saves a named version of the song, and **Ctrl+Alt+V** lists them, so you can go back to any one.
