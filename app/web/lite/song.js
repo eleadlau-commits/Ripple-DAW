@@ -330,7 +330,8 @@ export class Song {
     return tracks.map((t) => {
       const active = !resting.has(t.lane);
       if (this.freezing == null) return L.engineActive(L.frozenTrack(t), active);
-      const r = t.lane === this.freezing ? L.freezeRenderTrack(t) : L.frozenTrack(t);
+      // (Its Track Delay stays out of the recording: the frozen track plays it through its delay.)
+      const r = t.lane === this.freezing ? { ...L.freezeRenderTrack(t), trackDelay: 0 } : L.frozenTrack(t);
       const automation = t.lane === this.freezing ? Object.fromEntries(Object.entries(r.automation).filter(([k]) => k !== 'gain' && k !== 'pan')) : r.automation;
       return { ...r, solo: false, automation, active };
     });

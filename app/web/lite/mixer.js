@@ -62,7 +62,7 @@ function delayField(ms, onSet) {
   input.dataset.act = 'track-delay';
   const shown = () => (samples ? String(Math.round(ms * 48)) : (Math.round(ms * 100) / 100).toFixed(2));
   input.value = shown();
-  input.title = `Track Delay: heard later (+) or earlier (-) than the other tracks, ${samples ? 'in samples' : 'in milliseconds'}. Earlier is made up by delaying the others (delay compensation). Up/Down step it`;
+  input.title = `Track Delay: heard later (+) or earlier (-) than the other tracks, ${samples ? 'in samples' : 'in milliseconds'}. Earlier is made up by delaying the others (delay compensation: up to 85 ms in the browser, 341 ms in the desktop app). Up/Down step it`;
   input.onpointerdown = stop;
   const commit = () => { const v = parseDelay(input.value, samples); if (v == null || v === L.trackDelayOf(ms)) { input.value = shown(); return; } onSet(v); };
   input.onkeydown = (e) => {
