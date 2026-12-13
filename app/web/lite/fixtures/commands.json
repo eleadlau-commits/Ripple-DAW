@@ -94,6 +94,7 @@
   {"id":"lessons","name":"Lessons: short hands-on lessons on the templates","keys":[]},
   {"id":"lesson-play-and-loop","name":"Lesson: Play and loop","keys":[]},
   {"id":"lesson-make-a-beat","name":"Lesson: Make a beat","keys":[]},
+  {"id":"lesson-beat-from-empty","name":"Lesson: Beat from empty","keys":[]},
   {"id":"lesson-record-a-take","name":"Lesson: Record a take","keys":[]},
   {"id":"lesson-launch-scenes","name":"Lesson: Launch scenes","keys":[]},
   {"id":"lesson-mix-and-export","name":"Lesson: Mix and export","keys":[]},

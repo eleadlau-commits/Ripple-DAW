@@ -1,4 +1,4 @@
-// check-lite's Lessons checks (M25 W5), in a page of their own: Help's Lessons tab lists the five
+// check-lite's Lessons checks (M25 W5), in a page of their own: Help's Lessons tab lists the six
 // lessons; lesson 1 (Play and loop) is done by pressing its keys, each step's ring round a target
 // in the window, and the lesson is kept as finished; Show me does a step; every lesson opens its
 // template and points at something in the window at its first step. Screenshots go to
@@ -32,7 +32,7 @@ module.exports = async function checkLessons(browser, url, errors, { width = 160
     await p.click('#help .help-nav button[data-page="lessons"]');
     await p.waitForSelector('#help .ls-item', { timeout: 5000 });
     const items = await p.$$eval('#help .ls-item', (xs) => xs.map((x) => ({ id: x.dataset.lesson, title: x.querySelector('b').textContent, start: x.querySelector('.ls-start')?.textContent })));
-    assert.deepEqual(items.map((x) => x.id), ['play-and-loop', 'make-a-beat', 'record-a-take', 'launch-scenes', 'mix-and-export']);
+    assert.deepEqual(items.map((x) => x.id), ['play-and-loop', 'make-a-beat', 'beat-from-empty', 'record-a-take', 'launch-scenes', 'mix-and-export']);
     assert.ok(items.every((x) => x.start === 'Start'), 'none done yet');
     assert.equal(items[0].title, 'Play and loop');
     await shot('list');
@@ -96,6 +96,33 @@ module.exports = async function checkLessons(browser, url, errors, { width = 160
       assert.ok(c.cardIn && c.ring && c.ringIn, `${id}: its first step in the window: ${JSON.stringify(c)}`);
       await shot(id);
     }
+    // Beat from Empty by Show me, from an empty song: a Drum Rack, the Ripple Kit, a clip in the
+    // piano roll, hits on it, then play and stop.
+    await p.evaluate(() => ripple.commands.run('lesson-beat-from-empty'));
+    await p.waitForFunction(() => document.querySelector('.ls-card')?.dataset.lesson === 'beat-from-empty' && ripple.song.room.title === 'Untitled song', null, { timeout: 10000 });
+    assert.equal(await p.evaluate(() => ripple.song.clips().length), 0, 'an empty song');
+    c = await card();
+    assert.equal(c.title, 'Add a Drum Rack');
+    assert.ok(c.cardIn && c.ring && c.ringIn, `beat-from-empty: its first step in the window: ${JSON.stringify(c)}`);
+    for (const [s, title] of [[1, 'Load a kit'], [2, 'Make a clip'], [3, 'Add hits'], [4, 'Hear it'], [5, 'Stop']]) {
+      await p.click('.ls-card .ls-show');
+      await stepIs(s);
+      c = await card();
+      assert.equal(c.title, title);
+      assert.ok(c.cardIn, `beat-from-empty step ${s + 1}: the card in the window`);
+      if (s === 3) await shot('beat-from-empty-roll');
+    }
+    const beat = await p.evaluate(() => {
+      const t = ripple.song.tracks().find((x) => x.instrumentKind === 'drums');
+      const clip = ripple.song.midiClips().find((x) => x.lane === t?.lane);
+      return { pads: (t?.drums?.pads || []).filter((x) => x.media).length, notes: clip?.notes?.length || 0, playing: ripple.ui.playing };
+    });
+    assert.ok(beat.pads >= 8 && beat.notes > 0 && beat.playing, `beat-from-empty: a kit, hits on its clip, playing: ${JSON.stringify(beat)}`);
+    await p.click('.ls-card .ls-show');
+    await stepIs('done');
+    assert.ok(await p.evaluate(() => !ripple.ui.playing));
+    await p.evaluate(() => ripple.help.lessons.stop());
+
     // Launch scenes by Show me: a scene plays, another takes over, all stop.
     await p.evaluate(() => ripple.commands.run('lesson-launch-scenes'));
     await p.waitForFunction(() => ripple.session.open && document.querySelector('.ls-card')?.dataset.lesson === 'launch-scenes', null, { timeout: 10000 });

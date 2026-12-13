@@ -6,7 +6,7 @@ Ripple Workspace is a place to make songs: record, arrange, play clips live, mix
 
 The first time Ripple opens on a computer, a short setup shows:
 
-1. **Audio.** In the desktop app, pick your audio interface's ASIO driver and the MIDI inputs to play from. In the browser, pick where the sound goes and press **Play a test sound**, then **Connect MIDI** if you have a keyboard.
+1. **Audio.** In the desktop app, pick your audio interface's ASIO driver and the MIDI inputs to play from. A line under it names the driver and buffer size actually in use. In the browser, pick where the sound goes and press **Play a test sound**, then **Connect MIDI** if you have a keyboard.
 2. **Start with.** Pick a template (see below), or Empty.
 
 **Skip setup** (or Esc) starts an empty song. The setup doesn't come back by itself. To see it again, open the palette (**Ctrl+K**) and run **Audio output and MIDI** (in the desktop app, **Audio and MIDI setup**) or **New song from a template**.
@@ -51,9 +51,10 @@ Open the app with `?demo` at the end of its address to load a small sample song.
 ## Make a track
 
 - **Ctrl+T** inserts an audio track after the selected one.
-- **Ctrl+Shift+T** inserts a MIDI track, as in Live. It plays the built-in synth until you choose another instrument.
+- **Ctrl+Shift+T** inserts a MIDI track, as in Live (**Ctrl+Alt+Shift+T** works too). It plays the built-in synth until you choose another instrument.
+- **Ctrl+Alt+T** inserts a return track.
 - Drop audio files on a track, or press **Ctrl+I** to add them at the playhead. Ripple copies them into the song.
-- **Ctrl+Shift+M** makes a new one-bar MIDI clip at the playhead. Double-click it to open the piano roll.
+- **Ctrl+Shift+M** makes a new one-bar MIDI clip at the playhead and opens it in the piano roll. **Ctrl+Shift+E**, or a double-click, opens a clip later.
 
 ## Play notes
 
@@ -67,11 +68,11 @@ Press **?** (Shift+/) for the Info View. It tells you what the control under the
 
 ## Help
 
-Press **F1**, or click **Help** in the top bar, for this manual. It opens on the page for what you are working on: the picked device, the piano roll, the mixer or the Session View. Type in its search box to find a section, or a lesson's step. **Shortcuts** lists every key, as you have set them. Rest the mouse on a device's title to read what it does.
+Press **F1**, or click **Help** in the top bar, for this manual. It opens on the page for what you are working on: the picked device, the piano roll, the mixer or the Session View. Type in its search box to find a section, or a lesson's step. **Shortcuts** lists every key, as you have set them. Where Live has a key for the same thing, Ripple uses Live's, and the sheet's **Live keys** note lists them. Rest the mouse on a device's title to read what it does.
 
 ## Lessons
 
-**Lessons**, the first tab of Help (or **Lessons** in the palette), has five short lessons you do in the app: Play and loop, Make a beat, Record a take, Launch scenes, and Mix and export. **Start** opens the lesson's template (asking first if your song isn't saved) and shows one step at a time on a card, with a ring round the control to use. Each step ticks itself off when you do it. **Show me** does the step for you, **Skip** passes it, and **×** ends the lesson. Finished lessons show a ✓ and **Again**; **Next lesson** starts the next one. The keys a step names follow your own shortcuts.
+**Lessons**, the first tab of Help (or **Lessons** in the palette), has six short lessons you do in the app: Play and loop, Make a beat, Beat from Empty, Record a take, Launch scenes, and Mix and export. Beat from Empty starts from nothing: a Drum Rack, a kit, a clip and your own hits. **Start** opens the lesson's template (asking first if your song isn't saved) and shows one step at a time on a card, with a ring round the control to use. Each step ticks itself off when you do it. **Show me** does the step for you, **Skip** passes it, and **×** ends the lesson. Finished lessons show a ✓ and **Again**; **Next lesson** starts the next one. The keys a step names follow your own shortcuts.
 
 ## Undo
 
@@ -79,6 +80,7 @@ Every edit can be undone with **Ctrl+Z** and redone with **Ctrl+Shift+Z**.
 
 ## Save and open
 
+- **Ctrl+N** starts a new song, as in Live (**Alt+N** works too). It asks first if your song isn't saved.
 - **Ctrl+S** saves the song as one `.ripple` file, with its audio inside. Flowstate opens it too.
 - **Ctrl+O** opens a `.ripple` file, or a `.briktion` file from Flowstate.
 - **Ctrl+Alt+S** saves a named version of the song, and **Ctrl+Alt+V** lists them, so you can go back to any one.

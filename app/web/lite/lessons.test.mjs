@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { LESSONS, parseLesson, lessonMarkdown, withKeys, splitTarget, snapshot, finished, KEY } from './lessons.js';
+import { LESSONS, parseLesson, lessonMarkdown, withKeys, splitTarget, snapshot, finished, drumLane, KEY } from './lessons.js';
 import { plain, search } from './manual.js';
 import { TEMPLATES } from './templates/index.js';
 
@@ -23,10 +23,10 @@ const COMMANDS = new Set([
   ...TEMPLATES.map((t) => `template-${t.id}`),
 ]);
 
-test('five lessons, each on a template, with five steps', () => {
-  assert.equal(LESSONS.length, 5);
+test('six lessons, each on a template (or Empty), with three to six steps', () => {
+  assert.equal(LESSONS.length, 6);
   for (const l of LESSONS) {
-    assert.ok(TEMPLATES.some((t) => t.id === l.template && t.build), `${l.id}: template ${l.template}`);
+    assert.ok(TEMPLATES.some((t) => t.id === l.template && (t.build || t.id === 'empty')), `${l.id}: template ${l.template}`);
     assert.ok(COMMANDS.has(`template-${l.template}`), `${l.id}: the command that opens its template`);
     assert.ok(l.steps.length >= 3 && l.steps.length <= 6, `${l.id}: a short lesson`);
   }
@@ -106,8 +106,13 @@ test('the state the lessons watch', () => {
   const doc = { getElementById: (id) => (id === 'export-box' ? { hidden: false } : null) };
   assert.deepEqual(snapshot(r, doc), {
     playing: true, recording: false, armed: 1, metronome: true, loop: true, clips: 3, notes: 3, roll: true, session: true,
-    scenes: ['s1', 's2'], mixer: false, gains: '1000,500', mutes: '01', solos: '00', computer: true, exporting: true,
+    scenes: ['s1', 's2'], mixer: false, gains: '1000,500', mutes: '01', solos: '00', computer: true, exporting: true, drums: 0, pads: 0,
   });
+  // A Drum Rack track and its loaded pads (Beat from Empty).
+  tracks.push({ lane: 2, gain: 1, instrumentKind: 'drums', drums: { pads: [{ media: 'm-kick' }, { media: null }, { media: 'm-snare' }] } });
+  assert.deepEqual([snapshot(r, doc).drums, snapshot(r, doc).pads], [1, 2]);
+  assert.equal(drumLane(r), 2);
+  tracks.pop();
   // Before the app is up: all off, no errors.
   assert.equal(snapshot(undefined, null).playing, false);
   const s0 = snapshot(r, doc);
@@ -118,6 +123,14 @@ test('the state the lessons watch', () => {
   assert.equal(step('mix-and-export', 'set-a-level').done({ ...s0, gains: '700,500' }, s0), true);
   assert.equal(step('record-a-take', 'play-then-stop').done({ ...s0, clips: 3 }, s0, s0), false, 'no new clip yet');
   assert.equal(step('record-a-take', 'play-then-stop').done({ ...s0, clips: 4 }, s0, s0), true);
+  // Beat from Empty: a rack, then a kit, then a clip open in the piano roll.
+  const empty = { ...s0, drums: 0, pads: 0, roll: false };
+  assert.equal(step('beat-from-empty', 'add-a-drum-rack').done(empty, empty), false);
+  assert.equal(step('beat-from-empty', 'add-a-drum-rack').done({ ...empty, drums: 1 }, empty), true);
+  assert.equal(step('beat-from-empty', 'load-a-kit').done({ ...empty, drums: 1 }, empty), false, 'an empty rack');
+  assert.equal(step('beat-from-empty', 'load-a-kit').done({ ...empty, drums: 1, pads: 11 }, empty), true);
+  assert.equal(step('beat-from-empty', 'make-a-clip').done({ ...empty, roll: true }, empty), false, 'no new clip');
+  assert.equal(step('beat-from-empty', 'make-a-clip').done({ ...empty, roll: true, clips: s0.clips + 1 }, empty), true);
 });
 
 test('the lessons finished are kept', () => {
