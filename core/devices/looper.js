@@ -40,10 +40,10 @@ const STATE_HINTS = {
   stop: 'Stop the loop (it is kept)',
 };
 
-function card({ h, device, fxKit, group, buttons, change, L }) {
+function card({ h, device, fxKit, group, buttons, song, L }) {
   return (x, live, commit, t) => {
     const d = device('Looper', 'looper', x.on, () => commit('Looper on/off', 'on', !x.on));
-    const edit = (label, patch) => change(label, (w, r) => L.setDevice(w, r, t?.lane, x.id, patch));
+    const edit = (label, patch) => song.command(label, { cmd: 'setDevice', lane: t?.lane, id: x.id, changes: patch });
     const button = (label, title, active, fn, data) => {
       const b = h('button', `toggle text${active ? ' on' : ''}`, label);
       b.title = title;

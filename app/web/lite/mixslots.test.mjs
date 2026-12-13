@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as L from '../../../core/lite.js';
 import { Song } from './song.js';
+import { setUp } from './songsetup.mjs';
 import { slotEntries, slotMove, slotTarget } from './mixslots.js';
 
 const engine = () => new Proxy({ native: false }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
@@ -36,7 +37,7 @@ test('a slot opens Contextual Browsing on its device by name, the instrument as 
 test('a mixer slot drag reorders the chain in one undo step', async () => {
   const song = new Song(engine());
   song.newSong('Slots');
-  L.insertDevice(song.world, song.roomId, 0, 'saturator');
+  setUp(song, (w, r) => L.insertDevice(w, r, 0, 'saturator'));
   const order = () => song.tracks()[0].devices.map((d) => d.id);
   const before = order();
   assert.ok(before.length >= 2);
@@ -45,7 +46,7 @@ test('a mixer slot drag reorders the chain in one undo step', async () => {
   const first = e.findIndex((x) => !x.fixed);
   const index = slotMove(e, last, first);
   assert.equal(index, first);
-  await song.change('Move device', (w, r) => L.placeDevice(w, r, 0, last, index));
+  await song.command('Move device', { cmd: 'placeDevice', lane: 0, id: last, index: index });
   const moved = [...before.slice(0, first), last, ...before.slice(first, -1)];
   assert.deepEqual(order(), moved);
   assert.equal(song.undos.at(-1).label, 'Move device');
@@ -59,16 +60,17 @@ test('a return holds envelope clips only; they are saved, follow the return, and
   const song = new Song(engine());
   song.newSong('Returns');
   const { world: w, roomId: r } = song;
+  const setSlot = (lane, sc, slot) => song.command('Slot', { cmd: 'setSlot', lane, scene: sc, slot });
   const scene = L.sessionOf(song.room).scenes[0].id;
   const ret = L.RETURN_LANE;
   const reverb = L.returnsOf(song.room)[0].devices.find((d) => d.kind === 'reverb');
   assert.ok(reverb, 'return A has its reverb');
   const key = L.devKey(reverb.id, 'mix');
-  assert.equal(L.setSlot(w, r, ret, scene, { kind: 'midi', notes: [], loop: 4 }), null, 'no notes on a return');
-  assert.equal(L.setSlot(w, r, 0, scene, { kind: 'env', loop: 4, envelopes: { [key]: [[0, 0]] } }), null, 'no envelope clip on a track');
-  const made = L.setSlot(w, r, ret + 1, scene, { kind: 'env', name: 'Dry B', loop: 4, envelopes: { [key]: [[0, 0], [4, 1]] } });
+  assert.equal(await setSlot(ret, scene, { kind: 'midi', notes: [], loop: 4 }), null, 'no notes on a return');
+  assert.equal(await setSlot(0, scene, { kind: 'env', loop: 4, envelopes: { [key]: [[0, 0]] } }), null, 'no envelope clip on a track');
+  const made = await setSlot(ret + 1, scene, { kind: 'env', name: 'Dry B', loop: 4, envelopes: { [key]: [[0, 0], [4, 1]] } });
   assert.equal(made.kind, 'env');
-  assert.equal(L.setSlot(w, r, ret, scene, { kind: 'env', name: 'Dry', loop: 4, envelopes: { [key]: [[0, 0], [2, 1]] } }).name, 'Dry');
+  assert.equal((await setSlot(ret, scene, { kind: 'env', name: 'Dry', loop: 4, envelopes: { [key]: [[0, 0], [2, 1]] } })).name, 'Dry');
   assert.ok(L.fitsTrack(L.returnsOf(song.room)[0], made));
   assert.ok(!L.fitsTrack(song.tracks()[0], made));
   assert.equal(L.trackCount(w, r), L.tracksOf(w, r).length, 'return lanes add no tracks');
@@ -84,7 +86,7 @@ test('a return holds envelope clips only; they are saved, follow the return, and
   assert.equal(clip.len, Math.round(4 * (60 / song.tempo().bpm) * 48000));
   assert.equal(clip.env.params[0][0], 777);
   // Removing return A takes its clip; B's moves up to A's lane.
-  L.removeReturn(w, r, 0);
+  await song.removeReturn(0);
   assert.equal(L.sessionSlot(song.room, ret, scene).name, 'Dry B');
   assert.equal(L.sessionSlot(song.room, ret + 1, scene), null);
 });

@@ -10,6 +10,7 @@ import * as L from '../../../core/lite.js';
 import { createSurfaces } from './surfaces/index.js';
 import { createSurfaceHost } from './surface-app.js';
 import { Song } from './song.js';
+import { setUp } from './songsetup.mjs';
 
 const quiet = () => new Proxy({ native: false, timing: undefined, pluginAutomation: undefined }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
 import { nextHit, bendToMod, FIXED_BARS } from './surface-depth.js';
@@ -24,8 +25,8 @@ function app({ armed = [0], push = OUT } = {}) {
   const song = new Song(quiet());
   song.newSong('Depth');
   const room = { id: song.roomId };
-  L.setTrack(song.world, room.id, 0, { instrument: L.synthOf(null) });
-  L.setTrack(song.world, room.id, 1, { instrument: L.synthOf(null) });
+  setUp(song, (w, r) => L.setTrack(w, r, 0, { instrument: L.synthOf(null) }));
+  setUp(song, (w, r) => L.setTrack(w, r, 1, { instrument: L.synthOf(null) }));
   Object.defineProperty(song, 'labels', { get: () => song.undos.map((u) => u.label) });
   const world = song.world;
   const ui = { tracks: L.tracksOf(world, room.id), armed: new Set(armed), lane: 0, playing: false, recording: null, metronome: false };
@@ -208,8 +209,8 @@ test('Duplicate: alone it copies the playing slot into the next empty one below 
   const a = app();
   const ses = L.sessionOf(a.song.room);
   const [s1, s2, s3] = ses.scenes.map((s) => s.id);
-  L.setSlot(a.world, a.room.id, 0, s1, { kind: 'midi', name: 'Riff', notes: [{ p: 60, t: 0.27, d: 0.5, v: 100 }], loop: 4 });
-  L.setSlot(a.world, a.room.id, 0, s2, { kind: 'midi', name: 'Other', notes: [], loop: 4 });
+  setUp(a.song, (w, r) => L.setSlot(w, r, 0, s1, { kind: 'midi', name: 'Riff', notes: [{ p: 60, t: 0.27, d: 0.5, v: 100 }], loop: 4 }));
+  setUp(a.song, (w, r) => L.setSlot(w, r, 0, s2, { kind: 'midi', name: 'Other', notes: [], loop: 4 }));
   a.sesState.set(0, { playing: { scene: s1, at: 0 } });
   a.cc(50); // a pad mode
   a.cc(88);
@@ -239,7 +240,7 @@ test('Duplicate: alone it copies the playing slot into the next empty one below 
 
 test('Duplicate in the arrangement puts the copy right after the clip; Quantize quantises the target clip', async () => {
   const a = app();
-  const c = L.addMidiClip(a.world, a.room.id, { lane: 0, at: 0, len: 2, notes: [{ p: 60, t: 0.27, d: 0.25, v: 100 }, { p: 62, t: 1.02, d: 0.25, v: 100 }] });
+  const c = setUp(a.song, (w, r) => L.addMidiClip(w, r, { lane: 0, at: 0, len: 2, notes: [{ p: 60, t: 0.27, d: 0.25, v: 100 }, { p: 62, t: 1.02, d: 0.25, v: 100 }] }));
   a.setPos(RATE * 0.5);
   a.cc(50);
   a.cc(88);
@@ -260,7 +261,7 @@ test('Duplicate in the arrangement puts the copy right after the clip; Quantize 
 test('Quantize held in Session quantises the pressed slot; Fixed Length toggles and its lower buttons pick the bars', async () => {
   const a = app();
   const s1 = L.sessionOf(a.song.room).scenes[0].id;
-  L.setSlot(a.world, a.room.id, 0, s1, { kind: 'midi', name: 'Riff', notes: [{ p: 60, t: 0.9, d: 0.5, v: 100 }], loop: 4 });
+  setUp(a.song, (w, r) => L.setSlot(w, r, 0, s1, { kind: 'midi', name: 'Riff', notes: [{ p: 60, t: 0.9, d: 0.5, v: 100 }], loop: 4 }));
   a.msg('cc', 116, 1);
   a.msg('note', 92, 1);
   a.msg('cc', 116, 0);

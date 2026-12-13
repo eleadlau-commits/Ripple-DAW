@@ -12,6 +12,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
 
 (async () => {
   const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  require('./strict-song.cjs')(browser);
   const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -643,13 +644,13 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       assert.deepEqual(mr.stems, [want[0]], 'the track tapped while the master renders');
       assert.ok(mr.start === Math.round(intro.t * 48000) && Math.abs(mr.frames - 30 * 48000) <= 1, `the section: ${mr.start} + ${mr.frames}`);
       assert.deepEqual(written.map((w) => w.name), ['Song Master.wav', `Song ${names[want[0]]}.wav`, 'Intro Master.wav', `Intro ${names[want[0]]}.wav`]);
-      await page.evaluate(() => { ripple.L.setRenderMatrix(ripple.song.world, ripple.song.roomId, { on: false }); });
+      await page.evaluate(() => { ripple.song.quiet({ cmd: 'setRenderMatrix', matrix: { on: false } }); });
     }
 
     // MIDI files in the desktop app: the song's MIDI goes into its Exports folder.
     {
       written.length = 0;
-      await page.evaluate(() => ripple.song.change('MIDI clip', (w, r) => ripple.L.addMidiClip(w, r, { lane: 6, at: 0, len: 2, notes: [{ p: 36, t: 0, d: 0.5, v: 100 }] })));
+      await page.evaluate(() => ripple.testEdit('MIDI clip', (w, r) => ripple.L.addMidiClip(w, r, { lane: 6, at: 0, len: 2, notes: [{ p: 36, t: 0, d: 0.5, v: 100 }] })));
       await page.evaluate(() => ripple.commands.run('export-midi-song'));
       await page.waitForFunction(() => window.ripple.lastMidiExport);
       assert.equal(written.length, 1);
@@ -688,7 +689,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     // panel showing how far it is with Cancel; Cancel stops it and freezes nothing.
     {
       const lane = want[0];
-      await page.evaluate((l) => ripple.song.change('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => ripple.testEdit('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
       await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
       await page.waitForSelector('.hw-render', { timeout: 10000 });
       assert.equal(await page.evaluate(() => window.__render.realtime), true, 'rendered in real time');
@@ -717,7 +718,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.click('#export-cancel');
       await page.waitForFunction(() => window.__rtCancels === 2, null, { timeout: 5000 });
       await page.evaluate(() => { window.__rtAuto = true; });
-      await page.evaluate((l) => ripple.song.change('Remove device', (w, r) => ripple.L.removeDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => ripple.testEdit('Remove device', (w, r) => ripple.L.removeDevice(w, r, l, 'externalFx')), lane);
       await page.waitForFunction((l) => !ripple.L.flatDevices(ripple.song.tracks()[l].devices).some((d) => d.kind === 'externalFx'), lane);
     }
 
@@ -745,7 +746,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       const files = [...projectFiles.keys()];
       assert.ok(files.some((k) => /\/Versions\/.* Desktop version .*\.version\.json$/.test(k)), files.join(', '));
       const was = await page.evaluate(() => ripple.song.tracks()[0].gain);
-      await page.evaluate(() => ripple.song.change('Volume', (w, r) => ripple.L.setTrack(w, r, 0, { gain: 0.25 })));
+      await page.evaluate(() => ripple.testEdit('Volume', (w, r) => ripple.L.setTrack(w, r, 0, { gain: 0.25 })));
       await page.evaluate((id) => ripple.versions.restore(id), v.id);
       assert.equal(await page.evaluate(() => ripple.song.tracks()[0].gain), was);
     }
@@ -890,7 +891,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     {
       const mark = await page.evaluate(() => ripple.song.undos.length);
       await page.evaluate(() => { window.__sent.length = 0; if (ripple.ui.playing) ripple.commands.run('play'); });
-      await page.evaluate(() => ripple.song.change('Organ', (w, r) => { ripple.L.setInstrument(w, r, 5, 'synth'); ripple.L.setInstrument(w, r, 6, null); return ripple.L.setPlugin(w, r, 5, -1, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', instrument: true }); }));
+      await page.evaluate(() => ripple.testEdit('Organ', (w, r) => { ripple.L.setInstrument(w, r, 5, 'synth'); ripple.L.setInstrument(w, r, 6, null); return ripple.L.setPlugin(w, r, 5, -1, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', instrument: true }); }));
       await page.waitForFunction(() => ripple.song.pluginBuses.get('5:-1')?.outs.length === 2, null, { timeout: 5000 });
       await page.evaluate(() => { ripple.ui.lane = 5; ripple.ui.sel = new Set(); ripple.ui.master = false; ripple.ui.ret = null; });
       await page.waitForSelector('#devices .plug-outs[data-slot="-1"] .plug-out[data-out="0"]');
@@ -913,7 +914,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.waitForFunction(() => window.__sent.some((m) => m.type === 'route' && m.track === 6 && m.from === 5 && m.out === -1 && m.tap === 1), null, { timeout: 5000 });
       await page.evaluate(() => { if (ripple.mixer.open) ripple.commands.run('mixer'); });
       // The sidechain key of Verb in track 2's first slot.
-      await page.evaluate(() => ripple.song.change('Verb', (w, r) => ripple.L.setPlugin(w, r, 1, 0, { path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb' })));
+      await page.evaluate(() => ripple.testEdit('Verb', (w, r) => ripple.L.setPlugin(w, r, 1, 0, { path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb' })));
       await page.waitForFunction(() => ripple.song.pluginBuses.get('1:0')?.key === 'Sidechain', null, { timeout: 5000 });
       await page.evaluate(() => { ripple.ui.lane = 1; });
       const key = page.locator('#devices .plug-key[data-slot="0"] select');
@@ -1230,7 +1231,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
 
     // Report a problem: the page asks the app for its part, zips it with its own and the song,
     // and the app saves it (nothing is sent anywhere). Its contents are checked file by file.
-    await page.evaluate(() => ripple.song.change('Add plug-in', (w, r) => ripple.L.setPlugin(w, r, 0, 2, { name: 'Verb', path: 'C:/x/Verb.vst3', cid: '00'.repeat(16) })));
+    await page.evaluate(() => ripple.testEdit('Add plug-in', (w, r) => ripple.L.setPlugin(w, r, 0, 2, { name: 'Verb', path: 'C:/x/Verb.vst3', cid: '00'.repeat(16) })));
     await page.evaluate(() => { window.__sent.length = 0; console.warn('a warning for the report'); ripple.commands.run('report-problem'); });
     await page.waitForFunction(() => window.ripple.lastReport, null, { timeout: 10000 });
     assert.ok(await page.evaluate(() => window.__sent.some((m) => m.type === 'report')), 'the app was asked for its part');

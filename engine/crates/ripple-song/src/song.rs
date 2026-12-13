@@ -390,6 +390,27 @@ impl Song {
         }
     }
 
+    /// Where the open step is now (how many edits it holds): [`Song::rollback_step`] takes back
+    /// what it made after. 0 with no open step.
+    pub fn step_mark(&self) -> usize {
+        self.open.as_ref().map_or(0, |s| s.ops.len())
+    }
+    /// Takes back what the open step made since [`Song::step_mark`] gave `mark` (one edit of a
+    /// live gesture the page refused: a frozen track's), the rest of the step kept open.
+    /// Whether anything was.
+    pub fn rollback_step(&mut self, mark: usize) -> bool {
+        let Some(open) = self.open.as_mut() else {
+            return false;
+        };
+        if open.ops.len() <= mark {
+            return false;
+        }
+        let ops = open.ops.split_off(mark);
+        let label = open.label.clone();
+        self.revert(Step { label, ops });
+        true
+    }
+
     /// Runs a command without making it an undo step (a tempo followed from outside, a
     /// plug-in's settings read back before saving). The open step, if any, stays open.
     /// Steps made before it that it makes impossible to take back clear the history when

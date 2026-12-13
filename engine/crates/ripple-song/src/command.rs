@@ -70,6 +70,8 @@ pub fn label_of(cmd: &str) -> &str {
             .or_else(|| crate::cmd::rec::label(c))
             .or_else(|| crate::cmd::place::label(c))
             .or_else(|| crate::cmd::steps::label(c))
+            .or_else(|| crate::cmd::mapping::label(c))
+            .or_else(|| crate::cmd::room::label(c))
             .unwrap_or(c),
     }
 }
@@ -197,7 +199,9 @@ fn replace(tx: &mut Tx, c: &Obj) -> Result<(), Error> {
             List::Comments => Root::Comment(i),
         };
         for (i, v) in new.iter().enumerate().take(p) {
-            tx.set_root(root(i), v.clone())?;
+            if old[i] != *v {
+                tx.set_root(root(i), v.clone())?;
+            }
         }
         for _ in p..old.len() - q {
             tx.list_del(list, p)?;
@@ -206,7 +210,9 @@ fn replace(tx: &mut Tx, c: &Obj) -> Result<(), Error> {
             tx.list_ins(list, p + j, v.clone())?;
         }
         for k in 0..q {
-            tx.set_root(root(new.len() - q + k), new[new.len() - q + k].clone())?;
+            if old[old.len() - q + k] != new[new.len() - q + k] {
+                tx.set_root(root(new.len() - q + k), new[new.len() - q + k].clone())?;
+            }
         }
     }
     Ok(())
@@ -340,6 +346,10 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         n if crate::cmd::returns::NAMES.contains(&n) => crate::cmd::returns::exec(tx, n, c, now)?,
         n if crate::cmd::freeze::NAMES.contains(&n) => crate::cmd::freeze::exec(tx, n, c, now)?,
         n if crate::cmd::rec::NAMES.contains(&n) => crate::cmd::rec::exec(tx, n, c, now)?,
+        // M31: MIDI mappings, controllers' values, the old fixed devices' fields (cmd/mapping.rs);
+        // the draft, render matrix, ARA archives, Restore version, Custom Layouts (cmd/room.rs).
+        n if crate::cmd::mapping::NAMES.contains(&n) => crate::cmd::mapping::exec(tx, n, c, now)?,
+        n if crate::cmd::room::NAMES.contains(&n) => crate::cmd::room::exec(tx, n, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;

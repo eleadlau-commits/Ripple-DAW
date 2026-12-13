@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { Song } from './song.js';
+import { setUp, jsEdit, randomEdit } from './songsetup.mjs';
 import { parseWav } from './wavetables.js';
 import { rng, EDITS, SILENCE, richSong } from '../../../core/tests/random-song.js';
 
@@ -96,7 +97,7 @@ for (const relane of [false, true]) test(`random edits undo and redo to the same
       } else {
         const edit = R.pick(EDITS);
         const before = song.snapshot();
-        await song.change(edit[0], (w, r) => edit[1](w, r, R));
+        await randomEdit(song, edit, R);
         log.push(edit[0]);
         if (song.snapshot() === before) continue; // nothing to change: no step
         // A new step: what could be redone is gone.
@@ -128,10 +129,10 @@ test('a change made live (a knob turned) is one step, and undoes with the edits 
   const R = rng(SEED);
   const song = await newSong(SEED);
   const start = state(song);
-  await song.change('gain', (w, r) => L.setTrack(w, r, 0, { gain: 0.3 }));
+  await song.setTrack('gain', 0, { gain: 0.3 });
   const one = state(song);
-  for (let i = 0; i < 20; i++) song.live('Pan', (w, r) => L.setTrack(w, r, 1, { pan: R.range(-1, 1) }));
-  await song.change('mute', (w, r) => L.setTrack(w, r, 2, { mute: true }));
+  for (let i = 0; i < 20; i++) song.live('Pan', { cmd: 'setTrack', lane: 1, changes: { pan: R.range(-1, 1) } });
+  await song.setTrack('mute', 2, { mute: true });
   assert.equal(song.undos.length, 3, 'the turn is one step');
   await song.undo();
   await song.undo();
@@ -144,7 +145,7 @@ test('undo keeps the newest 200 steps, and goes back exactly that far', async ()
   const song = await newSong(SEED);
   const states = [song.snapshot()];
   for (let i = 0; i < 230; i++) {
-    await song.change('gain', (w, r) => L.setTrack(w, r, 0, { gain: (i + 1) / 1000 }));
+    await song.setTrack('gain', 0, { gain: (i + 1) / 1000 });
     states.push(song.snapshot());
   }
   assert.equal(song.undos.length, 200);
@@ -163,7 +164,7 @@ test('edits on a song opened from a file undo back to the file', async () => {
   const R = rng(SEED + 100);
   for (let i = 0; i < 40; i++) {
     const edit = R.pick(EDITS);
-    await opened.change(edit[0], (w, r) => edit[1](w, r, R));
+    await randomEdit(opened, edit, R);
   }
   while (opened.undos.length) await opened.undo();
   same(state(opened), start, 'back to the file');
@@ -184,13 +185,13 @@ test('deleting the last track, soloed and monitoring, leaves nothing of it in th
   song.newSong();
   await song.sync();
   const last = song.tracks().length - 1;
-  await song.change('Group', (w, r) => L.groupTracks(w, r, [last]));
+  await song.command('Group', { cmd: 'groupTracks', lanes: [last] });
   const lane = song.tracks().length - 1;
   const group = song.tracks()[lane].output;
   assert.ok(song.tracks()[group]?.group, 'the last track plays into a group');
-  await song.change('Solo', (w, r) => L.setTrack(w, r, lane, { solo: true, monitor: 'in' }));
+  await song.setTrack('Solo', lane, { solo: true, monitor: 'in' });
   assert.deepEqual(at(lane), { solo: true, mute: false, monitor: 'in', output: group });
-  await song.change('Delete', (w, r) => L.deleteTracks(w, r, [lane]));
+  await song.command('Delete', { cmd: 'deleteTracks', lanes: [lane] });
   assert.equal(song.tracks().length, lane);
   assert.deepEqual(at(lane), { solo: false, mute: false, monitor: 'auto', output: null }, 'its lane is a new track again');
   // Undo brings it back as it was.

@@ -156,9 +156,8 @@ steps clean):
 The page calls `song.setReturn`, `setMaster`, `addReturn`, `removeReturn`, `setFrozen`,
 `flattenTrack` (and `song.rust` inside Bounce in Place's change: `setFrozen`, `flattenTrack
 {bypass}`, `layoutBounce`); `song.setTrack` sends a
-return's or the master's mixer fields to these too. Not ported: a MIDI controller's glide on the
-master's fader or the crossfader (a live step, still lite.js setMaster on the copy until it
-settles).
+return's or the master's mixer fields to these too. A MIDI controller's glide on the master's
+fader or the crossfader is `setMaster` in a live step (M31, below).
 
 ### Lanes, groups and routing: one place (`lite.rs` `Lanes`)
 
@@ -440,6 +439,41 @@ Rust; `scripts/check-lite-songinst.cjs` the page.
 A saved track's mixer fields are now written as setTrack writes them by every device command too
 (a name or colour that is the lane's own left out), where M29 kept them as saved.
 
+### The last of it (M31 songlast)
+
+`src/cmd/mapping.rs` and `src/cmd/room.rs`; differential test `core/tests/song-last.test.js`
+(random sequences with controller glides as live steps, undo and redo, byte-identical to
+lite.js, which stays only as its oracle); exact undo in `tests/last.rs`.
+
+- `addMapping {mapping}` (a MIDI mapping: type, channel, number, target, min, max, device?,
+  takeover?, encoder?; one per message and one per continuous target, as lite.js addMapping) ·
+  `updateMapping {index, changes}` (null changes removes it) · `unmapTarget {target}`. Fields of a
+  saved mapping no app here knows are kept after its own.
+- `setStaticValue {lane, key, value}` (a mapped parameter's value when it has no envelope: `gain`
+  and `pan` are setTrack/setReturn/setMaster, `sendA`..`sendH` the sends, `dev:<id>:<field>` a
+  device's field (setDevice, or setMacro on a rack), a fixed device's field (`eqLow`,
+  `compThreshold`...: autoparams.rs AUTOMATABLE) the first device of that kind on the track;
+  `plug:` keys are the plug-in's own). Null when there is nothing to set.
+- `setTrackPart {lane, changes: {[part]: {...}}}` (a track's old fixed devices switched by their
+  own fields: `eq`, `comp`, `saturator`, `gate`, `utility`, the effects and MIDI effects: the
+  device panel's card and the command palette's toggle). It is setDevice on the first top-level
+  device of that kind, so it writes the device's `uid` where lite.js setTrack did not (tracksOf
+  reads both alike); with no device of that kind (or on the master) it is null and makes no step,
+  where lite.js wrote a field nothing read.
+- `setDraft {media, mime?, seconds?, name?}` (Make the draft: the room's `finished`) ·
+  `setRenderMatrix {matrix}` and `setAraArchives {list}` (saved settings, sent quietly) ·
+  `restoreVersion {room, items?, links?, comments?}` (a saved version of this room put back as
+  one step; another room's is null) · `addSurfaceLayout {name?, pads?}` ·
+  `updateSurfaceLayout {id, changes: {name?, pads?, pad?, note?}}` ·
+  `removeSurfaceLayout {id}` (the control surface's Custom Layouts; a layout's unknown fields
+  kept). The song's title is `updateRoom {changes: {title}}`.
+- Live steps: `Song::step_mark()` (ops in the open step so far) and `rollback_step(mark)` (takes
+  back what came after the mark and leaves the step open): a controller glide whose next value
+  lands on a frozen track is refused without ending the gesture.
+
+`replace` (Restore version) now leaves an entry it would write unchanged alone, so restoring a
+version logs only what differs.
+
 ## Undo
 
 Each command changes the song only through primitive edits (set or delete a field, set, insert
@@ -478,6 +512,12 @@ track 60 µs, switching what a track plays 170-190 µs, a pad 420-450 µs (its D
 follow), an instrument preset 620-670 µs, a modulator mapping 130 µs. M30 also made every
 device command's write cheaper (only the track it changes is copied): a device set 55 → 26-30
 µs, a move 56 → 28-31 µs.
+
+M31's families (`--example bench`, a 500-track song with an EQ and a compressor on every track):
+a MIDI-mapped fader 10 µs, a mapping added 64-68 µs, a Custom Layout pad 47-57 µs, a
+1,000-value crossfader glide as one live step 7 ms (undone and redone in 0.1 ms); a mapped EQ
+gain or a compressor field 440-620 µs, which is setDevice's own cost in a song that long (it
+reads the track's devices and the song's uids; 25-30 µs with 64 tracks).
 
 Undo of 200 steps takes under 0.1 ms. Opening and saving the 12,000-clip song (4 MB) take about
 80 and 45 ms.
@@ -535,14 +575,13 @@ reads, as before.
   log has seen twice is sent as written last (`coalesce`), and within one pull an object under
   the tracks, returns, master and MIDI clips is copied once however many ops change it, and a
   room list's entry is written out as JSON for the compare once, at the end.
-- **Edits made in JS go to Rust as generic exact commands.** `change(label, fn)` runs `fn` on the
-  copy; `SongStore.push` finds what it changed by comparing the copy with what Rust holds (kept
-  as JSON per room field, per entry of the room's list fields, per item, link and comment) and
-  hands just that to Rust as `set`/`unset`/`insert`/`remove` on the room and positional
-  `set {target: {list, index}}`/`splice {list, index, remove, insert}` on the lists, one step. No
-  field is known by name: a field a feature adds to `core/lite.js` needs no change in Rust.
-  Comparing costs one pass over the song's JSON (as one of the two snapshots each change took
-  before); Rust commands (`command(label, cmd)`) don't compare at all.
+- **Every edit is a Rust command (M31).** The page's copy is a read-only mirror: only the op
+  log writes it. M28-M30 let JS edit the copy and found what changed by comparing it with Rust
+  (`SongStore.push`); M31 removed that path. In Node tests (unless `RIPPLE_SONG_STRICT=0`), in
+  check-lite (the same switch) and in the page with `?strict`, the mirror is frozen and the
+  world and room objects throw on a write, so an edit that is not a command fails where it is
+  made. Tests that build a song in JS hand it over whole (`songsetup.mjs` `setUp`: `adopt`) or as
+  one exact `replace` (`testedit.js` `jsEdit`, `ripple.testEdit` in the browser checks).
 - **Rust commands from the page.** `addClip` (Add audio, imports, recordings: `song.addClip`,
   `song.addClips`) and the piano roll's note edits (`updateMidi`: the song's other MIDI clips are
   no longer rebuilt, and keep what this page doesn't know).
@@ -558,12 +597,14 @@ reads, as before.
   items).
 - **Steps.** Each change is `begin_step` ... `end_step` (whether it made a step) in Rust. A change
   the page refuses (a frozen track's edit, the beats moved while recording) is `abort_step`:
-  taken back whole, what could be redone kept. A live change (`live`) edits the copy and is
-  handed over as one step when it settles. Edits made on the copy outside any change (a
-  plug-in's settings read back, a tempo followed from MIDI clock or Link, a test's setup) go over
-  without a step (`apply_quiet`) before the next change, so they aren't part of it; if they moved
-  entries of a list, the history no longer applies where it did and is dropped (Rust's `undo`
-  refuses a step that doesn't apply rather than panicking, and clears the history).
+  taken back whole, what could be redone kept. A live change (`song.live(label, cmd)`: a
+  controller's glide) opens a Rust step, applies each value as a command (a value refused on a
+  frozen track is rolled back to `step_mark` and the gesture goes on) and `settle` ends it: one
+  undo step a gesture. What is saved but not an edit (a plug-in's settings read back, a tempo
+  followed from MIDI clock or Link, the render matrix, ARA archives) is a quiet command
+  (`song.quiet(cmd)`: `apply_quiet`, no step); if one moved entries of a list, the history no
+  longer applies where it did and is dropped (Rust's `undo` refuses a step that doesn't apply
+  rather than panicking, and clears the history).
 - **The engine's sync follows what changed (step 5, for clips).** A step hands the sync what it
   touched (`SongStore.takeTouched`: whether the room changed, but for `updated`, and which items);
   when only items did, only those clips (all of a track's, if it has a crossfade) are compared
@@ -584,28 +625,58 @@ the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part o
 
 ### Phase 2: what is left
 
-1. Every family of lite.js's edits is a command now (M29: tracks, devices, clips, tempo,
-   sections, the loop, Session View, track automation, groove; M30: returns and the master,
-   freeze and flatten, a track's own instrument, recording and capture, stems, bounces, MIDI
-   import, Convert to MIDI, the control surface's step, quantise and duplicate edits; their
-   steps across families, checked together by `core/tests/song-m30-steps.test.js`). What still
-   edits the page's copy in JS (and goes over as generic exact edits through `song.change` /
-   `song.live`):
-   - a MIDI controller's glide on the master's fader or the crossfader and on a mapped
-     parameter's static value (`song.live` of lite.js setMaster / setStaticValue, one command
-     when it settles would need a live command);
-   - a track's old fixed devices switched by their own fields (the device panel's `eq`/`comp`...
-     card and the command palette's toggle: lite.js setTrack of `{[part]: ...}`; the same
-     devices through the device list are `setDevice`);
-   - MIDI mappings (midimap.js: addMapping, updateMapping, unmapTarget) and the control
-     surface's Custom Layouts (surface-ui.js);
-   - the song's title (`updateRoom` exists; the page still calls model.js), Make the draft
-     (lite.js setDraft) and Restore version.
-   Each goes over exactly and undoably; a JS normaliser that rebuilds an object from the fields
-   it knows still drops what it doesn't know in what it rebuilds, and the comparison costs a
-   pass over the song.
+1. Done in M31: every edit is a command (the last families above), and the page's copy is a
+   read-only mirror of Rust's (no generic diff).
 2. The engine sync reads the primitive edits for everything (tracks, devices, automation, MIDI
    clips), not only audio clips; the page's redraw likewise.
 3. Flowstate loads the same `ripple_song.wasm` (one module per pinned version) in place of its
    copies of model.js and bundle.js; the package gets a version and a changelog, and fixture songs
    from each app join its tests.
+
+## The API a native client uses (M31)
+
+The coming native UI (egui) talks only to `ripple-song`. Everything the page does goes through
+the same calls, through `ripple-song-wasm`'s C exports (`core/song-wasm.js` `RustSong`); a Rust
+client calls `Song` directly.
+
+**Open, save, files.** `Song::new_song(title, now, seed)` / `Song::open(text, now, seed)` (a
+`.ripple` song; older formats brought across) · `save(now)` / `save_with_files(files, now)` ·
+`take_files()` (the audio files, which the client keeps rather than twice in memory) ·
+`set_clock` / `seed_ids` (tests: ids and times in step with another implementation).
+
+**Commands.** `apply(&cmd)` runs one command (`{cmd, ...args, label?, now?}`, the lists above)
+as one undo step and answers what it made (JSON); a command that fails changes nothing; one that
+changes nothing makes no step. A track command that renumbers lanes answers `{value, relanes}`.
+`batch {cmds}` runs several as one step. `apply_quiet(&cmd)`: saved but not an undo step.
+
+**Steps.** `begin_step(label)` ... `end_step()` (what is applied between is one step: a gesture)
+· `abort_step()` (taken back whole) · `step_mark()` / `rollback_step(mark)` (the end of an open
+step taken back, the step left open) · `undo()` / `redo()` (exact; answer the label) ·
+`undo_labels()` / `redo_labels()` / `clear_history()`.
+
+**Queries** (nothing changes, no step): `read({target, path})` (any part of the song: the room,
+an item, link or comment by id, the files, the head) · `read({ask, ...})` (questions a family
+answers: `stemParts`, `warpDrag`, `warpMove`) · the device questions (`song_device_query`), the
+groove pool's (`song_groove`), the lanes' (`lanes_*`: groups, hidden lanes, members, clip
+lanes) · `snapshot()` (the whole song as JSON: tests).
+
+**Following the song.** `set_logging(true)`, then after each call `take_log()`: the primitive
+ops it applied, undo and redo included (`Op::to_value`: `{op, r, i?, path?, key?, idx?, pos?,
+list?, value?}` with `op` one of `put`, `del`, `putAt`, `arrSet`, `arrIns`, `arrDel`, `listIns`,
+`listDel`, `setRoot`; `r` the root `room`, `items`, `links`, `comments`, `files` or `head`).
+Replaying them in order on a copy keeps it identical to the song (`SongStore.replay` is the
+reference); a view redraws what the ops touched.
+
+**What a native client must not do:**
+
+- Edit its copy of the song. It is a mirror: only the op log writes it. Every change is a
+  command (or a quiet command, for what is saved but not an edit).
+- Keep references into the copy across ops and expect them to change: the page's copy is
+  changed copy-on-write (a changed object is a new one), and its readings are cached by object.
+- Make an undo step of its own, or undo in its own copy: steps are Rust's (`begin_step` for a
+  gesture), and undo and redo come back as ops like any edit.
+- Leave a step open across user actions, or open one inside another.
+- Drop or rename fields it does not know, or write the song file itself: `save` writes it, with
+  every unknown field kept.
+- Run the JS in `core/lite.js` or `core/model.js` to edit: those stay as the oracles of the
+  differential tests.

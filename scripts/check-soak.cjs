@@ -54,12 +54,12 @@ const MB = 1 << 20;
       // A fuller song to start: a few MIDI tracks with an instrument, clips and devices.
       for (let i = 0; i < 6; i++) {
         const s = window.__soak;
-        const lane = await ripple.song.change('Add', (w, r) => ripple.L.insertTrack(w, r, 3 + i, { midi: true }));
-        await ripple.song.change('Instrument', (w, r) => ripple.L.setInstrument(w, r, lane, s.R.pick(['synth', 'wavetable', 'fm', 'drift'])));
-        await ripple.song.change('Clip', (w, r) => ripple.L.addMidiClip(w, r, { lane, at: 0, len: 8, notes: Array.from({ length: 16 }, (_, k) => ({ p: 48 + ((k * 7) % 24), t: k / 2, d: 0.5, v: 90 })) }));
-        await ripple.song.change('Device', (w, r) => ripple.L.insertDevice(w, r, lane, s.R.pick(['eq', 'comp', 'reverb', 'delay', 'chorus']), {}));
+        const lane = await ripple.testEdit('Add', (w, r) => ripple.L.insertTrack(w, r, 3 + i, { midi: true }));
+        await ripple.testEdit('Instrument', (w, r) => ripple.L.setInstrument(w, r, lane, s.R.pick(['synth', 'wavetable', 'fm', 'drift'])));
+        await ripple.testEdit('Clip', (w, r) => ripple.L.addMidiClip(w, r, { lane, at: 0, len: 8, notes: Array.from({ length: 16 }, (_, k) => ({ p: 48 + ((k * 7) % 24), t: k / 2, d: 0.5, v: 90 })) }));
+        await ripple.testEdit('Device', (w, r) => ripple.L.insertDevice(w, r, lane, s.R.pick(['eq', 'comp', 'reverb', 'delay', 'chorus']), {}));
       }
-      await ripple.song.change('Loop', (w, r) => ripple.L.setLoop(w, r, { start: 0, end: 16, on: true }));
+      await ripple.testEdit('Loop', (w, r) => ripple.L.setLoop(w, r, { start: 0, end: 16, on: true }));
       // The song to come back to once a minute (the edits make it grow; memory is compared
       // at the same song each time).
       window.__soak.start = ripple.song.save().text;
@@ -75,7 +75,7 @@ const MB = 1 << 20;
       try {
         if (roll < 0.55) {
           const edit = R.pick(RS.EDITS);
-          await ripple.song.change(edit[0], (w, r) => edit[1](w, r, R));
+          await ripple.testEdit(edit[0], (w, r) => edit[1](w, r, R));
           s.edits++;
         } else if (roll < 0.8) {
           if (ripple.song.undos.length) { await ripple.commands.run('undo'); s.undos++; }

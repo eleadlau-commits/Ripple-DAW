@@ -53,9 +53,9 @@ const UNDO_LIMIT = 200;
 // MASTER_KEYS); a return's or the master's devices go through the device commands.
 const RETURN_KEYS = new Set(['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'xfade', 'extOut', 'trackDelay', 'automation']);
 const MASTER_KEYS = new Set(['gain', 'crossfader', 'automation']);
-// The undo step an edit made outside any step becomes when it moved entries of a list
-// (keepQuiet): a plug-in's settings read back, a render setting.
-export const QUIET_STEP = 'Settings read back';
+// The built-in devices whose settings a track's own older field holds (ripple-song
+// cmd/mapping.rs PARTS): setTrack `{ eq: {...} }` is ripple-song's setTrackPart.
+const PART_KEYS = new Set(['eq', 'comp', 'saturator', 'gate', 'utility', ...L.EFFECT_KEYS, ...L.MIDI_FX.map((d) => d.key)]);
 
 // How long the page may spend redrawing in one turn before a burst's redraws wait (Song.emit).
 const EMIT_BUDGET_MS = 50;
@@ -277,6 +277,8 @@ export class Song {
     const room = w.rooms[0];
     const text = JSON.stringify({ format: 'ripple/2', room, items: M.itemsIn(w, room.id), links: M.linksIn(w, room.id), comments: M.commentsIn(w, room.id), files: {} });
     this.useStore(new SongStore(songLib.open(text, Date.now())));
+    this.undos = [];
+    this.redos = [];
   }
 
   onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
@@ -1253,7 +1255,7 @@ export class Song {
       }
     }
     const kept = L.araArchivesOf(this.room).filter((o) => !list.some((a) => a.factory === o.factory));
-    L.setAraArchives(this.world, this.roomId, [...refs, ...kept]);
+    this.quiet({ cmd: 'setAraArchives', list: [...refs, ...kept] }); // (no undo step: as a plug-in's settings)
   }
 
   // VST3 plug-ins (desktop app only; in the browser they stay in the song, silent).
@@ -1402,34 +1404,55 @@ export class Song {
 
   // A device command (docs/song.md "Devices") as no undo step; without the Rust song (tests in
   // node), lite.js's own edit.
-  keepQuietly(cmd) {
-    if (this.store) { this.keepQuiet(); return this.store.applyQuiet(cmd); }
-    const { cmd: name, lane, slot, rack, index, state } = cmd;
-    return name === 'setPluginState' ? L.setPluginState(this.world, this.roomId, lane, slot, state) : L.setChainPluginState(this.world, this.roomId, lane, rack, index, state);
-  }
+  keepQuietly(cmd) { return this.quiet(cmd); }
 
+  // The song as JSON text (its room and items): what tests compare.
   snapshot() {
     return JSON.stringify({ room: this.room, items: M.itemsIn(this.world, this.roomId) });
   }
 
-  restore(text) {
-    const { room, items } = JSON.parse(text);
-    this.world.rooms = this.world.rooms.map((r) => (r.id === room.id ? room : r));
-    this.world.items = [...this.world.items.filter((i) => i.room !== room.id), ...items];
+  // A Rust command (or a list of them) that makes no undo step: what the song keeps without
+  // asking (a plug-in's settings read back, a tempo followed from outside, the render matrix,
+  // the ARA archives). Null without a song.
+  quiet(cmd) {
+    if (!this.store) return null;
+    return this.store.applyQuiet(cmd);
   }
 
-  // A change made live, as a MIDI controller turns a knob: shown at once and heard through
-  // `push` (which tells the engine just what changed, cheaply); kept as one undo step, and the
-  // engine brought fully in line, when it settles (settle(), or the next change).
+  // A change made live, as a MIDI controller turns a knob: the Rust command `cmd` (or a list
+  // of them) runs at once in a step Rust keeps open (begin_step), shown at once and heard
+  // through `push` (which tells the engine just what changed, cheaply); every command of the
+  // gesture joins that step, which becomes one undo step, and the engine is brought fully in
+  // line, when it settles (settle(), or the next change). A frozen track's edit is taken back
+  // alone (the gesture's earlier edits kept).
   // `throttle`: the page is redrawn at most every LIVE_EMIT_MS for this change (the engine
   // still gets every one through `push`): a controller's glide moves a value every frame, and
   // each redraw of everything costs milliseconds. The last step of a glide redraws at once.
-  live(label, fn, push, throttle = false) {
-    if (!this.liveStep) this.liveStep = { label };
+  live(label, cmd, push, throttle = false) {
+    if (typeof cmd === 'function') throw new TypeError('song.live takes a Rust command, not an edit of the mirror');
+    if (!this.store) return null;
+    if (!this.liveStep) {
+      this.liveStep = { label };
+      this.store.begin(label);
+    }
     const sources = this.roomId ? L.frozenSources(this.world, this.roomId) : null;
-    const was = sources?.size ? this.snapshot() : null;
-    const result = fn(this.world, this.roomId);
-    if (was && this.refuseFrozen(sources, was)) return null;
+    const mark = this.store.stepMark();
+    let result;
+    try {
+      result = this.store.apply(cmd);
+    } catch (e) {
+      this.store.rollback(mark);
+      throw e;
+    }
+    if (sources?.size) {
+      const lane = L.frozenEdit(sources, L.frozenSources(this.world, this.roomId));
+      if (lane != null) {
+        this.store.rollback(mark);
+        this.emit();
+        this.onFrozenEdit?.(lane);
+        return null;
+      }
+    }
     this.dirty = true;
     if (throttle) {
       this.liveEmit ||= setTimeout(() => { this.liveEmit = 0; this.emit(); }, LIVE_EMIT_MS);
@@ -1442,17 +1465,16 @@ export class Song {
     return result;
   }
 
-  // A live change's edits (made on the page's copy) handed to Rust as one undo step, with the
-  // Rust commands `cmds` (what the gesture wrote when it ended: a recorded pass) in it.
+  // The live change under way ends as one undo step, with the Rust commands `cmds` (what the
+  // gesture wrote when it ended: a recorded pass) in it.
   settle(cmds = null) {
     const s = this.liveStep;
     this.liveStep = null;
     if (!s || !this.store) return;
-    this.store.begin(s.label);
     try {
-      this.store.push();
       if (cmds?.length) this.store.apply(cmds.map((c) => ({ ...c, label: s.label })));
     } finally {
+      // (Rust's step takes the label the gesture ended with.)
       if (this.store.end()) {
         this.keepStep({ label: s.label });
         this.sync();
@@ -1465,21 +1487,6 @@ export class Song {
     this.undos.push(step);
     if (this.undos.length > UNDO_LIMIT) this.undos.shift();
     this.redos = [];
-  }
-
-  // Edits made on the page's copy outside any step (a plug-in's settings read back, a render
-  // setting) handed to Rust without making one.
-  // Only the room's fields when `lists` is false (a quick look before a Rust command). An edit
-  // that moved entries of a list would make the steps before it no longer apply where they
-  // did, so it becomes an undo step of its own (QUIET_STEP): the history is kept.
-  keepQuiet({ lists = true } = {}) {
-    if (!this.store) return false;
-    this.settle();
-    // (With no history yet, nothing can stop applying: it stays out of the history.)
-    const history = this.undos.length > 0 || this.redos.length > 0;
-    const done = this.store.push({ quiet: true, lists, stepIfMoved: history ? QUIET_STEP : null });
-    if (done === 'step') this.keepStep({ label: QUIET_STEP });
-    return !!done;
   }
 
   // Rust found the history no longer applies to the song and dropped it (an undo or redo it
@@ -1506,9 +1513,8 @@ export class Song {
     this.followHeld = null;
     this.settle();
     this.following ||= { label, bpm: was.bpm };
-    // Rust's setTempo without a step (no compare of the copy: the copy follows its ops).
-    const changes = { bpm: Math.round(bpm * 1000) / 1000 };
-    if (this.store) { this.keepQuiet({ lists: false }); this.store.applyQuiet({ cmd: 'setTempo', changes }); } else L.setTempo(this.world, this.roomId, changes);
+    // Rust's setTempo without a step.
+    this.quiet({ cmd: 'setTempo', changes: { bpm: Math.round(bpm * 1000) / 1000 } });
     this.dirty = true;
     this.liveEmit ||= setTimeout(() => { this.liveEmit = 0; this.emit(); }, LIVE_EMIT_MS);
     // The tempo now (the playhead keeps its beat); the clips that moved with their beats soon.
@@ -1533,7 +1539,6 @@ export class Song {
     this.followHeld = null;
     if (!f || !this.roomId || Math.abs(this.tempo().bpm - f.bpm) < 0.005) return false;
     this.settle();
-    this.keepQuiet();
     // Rust's endFollow: one step from the song at the old tempo to the song as it is.
     this.store.begin(f.label);
     this.store.apply({ cmd: 'endFollow', bpm: f.bpm, label: f.label });
@@ -1543,29 +1548,29 @@ export class Song {
   }
 
   // A frozen track's clips, slots, instrument and devices can't be edited (Live greys them):
-  // the frozen recording would not follow. If the change just made (from `before`, a
-  // snapshot of the page's copy, for a live change; otherwise the step under way in Rust;
-  // `sources`: frozenSources then) edited one, it is taken back and onFrozenEdit told (the
-  // page offers Unfreeze); true when refused. The one place every edit passes.
-  refuseFrozen(sources, before = null) {
+  // the frozen recording would not follow. If the step under way in Rust (`sources`:
+  // frozenSources before it) edited one, it is taken back and onFrozenEdit told (the page
+  // offers Unfreeze); true when refused. Every step passes here (a live one: live()).
+  refuseFrozen(sources) {
     if (!sources?.size) return false;
     const lane = L.frozenEdit(sources, L.frozenSources(this.world, this.roomId));
     if (lane == null) return false;
-    if (before != null) this.restore(before);
-    else this.store.abort();
+    this.store.abort();
     this.emit();
     this.onFrozenEdit?.(lane);
     return true;
   }
 
-  // Makes a change to the song as one undoable step: `fn(world, roomId)` edits the page's
-  // copy, and what it changed goes to Rust (songstore.js push) as the step.
+  // Makes a change to the song as one undoable step from Rust commands that depend on each
+  // other's answers: `fn(world, roomId)` reads the mirror and runs them through song.rust (the
+  // mirror follows each at once). The mirror itself is read-only (songstore.js): an edit made
+  // on it is refused (strict) or lost, never handed over.
   async change(label, fn) {
-    if (!this.store) return fn(this.world, this.roomId);
-    return this.step1(label, true, () => {
+    if (!this.store) return null;
+    return this.step1(label, () => {
       this.ranRust = false;
       const result = fn(this.world, this.roomId);
-      return { result, changed: this.store.push() || this.ranRust };
+      return { result, changed: this.ranRust };
     });
   }
 
@@ -1578,21 +1583,17 @@ export class Song {
     return this.command('Track Delay', { cmd: 'setTrackDelay', lane, ms: v });
   }
 
-  // A Rust command inside a change (`fn` of change()): what the change edited in JS so far goes
-  // to Rust first, then the command runs in the same step and the copy follows it. Returns its
-  // answer (a track command's, unwrapped: trackAnswer).
+  // A Rust command inside a change (`fn` of change()): it runs in the same step and the mirror
+  // follows it. Returns its answer (a track command's, unwrapped: trackAnswer).
   rust(cmd) {
-    this.store.push();
     this.ranRust = true;
     return this.trackAnswer(this.store.apply(cmd));
   }
 
   // A question about the song that Rust answers (Song::read's `ask`: ripple-song cmd/place.rs,
-  // docs/song.md): the copy's edits made outside a step go over first (`fresh`), so it answers
-  // about what the page shows. Null without the Rust song.
-  ask(q, { fresh = true } = {}) {
+  // docs/song.md). Null without the Rust song.
+  ask(q) {
     if (!this.store) return null;
-    if (fresh) this.keepQuiet();
     return this.store.rs.read(q);
   }
 
@@ -1606,20 +1607,20 @@ export class Song {
   }
 
   // Mixer and routing fields of tracks (`list`: [[lane, changes], ...]) as one step: Rust's
-  // setTrack, setReturn (a return's lane) and setMaster (the master's); other fields through
-  // lite.js's setTrack.
+  // setTrack, setReturn (a return's lane) and setMaster (the master's); a built-in device's own
+  // field (`{ eq: { on } }`) is setTrackPart. Anything else is refused (by Rust: it throws).
   async setTracks(label, list) {
-    const cmd = ([lane, changes]) => {
-      const fits = (keys) => Object.keys(changes).every((k) => keys.has(k));
-      if (L.isTrackLane(lane)) return fits(L.MIXER_KEYS) ? { cmd: 'setTrack', lane, changes } : null;
-      if (L.isReturnLane(lane)) return fits(RETURN_KEYS) ? { cmd: 'setReturn', index: lane - L.RETURN_LANE, changes } : null;
-      if (L.isMasterLane(lane)) return fits(MASTER_KEYS) ? { cmd: 'setMaster', changes } : null;
-      return null;
-    };
-    const cmds = list.map(cmd);
-    if (!this.store || cmds.some((c) => !c)) {
-      return this.change(label, (w, r) => { let out = null; for (const [lane, c] of list) out = L.setTrack(w, r, lane, c); return out; });
+    const cmds = [];
+    for (const [lane, changes] of list) {
+      const parts = {}, rest = {};
+      for (const [k, v] of Object.entries(changes)) (PART_KEYS.has(k) ? parts : rest)[k] = v;
+      if (Object.keys(parts).length) cmds.push({ cmd: 'setTrackPart', lane, changes: parts });
+      if (!Object.keys(rest).length) continue;
+      if (L.isReturnLane(lane)) cmds.push({ cmd: 'setReturn', index: lane - L.RETURN_LANE, changes: rest });
+      else if (L.isMasterLane(lane)) cmds.push({ cmd: 'setMaster', changes: rest });
+      else cmds.push({ cmd: 'setTrack', lane, changes: rest });
     }
+    if (!this.store || !cmds.length) return null;
     return this.command(label, cmds);
   }
   setTrack(label, lane, changes) { return this.setTracks(label, [[lane, changes]]); }
@@ -1629,11 +1630,9 @@ export class Song {
   setReturn(label, index, changes) { return this.setTracks(label, [[L.RETURN_LANE + index, changes]]); }
   setMaster(label, changes) { return this.setTracks(label, [[L.MASTER_LANE, changes]]); }
   addReturn(kind = 'reverb') {
-    if (!this.store) return this.change('Add return track', (w, r) => L.addReturn(w, r, kind));
     return this.command('Add return track', { cmd: 'addReturn', kind });
   }
   removeReturn(index) {
-    if (!this.store) return this.change('Remove return', (w, r) => L.removeReturn(w, r, index));
     return this.command('Remove return', { cmd: 'removeReturn', index });
   }
 
@@ -1642,14 +1641,10 @@ export class Song {
   // flattened (`seconds`: its recording's length), resolving with its new clip (or true).
   // Inside a change() (bounce.js) the same commands go through song.rust.
   setFrozen(label, lane, frozen, members = {}) {
-    if (!this.store) return this.change(label, (w, r) => L.setFrozen(w, r, lane, frozen, members));
-    this.keepQuiet({ lists: true }); // the clips the freeze was made from, as the copy has them
     return this.command(label, { cmd: 'setFrozen', lane, frozen, members });
   }
   flattenTrack(label, lane, seconds) {
     const c = { cmd: 'flattenTrack', lane, ...(seconds != null ? { seconds } : {}) };
-    if (!this.store) return this.change(label, (w, r) => L.flattenTrack(w, r, lane, seconds != null ? { seconds } : {}));
-    this.keepQuiet({ lists: true }); // its clips (to the bin), as the copy has them
     return this.command(label, c);
   }
 
@@ -1658,7 +1653,8 @@ export class Song {
   // state set from it inside the step, before anything is drawn (a new track selected); it
   // doesn't edit the song (no compare of the copy follows, as change() makes).
   async command(label, cmd, then = null) {
-    return this.step1(label, false, () => {
+    if (!this.store) return null;
+    return this.step1(label, () => {
       const result = this.trackAnswer(this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label }));
       then?.(result);
       return { result, changed: true };
@@ -1670,7 +1666,8 @@ export class Song {
   // tracks an import made that have no instrument. Returns the first command's answer (a track
   // command's unwrapped: trackAnswer).
   async commandThen(label, cmd, next) {
-    return this.step1(label, false, () => {
+    if (!this.store) return null;
+    return this.step1(label, () => {
       const result = this.trackAnswer(this.store.apply({ ...cmd, label }));
       const more = next(result, L.tracksOf(this.world, this.roomId)) || [];
       if (more.length) this.trackAnswer(this.store.apply(more.map((c) => ({ ...c, label }))));
@@ -1678,33 +1675,21 @@ export class Song {
     });
   }
 
-  // An edit in JS (`fn`, as change() takes; may be null) and then Rust commands, as one undoable
-  // step. Returns what `fn` returns, or (with no `fn`) what the commands return.
-  async edit(label, fn, cmds) {
-    if (!cmds.length) return fn ? this.change(label, fn) : null;
-    return this.step1(label, true, () => {
-      const out = fn ? fn(this.world, this.roomId) : undefined;
-      if (fn) this.store.push();
-      const result = this.store.apply(cmds.map((c) => ({ ...c, label })));
-      return { result: fn ? out : cmds.length === 1 ? result[0] : result, changed: true };
-    });
-  }
-
   // Envelopes written ([[lane, key, points], ...], core/lite.js setAutomation) as one undoable
-  // step, after `fn` (an edit in JS, or null) and the Rust commands `cmds` (e.g. the clips'
-  // moves the envelopes follow): ripple-song's setAutomation, a track's (M29), a return's or the
-  // master's (M30).
-  async writeAutomation(label, writes, fn = null, cmds = []) {
-    if (!this.store) return this.change(label, (w, r) => { const out = fn?.(w, r); for (const [l, k, p] of writes) L.setAutomation(w, r, l, k, p); return out; });
+  // step, after the Rust commands `cmds` (e.g. the clips' moves the envelopes follow):
+  // ripple-song's setAutomation, a track's (M29), a return's or the master's (M30).
+  async writeAutomation(label, writes, cmds = []) {
+    if (!this.store) return null;
     const all = [...cmds, ...writes.map(([lane, key, points]) => ({ cmd: 'setAutomation', lane, key, points }))];
+    if (!all.length) return null;
     // A pass recorded while a controller's glide is under way joins its live step.
     if (this.liveStep) {
       this.liveStep.label = label;
-      if (fn) this.live(label, fn);
       this.settle(all);
       return null;
     }
-    return this.edit(label, fn, all);
+    const out = await this.command(label, all);
+    return all.length === 1 ? out?.[0] : out;
   }
 
   // A Rust command written as a gesture ends (a recorded pass): its own undo step, or, while a
@@ -1716,13 +1701,10 @@ export class Song {
     return Promise.resolve(null);
   }
 
-  // One step: `run` makes it (in Rust, the copy in step) → { result, changed }. Refused (a
+  // One step: `run` makes it (in Rust, the mirror in step) → { result, changed }. Refused (a
   // frozen track's edit, the beats moved while recording), it is taken back.
-  // Edits made on the copy outside any step before it (`lists`: in the lists too) go to Rust
-  // first, without one, so they aren't part of it.
-  async step1(label, lists, run) {
+  async step1(label, run) {
     this.settle();
-    this.keepQuiet({ lists });
     const tempo = this.roomId ? this.tempo() : null;
     const sources = this.roomId ? L.frozenSources(this.world, this.roomId) : null;
     L.takeRelanes(this.world); // only this change's renumberings count
@@ -1731,7 +1713,6 @@ export class Song {
     try {
       out = run();
     } catch (e) {
-      this.store.discard(); // what the edit did to the copy before it threw
       this.store.abort();
       throw e;
     }
@@ -2082,20 +2063,14 @@ export class Song {
     if (!v?.room || v.room.id !== this.roomId) return null;
     for (const [id, f] of Object.entries(v.files || {})) if (!this.files[id]) this.files[id] = f;
     this.replaced = (this.replaced || 0) + 1;
-    return this.change(`Restore version "${v.name || 'Version'}"`, (w, roomId) => {
-      const room = structuredClone(v.room);
-      w.rooms = w.rooms.map((r) => (r.id === roomId ? room : r));
-      w.items = [...w.items.filter((i) => i.room !== roomId), ...structuredClone(v.items || [])];
-      w.links = [...w.links.filter((l) => l.room !== roomId), ...structuredClone(v.links || [])];
-      w.comments = [...w.comments.filter((c) => c.room !== roomId), ...structuredClone(v.comments || [])];
-      return room;
-    });
+    // Rust's restoreVersion: the version put in place by the fewest edits.
+    return this.command(`Restore version "${v.name || 'Version'}"`, { cmd: 'restoreVersion', room: v.room, items: v.items || [], links: v.links || [], comments: v.comments || [] });
   }
 
   // What autosave.js keeps: the song as a .ripple file holds it, its files by id.
   autosaveState() {
     return {
-      title: this.room?.title || 'Untitled', room: this.room, items: M.itemsIn(this.world, this.roomId),
+      title: this.room?.title || 'Untitled', room: this.store?.rawRoom ?? this.room, items: M.itemsIn(this.world, this.roomId),
       links: M.linksIn(this.world, this.roomId), comments: M.commentsIn(this.world, this.roomId),
       media: [...this.usedMedia()].filter((id) => this.files[id]),
     };
@@ -2105,7 +2080,6 @@ export class Song {
   // Written by Rust (every field kept, those no app here knows too); the files the song uses
   // from the page.
   save() {
-    this.keepQuiet(); // edits made outside any step (plug-in settings read back)
     const used = this.usedMedia();
     const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)));
     const text = this.store.save(files);

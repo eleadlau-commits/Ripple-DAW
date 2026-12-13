@@ -48,14 +48,14 @@ async function checkThreads(browser, url) {
     });
     const plain = await level();
     assert.ok(plain > 0.02, `track 1 plays (${plain})`);
-    await page.evaluate(() => ripple.song.change('Patch', (w, r) => ripple.L.addDevice(w, r, 0, 'pdEffect')));
+    await page.evaluate(() => ripple.testEdit('Patch', (w, r) => ripple.L.addDevice(w, r, 0, 'pdEffect')));
     await page.waitForFunction(() => ['ready', 'missing'].includes(ripple.engine.pdStatus()), null, { timeout: 20000 });
     assert.equal(await page.evaluate(() => ripple.engine.pdStatus()), 'ready', 'Pd loads beside the threads build');
     const unity = await level();
     assert.ok(Math.abs(20 * Math.log10(Math.max(unity, 1e-6) / plain)) < 1, `the patch plays at unity on the threads build (${plain} → ${unity})`);
     await page.evaluate(async () => {
       const id = ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').id;
-      await ripple.song.change('Patch gain', (w, r) => ripple.L.setDevice(w, r, 0, id, { p1: 0.5 }));
+      await ripple.testEdit('Patch gain', (w, r) => ripple.L.setDevice(w, r, 0, id, { p1: 0.5 }));
     });
     const down = await level();
     assert.ok(20 * Math.log10(Math.max(down, 1e-6) / plain) < -12, `the patch is heard on the threads build (${plain} → ${down})`);

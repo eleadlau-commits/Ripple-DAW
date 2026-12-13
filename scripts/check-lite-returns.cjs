@@ -5,7 +5,7 @@
 // told (lane 0x1000 + r, 240 frames for 5 ms), undone back to none; the master's volume is
 // setMaster; an envelope drawn on a return is setAutomation; Freeze and Flatten are setFrozen
 // and flattenTrack, the frozen recording landing as the track's clip. None of them compares the
-// page's copy with Rust (no generic edits). Called from check-lite.cjs; on its own:
+// page's copy with Rust. Called from check-lite.cjs; on its own:
 //   node scripts/check-lite-returns.cjs [http://localhost:8765/app/web/]
 const assert = require('node:assert/strict');
 
@@ -21,16 +21,13 @@ module.exports = async function checkReturns(browser, url, errors) {
   await page.waitForFunction(() => window.ripple?.layout && document.getElementById('help-btn'), null, { timeout: 15000 });
   await page.evaluate(() => ripple.commands.run('template-song'));
   await page.waitForFunction(() => ripple.song.room?.title === 'New song' && ripple.song.tracks().length >= 8, null, { timeout: 15000 });
-  // What goes to Rust: the commands, and the generic edits a compare of the copy makes.
+  // What goes to Rust: the commands (the page's copy is a read-only mirror, so nothing else can).
   await page.evaluate(() => {
     window.sent = [];
-    window.generic = 0;
     window.delaysSent = [];
     const st = ripple.song.store;
     const apply = st.apply.bind(st);
     st.apply = (c) => { for (const x of [c].flat()) window.sent.push(x.cmd); return apply(c); };
-    const push = st.push.bind(st);
-    st.push = (...a) => { const r = push(...a); if (r) window.generic++; return r; };
     const send = ripple.engine.send.bind(ripple.engine);
     ripple.engine.send = (m, ...rest) => { if (m?.type === 'trackDelay') window.delaysSent.push([m.track, m.frames]); return send(m, ...rest); };
   });
@@ -97,7 +94,6 @@ module.exports = async function checkReturns(browser, url, errors) {
     await page.keyboard.press('Control+z');
     await page.waitForFunction((l) => !!ripple.song.tracks()[l].frozen, lane, { timeout: 5000 });
   }
-  assert.equal(await page.evaluate(() => window.generic), 0, 'no generic edits: every one a command');
   await ctx.close();
 };
 

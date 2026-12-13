@@ -115,7 +115,7 @@ module.exports = async function checkMixer(browser, url, errors, shots = null) {
     // Undo brings the three solos back; the command takes them off again.
     await page.keyboard.press('Control+z');
     await page.waitForFunction((ls) => ls.every((l) => ripple.song.tracks()[l].solo), solos);
-    await page.evaluate(() => ripple.song.change('Solo return', (w, r) => ripple.L.setReturn(w, r, 0, { solo: true })));
+    await page.evaluate(() => ripple.testEdit('Solo return', (w, r) => ripple.L.setReturn(w, r, 0, { solo: true })));
     await page.evaluate(() => ripple.commands.run('unsolo-all'));
     await page.waitForFunction(() => ripple.song.tracks().every((t) => !t.solo) && ripple.song.returns().every((r) => !r.solo));
 
