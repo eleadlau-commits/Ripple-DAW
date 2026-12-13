@@ -755,7 +755,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     }
     const at = target.at ?? actions.position();
     if (n.src.item) {
-      await change('Place recording', (w) => L.moveClip(w, n.src.item, { at, lane: target.lane }));
+      await song.command('Place recording', { cmd: 'moveClip', id: n.src.item, at, lane: target.lane });
       actions.selectOnly(n.src.item);
       return true;
     }
@@ -799,7 +799,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       return !!made;
     }
     if (n.user) return loadSample({ name: n.name, file: `${n.name}.wav`, src: { file: new File([fromBase64(c.data)], `${n.name}.wav`, { type: c.mime }) } }, { type: 'track', lane, at });
-    const made = await change('Copy clip', (w) => L.copyClip(w, c.songClip, { at, lane }));
+    const made = await song.command('Copy clip', { cmd: 'copyClip', id: c.songClip, at, lane });
     if (made?.id) actions.selectOnly(made.id);
     return !!made;
   }
