@@ -1321,18 +1321,36 @@ fn a_track_sending_cv_goes_one_block_ahead_and_stays_the_same() {
 /// M25: the depth adapts. Callbacks back to back leave the workers no gap, so they fall behind
 /// and the depth grows past the two blocks asked (by [`ripple_engine::ahead::ADAPT_EXTRA`] at
 /// most); the mix is the same whatever the depth.
+///
+/// Whether the workers fall behind is a race with two steady states (M28 integration: it
+/// failed on CI's Windows runners about every other run, `behind: 0, depth: 2`, and locally
+/// about one run in twelve): either they fall behind at every callback, or, from a lucky start,
+/// they keep up with every one for the whole run (the callback's own work, its commits and the
+/// mix, takes about as long as the workers' share). Making the tracks heavier doesn't change
+/// that (a run takes as long with a Roar on every silent track). So a run that kept up is
+/// played again on a fresh engine, up to [`DEPTH_TRIES`] times: only a run in which the workers
+/// fell behind says anything about the depth, and in each such run it must have grown.
+const DEPTH_TRIES: usize = 8;
+
 #[test]
 fn the_depth_grows_while_the_workers_fall_behind() {
-    let (mut e, _ctl) = lone_track(true);
-    e.set_anticipative_depth(2);
-    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
-    for _ in 0..200 {
-        e.process(&mut l, &mut r);
+    let mut runs = Vec::new();
+    for _ in 0..DEPTH_TRIES {
+        let (mut e, _ctl) = lone_track(true);
+        e.set_anticipative_depth(2);
+        let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+        for _ in 0..200 {
+            e.process(&mut l, &mut r);
+        }
+        let s = e.ahead_stats();
+        if s.behind > 0 {
+            assert!(s.depth > 2, "{s:?}");
+            assert!(s.depth as usize <= 2 + ripple_engine::ahead::ADAPT_EXTRA);
+            return;
+        }
+        runs.push(s);
     }
-    let s = e.ahead_stats();
-    assert!(s.behind > 0, "{s:?}");
-    assert!(s.depth > 2, "{s:?}");
-    assert!(s.depth as usize <= 2 + ripple_engine::ahead::ADAPT_EXTRA);
+    panic!("the workers kept up in every run: {runs:?}");
 }
 
 /// M25 referee: the depth that adapts never delays what is played live. With the depth grown

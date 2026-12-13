@@ -3,21 +3,14 @@
 // head bump, a soft clip; Ripple adds the output gain and the dry/wet mix. Its kind, card and
 // factory presets (docs/devices.md), registered by one line in index.js.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/tape.js';
 
 export const TAPE_FLOATS = 5;
 
 // ---- Settings ----
 
-export function tapeOf(x) {
-  return {
-    on: x?.on !== false,
-    slam: clamp(num(x?.slam, 0), -12, 12),
-    bump: clamp(num(x?.bump, 0.5), 0, 1),
-    output: clamp(num(x?.output, 0), -24, 12),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
-}
+export const tapeOf = settingsOf;
 
 // ---- Its picture as numbers ----
 
@@ -58,20 +51,6 @@ function card({ device, fxKit, scope, grid, line, group, card: lay, on }) {
 }
 
 export default registerDevice({
-  key: 'tape',
-  about: 'Tape saturation, ported from Airwindows Tape. Slam drives the sound into a gentle tape curve with a low-end head bump and a soft clip at the top. Output sets the level and Dry/Wet blends in the clean sound.',
-  kind: {
-    code: 93, name: 'Tape', role: 'audio', settings: (x) => tapeOf(x),
-    // TapeSettings::from_floats order.
-    layout: ['on', 'slam', 'bump', 'output', 'mix'],
-    params: [kp('slam', 'Tape slam', -12, 12, 'dB'), kp('bump', 'Tape head bump', 0, 1), kp('output', 'Tape output', -24, 12, 'dB'), kp('mix', 'Tape dry/wet', 0, 1)],
-  },
+  ...generated,
   card,
-  check: { card: 'tape', heard: { output: -12 } },
-  presets: [
-    ['Gentle Glue', { slam: 2, bump: 0.3 }],
-    ['Slammed', { slam: 9, bump: 0.6, output: -4 }],
-    ['Low Bump', { bump: 1 }],
-    ['Parallel Tape', { slam: 8, mix: 0.5 }],
-  ],
 });

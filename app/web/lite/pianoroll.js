@@ -272,13 +272,15 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     if (st.multi) {
       // Each clip gets its own notes back, all in one undo step.
       const by = splitNotes(st.notes);
-      change(label, (w) => Object.entries(by).map(([id, notes]) => L.updateMidi(w, id, { notes })));
+      // (Rust's updateMidi: the song's other MIDI clips are left as they are, fields this page
+      // doesn't know included.)
+      song.command(label, Object.entries(by).map(([id, notes]) => ({ cmd: 'updateMidi', id, changes: { notes } })));
       return;
     }
     const notes = st.notes.map((n) => ({ ...n }));
     const cc = L.ccLanesOf(st.cc);
     if (st.src) st.src.commit(label, notes, cc, extra);
-    else change(label, (w) => L.updateMidi(w, st.id, { notes, cc, ...extra }));
+    else song.command(label, { cmd: 'updateMidi', id: st.id, changes: { notes, cc, ...extra } });
   }
 
   // ---- The step sequencer view (stepseq.js) ----

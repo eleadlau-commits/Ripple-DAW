@@ -77,6 +77,20 @@ fn target(tx: &mut Tx, t: &Value) -> Result<Root, Error> {
                     .map(Root::Link)
                     .ok_or_else(|| Error("no such link".into()));
             }
+            if let (Some(Value::Str(l)), Some(Value::Num(i))) = (o.get("list"), o.get("index")) {
+                let i = *i as usize;
+                let (root, n) = match l.as_str() {
+                    "items" => (Root::Item(i), tx.song.items.len()),
+                    "links" => (Root::Link(i), tx.song.links.len()),
+                    "comments" => (Root::Comment(i), tx.song.comments.len()),
+                    _ => return err("unknown list"),
+                };
+                return if i < n {
+                    Ok(root)
+                } else {
+                    err("no such entry")
+                };
+            }
             if let Some(id) = o.get("comment") {
                 return tx
                     .song
@@ -338,6 +352,33 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error("media is text".into()))?;
             tx.set(Root::Files, &[], k, c.get("file").cloned())?;
+            Value::Null
+        }
+        "splice" => {
+            let list = match c.get("list").and_then(Value::as_str) {
+                Some("items") => List::Items,
+                Some("links") => List::Links,
+                Some("comments") => List::Comments,
+                _ => return err("list is items, links or comments"),
+            };
+            let n = |k: &str| {
+                c.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|i| i.fract() == 0.0 && *i >= 0.0)
+                    .map(|i| i as usize)
+            };
+            let index = n("index").ok_or_else(|| Error("index is a whole number".into()))?;
+            for _ in 0..n("remove").unwrap_or(0) {
+                tx.list_del(list, index)?;
+            }
+            if let Some(Value::Arr(new)) = c.get("insert") {
+                for (j, v) in new.iter().enumerate() {
+                    if !matches!(v, Value::Obj(_)) {
+                        return err("an entry is an object");
+                    }
+                    tx.list_ins(list, index + j, v.clone())?;
+                }
+            }
             Value::Null
         }
         "replace" => {

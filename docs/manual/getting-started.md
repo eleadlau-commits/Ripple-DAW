@@ -92,3 +92,5 @@ While a song has unsaved changes, Ripple keeps a copy about 30 seconds after eac
 ## Export
 
 **Ctrl+Shift+R** opens Export. Pick WAV, FLAC or MP3, the range (the song, the loop or the time selection) and what to render: the master, or each track as its own file (stems). A loudness target such as -14 LUFS sets the level for you. Exports are made by the same engine you hear, faster than real time. A song that plays outboard gear exports in real time instead: see [The desktop app](desktop.md#outboard-gear).
+
+**Export Tempo and Time Signatures** adds `<name> tempo.mid` next to the audio: the tempo map and time signatures over the exported range, and no notes. Bring both into another DAW, the audio unwarped, and its bars line up.

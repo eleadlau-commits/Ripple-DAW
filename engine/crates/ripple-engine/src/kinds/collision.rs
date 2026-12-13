@@ -13,6 +13,7 @@
 //! Every voice's two banks are fixed-size `Copy` structs made with the instrument, so nothing
 //! allocates while it plays.
 
+use ripple_device_sdk::{Field, Manifest};
 use super::drum_synth::semis;
 use super::modal::{bank_from, BankSettings, Drive, ModalBank, ModalKind};
 use crate::chain::KindInfo;
@@ -28,12 +29,83 @@ pub const CODE: u8 = 11;
 /// kind code.
 pub const PARAMS: u16 = 107;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/collision.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 107,
+    key: "collision",
+    name: "Collision",
+    role: crate::chain::Role::Params,
+    about: "A mallet and a noise source strike two modelled resonators: a string, beam, marimba bar, membrane, plate or pipe. The two can sound side by side, or the first can drive the second. Good for mallets, bells and metallic percussion.",
+    tags: &["instrument", "collision", "modal", "physical", "model", "mallet", "resonator", "marimba", "bell", "drum", "percussion"],
+    fields: &[
+        Field::choice("a.body", "Body", &["string", "beam", "marimba", "membrane", "plate", "pipe"], 1),
+        Field::linear("a.inharmonicity", "1 inharmonicity", -1.0, 1.0, 0.0, "")
+            .param("Collision 1 inharmonicity"),
+        Field::linear("a.material", "1 material", 0.0, 1.0, 0.3, "%")
+            .param("Collision 1 material"),
+        Field::linear("a.brightness", "1 brightness", 0.0, 1.0, 0.6, "%")
+            .param("Collision 1 brightness"),
+        Field::linear("a.decay", "1 decay", 0.0, 1.0, 0.5, "%")
+            .param("Collision 1 decay"),
+        Field::linear("a.position", "1 position", 0.0, 1.0, 0.3, "%")
+            .param("Collision 1 position"),
+        Field::linear("a.spread", "1 spread", 0.0, 1.0, 0.4, "%")
+            .param("Collision 1 spread"),
+        Field::int("a.modes", "Modes", 4.0, 64.0, 32.0),
+        Field::choice("b.body", "Body", &["string", "beam", "marimba", "membrane", "plate", "pipe"], 3),
+        Field::linear("b.inharmonicity", "2 inharmonicity", -1.0, 1.0, 0.0, "")
+            .param("Collision 2 inharmonicity"),
+        Field::linear("b.material", "2 material", 0.0, 1.0, 0.5, "%")
+            .param("Collision 2 material"),
+        Field::linear("b.brightness", "2 brightness", 0.0, 1.0, 0.6, "%")
+            .param("Collision 2 brightness"),
+        Field::linear("b.decay", "2 decay", 0.0, 1.0, 0.35, "%")
+            .param("Collision 2 decay"),
+        Field::linear("b.position", "2 position", 0.0, 1.0, 0.2, "%")
+            .param("Collision 2 position"),
+        Field::linear("b.spread", "2 spread", 0.0, 1.0, 0.4, "%")
+            .param("Collision 2 spread"),
+        Field::int("b.modes", "Modes", 4.0, 64.0, 32.0),
+        Field::linear("tuneA", "1 tune", -48.0, 48.0, 0.0, "st")
+            .param("Collision 1 tune"),
+        Field::linear("tuneB", "2 tune", -48.0, 48.0, 0.0, "st")
+            .param("Collision 2 tune"),
+        Field::choice("structure", "Structure", &["parallel", "series"], 0),
+        Field::linear("mix", "Mix", 0.0, 1.0, 0.5, "%")
+            .param("Collision mix"),
+        Field::linear("mallet", "Mallet level", 0.0, 1.0, 1.0, "%")
+            .param("Collision mallet level"),
+        Field::linear("stiffness", "Stiffness", 0.0, 1.0, 0.5, "%")
+            .param("Collision stiffness"),
+        Field::linear("malletNoise", "Mallet noise", 0.0, 1.0, 0.1, "%")
+            .param("Collision mallet noise"),
+        Field::linear("noise", "Noise level", 0.0, 1.0, 0.0, "%")
+            .param("Collision noise level"),
+        Field::linear("noiseColor", "Noise color", 0.0, 1.0, 0.5, "%")
+            .param("Collision noise color"),
+        Field::linear("noiseAttack", "Noise attack", 0.0, 1.0, 0.1, "%")
+            .param("Collision noise attack"),
+        Field::linear("noiseDecay", "Noise decay", 0.0, 1.0, 0.3, "%")
+            .param("Collision noise decay"),
+        Field::linear("release", "Release", 0.0, 1.0, 0.6, "%")
+            .param("Collision release"),
+        Field::linear("tune", "Tune", -48.0, 48.0, 0.0, "st")
+            .param("Collision tune"),
+        Field::linear("gain", "Volume", -60.0, 12.0, -6.0, "dB")
+            .param("Collision volume"),
+    ],
+    round_trip: Some(|v| CollisionSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "collisionParams",
     CODE,
     COLLISION_FLOATS,
 )
+.manifest(&MANIFEST)
 .bench(
     "Collision (marimba into a plate in series, 32 modes each, a hit every 1/16)",
     || {
@@ -50,6 +122,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     },
 )];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "collision",
     floats: COLLISION_FLOATS,

@@ -6,33 +6,18 @@
 // the engine (about 21 s of it) and is not saved with the song. Its kind, card and factory
 // presets (docs/devices.md), registered by one line in index.js.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/looper.js';
 
-export const LOOPER_STATES = ['stop', 'record', 'play', 'overdub'];
-export const LOOPER_BARS = [0, 1, 2, 4, 8, 16];
-export const LOOPER_QUANTIZE = ['none', 'beat', 'bar'];
-export const LOOPER_MONITOR = ['always', 'never', 'recording'];
+export const LOOPER_STATES = LISTS.state;
+export const LOOPER_BARS = LISTS.bars;
+export const LOOPER_QUANTIZE = LISTS.quantize;
+export const LOOPER_MONITOR = LISTS.monitor;
 
 // ---- Settings ----
 
 const count = (v) => Math.max(0, Math.round(num(v, 0)));
-export function looperOf(x) {
-  return {
-    on: x?.on !== false,
-    state: pick(LOOPER_STATES, x?.state, 'stop'),
-    bars: pick(LOOPER_BARS, num(x?.bars, 0), 0),
-    quantize: pick(LOOPER_QUANTIZE, x?.quantize, 'bar'),
-    feedback: clamp(num(x?.feedback, 1), 0, 1),
-    speed: clamp(num(x?.speed, 0), -12, 12),
-    reverse: !!x?.reverse,
-    monitor: pick(LOOPER_MONITOR, x?.monitor, 'always'),
-    // Counters: each step clears, doubles or halves the loop (the engine acts on a change).
-    clear: count(x?.clear),
-    double: count(x?.double),
-    half: count(x?.half),
-    output: clamp(num(x?.output, 0), -36, 12),
-  };
-}
+export const looperOf = settingsOf;
 
 // What the big button does next from `state` (a looper pedal's one button): record, then
 // overdub, then play, then overdub again.
@@ -95,21 +80,6 @@ function card({ h, device, fxKit, group, buttons, change, L }) {
 }
 
 export default registerDevice({
-  key: 'looper',
-  about: 'Records what passes through it into a loop and plays it back, adding layers on top, like a looper pedal. While the song plays, Record, Overdub, Play and Stop wait for the next beat or bar. Speed, Reverse, Double, Half and Clear change the loop. The loop is not saved with the song.',
-  kind: {
-    code: 31, name: 'Looper', role: 'audio', settings: (x) => looperOf(x),
-    // LooperSettings::from_floats order; the choices go as their index (bars as its number).
-    layout: ['on', ['state', LOOPER_STATES], 'bars', ['quantize', LOOPER_QUANTIZE], 'feedback', 'speed', 'reverse', ['monitor', LOOPER_MONITOR], 'clear', 'double', 'half', 'output'],
-    params: [kp('feedback', 'Looper feedback', 0, 1), kp('speed', 'Looper speed', -12, 12, 'st'), kp('output', 'Looper output', -36, 12, 'dB')],
-  },
+  ...generated,
   card,
-  check: { card: 'looper', heard: { monitor: 'never' } },
-  presets: [
-    ['Free Looper', { bars: 0, quantize: 'bar' }],
-    ['Four Bar Phrase', { bars: 4, quantize: 'bar' }],
-    ['One Bar Overdub', { bars: 1, quantize: 'bar', feedback: 0.9 }],
-    ['Loop Only', { monitor: 'never' }],
-    ['Half Speed Reverse', { speed: -12, reverse: true }],
-  ],
 });

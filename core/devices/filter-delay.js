@@ -8,7 +8,8 @@
 // state-variable band pass); J. O. Smith, Physical Audio Signal Processing ("Delay lines").
 // See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num } from './registry.js';
+import generated, { settingsOf } from './generated/filterDelay.js';
 
 export const FD_LINES = [1, 2, 3];
 const LINE_DEFAULTS = {
@@ -21,22 +22,7 @@ const LINE_NAMES = { 1: 'L', 2: 'L+R', 3: 'R' };
 // ---- Settings: per line n (1 left, 2 both, 3 right) on<n>, sync<n>, time<n> (sixteenths),
 // ms<n>, feedback<n>, freq<n> (Hz), width<n> (octaves), pan<n>, volume<n>; and dry ----
 
-export function filterDelayOf(x) {
-  const out = { on: x?.on !== false, dry: clamp(num(x?.dry, 1), 0, 1) };
-  for (const n of FD_LINES) {
-    const d = LINE_DEFAULTS[n];
-    out[`on${n}`] = x?.[`on${n}`] == null ? d.on : !!x[`on${n}`];
-    out[`sync${n}`] = x?.[`sync${n}`] !== false;
-    out[`time${n}`] = clamp(Math.round(num(x?.[`time${n}`], d.time)), 1, 16);
-    out[`ms${n}`] = clamp(num(x?.[`ms${n}`], 250), 1, 3000);
-    out[`feedback${n}`] = clamp(num(x?.[`feedback${n}`], 0.5), 0, 0.95);
-    out[`freq${n}`] = clamp(num(x?.[`freq${n}`], d.freq), 50, 18000);
-    out[`width${n}`] = clamp(num(x?.[`width${n}`], 2), 0.2, 6);
-    out[`pan${n}`] = clamp(num(x?.[`pan${n}`], d.pan), -1, 1);
-    out[`volume${n}`] = clamp(num(x?.[`volume${n}`], 0.8), 0, 1);
-  }
-  return out;
-}
+export const filterDelayOf = settingsOf;
 
 // ---- Its picture as numbers ----
 
@@ -98,28 +84,6 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 const lineLayout = (n) => [`on${n}`, `sync${n}`, `time${n}`, `ms${n}`, `feedback${n}`, `freq${n}`, `width${n}`, `pan${n}`, `volume${n}`];
 
 export default registerDevice({
-  key: 'filterDelay',
-  about: 'Three delays, each behind its own band-pass filter. Line 1 hears the left input, line 2 both, and line 3 the right. Each line has its own time (on the beat or in ms), feedback through its filter, pan and level; the dry sound has its own level too.',
-  kind: {
-    code: 30, name: 'Filter Delay', role: 'audio', settings: (x) => filterDelayOf(x),
-    // FilterDelaySettings::from_floats order: on, dry, then each line's nine.
-    layout: ['on', 'dry', ...lineLayout(1), ...lineLayout(2), ...lineLayout(3)],
-    params: [
-      kp('dry', 'Filter Delay dry', 0, 1),
-      ...FD_LINES.flatMap((n) => [
-        kp(`freq${n}`, `Filter Delay ${LINE_NAMES[n]} freq`, 50, 18000, 'Hz', true),
-        kp(`feedback${n}`, `Filter Delay ${LINE_NAMES[n]} feedback`, 0, 0.95),
-        kp(`volume${n}`, `Filter Delay ${LINE_NAMES[n]} volume`, 0, 1),
-      ]),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'filter-delay', heard: { dry: 0, on1: false, on3: false } },
-  presets: [
-    ['Ping Pong Bands', { time1: 3, time3: 6, feedback1: 0.6, feedback3: 0.6 }],
-    ['Telephone Echo', { on2: true, on1: false, on3: false, freq2: 1500, width2: 1, time2: 4, feedback2: 0.55 }],
-    ['Dub Spread', { on2: true, freq1: 400, freq2: 1200, freq3: 3000, time1: 3, time2: 4, time3: 6, feedback1: 0.7, feedback2: 0.6, feedback3: 0.7, dry: 0.8 }],
-    ['Slapback Lows', { sync1: false, ms1: 90, sync3: false, ms3: 120, freq1: 300, freq3: 300, feedback1: 0.2, feedback3: 0.2 }],
-    ['Shimmer Tails', { freq1: 5000, freq3: 7000, width1: 1, width3: 1, feedback1: 0.8, feedback3: 0.8, time1: 6, time3: 8 }],
-  ],
 });

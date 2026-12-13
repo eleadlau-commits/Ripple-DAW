@@ -17,7 +17,7 @@ pub mod sandbox;
 pub use ara::{AraFactory, Document, Model, RegionModel, SourceModel, TrackModel, Updates};
 use host::{read_cstring, read_wstring, Changes, Events, Handler, HostApp, Stream};
 pub use host::{Edit, Gesture};
-use ripple_engine::{EventKind, NoteEvent, Plugin, Transport, SAMPLE_RATE};
+use ripple_engine::{EventKind, NoteEvent, Plugin, Transport, PLUGIN_OUTS, SAMPLE_RATE};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -294,6 +294,8 @@ struct Core {
     read_only: std::sync::OnceLock<std::collections::HashSet<u32>>,
     /// Its ARA document controller, when it is bound to one.
     ara: std::sync::OnceLock<ara::Link>,
+    /// Its sidechain input and extra outputs (W1), read when it was made.
+    buses: std::sync::OnceLock<Buses>,
 }
 
 // SAFETY: VST3 lets the host call a plug-in's control methods from its UI thread and `process`
@@ -338,6 +340,35 @@ pub struct Param {
     pub value: f64,
 }
 
+/// A plug-in's audio buses past its main ones, as the host uses them (W1): its sidechain input
+/// (the first aux input bus, which [`Plugin::set_key`] feeds) and its extra outputs (each aux
+/// output bus, which [`Plugin::extra_out`] gives, in order).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Buses {
+    /// The sidechain input's name, if it has one.
+    pub key: Option<String>,
+    pub outs: Vec<OutBus>,
+}
+
+/// One extra output: its name, channels (1 or 2 are heard; a wider one's first two), and its
+/// first channel's number among all the plug-in's outputs (3 for outs 3-4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutBus {
+    pub name: String,
+    pub channels: u32,
+    pub first: u32,
+}
+
+impl OutBus {
+    /// How the page names it: "3-4", or "5" for a mono one.
+    pub fn label(&self) -> String {
+        match self.channels {
+            0 | 1 => format!("{}", self.first),
+            _ => format!("{}-{}", self.first, self.first + 1),
+        }
+    }
+}
+
 /// The control half of a plug-in: parameters and state. Keep it on the UI thread.
 pub struct Vst3 {
     core: Arc<Core>,
@@ -345,6 +376,11 @@ pub struct Vst3 {
 }
 
 impl Vst3 {
+    /// Its sidechain input and extra outputs (W1).
+    pub fn buses(&self) -> Buses {
+        self.core.buses.get().cloned().unwrap_or_default()
+    }
+
     pub fn params(&self) -> Vec<Param> {
         let Some(ctl) = &self.core.controller else {
             return Vec::new();
@@ -700,6 +736,15 @@ pub struct Processor {
     ara: Option<(Arc<ara::Gate>, [Vec<f32>; 2])>,
     /// The tempo of the last block processed ([`Core::tempo_moved`]).
     bpm: f64,
+    /// W1: its sidechain input's bus (in `inputs`), the key for the next block (set by
+    /// [`Plugin::set_key`]) and whether it was set, and whether the bus holds an old key.
+    key_bus: Option<usize>,
+    key: [Vec<f32>; 2],
+    keyed: bool,
+    key_stale: bool,
+    /// W1: the extra outputs' buses (in `outputs`), and the frames the last piece made.
+    extra: Vec<usize>,
+    made: usize,
 }
 
 // SAFETY: the processor is used by one thread at a time (made and dropped on the control side,
@@ -751,6 +796,34 @@ impl Plugin for Processor {
         self._core
             .latency
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_key(&mut self, key: Option<(&[f32], &[f32])>) {
+        if self.key_bus.is_none() {
+            return;
+        }
+        self.keyed = key.is_some();
+        if let Some((l, r)) = key {
+            let n = l.len().min(r.len()).min(self.max_block);
+            self.key[0][..n].copy_from_slice(&l[..n]);
+            self.key[1][..n].copy_from_slice(&r[..n]);
+            self.key[0][n..].fill(0.0);
+            self.key[1][n..].fill(0.0);
+        }
+    }
+
+    fn extra_outs(&self) -> usize {
+        self.extra.len()
+    }
+
+    fn extra_out(&self, k: usize, n: usize) -> Option<(&[f32], &[f32])> {
+        let bus = self.outputs.get(*self.extra.get(k)?)?;
+        let n = n.min(self.made);
+        match bus.data.len() {
+            0 => None,
+            1 => Some((&bus.data[0][..n], &bus.data[0][..n])),
+            _ => Some((&bus.data[0][..n], &bus.data[1][..n])),
+        }
     }
 }
 
@@ -833,10 +906,13 @@ impl Processor {
             };
             // This piece's parameter points (automation's, at their frames).
             self.changes.window(from, len);
+            self.feed_key(from, len);
             self.run(&t, &mut left[from..to], &mut right[from..to]);
+            self.made = len;
             done = to;
         }
         self.changes.clear();
+        self.keyed = false;
     }
 }
 
@@ -963,6 +1039,40 @@ fn expression_event(at: i32, kind: EventKind, pitch: u8, value: f32, channel: u8
 }
 
 impl Processor {
+    /// Its sidechain input for the piece at `from`, `len` frames: the key (or silence, written
+    /// once after a key stops).
+    fn feed_key(&mut self, from: usize, len: usize) {
+        let Some(bus) = self.key_bus.and_then(|b| self.inputs.get_mut(b)) else {
+            return;
+        };
+        if self.keyed {
+            let from = from.min(self.max_block);
+            let len = len.min(self.max_block - from);
+            let [kl, kr] = &self.key;
+            match bus.data.len() {
+                0 => {}
+                1 => {
+                    for (o, (l, r)) in bus.data[0][..len]
+                        .iter_mut()
+                        .zip(kl[from..].iter().zip(&kr[from..]))
+                    {
+                        *o = 0.5 * (l + r);
+                    }
+                }
+                _ => {
+                    bus.data[0][..len].copy_from_slice(&kl[from..from + len]);
+                    bus.data[1][..len].copy_from_slice(&kr[from..from + len]);
+                }
+            }
+            self.key_stale = true;
+        } else if self.key_stale {
+            for c in bus.data.iter_mut() {
+                c.fill(0.0);
+            }
+            self.key_stale = false;
+        }
+    }
+
     fn run(&mut self, t: &Transport, left: &mut [f32], right: &mut [f32]) {
         let n = left.len();
         if let Some((_, dry)) = &mut self.ara {
@@ -1178,13 +1288,15 @@ unsafe fn make(
         output: std::sync::Mutex::new(out_rx),
         read_only: Default::default(),
         ara: Default::default(),
+        buses: Default::default(),
     });
     let component = &core.component;
     let processor = component
         .cast::<IAudioProcessor>()
         .ok_or(Error(format!("{}: makes no audio", info.name)))?;
 
-    // Stereo in and out where the plug-in agrees; the main buses (and notes) on, the rest off.
+    // Stereo in and out where the plug-in agrees; every bus on (W1: the aux buses carry a
+    // sidechain key in and extra outputs out; a plug-in's sidechain is silent until keyed).
     let audio = MediaTypes_::kAudio as MediaType;
     let ins = component
         .getBusCount(audio, BusDirections_::kInput as BusDirection)
@@ -1205,7 +1317,7 @@ unsafe fn make(
         (BusDirections_::kOutput, outs),
     ] {
         for i in 0..count {
-            component.activateBus(audio, dir as BusDirection, i as i32, (i == 0) as TBool);
+            component.activateBus(audio, dir as BusDirection, i as i32, 1);
         }
     }
     let ev = MediaTypes_::kEvent as MediaType;
@@ -1240,6 +1352,8 @@ unsafe fn make(
     };
     let in_bufs = buffers(&mut inputs);
     let out_bufs = buffers(&mut outputs);
+    let (buses, key_bus, extra) = buses_of(component, ins, outs);
+    let _ = core.buses.set(buses);
 
     let mut setup = ProcessSetup {
         processMode: mode.vst3(),
@@ -1291,8 +1405,59 @@ unsafe fn make(
         mode: mode.vst3(),
         ara: gate,
         bpm: 0.0,
+        key_bus,
+        key: [vec![0.0; max_block], vec![0.0; max_block]],
+        keyed: false,
+        key_stale: false,
+        extra,
+        made: 0,
     };
     Ok((Vst3 { core, info }, proc))
+}
+
+/// A plug-in's buses past its main ones (W1): what they are called and hold, the input bus
+/// its sidechain key goes to (the first aux input), and the output buses of its extra outputs
+/// (every output bus after the first, up to [`PLUGIN_OUTS`]).
+unsafe fn buses_of(
+    component: &ComPtr<IComponent>,
+    ins: usize,
+    outs: usize,
+) -> (Buses, Option<usize>, Vec<usize>) {
+    let audio = MediaTypes_::kAudio as MediaType;
+    let info = |dir: BusDirections, i: usize| {
+        let mut b: BusInfo = std::mem::zeroed();
+        (component.getBusInfo(audio, dir as BusDirection, i as i32, &mut b) == kResultOk)
+            .then_some(b)
+    };
+    let mut buses = Buses::default();
+    let key_bus = (1..ins).find(|&i| {
+        info(BusDirections_::kInput, i).is_some_and(|b| b.busType as u32 == BusTypes_::kAux as u32)
+    });
+    if let Some(i) = key_bus {
+        let name = info(BusDirections_::kInput, i).map_or(String::new(), |b| read_wstring(&b.name));
+        buses.key = Some(if name.is_empty() {
+            "Sidechain".into()
+        } else {
+            name
+        });
+    }
+    let mut first = 1u32;
+    let mut extra = Vec::new();
+    for i in 0..outs {
+        let b = info(BusDirections_::kOutput, i);
+        let channels = b.map_or(2, |b| b.channelCount.clamp(0, 32) as u32);
+        if i > 0 && extra.len() < PLUGIN_OUTS && channels > 0 {
+            let out = OutBus {
+                name: b.map_or(String::new(), |b| read_wstring(&b.name)),
+                channels,
+                first,
+            };
+            extra.push(i);
+            buses.outs.push(out);
+        }
+        first += channels;
+    }
+    (buses, key_bus, extra)
 }
 
 #[cfg(test)]

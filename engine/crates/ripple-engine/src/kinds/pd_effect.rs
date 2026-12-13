@@ -15,6 +15,7 @@
 //! song first needs a patch (ripple-pd, app/web/lite/pd-bridge.js); until it is there (or if it
 //! isn't built) the device passes its sound through.
 
+use ripple_device_sdk::{Check, Field, Manifest};
 use crate::chain::{KindInfo, Memory, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use ripple_pd::patch::{floats_hash, hash_floats};
@@ -27,9 +28,64 @@ pub const CODE: u16 = 95;
 /// On, the patch's number (four numbers of 16 bits), then each parameter's position 0..1.
 pub const FLOATS: usize = 1 + 4 + MAX_PARAMS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/pdEffect.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 95,
+    key: "pdEffect",
+    name: "Patch Effect",
+    role: crate::chain::Role::Audio,
+    about: "A Pure Data patch as an audio effect. The patch hears the track and plays back what it makes, and its param receivers become the device’s knobs. Pick one from the bundled library or load your own .pd file. Its Patch tab shows the patch, and Edit patch changes its boxes and wires in the app; in the desktop app, Edit in Pd opens it in Pure Data.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("patch0", "Patch 0", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("patch1", "Patch 1", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("patch2", "Patch 2", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("patch3", "Patch 3", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("p1", "Parameter 1", 0.0, 1.0, 0.8333333333333334, "%")
+            .param("Parameter 1"),
+        Field::linear("p2", "Parameter 2", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 2"),
+        Field::linear("p3", "Parameter 3", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 3"),
+        Field::linear("p4", "Parameter 4", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 4"),
+        Field::linear("p5", "Parameter 5", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 5"),
+        Field::linear("p6", "Parameter 6", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 6"),
+        Field::linear("p7", "Parameter 7", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 7"),
+        Field::linear("p8", "Parameter 8", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 8"),
+        Field::linear("p9", "Parameter 9", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 9"),
+        Field::linear("p10", "Parameter 10", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 10"),
+        Field::linear("p11", "Parameter 11", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 11"),
+        Field::linear("p12", "Parameter 12", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 12"),
+        Field::linear("p13", "Parameter 13", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 13"),
+        Field::linear("p14", "Parameter 14", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 14"),
+        Field::linear("p15", "Parameter 15", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 15"),
+        Field::linear("p16", "Parameter 16", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 16"),
+    ],
+    check: Check {
+        card: "pdpatch",
+        heard: &[],
+    },
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pdEffect", FLOATS, Role::Audio, |m| {
     Box::new(PdEffectUnit::at_rate(m.sample_rate))
 })
+.manifest(&MANIFEST)
 .memory(Memory {
     key: |v| patch_at(v, 1),
     make: |v| load_at(v, 1),

@@ -6,23 +6,11 @@
 // Sources (published; no code copied): Ableton's public Live 12 manual ("Gated Delay", Creative
 // Extensions). See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice } from './registry.js';
+import generated, { settingsOf } from './generated/gatedDelay.js';
 import { cardOf, timeKnob, pct, ms, NOTE_TIMES, nearestTime } from './kit6.js';
 
-export function gatedDelayOf(x) {
-  return {
-    on: x?.on !== false,
-    sync: x?.sync !== false,
-    beats: clamp(num(x?.beats, 0.75), 1 / 64, 8),
-    ms: clamp(num(x?.ms, 300), 1, 2500),
-    feedback: clamp(num(x?.feedback, 0.5), 0, 0.95),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-    steps: Math.round(clamp(num(x?.steps, 16), 1, 16)),
-    rate: clamp(num(x?.rate, 0.25), 1 / 32, 4),
-    pattern: Math.round(clamp(num(x?.pattern, 5193), 0, 65535)),
-    fade: clamp(num(x?.fade, 3), 0.5, 50),
-  };
-}
+export const gatedDelayOf = settingsOf;
 
 // Whether step `k` of the pattern is lit, and the pattern with it flipped.
 export const stepLit = (pattern, k) => (pattern & (1 << k)) !== 0;
@@ -64,20 +52,6 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'gatedDelay',
-  about: 'A delay fed through a step gate. Each lit step lets the sound into the delay for that step, and the echoes then ring on through feedback. Use it for rhythmic echoes that follow a pattern you set.',
-  kind: {
-    code: 74, name: 'Gated Delay', role: 'audio', settings: (x) => gatedDelayOf(x),
-    // GatedSettings::from_floats order.
-    layout: ['on', 'sync', 'beats', 'ms', 'feedback', 'mix', 'steps', 'rate', 'pattern', 'fade'],
-    params: [kp('feedback', 'Gated Delay feedback', 0, 0.95), kp('mix', 'Gated Delay dry/wet', 0, 1), kp('fade', 'Gated Delay fade', 0.5, 50, 'ms', true)],
-  },
+  ...generated,
   card,
-  check: { card: 'gated-delay', heard: { mix: 1, sync: false, ms: 2000 } },
-  presets: [
-    ['Off-Beat Throws', { pattern: 0b0100010001000100, beats: 0.75, feedback: 0.55 }],
-    ['Snare Catcher', { pattern: 0b0001000000010000, beats: 0.5, feedback: 0.4 }],
-    ['Stutter Trail', { pattern: 0xffff, rate: 0.125, steps: 8, beats: 0.25, feedback: 0.7 }],
-    ['Sparse Dub', { pattern: 0b1000000010000000, beats: 1.5, feedback: 0.75, mix: 0.35 }],
-  ],
 });

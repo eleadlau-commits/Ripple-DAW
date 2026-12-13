@@ -266,7 +266,8 @@ const vlqBytes = (v) => {
 
 // A track chunk from events [{ tick, order, bytes }] (in tick order; `order` sorts events at
 // one tick: meta first, then note offs, then the rest, then note ons).
-function trackChunk(events) {
+// `end`: the tick the track ends on (End of Track), when later than its last event.
+function trackChunk(events, end = 0) {
   events.sort((a, b) => a.tick - b.tick || a.order - b.order);
   const body = [];
   let last = 0;
@@ -274,7 +275,7 @@ function trackChunk(events) {
     body.push(...vlqBytes(Math.max(0, e.tick - last)), ...e.bytes);
     last = Math.max(last, e.tick);
   }
-  body.push(0, 0xff, 0x2f, 0);
+  body.push(...vlqBytes(Math.max(0, end - last)), 0xff, 0x2f, 0);
   const head = [0x4d, 0x54, 0x72, 0x6b, (body.length >>> 24) & 0xff, (body.length >>> 16) & 0xff, (body.length >>> 8) & 0xff, body.length & 0xff];
   return [...head, ...body];
 }
@@ -353,6 +354,41 @@ export function writeSmf({ name = 'Ripple Workspace', tempo, tracks }) {
   const head = [0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, (n >> 8) & 0xff, n & 0xff, (PPQ >> 8) & 0xff, PPQ & 0xff];
   return new Uint8Array([...head, ...chunks.flat()]);
 }
+
+// Export Tempo and Time Signatures (Live 13's option in Export Audio): the tempo map of the
+// exported range as a MIDI file to go with the audio, so the audio, brought unwarped into a DAW
+// with it, lines up with its bars. Tick 0 is the range's start (seconds `start`, the audio's
+// first sample), the file ends at `end`; it holds the time signature and tempo in force at the
+// start and every change inside the range, and no notes. A type 1 file of one track. Bytes.
+export function writeTempoSmf({ name = 'Ripple Workspace', tempo, start = 0, end }) {
+  const t = L.tempoOf({ tempo });
+  const map = L.tempoMap(t);
+  const b0 = L.beatAt(map, Math.max(0, start)), b1 = L.beatAt(map, Math.max(start, end));
+  const tick = (b) => Math.max(0, Math.round((b - b0) * PPQ));
+  const ev = [{ tick: 0, order: 0, bytes: text(0x03, name) }];
+  const sigBytes = (m) => { const u = L.meterUnit(m.unit); return [0xff, 0x58, 4, m.num ?? m.beats, Math.log2(u), 96 / u, 8]; };
+  // Time signatures: the one in force at the start, then each bar that changes it.
+  const first = L.barAt(map, b0 + 1e-9);
+  ev.push({ tick: 0, order: 0, bytes: sigBytes(first) });
+  for (const s of t.sigs || []) {
+    const b = L.barBeatOf(map, s.bar - 1);
+    if (b > b0 + 1e-9 && b < b1 - 1e-9) ev.push({ tick: tick(b), order: 0, bytes: sigBytes(s) });
+  }
+  // Tempos: the song's events (tempoEvents, from bar one), the one in force at the start at
+  // tick 0; each set where its beat falls in the range.
+  const all = tempoEvents(t, Math.max(0, b1));
+  const tempoBytes = (u) => [0xff, 0x51, 3, (u >> 16) & 0xff, (u >> 8) & 0xff, u & 0xff];
+  let at0 = all[0];
+  for (const e of all) if (e.b <= b0 + 1e-9) at0 = e;
+  ev.push({ tick: 0, order: 1, bytes: tempoBytes(at0.uspq) });
+  for (const e of all) if (e.b > b0 + 1e-9 && e.b < b1 - 1e-9) ev.push({ tick: tick(e.b), order: 1, bytes: tempoBytes(e.uspq) });
+  const chunk = trackChunk(ev, tick(b1));
+  const head = [0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 1, (PPQ >> 8) & 0xff, PPQ & 0xff];
+  return new Uint8Array([...head, ...chunk]);
+}
+
+// The tempo file's name for an export named `base` ("Song" → "Song tempo.mid").
+export const tempoFileName = (base) => `${base} tempo.mid`;
 
 // A controller lane's straight lines as the values a MIDI file sends: each point, and between
 // two points that differ a value every 1/32 beat where it changes. [[beat, value]].

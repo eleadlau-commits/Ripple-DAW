@@ -23,6 +23,7 @@ use crate::drift::pick_voice;
 use crate::fx2::{note_hz, Noise};
 use crate::synth::Controls;
 use crate::SAMPLE_RATE;
+use ripple_device_sdk::{Field, Manifest};
 use ripple_dsp::smooth::one_pole_at;
 
 const FS: f32 = SAMPLE_RATE as f32;
@@ -412,17 +413,56 @@ impl Electric {
 /// Its parameters' holder's code ([`crate::chain::KindInfo::instrument_params`]): the page's
 /// `electric` kind code.
 pub const PARAMS: u16 = 103;
-pub const KINDS: &[crate::chain::KindInfo] = &[crate::chain::KindInfo::instrument_params(
-    PARAMS,
-    "electricParams",
-    7,
-    ELECTRIC_FLOATS,
-)];
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/electric.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 103,
+    key: "electric",
+    name: "Electric",
+    role: crate::chain::Role::Params,
+    about: "A modelled electric piano. A hammer strikes a tine beside a tone bar, and a pickup hears them, as in the real instrument. Stiffness and Force shape the hammer, the pickup’s symmetry and distance shape its tone, and the damper sets how notes stop.",
+    tags: &["instrument", "electric", "piano", "tines", "physical", "model"],
+    fields: &[
+        Field::linear("stiffness", "Hammer stiffness", 0.0, 1.0, 0.4, "%")
+            .param("Electric hammer stiffness"),
+        Field::linear("force", "Hammer force", 0.0, 1.0, 0.6, "%")
+            .param("Electric hammer force"),
+        Field::linear("noise", "Hammer noise", 0.0, 1.0, 0.2, "%")
+            .param("Electric hammer noise"),
+        Field::linear("decay", "Tine decay", 0.0, 1.0, 0.5, "%")
+            .param("Electric tine decay"),
+        Field::linear("color", "Tine color", 0.0, 1.0, 0.4, "%")
+            .param("Electric tine color"),
+        Field::linear("bar", "Tone bar", 0.0, 1.0, 0.5, "%")
+            .param("Electric tone bar"),
+        Field::linear("barDecay", "Tone bar decay", 0.0, 1.0, 0.6, "%")
+            .param("Electric tone bar decay"),
+        Field::linear("damper", "Damper", 0.0, 1.0, 0.5, "%")
+            .param("Electric damper"),
+        Field::linear("damperNoise", "Damper noise", 0.0, 1.0, 0.2, "%")
+            .param("Electric damper noise"),
+        Field::linear("symmetry", "Pickup symmetry", -1.0, 1.0, 0.35, "")
+            .param("Electric pickup symmetry"),
+        Field::linear("distance", "Pickup distance", 0.0, 1.0, 0.4, "%")
+            .param("Electric pickup distance"),
+        Field::linear("gain", "Volume", -60.0, 12.0, -6.0, "dB")
+            .param("Electric volume"),
+    ],
+    round_trip: Some(|v| ElectricSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
+pub const KINDS: &[crate::chain::KindInfo] =
+    &[
+        crate::chain::KindInfo::instrument_params(PARAMS, "electricParams", 7, ELECTRIC_FLOATS)
+            .manifest(&MANIFEST),
+    ];
 
 /// The Electric as a registered instrument ([`crate::kinds`]): code 7 (the page's
 /// `rl_instrument_kind` and `rl_synth3` kind), named "electric".
 pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
     &[crate::instrument::InstrumentInfo {
+        manifest: Some(&MANIFEST),
         code: 7,
         name: "electric",
         floats: ELECTRIC_FLOATS,

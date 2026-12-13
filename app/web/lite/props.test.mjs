@@ -58,7 +58,7 @@ const same = (a, b, what) => {
 async function newSong(seed, opts) {
   const song = new Song(quiet(opts));
   const s = richSong(seed, 40);
-  song.world = s.world;
+  song.adopt(s.world);
   song.roomId = s.roomId;
   song.files = { 'm-fuzz': SILENCE };
   song.reset();

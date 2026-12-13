@@ -227,7 +227,10 @@ export const RESIDUAL_WINDOW = 1024;
 // The whole separation of a 48 kHz recording: { drums, bass, other, vocals } each
 // { left, right } at 48 kHz, as long as the input. `run` is the network (see separateSegment);
 // `progress(share)` reports 0..1; `cancelled()` stops between segments (throws 'cancelled').
-export async function separate(left, right, run, { quality = 'fast', rate = 48000, progress = () => {}, cancelled = () => false, offsets = null } = {}) {
+//
+// `keep` [a, b): only those samples of the stems come back (the part asked for, separated with
+// the audio around it as context: see contextRange). They still add up to the mix's [a, b).
+export async function separate(left, right, run, { quality = 'fast', rate = 48000, progress = () => {}, cancelled = () => false, offsets = null, keep = null } = {}) {
   const q = QUALITY[quality] || QUALITY.fast;
   progress(0);
   const l = resample(left, rate, MODEL_RATE), r = resample(right || left, rate, MODEL_RATE);
@@ -262,7 +265,40 @@ export async function separate(left, right, run, { quality = 'fast', rate = 4800
   shareResidual(left, SOURCES.map((k) => out[k].left));
   shareResidual(right || left, SOURCES.map((k) => out[k].right));
   progress(1);
+  return keep ? keepRange(out, keep) : out;
+}
+
+// ---- Separating a part of a recording (Live 12.4: the audible part of a clip, or a time
+// selection) ----
+
+// The context a part is separated with on each side: one second, so the network hears what
+// leads into the part and the stems' edges are as clean as their middles.
+export const CONTEXT = 48000;
+
+// What to separate for the part [from, to) of a recording `frames` long: the stretch with its
+// context, [start, end), and the part within it, keep = [a, b).
+export function contextRange(frames, from, to, pad = CONTEXT) {
+  const a = Math.max(0, Math.min(frames, Math.floor(from))), b = Math.max(a, Math.min(frames, Math.ceil(to)));
+  const start = Math.max(0, a - pad), end = Math.min(frames, b + pad);
+  return { start, end, keep: [a - start, b - start] };
+}
+
+// The stems ({ name: { left, right } }) cut to [a, b).
+export function keepRange(stems, [a, b]) {
+  const out = {};
+  for (const [name, s] of Object.entries(stems)) out[name] = { left: s.left.slice(a, b), right: s.right.slice(a, b) };
   return out;
+}
+
+// Live 12.4's Merge to Single Track: the stems named in `keys` summed into one { left, right }.
+export function mergeStems(stems, keys) {
+  const n = stems[keys[0]].left.length;
+  const left = new Float32Array(n), right = new Float32Array(n);
+  for (const k of keys) {
+    const s = stems[k];
+    for (let i = 0; i < n; i++) { left[i] += s.left[i]; right[i] += s.right[i]; }
+  }
+  return { left, right };
 }
 
 const fit = (x, n) => (x.length === n ? x : (() => { const y = new Float32Array(n); y.set(x.subarray(0, Math.min(n, x.length))); return y; })());

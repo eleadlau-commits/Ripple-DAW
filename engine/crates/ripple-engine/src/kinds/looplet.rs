@@ -25,6 +25,7 @@
 //! the sample comes and goes as an `Arc` on the control side
 //! ([`crate::Command::SetInstrumentSample`]).
 
+use ripple_device_sdk::{Field, Manifest, Saved};
 use crate::chain::KindInfo;
 use crate::drift::pick_voice;
 use crate::fx2::hermite;
@@ -41,13 +42,117 @@ pub const CODE: u8 = 9;
 /// code.
 pub const PARAMS: u16 = 106;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/looplet.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 106,
+    key: "looplet",
+    name: "Looplet",
+    role: crate::chain::Role::Params,
+    about: "Plays one sample with four playheads at once. Each loops its own part of the sample at its own speed and pitch, forwards, backwards or back and forth, as tape or as grains. The tape motor spins up, stops and turns round with the pitch dips real tape makes. Layering the heads turns a short sound into a moving texture.",
+    tags: &["instrument", "looplet", "loop", "loops", "sample", "playheads", "tape", "grain", "granular", "stutter", "ping-pong", "pingpong", "tape", "stop", "reverse"],
+    fields: &[
+        Field::int("root", "Root", 0.0, 127.0, 60.0),
+        Field::linear("gain", "Volume", -60.0, 12.0, -6.0, "dB")
+            .param("Looplet volume"),
+        Field::linear("attack", "Attack", 0.0, 20000.0, 5.0, "ms")
+            .param("Looplet attack"),
+        Field::log("decay", "Decay", 1.0, 20000.0, 300.0, "ms")
+            .param("Looplet decay"),
+        Field::linear("sustain", "Sustain", 0.0, 1.0, 1.0, "%")
+            .param("Looplet sustain"),
+        Field::log("release", "Release", 1.0, 20000.0, 300.0, "ms")
+            .param("Looplet release"),
+        Field::linear("velocity", "Velocity", 0.0, 1.0, 0.5, ""),
+        Field::log("grain", "Grain size", 10.0, 500.0, 80.0, "ms")
+            .param("Looplet grain size"),
+        Field::flag("heads.0.on", "On", true).saved(Saved::Truthy),
+        Field::linear("heads.0.start", "Head 1 start", 0.0, 1.0, 0.0, "%")
+            .param("Looplet head 1 start"),
+        Field::log("heads.0.length", "Head 1 length", 0.001, 1.0, 1.0, "")
+            .param("Looplet head 1 length"),
+        Field::linear("heads.0.speed", "Head 1 speed", 0.0, 4.0, 1.0, "")
+            .param("Looplet head 1 speed"),
+        Field::linear("heads.0.pitch", "Head 1 pitch", -24.0, 24.0, 0.0, "st")
+            .param("Looplet head 1 pitch"),
+        Field::flag("heads.0.reverse", "Reverse", false).saved(Saved::Truthy),
+        Field::choice("heads.0.mode", "Mode", &["tape", "grain"], 0),
+        Field::linear("heads.0.level", "Head 1 level", 0.0, 1.0, 1.0, "%")
+            .param("Looplet head 1 level"),
+        Field::linear("heads.0.pan", "Head 1 pan", -1.0, 1.0, 0.0, "")
+            .param("Looplet head 1 pan"),
+        Field::flag("heads.1.on", "On", false).saved(Saved::Truthy),
+        Field::linear("heads.1.start", "Head 2 start", 0.0, 1.0, 0.25, "%")
+            .param("Looplet head 2 start"),
+        Field::log("heads.1.length", "Head 2 length", 0.001, 1.0, 0.25, "")
+            .param("Looplet head 2 length"),
+        Field::linear("heads.1.speed", "Head 2 speed", 0.0, 4.0, 1.0, "")
+            .param("Looplet head 2 speed"),
+        Field::linear("heads.1.pitch", "Head 2 pitch", -24.0, 24.0, 12.0, "st")
+            .param("Looplet head 2 pitch"),
+        Field::flag("heads.1.reverse", "Reverse", false).saved(Saved::Truthy),
+        Field::choice("heads.1.mode", "Mode", &["tape", "grain"], 1),
+        Field::linear("heads.1.level", "Head 2 level", 0.0, 1.0, 0.7, "%")
+            .param("Looplet head 2 level"),
+        Field::linear("heads.1.pan", "Head 2 pan", -1.0, 1.0, -0.5, "")
+            .param("Looplet head 2 pan"),
+        Field::flag("heads.2.on", "On", false).saved(Saved::Truthy),
+        Field::linear("heads.2.start", "Head 3 start", 0.0, 1.0, 0.5, "%")
+            .param("Looplet head 3 start"),
+        Field::log("heads.2.length", "Head 3 length", 0.001, 1.0, 0.125, "")
+            .param("Looplet head 3 length"),
+        Field::linear("heads.2.speed", "Head 3 speed", 0.0, 4.0, 0.5, "")
+            .param("Looplet head 3 speed"),
+        Field::linear("heads.2.pitch", "Head 3 pitch", -24.0, 24.0, 0.0, "st")
+            .param("Looplet head 3 pitch"),
+        Field::flag("heads.2.reverse", "Reverse", true).saved(Saved::Truthy),
+        Field::choice("heads.2.mode", "Mode", &["tape", "grain"], 0),
+        Field::linear("heads.2.level", "Head 3 level", 0.0, 1.0, 0.7, "%")
+            .param("Looplet head 3 level"),
+        Field::linear("heads.2.pan", "Head 3 pan", -1.0, 1.0, 0.5, "")
+            .param("Looplet head 3 pan"),
+        Field::flag("heads.3.on", "On", false).saved(Saved::Truthy),
+        Field::linear("heads.3.start", "Head 4 start", 0.0, 1.0, 0.75, "%")
+            .param("Looplet head 4 start"),
+        Field::log("heads.3.length", "Head 4 length", 0.001, 1.0, 0.0625, "")
+            .param("Looplet head 4 length"),
+        Field::linear("heads.3.speed", "Head 4 speed", 0.0, 4.0, 2.0, "")
+            .param("Looplet head 4 speed"),
+        Field::linear("heads.3.pitch", "Head 4 pitch", -24.0, 24.0, -12.0, "st")
+            .param("Looplet head 4 pitch"),
+        Field::flag("heads.3.reverse", "Reverse", false).saved(Saved::Truthy),
+        Field::choice("heads.3.mode", "Mode", &["tape", "grain"], 1),
+        Field::linear("heads.3.level", "Head 4 level", 0.0, 1.0, 0.5, "%")
+            .param("Looplet head 4 level"),
+        Field::linear("heads.3.pan", "Head 4 pan", -1.0, 1.0, 0.0, "")
+            .param("Looplet head 4 pan"),
+        Field::linear("spin", "Spin up", 0.0, 5000.0, 0.0, "ms")
+            .param("Looplet spin up"),
+        Field::linear("stop", "Tape stop", 0.0, 10000.0, 0.0, "ms")
+            .param("Looplet tape stop"),
+        Field::linear("turn", "Turn", 0.0, 2000.0, 0.0, "ms")
+            .param("Looplet turn"),
+        Field::flag("heads.0.pingpong", "Pingpong", false).saved(Saved::Truthy),
+        Field::flag("heads.1.pingpong", "Pingpong", false).saved(Saved::Truthy),
+        Field::flag("heads.2.pingpong", "Pingpong", false).saved(Saved::Truthy),
+        Field::flag("heads.3.pingpong", "Pingpong", false).saved(Saved::Truthy),
+    ],
+    param_order: &["gain", "attack", "decay", "sustain", "release", "grain", "spin", "stop", "turn", "heads.0.start", "heads.0.length", "heads.0.speed", "heads.0.pitch", "heads.0.level", "heads.0.pan", "heads.1.start", "heads.1.length", "heads.1.speed", "heads.1.pitch", "heads.1.level", "heads.1.pan", "heads.2.start", "heads.2.length", "heads.2.speed", "heads.2.pitch", "heads.2.level", "heads.2.pan", "heads.3.start", "heads.3.length", "heads.3.speed", "heads.3.pitch", "heads.3.level", "heads.3.pan"],
+    // The order the page writes its settings in.
+    saved_order: &["root", "gain", "attack", "decay", "sustain", "release", "velocity", "grain", "spin", "stop", "turn", "heads.0.on", "heads.0.start", "heads.0.length", "heads.0.speed", "heads.0.pitch", "heads.0.reverse", "heads.0.pingpong", "heads.0.mode", "heads.0.level", "heads.0.pan", "heads.1.on", "heads.1.start", "heads.1.length", "heads.1.speed", "heads.1.pitch", "heads.1.reverse", "heads.1.pingpong", "heads.1.mode", "heads.1.level", "heads.1.pan", "heads.2.on", "heads.2.start", "heads.2.length", "heads.2.speed", "heads.2.pitch", "heads.2.reverse", "heads.2.pingpong", "heads.2.mode", "heads.2.level", "heads.2.pan", "heads.3.on", "heads.3.start", "heads.3.length", "heads.3.speed", "heads.3.pitch", "heads.3.reverse", "heads.3.pingpong", "heads.3.mode", "heads.3.level", "heads.3.pan"],
+    round_trip: Some(|v| LoopletSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "loopletParams",
     CODE,
     LOOPLET_FLOATS,
-)];
+)
+.manifest(&MANIFEST)];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "looplet",
     floats: LOOPLET_FLOATS,

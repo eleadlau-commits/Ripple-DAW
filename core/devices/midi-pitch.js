@@ -5,22 +5,15 @@
 //
 // Sources: the "Pitch" section of Ableton's public Live 12 manual (no code).
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/midiPitch.js';
 import { cardOf, st } from './kit6.js';
 import { noteName } from '../notes.js';
 
-export const PITCH_MODES = ['block', 'fold', 'limit'];
+export const PITCH_MODES = LISTS.mode;
 const MODE_NAMES = { block: 'Block', fold: 'Fold', limit: 'Limit' };
 
-export function midiPitchOf(x) {
-  return {
-    on: x?.on !== false,
-    pitch: Math.round(clamp(num(x?.pitch, 0), -48, 48)),
-    lowest: Math.round(clamp(num(x?.lowest, 0), 0, 127)),
-    range: Math.round(clamp(num(x?.range, 127), 0, 127)),
-    mode: pick(PITCH_MODES, x?.mode, 'block'),
-  };
-}
+export const midiPitchOf = settingsOf;
 
 // Where a note of `pitch` goes, or null when it is blocked (midi_pitch.rs moved).
 export function movedPitch(s, pitch) {
@@ -43,20 +36,6 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'midiPitch',
-  about: 'Transposes notes by up to four octaves either way and keeps them inside a range. A note outside Lowest and Range is blocked, folded by octaves into the range, or held at its edge. Each note’s own expression goes with it.',
-  kind: {
-    code: 41, name: 'Pitch', role: 'midi', settings: (x) => midiPitchOf(x),
-    // PitchSettings::from_floats order.
-    layout: ['on', 'pitch', 'lowest', 'range', ['mode', PITCH_MODES]],
-    params: [kp('pitch', 'Pitch transpose', -48, 48, 'st')],
-  },
+  ...generated,
   card,
-  check: { card: 'midi-pitch' },
-  presets: [
-    ['Octave Up', { pitch: 12 }],
-    ['Octave Down', { pitch: -12 }],
-    ['Bass Range', { lowest: 28, range: 24, mode: 'fold' }],
-    ['Fifth Up', { pitch: 7 }],
-  ],
 });

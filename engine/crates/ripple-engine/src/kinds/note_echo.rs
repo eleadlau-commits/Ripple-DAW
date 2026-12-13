@@ -11,6 +11,7 @@
 //! Sources: the behaviour follows Ableton's "Note Echo" device as Live 12 Suite's public
 //! documentation describes it (no code).
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::kinds::midi_pitch::{push, sort_events};
@@ -22,9 +23,45 @@ use crate::NoteEvent;
 pub const CODE: u16 = 42;
 pub const FLOATS: usize = ECHO_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/noteEcho.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 42,
+    key: "noteEcho",
+    name: "Note Echo",
+    role: crate::chain::Role::Midi,
+    about: "Repeats each note as MIDI, a set time apart (a note value when synced). Each repeat is quieter by Feedback and can move in pitch, until it falls below the floor or the repeats run out. Thru lets the note you played sound as well.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::flag("sync", "Sync", true),
+        Field::linear("beats", "Beats", 0.03125, 8.0, 0.5, ""),
+        Field::linear("ms", "Ms", 1.0, 4000.0, 250.0, ""),
+        Field::linear("feedback", "Feedback", 0.0, 1.0, 0.6, "%")
+            .param("Note Echo feedback"),
+        Field::int("pitch", "Pitch", -24.0, 24.0, 0.0),
+        Field::int("repeats", "Repeats", 1.0, 16.0, 4.0),
+        Field::flag("thru", "Thru", true),
+        Field::linear("floor", "Floor", 0.0, 1.0, 0.05, "%")
+            .param("Note Echo floor"),
+    ],
+    presets: &[
+        ("Eighth Echoes", &[("beats", Value::Num(0.5)), ("feedback", Value::Num(0.7)), ("repeats", Value::Num(6.0))]),
+        ("Dotted Bounce", &[("beats", Value::Num(0.75)), ("feedback", Value::Num(0.6))]),
+        ("Rising Octaves", &[("beats", Value::Num(0.25)), ("pitch", Value::Num(12.0)), ("repeats", Value::Num(3.0)), ("feedback", Value::Num(0.8))]),
+        ("Fifths Down", &[("beats", Value::Num(0.5)), ("pitch", Value::Num(-7.0)), ("repeats", Value::Num(4.0))]),
+    ],
+    check: Check {
+        card: "note-echo",
+        heard: &[],
+    },
+    round_trip: Some(|v| EchoSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "noteEcho", FLOATS, Role::Midi, |m| {
     Box::new(NoteEchoUnit::at_rate(m.sample_rate))
-})];
+})
+.manifest(&MANIFEST)];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 pub const ECHO_FLOATS: usize = 9;

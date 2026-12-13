@@ -13,8 +13,9 @@ of `core/model.js` in each repo.
 - Tests: `cargo test -p ripple-song` (round trips, exact undo, the speed gate) and
   `core/tests/song-rs.test.js` (Rust against the JS it stands in for).
 
-**Phase 1 (this): built and tested beside the JS; the page does not use it yet.** Phase 2 switches
-the page over (below).
+**Phase 1 (M27)** built and tested it beside the JS. **Phase 2 (M28) switched the page onto
+it:** the page's song is Rust's (steps 1-3 below, and step 5 for clips); what is left is listed
+under "Phase 2: what is left".
 
 ## What it reads and writes
 
@@ -175,20 +176,72 @@ Undo of 200 steps takes under 0.1 ms. Opening and saving the 12,000-clip song (4
 - A string cut in the middle of a surrogate pair by a length limit (`tidy`, `slice`) loses that
   half, where JavaScript keeps a lone surrogate.
 
-## Phase 2: the page switches over
+## Phase 2: the page on Rust (M28)
 
-1. `Song` (app/web/lite/song.js) holds a `RustSong` from `core/song-wasm.js` beside its world.
-   `open`, `newSong` and `save` go through it; `this.world` becomes a read-only mirror refreshed
-   from `snapshot()` (or, better, from `read` of what changed).
-2. `change(label, fn)`: the edits that have a command become `song.apply(cmd)`; the rest keep
-   running `fn` on a copy and hand the result over with `replace` in one step, so every edit is
-   undoable in Rust from day one. `undo`/`redo` call the wasm; the snapshot stacks go.
-3. `live`/`settle` become `begin`/`end`. The frozen-track refusal and the tempo lock stay in the
-   page, checked before a command is sent.
-4. Port lite.js's edits to commands, most used first (tracks, devices, automation, tempo,
-   session), each with its differential test in `song-rs.test.js`, until `replace` is unused.
-5. The engine sync reads what a command changed (the primitive edits) instead of comparing the
-   whole song with what it sent.
-6. Flowstate loads the same `ripple_song.wasm` (one module per pinned version) in place of its
+`Song` (`app/web/lite/song.js`) holds the song in Rust through `SongStore`
+(`app/web/lite/songstore.js`); `song.world` is the page's copy of it, which everything in the page
+reads, as before.
+
+- **Open and save.** `Song.open` is Rust's `open` (then the page's `readable` check); `newSong` is
+  Rust's `new_song`; `save` is Rust's, with the files the page keeps (`take_files` on open,
+  `save_with_files` on save: the audio stays in the page, not twice in memory). Every field is
+  kept, at every level, those no app here knows too (`app/web/lite/songswitch.test.mjs` opens,
+  edits and saves a song carrying a newer app's fields).
+- **The copy follows Rust.** With logging on (`set_logging`), Rust notes every primitive op it
+  applies; `take_log` hands them to the page (`Op::to_value`), which replays them on its copy
+  (`SongStore.pull`): a command, an undo or a redo costs the page what the edit cost.
+- **Edits made in JS go to Rust as generic exact commands.** `change(label, fn)` runs `fn` on the
+  copy; `SongStore.push` finds what it changed by comparing the copy with what Rust holds (kept
+  as JSON per room field, per entry of the room's list fields, per item, link and comment) and
+  hands just that to Rust as `set`/`unset`/`insert`/`remove` on the room and positional
+  `set {target: {list, index}}`/`splice {list, index, remove, insert}` on the lists, one step. No
+  field is known by name: a field a feature adds to `core/lite.js` needs no change in Rust.
+  Comparing costs one pass over the song's JSON (as one of the two snapshots each change took
+  before); Rust commands (`command(label, cmd)`) don't compare at all.
+- **Rust commands from the page.** `addClip` (Add audio, imports, recordings: `song.addClip`,
+  `song.addClips`) and the piano roll's note edits (`updateMidi`: the song's other MIDI clips are
+  no longer rebuilt, and keep what this page doesn't know).
+- **Undo is Rust's.** `undo`/`redo` are Rust's exact undo; `song.undos`/`song.redos` keep, step for
+  step with Rust's history, each step's label and its track renumbering (`relane`). Undoing a
+  deleted item brings back its comments and links (the page's snapshot held only the room and
+  items).
+- **Steps.** Each change is `begin_step` ... `end_step` (whether it made a step) in Rust. A change
+  the page refuses (a frozen track's edit, the beats moved while recording) is `abort_step`:
+  taken back whole, what could be redone kept. A live change (`live`) edits the copy and is
+  handed over as one step when it settles. Edits made on the copy outside any change (a
+  plug-in's settings read back, a tempo followed from MIDI clock or Link, a test's setup) go over
+  without a step (`apply_quiet`) before the next change, so they aren't part of it; if they moved
+  entries of a list, the history no longer applies where it did and is dropped (Rust's `undo`
+  refuses a step that doesn't apply rather than panicking, and clears the history).
+- **The engine's sync follows what changed (step 5, for clips).** A step hands the sync what it
+  touched (`SongStore.takeTouched`: whether the room changed, but for `updated`, and which items);
+  when only items did, only those clips (all of a track's, if it has a crossfade) are compared
+  (`Song.syncClips`: the items looked for from the end, where new clips go; the tracks with a
+  crossfade kept from one sync to the next), not the whole song. Syncs waiting their turn share one. `crossfadeNeighbours`
+  is n log n (it was n² per track, on every sync).
+- **Redraws.** In a burst of changes in one turn of the page, once redraws have taken 50 ms the
+  rest wait for one when the turn ends (`Song.emit`).
+
+Adding 12,000 audio clips one at a time, each its own undo step, in the real page (Chromium,
+the demo song, engine sync included: `scripts/check-lite-songswitch.cjs`, part of check-lite;
+`songswitch.test.mjs` times it without the engine):
+
+| | 12,000 clips |
+|---|---|
+| Before (JS model, snapshot undo, whole-song sync and redraw per clip) | 1,000 in 5.9 s, growing with the square: about 11 minutes |
+| Now | 1.3 s (0.19 ms a clip in the first quarter, 0.08 ms in the last; 200 undos 0.14 s) |
+
+### Phase 2: what is left
+
+1. Port lite.js's edits to commands, most used first (tracks, devices, automation, tempo,
+   session), each with its differential test in `song-rs.test.js`. Until then they go over as
+   generic edits: exact and undoable, but a JS normaliser that rebuilds an object from the
+   fields it knows (`setTrack` a track, `midiClipsOf` every MIDI clip, `warpOf` a warp) still
+   drops what it doesn't know in what it rebuilds, and the comparison costs a pass over the song.
+   Then move the page's other clip edits (move, nudge, fade, delete, warp settings) onto the
+   commands that exist (`moveClip`, `fadeClip`, `removeClip`, `setWarp`).
+2. The engine sync reads the primitive edits for everything (tracks, devices, automation, MIDI
+   clips), not only audio clips; the page's redraw likewise.
+3. Flowstate loads the same `ripple_song.wasm` (one module per pinned version) in place of its
    copies of model.js and bundle.js; the package gets a version and a changelog, and fixture songs
    from each app join its tests.

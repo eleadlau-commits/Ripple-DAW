@@ -166,6 +166,9 @@ pub struct Song {
     redos: Vec<Step>,
     open: Option<Step>,
     pub undo_limit: usize,
+    /// Every op applied since last taken (when on): what a page's copy of the song replays to
+    /// stay in step (docs/song.md, phase 2).
+    log: Option<Vec<Op>>,
 }
 
 /// The key an id is indexed by (ids are compared as `===` does).
@@ -203,6 +206,7 @@ impl Song {
             redos: Vec::new(),
             open: None,
             undo_limit: UNDO_LIMIT,
+            log: None,
         }
     }
 
@@ -292,10 +296,15 @@ impl Song {
     }
 
     /// Takes the last step back. Its label, or None with nothing to undo.
+    /// A step that no longer applies (the song was changed under it without a step:
+    /// [`Song::apply_quiet`]) clears the history instead, and the song is left as it was.
     pub fn undo(&mut self) -> Option<String> {
         self.end_step();
         let s = self.undos.pop_back()?;
-        let back = self.revert(s);
+        let Ok(back) = self.try_revert(s) else {
+            self.clear_history();
+            return None;
+        };
         let label = back.label.clone();
         self.redos.push(back);
         Some(label)
@@ -304,24 +313,39 @@ impl Song {
     pub fn redo(&mut self) -> Option<String> {
         self.end_step();
         let s = self.redos.pop()?;
-        let again = self.revert(s);
+        let Ok(again) = self.try_revert(s) else {
+            self.clear_history();
+            return None;
+        };
         let label = again.label.clone();
         self.push_undo(again);
         Some(label)
     }
 
     fn revert(&mut self, s: Step) -> Step {
+        self.try_revert(s)
+            .expect("a change's own ops are taken back on the song they were made on")
+    }
+
+    /// Applies a step's ops last first; the step that takes them back. If one fails, those
+    /// already applied are taken back and the song is as it was.
+    fn try_revert(&mut self, s: Step) -> Result<Step, Error> {
         let mut back = Vec::with_capacity(s.ops.len());
         for op in s.ops.into_iter().rev() {
-            back.push(
-                self.apply_op(op)
-                    .expect("an undo step applies to the song it was made on"),
-            );
+            match self.apply_op(op) {
+                Ok(b) => back.push(b),
+                Err(e) => {
+                    for b in back.into_iter().rev() {
+                        let _ = self.apply_op(b);
+                    }
+                    return Err(e);
+                }
+            }
         }
-        Step {
+        Ok(Step {
             label: s.label,
             ops: back,
-        }
+        })
     }
 
     fn push_undo(&mut self, s: Step) {
@@ -340,14 +364,62 @@ impl Song {
             ops: Vec::new(),
         });
     }
-    /// Ends the step [`Song::begin_step`] started (nothing if it changed nothing).
-    pub fn end_step(&mut self) {
+    /// Ends the step [`Song::begin_step`] started (nothing if it changed nothing). Whether it
+    /// became an undo step.
+    pub fn end_step(&mut self) -> bool {
         if let Some(s) = self.open.take() {
             if !s.ops.is_empty() {
                 self.push_undo(s);
                 self.redos.clear();
+                return true;
             }
         }
+        false
+    }
+
+    /// Takes back everything the open step changed and drops it (a change the page refused:
+    /// a frozen track's, a tempo change while recording). The redo history stays. Whether
+    /// there was one.
+    pub fn abort_step(&mut self) -> bool {
+        match self.open.take() {
+            Some(s) => {
+                self.revert(s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs a command without making it an undo step (a tempo followed from outside, a
+    /// plug-in's settings read back before saving). The open step, if any, stays open.
+    /// Steps made before it that it makes impossible to take back clear the history when
+    /// undone (see [`Song::undo`]).
+    pub fn apply_quiet(&mut self, cmd: &Value) -> Result<Value, Error> {
+        let open = self.open.replace(Step {
+            label: String::new(),
+            ops: Vec::new(),
+        });
+        let r = self.apply(cmd);
+        self.open = open;
+        r
+    }
+
+    /// Whether the song notes the ops it applies (see [`Song::take_log`]).
+    pub fn set_logging(&mut self, on: bool) {
+        self.log = if on {
+            Some(self.log.take().unwrap_or_default())
+        } else {
+            None
+        };
+    }
+    /// The ops applied since last asked, in order, as they were applied (commands, undo and
+    /// redo, aborted steps): a copy of the song kept elsewhere replays them to stay the same.
+    pub fn take_log(&mut self) -> Vec<Op> {
+        self.log.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+    /// The files, taken out of the song (the page keeps them; see [`Song::save_with_files`]).
+    pub fn take_files(&mut self) -> Value {
+        std::mem::replace(&mut self.files, Value::Obj(Obj::new()))
     }
 
     /// Makes `f`'s changes as one undo step named `label` (or part of the open step). All or
@@ -452,6 +524,18 @@ impl Song {
 
     /// Applies one op; returns the op that takes it back.
     pub(crate) fn apply_op(&mut self, op: Op) -> Result<Op, Error> {
+        let Some(mut log) = self.log.take() else {
+            return self.apply_op_now(op);
+        };
+        let r = self.apply_op_now(op.clone());
+        if r.is_ok() {
+            log.push(op);
+        }
+        self.log = Some(log);
+        r
+    }
+
+    fn apply_op_now(&mut self, op: Op) -> Result<Op, Error> {
         Ok(match op {
             Op::Put {
                 root,
@@ -545,7 +629,16 @@ impl Song {
                 }
             }
             Op::SetRoot { root, value } => {
-                self.touches_ids(root, &[], None);
+                let same_id = match root {
+                    Root::Item(i) => self
+                        .items
+                        .get(i)
+                        .is_some_and(|o| o.get("id") == value.get("id")),
+                    _ => true,
+                };
+                if !same_id {
+                    self.touches_ids(root, &[], None);
+                }
                 let slot = self.root_mut(root)?;
                 let old = std::mem::replace(slot, value);
                 Op::SetRoot { root, value: old }
@@ -589,6 +682,136 @@ impl Song {
                 Op::ListIns { list, idx, value }
             }
         })
+    }
+}
+
+impl Root {
+    fn to_value(self, o: &mut Obj) {
+        let (r, i) = match self {
+            Root::Room => ("room", None),
+            Root::Item(i) => ("items", Some(i)),
+            Root::Link(i) => ("links", Some(i)),
+            Root::Comment(i) => ("comments", Some(i)),
+            Root::Files => ("files", None),
+            Root::Head => ("head", None),
+        };
+        o.insert("r", Value::from(r));
+        if let Some(i) = i {
+            o.insert("i", Value::Num(i as f64));
+        }
+    }
+}
+
+fn list_name(l: List) -> &'static str {
+    match l {
+        List::Items => "items",
+        List::Links => "links",
+        List::Comments => "comments",
+    }
+}
+
+fn path_value(path: &[Seg]) -> Value {
+    Value::Arr(
+        path.iter()
+            .map(|s| match s {
+                Seg::Key(k) => Value::from(k.as_str()),
+                Seg::Idx(i) => Value::Num(*i as f64),
+            })
+            .collect(),
+    )
+}
+
+impl Op {
+    /// The op as JSON for a copy of the song kept elsewhere (the page's, app/web/lite/
+    /// songstore.js): `{ op, r, i?, path?, key?, idx?, pos?, list?, value? }`, `r` the root
+    /// ("room", "items", "links", "comments", "files", "head") and `i` its entry.
+    pub fn to_value(&self) -> Value {
+        let mut o = Obj::new();
+        match self {
+            Op::Put {
+                root,
+                path,
+                key,
+                value,
+            }
+            | Op::PutAt {
+                root,
+                path,
+                key,
+                value,
+                ..
+            } => {
+                o.insert(
+                    "op",
+                    Value::from(if matches!(self, Op::Put { .. }) {
+                        "put"
+                    } else {
+                        "putAt"
+                    }),
+                );
+                root.to_value(&mut o);
+                o.insert("path", path_value(path));
+                o.insert("key", Value::from(key.as_str()));
+                o.insert("value", value.clone());
+                if let Op::PutAt { pos, .. } = self {
+                    o.insert("pos", Value::Num(*pos as f64));
+                }
+            }
+            Op::Del { root, path, key } => {
+                o.insert("op", Value::from("del"));
+                root.to_value(&mut o);
+                o.insert("path", path_value(path));
+                o.insert("key", Value::from(key.as_str()));
+            }
+            Op::ArrSet {
+                root,
+                path,
+                idx,
+                value,
+            }
+            | Op::ArrIns {
+                root,
+                path,
+                idx,
+                value,
+            } => {
+                o.insert(
+                    "op",
+                    Value::from(if matches!(self, Op::ArrSet { .. }) {
+                        "arrSet"
+                    } else {
+                        "arrIns"
+                    }),
+                );
+                root.to_value(&mut o);
+                o.insert("path", path_value(path));
+                o.insert("idx", Value::Num(*idx as f64));
+                o.insert("value", value.clone());
+            }
+            Op::ArrDel { root, path, idx } => {
+                o.insert("op", Value::from("arrDel"));
+                root.to_value(&mut o);
+                o.insert("path", path_value(path));
+                o.insert("idx", Value::Num(*idx as f64));
+            }
+            Op::SetRoot { root, value } => {
+                o.insert("op", Value::from("setRoot"));
+                root.to_value(&mut o);
+                o.insert("value", value.clone());
+            }
+            Op::ListIns { list, idx, value } => {
+                o.insert("op", Value::from("listIns"));
+                o.insert("list", Value::from(list_name(*list)));
+                o.insert("idx", Value::Num(*idx as f64));
+                o.insert("value", value.clone());
+            }
+            Op::ListDel { list, idx } => {
+                o.insert("op", Value::from("listDel"));
+                o.insert("list", Value::from(list_name(*list)));
+                o.insert("idx", Value::Num(*idx as f64));
+            }
+        }
+        Value::Obj(o)
     }
 }
 

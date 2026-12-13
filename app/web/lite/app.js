@@ -5,7 +5,7 @@ import { NativeLink, isNative } from './native.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, gridStep, tempoRange, tempoY, tempoAtY } from './view.js';
-import { Commands } from './commands.js';
+import { Commands, keyName } from './commands.js';
 import { rankCommands, matchedAt, keyLabel, loadOverrides, loadRecent, saveRecent, pushRecent } from './keymap.js';
 import { createKeysEditor } from './keys-ui.js';
 import { createTracks } from './tracks-ui.js';
@@ -15,6 +15,7 @@ import { createAutoRec } from './autorec.js';
 import { createAutoCapture, writePasses, CAPTURE_BARS } from './autocap.js';
 import { createDevices } from './devices.js';
 import { syncPatchFolder } from './pd-card.js'; // also gives the patch devices their cards
+import { createAutoKeys } from './autokeys.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom, EXPR_CODE } from './midi-input.js';
@@ -27,7 +28,8 @@ import { createSurfacePanel } from './surface-ui.js';
 import { createSync } from './sync.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
-import { createMixer, createReturnRows } from './mixer.js';
+import { createMixer, createReturnRows, unsoloCommand } from './mixer.js';
+import { mixView, setMixView, withSliders, onMixView, openMixMenu } from './mixview.js';
 import { cpuMeter } from './cpumeter.js';
 import { createSessionMixer } from './sesmixer.js';
 import { createBrowser, DRAG_TYPE } from './browser.js';
@@ -42,6 +44,7 @@ import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
 import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
+import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced, lostSends } from './bounce.js';
 import { createConvert } from './convert.js';
 import { createFirstRun } from './firstrun.js';
 import { createReporter, captureConsole, log as pageLog } from './report.js';
@@ -266,6 +269,11 @@ new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
 const clipenv = createClipEnv({ root: $('clipenv'), song, change, ui, onClose: () => closeClipEnv() });
 new ResizeObserver(() => { if (clipenv.id) clipenv.resize(); }).observe($('clipenv'));
 const arrange = createArrange({ song, engine, change, ui, toast: (t) => toast(t), now: () => engine.position() / RATE });
+// Automation from the keyboard (Live 12.2): the focused lane's insert marker and breakpoint.
+const autokeys = createAutoKeys({
+  ui, song, view, change, toast: (t) => toast(t), autoKey: (lane) => autoKey(lane), selectLane: (l) => selectLane(l),
+  renderHeads: () => renderHeads(), lastKey: () => lastKey, dirty: () => { timeline.dirty = true; }, sessionOpen: () => !!session.open,
+});
 // Separate to Stems and Convert to MIDI (convert.js): the audio clip's right-click menu.
 const convert = createConvert({ song, change, ui, toast: (t) => toast(t), selectLane: (l) => selectLane(l) });
 function openClipEnv(id = [...ui.sel][0]) {
@@ -282,6 +290,8 @@ function closeClipEnv() {
 }
 // The mixer section under the Session grid (sesmixer.js).
 const sesMixer = createSessionMixer({ song, engine, change, ui, actions: mixActions });
+// The mixers' look on this computer (mixview.js: Configure Mixer, sends as sliders) changed.
+onMixView(() => { mixer.render(); session.render(); });
 const session = createSession({
   mixer: sesMixer,
   root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src), openEnv: (id) => openClipEnv(id),
@@ -722,6 +732,49 @@ async function flatten(lane = ui.lane) {
   }
 }
 
+// ---- Bounce (bounce.js: Live 12.2 and 12.3's bounce commands) ----
+// One render at a time, as freezes: `freezing` holds the lane being rendered.
+async function bouncing(lane, what, run) {
+  if (freezing != null) return toast('Still rendering another track');
+  freezing = lane;
+  toast(`${what}…`);
+  try {
+    await engine.start();
+    return await run();
+  } catch (err) {
+    toast(err.message === 'cancelled' ? 'Bounce cancelled' : `${what} failed: ${err.message}`);
+    return undefined; // (null: there was nothing to bounce)
+  } finally {
+    freezing = null;
+  }
+}
+async function bounceHere(lane = ui.lane) {
+  const t = ui.tracks[lane];
+  if (!t) return;
+  const lost = lostSends(ui.tracks, lane);
+  const made = await bouncing(lane, `Bouncing ${t.name} in place`, () => bounceInPlace(song, lane));
+  const sends = lost.length ? `; the sends of ${lost.join(', ')} to the returns went with ${lost.length > 1 ? 'them' : 'it'}` : '';
+  if (made) toast(t.group ? `${t.name} is an audio track playing its bus; its tracks are gone${sends} (undo brings them back)` : `${t.name} plays its bounce; its devices are kept, switched off`);
+  else if (made === null) toast(`${t.name} has nothing to bounce`);
+}
+async function bounceNew() {
+  const sources = newTrackSources(ui.tracks, { range: ui.range, clips: ui.range ? [] : selected() });
+  if (!sources.length) return toast('Select clips or a time selection to bounce');
+  const lanes = await bouncing(sources[0].lane, 'Bouncing to a new track', () => bounceToNewTrack(song, sources));
+  if (lanes?.length) {
+    selectLane(lanes[0]);
+    toast(`${lanes.map((l) => ui.tracks[l]?.name).join(', ')}: the original${lanes.length > 1 ? 's are' : ' is'} kept, switched off`);
+  }
+}
+async function pasteBounce() {
+  const copied = ui.clipboard ? { ids: ui.clipboard.map((k) => k.id), range: ui.clipboard.range || null } : null;
+  if (!copied) return toast('Copy clips first');
+  const take = ui.takeSel;
+  const made = await bouncing(ui.lane, 'Pasting bounced audio', () => pasteBounced(song, { copied, lane: take ? take.lane : ui.lane, at: take ? take.from : now(), takeGroup: take?.group ?? null }));
+  if (made && !take) ui.sel = new Set(made.map((i) => i.id));
+  if (made) toast(take ? `${made.name}: a new take` : 'Pasted bounced audio');
+}
+
 // Deactivate (Bitwig's, and Live's device switch for a whole track): a track switched off makes
 // no sound and costs nothing (the engine skips it whole, its voices let go of); a group takes
 // its tracks with it. Its clips, devices and settings stay for when it is switched on.
@@ -1130,7 +1183,7 @@ function timelineKey(pos, tempo, loop, sections) {
     view.scrollX, view.scrollY, view.pps, view.width, view.height, devicePixelRatio, ui.recording ? pos : 0,
     JSON.stringify(tempo), ui.gridPx, ui.lane, ui.recording, ui.auto, ui.tempoLane, ui.tempoSel, ui.tempoHot,
     ui.warpSel ? `${ui.warpSel.clip}:${ui.warpSel.i}` : '', ui.warpHot ? `${ui.warpHot.clip}:${ui.warpHot.i}` : '',
-    ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
+    ui.autoHot?.lane, ui.autoHot?.point, autokeys.stamp(), [...ui.sel].join(), [...ui.armed].join(),
     loop.on, loop.start, loop.end, ui.range ? `${ui.range.start}-${ui.range.end}:${[...ui.range.lanes].join()}` : '', sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
     ui.takeSel ? JSON.stringify(ui.takeSel) : '', [...song.rendering].join(),
   ].join('|');
@@ -1182,7 +1235,8 @@ function frame() {
     sections: d?.kind === 'section' && d.moved ? sections.map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : sections,
     auto: ui.auto ? {
       key: autoKey,
-      points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : autorec.preview(t.lane, autoKey(t.lane)) || t.automation[autoKey(t.lane)] || []),
+      points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : autokeys.pending(t.lane) || autorec.preview(t.lane, autoKey(t.lane)) || t.automation[autoKey(t.lane)] || []),
+      focus: autokeys.shown(),
       hot: d?.kind === 'auto' && d.hot != null ? { lane: d.lane, point: d.hot } : ui.autoHot,
       overridden: (lane) => autorec.overridden(lane, autoKey(lane)),
     } : null,
@@ -1642,6 +1696,7 @@ function insertAutoShape(kind) {
 }
 
 function toggleAutomation() {
+  if (ui.auto) autokeys.blur();
   ui.auto = !ui.auto;
   document.body.classList.toggle('automation', ui.auto);
   renderHeads();
@@ -1656,6 +1711,10 @@ function startAuto(lane, x, y, e) {
   const key = autoKey(lane);
   const base = ui.tracks[lane].automation[key] || [];
   const g = grabAuto(base, view, lane, key, x, y);
+  // The lane takes the keys (autokeys.js): its insert marker where it was pressed; Alt+click on
+  // a breakpoint selects it there, as Live's does.
+  if (e.altKey && g?.point != null && !ui.drawMode) { autokeys.pressed(lane, base[g.point][0], g.point); return; }
+  autokeys.pressed(lane, g?.point != null ? base[g.point][0] : snapped(view.time(x), e));
   const d = { kind: 'auto', lane, key, x0: x, y0: y, moved: false, points: base };
   if (ui.drawMode && g?.point == null) {
     // Draw mode: a step per grid cell under the pointer, at its value (Alt: off the grid,
@@ -1809,6 +1868,7 @@ ink.addEventListener('pointerdown', (e) => {
   // Automation mode: below a clip's header band, presses edit the lane's envelope.
   const lane = autoLane(x, y);
   if (lane != null) return startAuto(lane, x, y, e);
+  autokeys.pressed(null);
   const g = grab(ui.clips, view, x, y);
   if (!g) { roll.blur(); return startDrag('box', null, x, y, e); }
   const c = g.clip;
@@ -2391,6 +2451,8 @@ function copy() {
   const from = Math.min(...cs.map((c) => c.at));
   const top = Math.min(...cs.map((c) => c.lane));
   ui.clipboard = cs.map((c) => ({ id: c.id, dt: c.at - from, dl: c.lane - top }));
+  // The time selection it was copied with, for Paste Bounced Audio (bounce.js).
+  ui.clipboard.range = ui.range ? { start: ui.range.start, end: ui.range.end, lanes: new Set(ui.range.lanes) } : null;
   toast(cs.length > 1 ? `Copied ${cs.length} clips` : 'Copied a clip');
 }
 
@@ -2464,6 +2526,9 @@ add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run:
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
 add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Ctrl+Alt+M', 'Alt+M'], run: () => detach.focus('mixer') || toggleMixer() });
+add({ id: 'unsolo-all', name: 'Unsolo all: every track\'s and return\'s solo off (the master strip\'s Unsolo)', when: () => !!song.room, run: () => { if (!unsoloCommand(song, change)) toast('Nothing is soloed'); } });
+add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s sections (Device Slots, Performance Impact, In/Out, Sends, Returns, Crossfader)', run: () => openMixMenu({ preventDefault() {}, stopPropagation() {}, clientX: innerWidth / 2 - 100, clientY: 120 }) });
+add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });
 add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
 add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
@@ -2591,6 +2656,9 @@ add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (on: a cr
 add({ id: 'plugin-stable-in-app', name: 'Run plug-ins marked stable in the app, or sandbox every plug-in', when: () => !!engine.native, run: () => toggleStableInApp() });
 add({ id: 'pd-isolate', name: 'Isolate patches on or off (each Pd patch in a process of its own: a crashing patch is bypassed)', when: () => !!engine.native, run: () => togglePatchIsolation() });
 add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)', run: () => flatten() });
+add({ id: 'bounce-in-place', name: 'Bounce Track in Place: the selected track (or group) becomes an audio track playing its sound; its devices kept, switched off', run: () => bounceHere() });
+add({ id: 'bounce-new', name: 'Bounce to New Track: the selected clips or time selection (a group\'s too) to a new audio track; the original kept, switched off', keys: ['Ctrl+B'], when: () => hasSel() || !!ui.range, run: bounceNew });
+add({ id: 'paste-bounced', name: 'Paste Bounced Audio: what was copied, as it sounds now, as audio at the playhead (or as a new take of the selected take lane)', keys: ['Ctrl+Alt+Shift+V'], when: () => !!ui.clipboard, run: pasteBounce });
 add({ id: 'deactivate', name: 'Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)', keys: ['Ctrl+Alt+0'], run: () => toggleActive() });
 add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Alt+U'], run: () => toggleTakeLanes() });
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
@@ -2708,6 +2776,9 @@ add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'B
 const selectedSlotId = () => { const id = session.open && session.sel.col === 'track' ? L.sessionOf(song.room).scenes[session.sel.scene]?.id : null; return id && L.sessionSlot(song.room, session.sel.lane, id) ? `slot:${session.sel.lane}:${id}` : null; };
 add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip or slot', keys: ['Alt+E'], when: () => hasSel() || !!selectedSlotId(), run: () => openClipEnv(selectedSlotId() || undefined) });
 
+// Automation lanes from the keyboard (autokeys.js): added late, so they win while a lane is focused.
+for (const c of autokeys.commands) add(c);
+
 // The piano roll's own commands, in the palette while it is open (its keys work while it has focus).
 for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, ref: { commands: roll.registry, id: c.id }, when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });
 
@@ -2737,6 +2808,11 @@ function onKey(e) {
   if (clipenv.key(e)) { e.preventDefault(); return; }
   if (session.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
+  // A breakpoint's pending keyboard edit goes into the song before any other command runs.
+  if (ui.autoFocus?.points) {
+    const next = (commands.allByKey.get(keyName(e)) || []).findLast((c) => commands.available(c));
+    if (next && !next.id.startsWith('auto-key-')) autokeys.commit();
+  }
   if (commands.key(e)) e.preventDefault();
 }
 function onKeyUp(e) {
@@ -3129,5 +3205,5 @@ if (benchUi) {
 } else {
   offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
 }
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
 window.ripple.layout = barLayout;
