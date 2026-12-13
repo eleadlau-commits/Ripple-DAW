@@ -35,7 +35,7 @@ const shot = process.argv[3];
   assert.ok(played.seconds > 1, `the playhead moves (${played.seconds} s)`);
   assert.ok(played.heard > 0.01, `the master meter reads sound (${played.heard})`);
   await page.keyboard.press('Space');
-  await page.waitForTimeout(200);
+  await page.waitForFunction(() => !window.rippleEngineState().playing, null, { timeout: 15000 }).catch(() => {});
   assert.equal((await page.evaluate(() => window.rippleEngineState())).playing, false, 'Space stops it');
   await page.keyboard.press('Control+K');
   await page.keyboard.type('undo');

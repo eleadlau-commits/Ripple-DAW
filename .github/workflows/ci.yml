@@ -234,6 +234,9 @@ jobs:
           if (-not $header) { Get-ChildItem -Path $dir -Recurse | Select-Object -First 50 FullName; throw 'common/asio.h not found in the ASIO SDK' }
           $root = $header.Directory.Parent.FullName
           "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # The current SDK's host/asiodrivers.h includes "host/pc/asiolist.h" (from the SDK's
+          # root), which asio-sys 0.4 doesn't put on the include path.
+          "CXXFLAGS=/I$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-workspace-native.exe (release, ASIO)
         run: cargo build --release --bin ripple-workspace-native --features asio
       - name: Frame-time bench, offscreen on DX12 (WARP on the runner; a report, not a gate)
