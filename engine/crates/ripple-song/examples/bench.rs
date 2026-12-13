@@ -120,6 +120,7 @@ fn main() {
     returns_family();
     rec_rows();
     place_family();
+    last_family();
 }
 
 /// The track family (M29 songtracks) in a 500-track song: each a step of its own.
@@ -932,4 +933,112 @@ fn place_family() {
             }
         });
     }
+}
+
+/// The last of the song logic (M31 songlast) in a 500-track song with an EQ and a compressor
+/// on every track and 64 MIDI mappings: each a step of its own, and a live gesture of 1,000
+/// edits that is one step.
+fn last_family() {
+    ripple_song::devices::set_registry(std::rc::Rc::new(
+        ripple_song::devices::simple::Simple::default(),
+    ));
+    let mut s = Song::new_song("Last", NOW, 1);
+    for l in 0..500 {
+        s.apply_json(&format!(
+            r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}","sends":[0.2,0.3]}}}}"#
+        ))
+        .unwrap();
+        s.apply_json(&format!(
+            r#"{{"cmd":"insertDevice","lane":{l},"kind":"eq"}}"#
+        ))
+        .unwrap();
+        s.apply_json(&format!(
+            r#"{{"cmd":"insertDevice","lane":{l},"kind":"comp"}}"#
+        ))
+        .unwrap();
+    }
+    s.apply_json(r#"{"cmd":"addReturn","kind":"delay"}"#)
+        .unwrap();
+    for i in 0..64 {
+        s.apply_json(&format!(
+            r#"{{"cmd":"addMapping","mapping":{{"type":"cc","channel":0,"number":{i},"target":"track:{i}:gain"}}}}"#
+        ))
+        .unwrap();
+    }
+    let run = |s: &mut Song, name: &str, n: usize, f: &dyn Fn(usize) -> String| {
+        let cmds: Vec<_> = (0..n).map(|i| parse(&f(i)).unwrap()).collect();
+        time(name, n, || {
+            for c in &cmds {
+                s.apply(c).unwrap();
+            }
+        });
+    };
+    run(&mut s, "500 tracks: 1,000 MIDI-mapped faders", 1000, &|i| {
+        format!(
+            r#"{{"cmd":"setStaticValue","lane":{},"key":"gain","value":{}}}"#,
+            (i * 7) % 500,
+            0.5 + (i % 10) as f64 / 20.0
+        )
+    });
+    run(
+        &mut s,
+        "500 tracks: 1,000 MIDI-mapped EQ gains",
+        1000,
+        &|i| {
+            format!(
+                r#"{{"cmd":"setStaticValue","lane":{},"key":"eqLow","value":{}}}"#,
+                (i * 7) % 500,
+                (i % 13) as f64 - 6.0
+            )
+        },
+    );
+    run(&mut s, "500 tracks: 1,000 compressor edits", 1000, &|i| {
+        format!(
+            r#"{{"cmd":"setTrackPart","lane":{},"changes":{{"comp":{{"threshold":{}}}}}}}"#,
+            (i * 11) % 500,
+            -((i % 40) as f64)
+        )
+    });
+    run(&mut s, "500 tracks: 200 MIDI mappings added", 200, &|i| {
+        format!(
+            r#"{{"cmd":"addMapping","mapping":{{"type":"cc","channel":1,"number":{},"target":"track:{}:pan"}}}}"#,
+            i % 128,
+            100 + i
+        )
+    });
+    run(&mut s, "500 tracks: 200 Custom Layout edits", 200, &|i| {
+        if i == 0 {
+            r#"{"cmd":"updateRoom","changes":{"surfaceLayouts":[{"id":"sl-b","name":"B"}]}}"#.into()
+        } else {
+            format!(
+                r#"{{"cmd":"updateSurfaceLayout","id":"sl-b","changes":{{"pad":{},"note":{}}}}}"#,
+                i % 64,
+                36 + i % 40
+            )
+        }
+    });
+    let glide: Vec<_> = (0..1000)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"setMaster","changes":{{"crossfader":{}}}}}"#,
+                (i as f64 / 500.0) - 1.0
+            ))
+            .unwrap()
+        })
+        .collect();
+    time(
+        "500 tracks: a 1,000-edit crossfader glide, one step",
+        1000,
+        || {
+            s.begin_step("MIDI");
+            for c in &glide {
+                s.apply(c).unwrap();
+            }
+            s.end_step();
+        },
+    );
+    time("500 tracks: undo and redo the glide", 2, || {
+        s.undo();
+        s.redo();
+    });
 }

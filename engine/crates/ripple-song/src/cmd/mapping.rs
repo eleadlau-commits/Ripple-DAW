@@ -46,8 +46,17 @@ pub fn label(cmd: &str) -> Option<&'static str> {
 /// lite.js MAP_MAX.
 const MAP_MAX: usize = 512;
 const TRANSPORT: [&str; 11] = [
-    "play", "stop", "record", "loop", "metronome", "punchin", "punchout", "boxup", "boxdown",
-    "boxleft", "boxright",
+    "play",
+    "stop",
+    "record",
+    "loop",
+    "metronome",
+    "punchin",
+    "punchout",
+    "boxup",
+    "boxdown",
+    "boxleft",
+    "boxright",
 ];
 const BUTTON_KEYS: [&str; 3] = ["mute", "solo", "arm"];
 const TAKEOVERS: [&str; 3] = ["none", "pickup", "scale"];
@@ -98,18 +107,22 @@ pub fn target_kind(target: &str) -> Option<&'static str> {
             Some(&"gain") | Some(&"crossfader") => Some("continuous"),
             _ => None,
         },
-        "transport" => p
-            .get(1)
-            .filter(|a| TRANSPORT.contains(a))
-            .map(|_| "button"),
+        "transport" => p.get(1).filter(|a| TRANSPORT.contains(a)).map(|_| "button"),
         "scene" => p.get(1).filter(|s| !s.is_empty()).map(|_| "button"),
         "slot" => {
-            let lane = p.get(1).map_or(f64::NAN, |s| to_number(Some(&Value::from(*s))));
+            let lane = p
+                .get(1)
+                .map_or(f64::NAN, |s| to_number(Some(&Value::from(*s))));
             (is_int(lane) && p.get(2).is_some_and(|s| !s.is_empty())).then_some("button")
         }
         "track" => {
-            let lane = p.get(1).map_or(f64::NAN, |s| to_number(Some(&Value::from(*s))));
-            if !is_int(lane) || lane < 0.0 || (lane >= MAX_TRACKS && !is_return_lane(Some(&Value::Num(lane)))) {
+            let lane = p
+                .get(1)
+                .map_or(f64::NAN, |s| to_number(Some(&Value::from(*s))));
+            if !is_int(lane)
+                || lane < 0.0
+                || (lane >= MAX_TRACKS && !is_return_lane(Some(&Value::Num(lane))))
+            {
                 return None;
             }
             let key = p[2.min(p.len())..].join(":");
@@ -138,7 +151,10 @@ pub fn mapping_of(m: &Value) -> Option<Obj> {
     target_kind(target)?;
     let mut out = Obj::new();
     out.insert("type", ty);
-    out.insert("channel", clamp(round(finite(m.get("channel"), -1.0)), -1.0, 15.0));
+    out.insert(
+        "channel",
+        clamp(round(finite(m.get("channel"), -1.0)), -1.0, 15.0),
+    );
     out.insert(
         "number",
         if ty == "bend" {
@@ -178,7 +194,10 @@ pub fn midi_map_of(room: &Obj) -> Vec<Obj> {
 }
 
 fn write_map(tx: &mut Tx, list: Vec<Obj>, now: f64) -> Result<(), Error> {
-    tx.room_put("midiMap", Value::Arr(list.into_iter().map(Value::Obj).collect()))?;
+    tx.room_put(
+        "midiMap",
+        Value::Arr(list.into_iter().map(Value::Obj).collect()),
+    )?;
     tx.touch(now)
 }
 
@@ -234,7 +253,12 @@ pub fn add_mapping(tx: &mut Tx, m: &Value, now: f64) -> Result<Value, Error> {
 
 /// lite.js updateMapping: mapping `i` changed (min, max, channel, takeover...), or taken away
 /// (`changes` null). Returns it, true when taken away, null when there is none.
-pub fn update_mapping(tx: &mut Tx, i: Option<&Value>, changes: Option<&Value>, now: f64) -> Result<Value, Error> {
+pub fn update_mapping(
+    tx: &mut Tx,
+    i: Option<&Value>,
+    changes: Option<&Value>,
+    now: f64,
+) -> Result<Value, Error> {
     let mut list = midi_map_of(tx.room());
     let i = match i {
         Some(Value::Num(i)) if is_int(*i) && *i >= 0.0 && (*i as usize) < list.len() => *i as usize,
@@ -284,9 +308,13 @@ fn mixer_cmd(lane: f64, changes: Obj) -> Option<Obj> {
         return Some(obj![("cmd", "setMaster"), ("changes", changes)]);
     }
     if is_return_lane(Some(&Value::Num(lane))) {
-        return Some(obj![("cmd", "setReturn"), ("index", lane - RETURN_LANE), ("changes", changes)]);
+        return Some(obj![
+            ("cmd", "setReturn"),
+            ("index", lane - RETURN_LANE),
+            ("changes", changes)
+        ]);
     }
-    (is_int(lane) && lane >= 0.0 && lane < MAX_TRACKS)
+    (is_int(lane) && (0.0..MAX_TRACKS).contains(&lane))
         .then(|| obj![("cmd", "setTrack"), ("lane", lane), ("changes", changes)])
 }
 
@@ -310,7 +338,13 @@ fn path_change(d: &Value, path: &str, v: Value) -> Obj {
             Some(Value::Arr(a)) => Value::Arr(
                 a.iter()
                     .enumerate()
-                    .map(|(i, x)| if i.to_string() == *h { inner(Some(x), t, v) } else { x.clone() })
+                    .map(|(i, x)| {
+                        if i.to_string() == *h {
+                            inner(Some(x), t, v)
+                        } else {
+                            x.clone()
+                        }
+                    })
                     .collect(),
             ),
             _ => {
@@ -345,14 +379,22 @@ fn fixed_param(key: &str) -> Option<(&'static str, &'static str)> {
 fn send_index(key: &str) -> Option<usize> {
     let k = key.strip_prefix("send")?;
     let b = k.as_bytes();
-    (b.len() == 1 && (b'A'..=b'H').contains(&b[0]) && crate::autoparams::AUTOMATABLE.iter().any(|a| a.0 == key))
-        .then(|| (b[0] - b'A') as usize)
+    (b.len() == 1
+        && (b'A'..=b'H').contains(&b[0])
+        && crate::autoparams::AUTOMATABLE.iter().any(|a| a.0 == key))
+    .then(|| (b[0] - b'A') as usize)
 }
 
 /// lite.js setStaticValue: track (or return) `lane`'s value of automation key `key` set as its
 /// knob sets it: the fader, pan, a send, a device's setting or a rack's macro. Plug-ins' values
 /// live in the plug-in (null).
-pub fn set_static_value(tx: &mut Tx, lane: f64, key: &str, v: f64, now: f64) -> Result<Value, Error> {
+pub fn set_static_value(
+    tx: &mut Tx,
+    lane: f64,
+    key: &str,
+    v: f64,
+    now: f64,
+) -> Result<Value, Error> {
     let Some((lo, hi)) = range_of(key) else {
         return Ok(Value::Null);
     };
@@ -365,11 +407,22 @@ pub fn set_static_value(tx: &mut Tx, lane: f64, key: &str, v: f64, now: f64) -> 
     if let Some(s) = send_index(key) {
         let reg = Reg::get()?;
         let sends: Vec<Value> = if is_return_lane(Some(&Value::Num(lane))) {
-            match owner::returns(tx, &reg)?.into_iter().nth((lane - RETURN_LANE) as usize) {
-                Some(r) => r.fields.get("sends").and_then(Value::as_arr).cloned().unwrap_or_default(),
+            match owner::returns(tx, &reg)?
+                .into_iter()
+                .nth((lane - RETURN_LANE) as usize)
+            {
+                Some(r) => r
+                    .fields
+                    .get("sends")
+                    .and_then(Value::as_arr)
+                    .cloned()
+                    .unwrap_or_default(),
                 None => return Ok(Value::Null),
             }
-        } else if is_int(lane) && lane >= 0.0 && (lane as usize) < crate::lite::track_count(tx.song()) {
+        } else if is_int(lane)
+            && lane >= 0.0
+            && (lane as usize) < crate::lite::track_count(tx.song())
+        {
             crate::tracks::mixer_field(tx, lane as usize, "sends")
                 .as_arr()
                 .cloned()
@@ -404,7 +457,12 @@ pub fn set_static_value(tx: &mut Tx, lane: f64, key: &str, v: f64, now: f64) -> 
             return crate::command::exec(tx, &c);
         }
         let changes = path_change(&d, field, Value::Num(clamp(v, lo, hi)));
-        let c = obj![("cmd", "setDevice"), ("lane", lane), ("id", id), ("changes", changes)];
+        let c = obj![
+            ("cmd", "setDevice"),
+            ("lane", lane),
+            ("id", id),
+            ("changes", changes)
+        ];
         return crate::command::exec(tx, &c);
     }
     match fixed_param(key) {
@@ -416,16 +474,51 @@ pub fn set_static_value(tx: &mut Tx, lane: f64, key: &str, v: f64, now: f64) -> 
 /// lite.js setTrack `{ [kind]: changes }` for one of [`PARTS`] (setReturn's the same): the
 /// first device of that kind in the chain gets them (as setDevice merges); none, nothing.
 /// Returns what setDevice returns, or null.
-pub fn set_part(tx: &mut Tx, lane: f64, kind: &str, changes: &Obj, _now: f64) -> Result<Value, Error> {
+/// The id of the first top-level device of `kind` in track `lane`'s saved devices, when the
+/// track has a devices list and that device a plain id.
+fn saved_first(tx: &Tx, lane: f64, kind: &str) -> Option<String> {
+    let tracks = tx.room().get("tracks")?.as_arr()?;
+    let t = tracks
+        .iter()
+        .find(|t| t.get("lane").and_then(Value::as_f64) == Some(lane))?;
+    t.get("devices")?
+        .as_arr()?
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some(kind))?
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+}
+
+pub fn set_part(
+    tx: &mut Tx,
+    lane: f64,
+    kind: &str,
+    changes: &Obj,
+    _now: f64,
+) -> Result<Value, Error> {
     if !PARTS.contains(&kind) || lane == MASTER_LANE {
         return Ok(Value::Null);
     }
-    let reg = Reg::get()?;
-    let Some(o) = owner::read(tx, &reg, lane)? else {
-        return Ok(Value::Null);
-    };
-    let Some(id) = o.devices.iter().find(|d| kind_of(d) == kind).map(|d| id_of(d).to_string()) else {
-        return Ok(Value::Null);
+    // A track's saved devices name it as they are (the first of the kind, its id kept), so a
+    // long song is not read whole for it; otherwise (a return, an older track) as ownerOf has it.
+    let saved =
+        (is_int(lane) && lane >= 0.0 && (lane as usize) < crate::lite::track_count(tx.song()))
+            .then(|| saved_first(tx, lane, kind))
+            .flatten();
+    let id = match saved {
+        Some(id) => id,
+        None => {
+            let reg = Reg::get()?;
+            let Some(o) = owner::read(tx, &reg, lane)? else {
+                return Ok(Value::Null);
+            };
+            match o.devices.iter().find(|d| kind_of(d) == kind) {
+                Some(d) => id_of(d).to_string(),
+                None => return Ok(Value::Null),
+            }
+        }
     };
     let c = obj![
         ("cmd", "setDevice"),
@@ -450,11 +543,17 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         }
         "setTrackPart" => {
             let lane = c.get("lane").and_then(Value::as_f64).unwrap_or(f64::NAN);
-            let changes = c.get("changes").and_then(Value::as_obj).cloned().unwrap_or_default();
+            let changes = c
+                .get("changes")
+                .and_then(Value::as_obj)
+                .cloned()
+                .unwrap_or_default();
             let mut out = Value::Null;
             for (k, v) in changes.iter() {
                 if !PARTS.contains(&k.as_str()) {
-                    return err(format!("setTrackPart takes a built-in device's fields, not {k:?}"));
+                    return err(format!(
+                        "setTrackPart takes a built-in device's fields, not {k:?}"
+                    ));
                 }
                 let Value::Obj(ch) = v else { continue };
                 let r = set_part(tx, lane, k, ch, now)?;

@@ -76,7 +76,10 @@ pub fn set_draft(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let f = obj![
         ("media", media.cloned().unwrap_or_default()),
         ("mime", mime),
-        ("seconds", crate::js::max(0.0, finite(c.get("seconds"), 0.0))),
+        (
+            "seconds",
+            crate::js::max(0.0, finite(c.get("seconds"), 0.0))
+        ),
         ("name", slice16(&name, 120))
     ];
     tx.room_put("finished", f)?;
@@ -150,7 +153,11 @@ pub fn ara_archives_of(list: Option<&Value>) -> Vec<Value> {
         _ => String::new(),
     };
     let mut out: Vec<Value> = Vec::new();
-    for a in list.and_then(Value::as_arr).map(Vec::as_slice).unwrap_or(&[]) {
+    for a in list
+        .and_then(Value::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
         let factory = s(a.get("factory"), 200);
         let file = s(a.get("file"), 200);
         let climbs = file.contains('/') || file.contains('\\') || file == "." || file == "..";
@@ -273,8 +280,11 @@ pub fn add_layout(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let id = tx.new_id("sl", now);
     let name = c.get("name").cloned().unwrap_or(Value::from("Custom"));
     let pads = c.get("pads").cloned().unwrap_or(Value::Arr(Vec::new()));
-    let Some(made) = surface_layout_of(&Value::Obj(obj![("id", id), ("name", name), ("pads", pads)]))
-    else {
+    let Some(made) = surface_layout_of(&Value::Obj(obj![
+        ("id", id),
+        ("name", name),
+        ("pads", pads)
+    ])) else {
         return Ok(Value::Null);
     };
     list.push(made.clone());
@@ -283,7 +293,12 @@ pub fn add_layout(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
 }
 
 /// surface.js updateSurfaceLayout: its name, all its pads, or one pad (`{pad, note}`).
-pub fn update_layout(tx: &mut Tx, id: Option<&Value>, changes: &Obj, now: f64) -> Result<Value, Error> {
+pub fn update_layout(
+    tx: &mut Tx,
+    id: Option<&Value>,
+    changes: &Obj,
+    now: f64,
+) -> Result<Value, Error> {
     let mut list = surface_layouts_of(tx.room());
     let Some(i) = list.iter().position(|l| l.get("id") == id) else {
         return Ok(Value::Null);
@@ -298,7 +313,11 @@ pub fn update_layout(tx: &mut Tx, id: Option<&Value>, changes: &Obj, now: f64) -
     if let Some(Value::Num(p)) = changes.get("pad") {
         if p.fract() == 0.0 && *p >= 0.0 && (*p as usize) < SURFACE_PADS {
             let p = *p as usize;
-            let mut pads = l.get("pads").and_then(Value::as_arr).cloned().unwrap_or_default();
+            let mut pads = l
+                .get("pads")
+                .and_then(Value::as_arr)
+                .cloned()
+                .unwrap_or_default();
             while pads.len() <= p {
                 pads.push(Value::Null);
             }
@@ -359,7 +378,11 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         }
         "addSurfaceLayout" => add_layout(tx, c, now),
         "updateSurfaceLayout" => {
-            let changes = c.get("changes").and_then(Value::as_obj).cloned().unwrap_or_default();
+            let changes = c
+                .get("changes")
+                .and_then(Value::as_obj)
+                .cloned()
+                .unwrap_or_default();
             update_layout(tx, c.get("id"), &changes, now)
         }
         "removeSurfaceLayout" => remove_layout(tx, c.get("id"), now),

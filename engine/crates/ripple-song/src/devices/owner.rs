@@ -511,9 +511,12 @@ pub fn automation_of(reg: &Reg, saved: &Obj, devices: &[Value]) -> Obj {
 /// The song's tracks' stored entries by lane (the first of each).
 fn stored_tracks<'t>(tx: &'t Tx) -> Vec<(usize, f64, &'t Obj)> {
     let mut out: Vec<(usize, f64, &Obj)> = Vec::new();
+    // The first entry for each lane (a set of lanes seen, -0 read as 0, so a long song is not
+    // a compare of every pair).
+    let mut seen = std::collections::HashSet::new();
     for (i, t) in arr(tx.room().get("tracks")).iter().enumerate() {
         if let (Some(l), Value::Obj(o)) = (is_int(t.get("lane")), t) {
-            if !out.iter().any(|x| x.1 == l) {
+            if seen.insert((l + 0.0).to_bits()) {
                 out.push((i, l, o));
             }
         }

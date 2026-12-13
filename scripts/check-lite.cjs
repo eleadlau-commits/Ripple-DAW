@@ -32,6 +32,16 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
 (async () => {
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  // Strict: the page's copy of the song is a read-only mirror of Rust's, so an edit that is not
+  // a command throws (app/web/lite/songstore.js). RIPPLE_SONG_STRICT=0 runs without the guard.
+  if (process.env.RIPPLE_SONG_STRICT !== '0') {
+    const newContext = browser.newContext.bind(browser);
+    browser.newContext = async (...a) => {
+      const c = await newContext(...a);
+      await c.addInitScript(() => { globalThis.RIPPLE_SONG_STRICT = true; });
+      return c;
+    };
+  }
   // A context of its own, so a second page shares its storage (autosave and recovery).
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
   const page = await ctx.newPage();
