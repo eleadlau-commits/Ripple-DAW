@@ -1,0 +1,21 @@
+[package]
+name = "ripple-ui-proto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Prototype: the arrangement view of a 500-track song drawn natively in Rust (egui and iced, both on wgpu), with a scripted run that measures frame time and memory. Not part of the app."
+
+# Its own workspace, so the engine's workspace (and its CI) never builds the UI toolkits.
+[workspace]
+
+[dependencies]
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "accesskit"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "canvas", "crisp", "x11", "wayland", "thread-pool"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Foundation"] }
+
+[profile.release]
+opt-level = 3
+debug = false

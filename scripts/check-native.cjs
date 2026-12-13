@@ -703,7 +703,9 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
       await page.waitForFunction((l) => !!ripple.song.tracks()[l].frozen, lane, { timeout: 15000 });
       assert.equal(await page.evaluate(() => window.__render.realtime), true);
-      assert.ok(await page.evaluate(() => !document.querySelector('.hw-render')), 'the panel goes');
+      // The panel closes once the freeze's promise settles, a moment after the track shows
+      // frozen (the song's change lands first).
+      await page.waitForFunction(() => !document.querySelector('.hw-render'), null, { timeout: 2000 }).catch(() => assert.fail('the panel goes'));
       await page.evaluate((l) => ripple.freezing.unfreeze(l), lane);
       await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen, lane, { timeout: 10000 });
       // Export says so before it starts, and renders in real time; Cancel there stops it too.
