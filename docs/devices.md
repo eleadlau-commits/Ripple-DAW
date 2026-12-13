@@ -102,7 +102,7 @@ Then one line in `src/kinds.rs`:
 - **Options on the kind**: `.bench(what, floats)` gives it a row in the bench and in the speed
   gate; `.modulator()` makes its unit's value drive its mappings like a rack macro (see
   `modulators.rs`); `.memory(Memory { key, make })` for buffers that follow its settings (a
-  Hybrid Reverb's impulse response: `fx2::HYBRID_MEMORY`).
+  Hybrid Reverb's impulse response: `kinds::hybrid::MEMORY`).
 - **A MIDI effect**: `Role::Midi`, and implement `Unit::midi` (events in place, in time order,
   with `spare`/`scratch` already sized), `midi_active`, `midi_busy`, `midi_reset`.
   A MIDI effect can be a modulator too (`.modulator()`, and `modulator: true` on the page's
@@ -507,8 +507,10 @@ code 46) lists what reaches it.
 ## Not yet
 
 - The fixed devices of the old chain (`eq`, `comp`, `saturator`, `gate`, `utility`, and the
-  round-one effects) keep their cards in `devices.js` and their kinds in `core/lite.js`; the
-  engine's are in `units.rs`. They can move to modules of their own one by one, as Auto Pan did.
+  round-one effects) keep their cards in `devices.js` and their kinds in `core/lite.js`. Their
+  engine sides are files of their own since M28 (`kinds/eq.rs` .. `kinds/redux.rs`, with the
+  MIDI effects `kinds/midi_*.rs`, the racks, the modulators and the instruments' parameters'
+  holders); the page's can move to modules of their own one by one, as Auto Pan's did.
 - The cards of the instruments made before the registry (Synth to Tension) stay in
   `app/web/lite/` (`devices.js` `INSTRUMENT_CARDS` names each by its key); a new instrument brings
   its card in its module.

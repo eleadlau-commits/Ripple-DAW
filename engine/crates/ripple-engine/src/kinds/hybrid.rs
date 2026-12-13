@@ -19,11 +19,118 @@
 //! the kind, decay, size or damping makes a new one. Pre-delay, the blend, the wet EQ, width and
 //! mix change at once.
 
+use crate::chain::{Ctx, KindInfo, Memory, Role, Unit};
 use crate::convolution::{Convolver, HOP};
 use crate::fx::{db_to_gain, Biquad, Coefs, Reverb, ReverbSettings};
 use crate::fx2::Noise;
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::interp::ring_for;
+use ripple_dsp::smooth::one_pole_at;
+use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 21;
+/// How many numbers its settings take.
+pub const FLOATS: usize = HYBRID_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]). Its impulse response follows its
+/// settings ([`MEMORY`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "hybrid", FLOATS, Role::Audio, |m| {
+    Box::new(HybridUnit(Hybrid::at_rate(m.sample_rate)))
+})
+.memory(MEMORY)];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// A Hybrid Reverb's impulse response follows its settings: [`crate::chain::memory_key`] says
+/// when new settings need new buffers, [`crate::chain::memory`] makes them
+/// ([`crate::Controller::send`] sends them by [`crate::Command::SetDeviceMemory`]). They are made
+/// at the engine's rate ([`Memory::make`] takes no rate; [`HybridMemory::new_at`] makes them at
+/// any other).
+pub const MEMORY: Memory = Memory {
+    key: memory_key,
+    make: memory,
+};
+
+/// Hybrid Reverb: its impulse response and reverbs come with [`MEMORY`].
+#[derive(Default)]
+pub struct HybridUnit(Hybrid);
+
+impl Unit for HybridUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = HybridSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
+        self.0.process(l, r);
+    }
+    fn tail(&self, _frames_per_beat: f64) -> u64 {
+        self.0.tail()
+    }
+    fn give(&mut self, m: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        match m.downcast::<HybridMemory>() {
+            Ok(h) => self.0.give(h).map(|old| old as Box<dyn Any + Send>),
+            Err(m) => Some(m),
+        }
+    }
+}
+
+/// The numbers the kind reads for these settings (the inverse of `from_floats`).
+pub fn hybrid_floats(s: &HybridSettings) -> [f32; FLOATS] {
+    [
+        s.on as u32 as f32,
+        s.kind as u32 as f32,
+        s.decay,
+        s.size,
+        s.damp,
+        s.predelay_ms,
+        s.width,
+        s.low_cut,
+        s.high_cut,
+        s.blend,
+        s.mix,
+        s.output_db,
+    ]
+}
+
+/// What a Hybrid Reverb with these numbers has its buffers made for: new buffers are needed
+/// when it changes.
+fn memory_key(v: &[f32]) -> Option<u64> {
+    let s = HybridSettings::from_floats(&crate::chain::clean::<FLOATS>(v))?;
+    // A user response doesn't follow the settings: only leaving it (or coming to it) renews.
+    if s.kind == IrKind::User {
+        return Some(IrKind::User as u64);
+    }
+    let k = IrKey::of(&s);
+    let mut h = k.kind as u64;
+    for x in [k.decay, k.size, k.damp] {
+        h = h.wrapping_mul(0x0100_0000_01b3) ^ x.to_bits() as u64;
+    }
+    Some(h)
+}
+
+/// Spreads the convolvers' big transforms over the blocks: each new one starts a step on.
+static STAGGER: AtomicUsize = AtomicUsize::new(0);
+
+/// The buffers a Hybrid Reverb needs for these numbers (made here: allocates).
+fn memory(v: &[f32]) -> Option<Box<dyn Any + Send>> {
+    let s = HybridSettings::from_floats(&crate::chain::clean::<FLOATS>(v))?;
+    let stagger = STAGGER.fetch_add(1, Ordering::Relaxed);
+    if s.kind == IrKind::User {
+        return Some(Box::new(HybridMemory::silent(stagger)));
+    }
+    Some(Box::new(HybridMemory::new(&IrKey::of(&s), stagger)))
+}
+
+// ---- The DSP ----
+
+/// The standard rate, for the tests.
+#[cfg(test)]
 const FS: f32 = SAMPLE_RATE as f32;
 pub const HYBRID_FLOATS: usize = 12;
 /// The longest response, seconds.
@@ -163,8 +270,13 @@ impl IrKey {
 
 /// The impulse responses (left, right) for a key, with nothing in the first [`HOP`] frames
 /// (the convolver's latency is taken off them: see [`HybridMemory`]). Their energy is
-/// normalised, so every kind and decay sounds about as loud.
+/// normalised, so every kind and decay sounds about as loud. At the standard rate.
 pub fn impulse_response(key: &IrKey) -> (Vec<f32>, Vec<f32>) {
+    impulse_response_at(key, SAMPLE_RATE as f32)
+}
+
+/// [`impulse_response`] at sample rate `fs`.
+pub fn impulse_response_at(key: &IrKey, fs: f32) -> (Vec<f32>, Vec<f32>) {
     let rt = key.decay.clamp(0.2, IR_MAX_S);
     let gated = key.kind == IrKind::Gated;
     let seconds = if gated {
@@ -172,7 +284,7 @@ pub fn impulse_response(key: &IrKey) -> (Vec<f32>, Vec<f32>) {
     } else {
         (rt * 1.05).min(IR_MAX_S)
     };
-    let len = (seconds * FS) as usize + HOP;
+    let len = (seconds * fs) as usize + HOP;
     let (taps, span, er_level, attack, tilt) = key.kind.shape();
     let rt_low = rt * 1.15;
     let rt_high = rt * (1.0 - 0.8 * key.damp.clamp(0.0, 1.0)).max(0.08);
@@ -184,19 +296,19 @@ pub fn impulse_response(key: &IrKey) -> (Vec<f32>, Vec<f32>) {
                 ^ (key.kind as u32).wrapping_mul(0x85eb_ca6b),
         );
         // The late tail: three bands of noise, each decaying at its own rate.
-        let (a_lo, a_hi) = (crate::fx2::one_pole(400.0), crate::fx2::one_pole(2500.0));
+        let (a_lo, a_hi) = (one_pole_at(400.0, fs), one_pole_at(2500.0, fs));
         let (mut lo, mut hi_lp) = (0.0f32, 0.0f32);
-        let k = |rt: f32| -6.907_755 / (rt * FS); // ln(1e-3) per frame
+        let k = |rt: f32| -6.907_755 / (rt * fs); // ln(1e-3) per frame
         let (k_lo, k_mid, k_hi) = (k(rt_low), k(rt), k(rt_high));
-        let start = HOP + (0.002 * FS) as usize;
-        let hold = (seconds * 0.85 * FS) as usize;
+        let start = HOP + (0.002 * fs) as usize;
+        let hold = (seconds * 0.85 * fs) as usize;
         // The decays as running products (f64, so a whole response drifts by far less than
         // f32's precision), not an `exp` per band per frame: on the web the response is made
         // in the audio worklet, between blocks.
         let step = |kk: f32| if gated { 1.0 } else { (kk as f64).exp() };
         let (s_lo, s_mid, s_hi) = (step(k_lo), step(k_mid), step(k_hi));
-        let s_attack = (-1.0 / (attack as f64 * FS as f64)).exp();
-        let s_gate = (-1.0 / (0.004 * FS as f64)).exp();
+        let s_attack = (-1.0 / (attack as f64 * fs as f64)).exp();
+        let s_gate = (-1.0 / (0.004 * fs as f64)).exp();
         let (mut e_lo, mut e_mid, mut e_hi, mut e_attack) = (1.0f64, 1.0, 1.0, 1.0);
         let mut e_gate = s_gate;
         for (i, v) in h.iter_mut().enumerate().skip(start) {
@@ -229,7 +341,7 @@ pub fn impulse_response(key: &IrKey) -> (Vec<f32>, Vec<f32>) {
         for j in 0..taps {
             let r = 0.5 + 0.5 * noise.sample();
             let at =
-                HOP + (0.003 * FS) as usize + ((j as f32 + r) / taps as f32 * span * FS) as usize;
+                HOP + (0.003 * fs) as usize + ((j as f32 + r) / taps as f32 * span * fs) as usize;
             if at + 2 < len {
                 let sign = if noise.sample() > 0.0 { 1.0 } else { -1.0 };
                 // A little smeared (absorption), not a single sample.
@@ -358,12 +470,19 @@ pub struct HybridMemory {
 impl HybridMemory {
     /// For this response; `stagger` (the track's index) spreads the convolver's big transforms.
     pub fn new(key: &IrKey, stagger: usize) -> Self {
-        let (l, r) = impulse_response(key);
+        Self::new_at(key, stagger, SAMPLE_RATE as f32)
+    }
+
+    /// [`HybridMemory::new`] at sample rate `fs` (the algorithmic reverb, still
+    /// [`crate::fx::Reverb`], at the standard rate).
+    pub fn new_at(key: &IrKey, stagger: usize, fs: f32) -> Self {
+        let (l, r) = impulse_response_at(key, fs);
+        let pre = ring_for(PRE, fs);
         // The convolver is a hop late; the response has nothing in its first hop, so starting
         // it a hop in puts every reflection back on time.
         Self {
             conv: Convolver::new(&l[HOP..], &r[HOP..], stagger),
-            pre: [vec![0.0; PRE], vec![0.0; PRE]],
+            pre: [vec![0.0; pre], vec![0.0; pre]],
             verb: Reverb::new(),
             early: 0,
         }
@@ -374,11 +493,17 @@ impl HybridMemory {
     /// It sounds a hop ([`HOP`], 2.7 ms) late unless the pre-delay is at least that long (the
     /// pre-delay is shortened by a hop to make up for it).
     pub fn user(left: &[f32], right: &[f32], stagger: usize) -> Self {
+        Self::user_at(left, right, stagger, SAMPLE_RATE as f32)
+    }
+
+    /// [`HybridMemory::user`] for a device at sample rate `fs` (the response in frames at `fs`).
+    pub fn user_at(left: &[f32], right: &[f32], stagger: usize, fs: f32) -> Self {
         let n = left
             .len()
             .min(right.len())
-            .min((IR_MAX_S * FS) as usize)
+            .min((IR_MAX_S * fs) as usize)
             .max(1);
+        let pre = ring_for(PRE, fs);
         let (mut l, mut r) = (
             left[..n.min(left.len())].to_vec(),
             right[..n.min(right.len())].to_vec(),
@@ -402,7 +527,7 @@ impl HybridMemory {
         }
         Self {
             conv: Convolver::new(&l, &r, stagger),
-            pre: [vec![0.0; PRE], vec![0.0; PRE]],
+            pre: [vec![0.0; pre], vec![0.0; pre]],
             verb: Reverb::new(),
             early: HOP,
         }
@@ -418,8 +543,10 @@ impl HybridMemory {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Hybrid {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: HybridSettings,
     mem: Option<Box<HybridMemory>>,
     pos: usize,
@@ -427,7 +554,25 @@ pub struct Hybrid {
     gains: [f32; 4],
 }
 
+impl Default for Hybrid {
+    fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
 impl Hybrid {
+    /// A Hybrid Reverb for sample rate `fs` (its buffers come with [`Hybrid::give`]).
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            s: HybridSettings::default(),
+            mem: None,
+            pos: 0,
+            eq: Default::default(),
+            gains: [0.0; 4],
+        }
+    }
+
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -457,8 +602,9 @@ impl Hybrid {
             self.gains = Self::gains(s);
         }
         self.s = *s;
-        self.eq[0].set(Coefs::high_pass(s.low_cut));
-        self.eq[1].set(Coefs::low_pass(s.high_cut));
+        let fs = self.fs as f64;
+        self.eq[0].set(Coefs::high_pass_at(s.low_cut, fs));
+        self.eq[1].set(Coefs::low_pass_at(s.high_cut, fs));
         if let Some(m) = &mut self.mem {
             m.verb.set(&Self::verb_settings(s));
         }
@@ -476,7 +622,7 @@ impl Hybrid {
     pub fn tail(&self) -> u64 {
         match &self.mem {
             Some(m) if self.s.on && self.s.mix > 0.0 => {
-                let pre = (self.s.predelay_ms * 0.001 * FS) as u64;
+                let pre = (self.s.predelay_ms * 0.001 * self.fs) as u64;
                 let algo = if self.s.blend > 0.0 { m.verb.tail() } else { 0 };
                 (m.ir_len() as u64 + HOP as u64 + pre).max(algo)
             }
@@ -493,23 +639,24 @@ impl Hybrid {
         let n = left.len();
         let to = Self::gains(&s);
         let from = self.gains;
-        let pre = ((s.predelay_ms * 0.001 * FS) as usize)
+        let ring = m.pre[0].len();
+        let pre = ((s.predelay_ms * 0.001 * self.fs) as usize)
             .saturating_sub(m.early)
-            .min(PRE - 1);
+            .min(ring - 1);
         let mut i0 = 0;
         while i0 < n {
             let len = (n - i0).min(CHUNK);
             let mut cl = [0.0f32; CHUNK];
             let mut cr = [0.0f32; CHUNK];
             for i in 0..len {
-                let p = (self.pos + i) & (PRE - 1);
+                let p = (self.pos + i) & (ring - 1);
                 m.pre[0][p] = left[i0 + i];
                 m.pre[1][p] = right[i0 + i];
-                let q = (p + PRE - pre) & (PRE - 1);
+                let q = (p + ring - pre) & (ring - 1);
                 cl[i] = m.pre[0][q];
                 cr[i] = m.pre[1][q];
             }
-            self.pos = (self.pos + len) & (PRE - 1);
+            self.pos = (self.pos + len) & (ring - 1);
             let (mut al, mut ar) = (cl, cr);
             let conv_on = from[0] > 0.0 || to[0] > 0.0;
             let algo_on = from[1] > 0.0 || to[1] > 0.0;
@@ -730,5 +877,48 @@ mod tests {
         let mut r = l.clone();
         h2.process(&mut l, &mut r);
         assert!(l.iter().all(|v| v.abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_hybrid_needs_new_buffers_only_when_its_response_changes() {
+        let mut v = [0.0f32; FLOATS];
+        v[0] = 1.0;
+        v[2] = 2.5; // decay
+        v[3] = 0.6; // size
+        let a = crate::chain::memory_key(CODE, &v).unwrap();
+        v[10] = 0.2; // mix: not part of the response
+        assert_eq!(crate::chain::memory_key(CODE, &v), Some(a));
+        v[2] = 1.0;
+        assert_ne!(crate::chain::memory_key(CODE, &v), Some(a));
+        assert_eq!(crate::chain::memory_key(crate::kinds::echo::CODE, &v), None);
+        assert!(crate::chain::memory(CODE, &v).is_some());
+        assert!(crate::chain::memory(crate::kinds::roar::CODE, &v).is_none());
+    }
+
+    #[test]
+    fn a_hybrid_takes_its_buffers_and_gives_others_back() {
+        let mut u = HybridUnit::default();
+        let mut v = [0.0f32; FLOATS];
+        v[0] = 1.0;
+        v[2] = 1.0;
+        v[10] = 1.0;
+        u.set(&v);
+        assert!(u.give(Box::new(5u32)).is_some(), "not its buffers");
+        assert!(u.give(crate::chain::memory(CODE, &v).unwrap()).is_none());
+        assert!(
+            u.give(crate::chain::memory(CODE, &v).unwrap()).is_some(),
+            "the old ones back"
+        );
+        assert!(u.tail(24_000.0) > 0);
+    }
+
+    #[test]
+    fn the_numbers_come_back_as_its_settings() {
+        let h = HybridSettings {
+            on: true,
+            kind: IrKind::Plate,
+            ..Default::default()
+        };
+        assert_eq!(HybridSettings::from_floats(&hybrid_floats(&h)), Some(h));
     }
 }

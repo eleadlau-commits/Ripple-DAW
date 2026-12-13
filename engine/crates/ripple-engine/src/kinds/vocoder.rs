@@ -27,11 +27,107 @@
 //! The bands are kept as arrays side by side (one array per coefficient and state), so the
 //! compiler runs several bands per instruction.
 
+use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::db_to_gain;
-use crate::fx2::{flush, note_hz, one_pole, Noise};
+use crate::fx2::{flush, note_hz, Noise};
+use crate::instrument::InstrumentInfo;
+use crate::kinds::auto_shift::PitchTracker;
 use crate::SAMPLE_RATE;
+use ripple_dsp::smooth::one_pole_at;
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 20;
+/// How many numbers it reads: its settings, then the track sidechain it hears as its external
+/// carrier (`1 +` its index below [`crate::routing::SIDECHAINS`], 0 none), as a compressor or
+/// gate names its key ([`crate::chain::key_at`]).
+pub const FLOATS: usize = VOCODER_FLOATS + 1;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "vocoder", FLOATS, Role::Audio, |m| {
+    Box::new(VocoderUnit::at_rate(m.sample_rate))
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// What it rings on for, seconds.
+const SHORT_TAIL_S: f32 = 0.5;
+
+/// Vocoder: its settings, then the track sidechain it hears when its carrier is external.
+#[derive(Default)]
+pub struct VocoderUnit {
+    voc: Vocoder,
+    key: Option<usize>,
+}
+
+impl VocoderUnit {
+    /// One at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            voc: Vocoder::at_rate(fs),
+            key: None,
+        }
+    }
+}
+
+/// The sidechain a Vocoder's numbers name as its carrier, if any.
+pub fn carrier_key(v: &[f32]) -> Option<usize> {
+    crate::chain::key_at(v, VOCODER_FLOATS)
+}
+
+impl Unit for VocoderUnit {
+    fn set(&mut self, v: &[f32]) {
+        let v = crate::chain::clean::<FLOATS>(v);
+        if let Some(s) = VocoderSettings::from_floats(&v) {
+            self.voc.set(&s);
+        }
+        self.key = carrier_key(&v);
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        let key = ctx.key(self.key);
+        self.voc.process(l, r, key);
+    }
+    fn tail(&self, _frames_per_beat: f64) -> u64 {
+        if self.voc.on() {
+            (SHORT_TAIL_S * self.voc.fs) as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// A Vocoder's numbers: its settings, then the sidechain it hears as its carrier (`None`: 0).
+pub fn vocoder_floats(s: &VocoderSettings, key: Option<usize>) -> [f32; FLOATS] {
+    [
+        s.on as u32 as f32,
+        s.carrier as u32 as f32,
+        s.bands as f32,
+        s.low,
+        s.high,
+        s.bw,
+        s.formant,
+        s.attack_ms,
+        s.release_ms,
+        s.pitch,
+        s.unvoiced,
+        s.depth,
+        s.mix,
+        s.output_db,
+        s.sensitivity,
+        s.track_low,
+        s.track_high,
+        s.enhance as u32 as f32,
+        key.map_or(0.0, |k| (k + 1) as f32),
+    ]
+}
+
+// ---- The DSP ----
+
+/// The standard rate, for the tests.
+#[cfg(test)]
 const FS: f32 = SAMPLE_RATE as f32;
+
 pub const VOCODER_FLOATS: usize = 18;
 pub const MAX_BANDS: usize = 40;
 
@@ -152,9 +248,15 @@ pub fn band_q(octaves: f32) -> f32 {
     1.0 / (2.0 * (std::f32::consts::LN_2 / 2.0 * octaves.max(0.01)).sinh())
 }
 
-/// A band pass's coefficients (b0, a1, a2; b1 is 0 and b2 is -b0), normalised by a0.
+/// A band pass's coefficients (b0, a1, a2; b1 is 0 and b2 is -b0), normalised by a0, at the
+/// standard rate.
 pub fn band_pass(freq: f32, q: f32) -> (f32, f32, f32) {
-    let w = std::f32::consts::TAU * freq.clamp(10.0, 0.45 * FS) / FS;
+    band_pass_at(freq, q, SAMPLE_RATE as f32)
+}
+
+/// [`band_pass`] at sample rate `fs`.
+pub fn band_pass_at(freq: f32, q: f32, fs: f32) -> (f32, f32, f32) {
+    let w = std::f32::consts::TAU * freq.clamp(10.0, 0.45 * fs) / fs;
     let alpha = w.sin() / (2.0 * q);
     let a0 = 1.0 + alpha;
     (alpha / a0, -2.0 * w.cos() / a0, (1.0 - alpha) / a0)
@@ -195,8 +297,8 @@ impl Default for Bank {
 }
 
 impl Bank {
-    fn tune(&mut self, k: usize, freq: f32, q: f32) {
-        let (b0, a1, a2) = band_pass(freq, q);
+    fn tune(&mut self, k: usize, freq: f32, q: f32, fs: f32) {
+        let (b0, a1, a2) = band_pass_at(freq, q, fs);
         self.b0[k] = b0;
         self.a1[k] = a1;
         self.a2[k] = a2;
@@ -222,11 +324,13 @@ impl Bank {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Vocoder {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: VocoderSettings,
     /// The modulator's pitch, for the tracking carrier, and the saw's step now.
-    tracker: crate::kinds::auto_shift::PitchTracker,
+    tracker: PitchTracker,
     track_step: f32,
     /// The carrier's own band levels (Enhance).
     c_env: crate::fx2::Floats<MAX_BANDS>,
@@ -260,7 +364,37 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
     }
 }
 
+impl Default for Vocoder {
+    fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
 impl Vocoder {
+    /// A Vocoder for sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            s: VocoderSettings::default(),
+            tracker: PitchTracker::at_rate(fs),
+            track_step: 0.0,
+            c_env: Default::default(),
+            full_env: 0.0,
+            share: 0.0,
+            modulator: Bank::default(),
+            carrier: Default::default(),
+            env: Default::default(),
+            att: 0.0,
+            rel: 0.0,
+            noise: Noise::default(),
+            saw: 0.0,
+            hi_lp: 0.0,
+            hi_env: 0.0,
+            gains: [0.0; 2],
+            makeup: 0.0,
+        }
+    }
+
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -273,7 +407,7 @@ impl Vocoder {
     pub fn set(&mut self, s: &VocoderSettings) {
         if s.on && !self.s.on {
             let noise = self.noise;
-            *self = Vocoder::default();
+            *self = Vocoder::at_rate(self.fs);
             self.noise = noise;
             self.gains = Self::gains(s);
         }
@@ -282,15 +416,16 @@ impl Vocoder {
         let spacing = (s.high.max(s.low * 2.0) / s.low).log2() / (n - 1) as f32;
         let q = band_q(spacing * s.bw);
         let shift = (s.formant / 12.0).exp2();
+        let fs = self.fs;
         for k in 0..n {
             let f = band_freq(s.low, s.high, n, k);
-            self.modulator.tune(k as usize, f, q);
+            self.modulator.tune(k as usize, f, q, fs);
             for c in &mut self.carrier {
-                c.tune(k as usize, f * shift, q);
+                c.tune(k as usize, f * shift, q, fs);
             }
         }
-        self.att = one_pole(1000.0 / (std::f32::consts::TAU * s.attack_ms));
-        self.rel = one_pole(1000.0 / (std::f32::consts::TAU * s.release_ms));
+        self.att = one_pole_at(1000.0 / (std::f32::consts::TAU * s.attack_ms), fs);
+        self.rel = one_pole_at(1000.0 / (std::f32::consts::TAU * s.release_ms), fs);
         // A band's level against a full-band carrier's: narrower bands pass less, so make up
         // for the bandwidth each one covers.
         self.makeup = 2.0 * (1.0 / (spacing * s.bw).max(0.05)).sqrt().min(6.0);
@@ -331,11 +466,12 @@ impl Vocoder {
             (Carrier::External, None) => Carrier::Noise,
             (c, _) => c,
         };
-        let mut saw_step = note_hz(s.pitch) / FS;
+        let fs = self.fs;
+        let mut saw_step = note_hz(s.pitch) / fs;
         if self.track_step == 0.0 {
-            self.track_step = (s.track_low * 2.0).min(s.track_high) / FS;
+            self.track_step = (s.track_low * 2.0).min(s.track_high) / fs;
         }
-        let a_hi = one_pole(4000.0);
+        let a_hi = one_pole_at(4000.0, fs);
         // How unvoiced, from the followers' levels: once a block (they move over milliseconds),
         // glided across it.
         let share_from = self.share;
@@ -352,7 +488,7 @@ impl Vocoder {
             if carrier == Carrier::Tracking {
                 if self.tracker.push(m) {
                     if let Some(hz) = self.tracker.pitch() {
-                        self.track_step = hz / FS;
+                        self.track_step = hz / fs;
                     }
                 }
                 saw_step = self.track_step;
@@ -643,5 +779,33 @@ mod tests {
         let plain = run(s, &m, Some(&key));
         let even = run(VocoderSettings { enhance: true, ..s }, &m, Some(&key));
         assert!(energy(&even[12_000..], 4000.0) > 10.0 * energy(&plain[12_000..], 4000.0));
+    }
+
+    #[test]
+    fn the_numbers_come_back_as_its_settings() {
+        let v = VocoderSettings {
+            on: true,
+            carrier: Carrier::External,
+            bands: 32,
+            ..Default::default()
+        };
+        let f = vocoder_floats(&v, Some(1));
+        assert_eq!(VocoderSettings::from_floats(&f), Some(v));
+        assert_eq!(carrier_key(&f), Some(1));
+    }
+
+    #[test]
+    fn carrier_numbers_past_the_sidechains_name_none() {
+        let at = |x: f32| {
+            let mut v = [0.0; FLOATS];
+            v[VOCODER_FLOATS] = x;
+            carrier_key(&v)
+        };
+        assert_eq!(at(-1.0), None);
+        assert_eq!(at(0.0), None);
+        assert_eq!(at(1.0), Some(0));
+        assert_eq!(at(crate::routing::SIDECHAINS as f32), Some(3));
+        assert_eq!(at(crate::routing::SIDECHAINS as f32 + 1.0), None);
+        assert_eq!(at(f32::NAN), None);
     }
 }

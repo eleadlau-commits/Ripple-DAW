@@ -16,12 +16,53 @@
 //! click. The band-pass is the zero-delay-feedback state-variable filter
 //! ([`crate::effects::Svf`]).
 
-use crate::effects::{svf_g, svf_k, Clock, FilterKind, Svf, SvfCoefs};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
+use crate::effects::{svf_k, Clock, FilterKind, Svf, SvfCoefs};
 use crate::fx::db_to_gain;
 use crate::fx2::Noise;
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::interp::{ring_for, scale_frames};
+use ripple_dsp::svf::svf_g_at;
 
-const FS: f32 = SAMPLE_RATE as f32;
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 23;
+/// How many numbers its settings take.
+pub const FLOATS: usize = BEAT_REPEAT_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "beatRepeat", FLOATS, Role::Audio, |m| {
+    Box::new(BeatRepeatUnit(Box::new(BeatRepeat::at_rate(m.sample_rate))))
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// Beat Repeat: its capture buffers made with it.
+pub struct BeatRepeatUnit(Box<BeatRepeat>);
+
+/// A new Beat Repeat at the standard rate (control side: allocates).
+pub fn beat_repeat_unit() -> Box<dyn Unit> {
+    Box::new(BeatRepeatUnit(Box::default()))
+}
+
+impl Unit for BeatRepeatUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = BeatRepeatSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        self.0.process(l, r, &ctx.clock);
+    }
+    fn tail(&self, frames_per_beat: f64) -> u64 {
+        self.0.tail(frames_per_beat)
+    }
+}
+
+// ---- The DSP ----
+
 /// How many numbers [`BeatRepeatSettings::from_floats`] reads.
 pub const BEAT_REPEAT_FLOATS: usize = 17;
 /// The capture buffer, frames per channel (about 5.5 s).
@@ -175,10 +216,16 @@ pub fn repeat_gain(k: u32, decay: f32) -> f32 {
     (1.0 - decay).powi(k as i32)
 }
 
-/// A slice's fade in and out at `t` frames into a slice `len` long.
+/// A slice's fade in and out at `t` frames into a slice `len` long, at the standard rate.
 #[inline]
 pub fn slice_window(t: f32, len: f32) -> f32 {
-    let f = FADE.min(len * 0.25).max(1.0);
+    slice_window_with(t, len, FADE)
+}
+
+/// [`slice_window`] with the longest fade `fade` frames ([`FADE`]'s time at the device's rate).
+#[inline]
+pub fn slice_window_with(t: f32, len: f32, fade: f32) -> f32 {
+    let f = fade.min(len * 0.25).max(1.0);
     (t / f).min((len - t) / f).clamp(0.0, 1.0)
 }
 
@@ -190,10 +237,18 @@ pub struct Capture {
 
 impl Default for Capture {
     fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
+impl Capture {
+    /// The buffers for sample rate `fs` ([`CAPTURE`]'s time; allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let len = ring_for(CAPTURE, fs);
         Self {
             buf: [
-                vec![0.0; CAPTURE].into_boxed_slice(),
-                vec![0.0; CAPTURE].into_boxed_slice(),
+                vec![0.0; len].into_boxed_slice(),
+                vec![0.0; len].into_boxed_slice(),
             ],
         }
     }
@@ -220,6 +275,9 @@ struct Run {
 
 #[derive(Debug)]
 pub struct BeatRepeat {
+    /// The sample rate, Hz (from the device's context), and [`FADE`] at it (frames).
+    fs: f32,
+    fade: f32,
     s: BeatRepeatSettings,
     cap: Box<Capture>,
     run: Run,
@@ -240,11 +298,19 @@ impl Default for BeatRepeat {
 }
 
 impl BeatRepeat {
-    /// A new Beat Repeat with its capture buffers (allocates: control side).
+    /// A new Beat Repeat with its capture buffers, at the standard rate (allocates: control
+    /// side).
     pub fn new() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+
+    /// A new Beat Repeat for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
         Self {
+            fs,
+            fade: scale_frames(FADE as f64, fs) as f32,
             s: BeatRepeatSettings::default(),
-            cap: Box::default(),
+            cap: Box::new(Capture::at_rate(fs)),
             run: Run::default(),
             last: f64::NEG_INFINITY,
             dry: 1.0,
@@ -289,7 +355,7 @@ impl BeatRepeat {
 
     fn start(&mut self, frames_per_beat: f64, manual: bool) {
         let fpb = frames_per_beat as f32;
-        let grid = (self.s.grid * fpb).clamp(32.0, (CAPTURE - 4) as f32);
+        let grid = (self.s.grid * fpb).clamp(32.0, (self.cap.buf[0].len() - 4) as f32);
         let len = self.slice_len(grid);
         self.run = Run {
             on: true,
@@ -361,12 +427,13 @@ impl BeatRepeat {
         }
         let (lo, hi) = {
             let half = (0.5 * s.width).exp2();
-            (s.freq / half, (s.freq * half).min(0.45 * FS))
+            (s.freq / half, (s.freq * half).min(0.45 * self.fs))
         };
-        let hp = SvfCoefs::new(svf_g(lo), svf_k(0.1));
-        let lp = SvfCoefs::new(svf_g(hi), svf_k(0.1));
+        let hp = SvfCoefs::new(svf_g_at(lo, self.fs), svf_k(0.1));
+        let lp = SvfCoefs::new(svf_g_at(hi, self.fs), svf_k(0.1));
         let volume = db_to_gain(s.volume_db);
-        let dry_step = 1.0 / FADE;
+        let fade = self.fade;
+        let dry_step = 1.0 / fade;
         for i in 0..n {
             if i == trigger && 0.5 * (self.noise.sample() + 1.0) < s.chance {
                 self.start(fpb, false);
@@ -397,11 +464,11 @@ impl BeatRepeat {
                     let mut g = r.gain * volume;
                     // The first slice runs on from the input without a fade in.
                     if r.k > 0 {
-                        g *= slice_window(within, r.len);
+                        g *= slice_window_with(within, r.len, fade);
                     } else {
-                        g *= ((r.len - within) / FADE.min(r.len * 0.25)).clamp(0.0, 1.0);
+                        g *= ((r.len - within) / fade.min(r.len * 0.25)).clamp(0.0, 1.0);
                     }
-                    g *= ((r.gate - r.t) / FADE).clamp(0.0, 1.0);
+                    g *= ((r.gate - r.t) / fade).clamp(0.0, 1.0);
                     wl = rd(&self.cap.buf[0]) * g;
                     wr = rd(&self.cap.buf[1]) * g;
                 }

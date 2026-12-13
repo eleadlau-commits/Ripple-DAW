@@ -301,7 +301,7 @@ pub extern "C" fn rl_init(
             slot_env: None,
             synth2: [0.0; SYNTH2_FLOATS],
             synth3: [0.0; ripple_engine::instrument::SYNTH3_FLOATS],
-            probe: vec![0.0; ripple_engine::fx4::PROBE_FRAMES],
+            probe: vec![0.0; ripple_engine::kinds::spectrum::PROBE_FRAMES],
         })
     });
     with(|st| cpu::init(st.ctl.status()));

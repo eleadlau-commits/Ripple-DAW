@@ -1,4 +1,5 @@
-//! Amp and Cabinet: a guitar (or bass) amplifier and the speaker cabinet it plays through.
+//! Amp: a guitar (or bass) amplifier (the speaker cabinet it plays through is
+//! [`crate::kinds::cabinet`]).
 //!
 //! **Amp** runs the sound through one to three preamp gain stages, a tone stack and a power
 //! stage. Seven models differ in how many stages they drive, how hard, how asymmetrically, how
@@ -17,24 +18,59 @@
 //!   never per sample;
 //! * the power stage is a gentler clipper driven by `volume`, and `presence` is a high shelf
 //!   after it.
-//!
-//! **Cabinet** models a speaker cabinet and microphone with fixed filters (no recorded impulse
-//! responses): the speaker's low resonance (a resonant high pass) and the closed back's thump,
-//! the cone's break-up peaks, the steep roll-off above 4 to 5 kHz, a microphone's presence (a
-//! dynamic) or extended top (a condenser), the proximity bass of a close mic, and for a far mic
-//! two early reflections from the room. The filters are Robert Bristow-Johnson's cookbook
-//! biquads ([`crate::fx::Coefs`]); speaker and microphone figures follow the published
-//! measurements summarised in e.g. J. Pakarinen and D. T. Yeh, "A Review of Digital Techniques
-//! for Modeling Vacuum-Tube Guitar Amplifiers", Computer Music Journal 33(2), 2009, section 5.
 
+use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::fx2::flush;
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::smooth::one_pole_at;
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 25;
+/// How many numbers its settings take.
+pub const FLOATS: usize = AMP_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "amp", FLOATS, Role::Audio, |m| {
+    Box::new(AmpUnit(Amp::at_rate(m.sample_rate)))
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// What it rings on for, seconds.
+const SHORT_TAIL_S: f32 = 0.25;
+
+/// Amp as the free chain runs it.
+#[derive(Default)]
+pub struct AmpUnit(Amp);
+
+impl Unit for AmpUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = AmpSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
+        self.0.process(l, r);
+    }
+    fn tail(&self, _frames_per_beat: f64) -> u64 {
+        if self.0.on() {
+            (SHORT_TAIL_S * self.0.fs) as u64
+        } else {
+            0
+        }
+    }
+}
+
+// ---- The DSP ----
+
+/// The standard rate.
 const FS: f64 = SAMPLE_RATE as f64;
-/// How many numbers [`AmpSettings::from_floats`] and [`CabinetSettings::from_floats`] read.
+/// How many numbers [`AmpSettings::from_floats`] reads.
 pub const AMP_FLOATS: usize = 10;
-pub const CABINET_FLOATS: usize = 6;
 
 // ---- The tone stack ----
 
@@ -148,9 +184,14 @@ pub fn bilinear3(b: &[f64; 4], a: &[f64; 4], fs: f64) -> ([f64; 4], [f64; 4]) {
     (bz, az)
 }
 
-/// A digital third-order filter's gain at `freq` (Hz).
+/// A digital third-order filter's gain at `freq` (Hz), at the standard rate.
 pub fn magnitude3(b: &[f64; 4], a: &[f64; 4], freq: f64) -> f64 {
-    let w = std::f64::consts::TAU * freq / FS;
+    magnitude3_at(b, a, freq, FS)
+}
+
+/// [`magnitude3`] at sample rate `fs`.
+pub fn magnitude3_at(b: &[f64; 4], a: &[f64; 4], freq: f64, fs: f64) -> f64 {
+    let w = std::f64::consts::TAU * freq / fs;
     let eval = |c: &[f64; 4]| {
         let (mut re, mut im) = (0.0, 0.0);
         for (k, v) in c.iter().enumerate() {
@@ -167,15 +208,26 @@ pub fn bass_taper(x: f32) -> f64 {
     ((x as f64 - 1.0) * 3.4).exp()
 }
 
-/// The tone stack's digital coefficients for knob positions 0..1.
+/// The tone stack's digital coefficients for knob positions 0..1, at the standard rate.
 pub fn tone_stack(p: &StackParts, bass: f32, middle: f32, treble: f32) -> ([f64; 4], [f64; 4]) {
+    tone_stack_at(p, bass, middle, treble, FS)
+}
+
+/// [`tone_stack`] at sample rate `fs`.
+pub fn tone_stack_at(
+    p: &StackParts,
+    bass: f32,
+    middle: f32,
+    treble: f32,
+    fs: f64,
+) -> ([f64; 4], [f64; 4]) {
     let (b, a) = stack_analog(
         p,
         treble.clamp(0.0, 1.0) as f64,
         middle.clamp(0.0, 1.0) as f64,
         bass_taper(bass.clamp(0.0, 1.0)),
     );
-    bilinear3(&b, &a, FS)
+    bilinear3(&b, &a, fs)
 }
 
 /// A third-order filter in transposed direct form II, its state in f64 (its poles sit close to
@@ -216,10 +268,6 @@ pub fn clip_adaa(x: f32, last: f32) -> f32 {
     (x + last) / ((1.0 + x * x).sqrt() + (1.0 + last * last).sqrt())
 }
 
-/// A one-pole coefficient for a cutoff (Hz).
-fn pole(freq: f32) -> f32 {
-    crate::fx2::one_pole(freq)
-}
 
 // ---- Amp ----
 
@@ -389,8 +437,10 @@ struct AmpCoefs {
     wet: f32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Amp {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: AmpSettings,
     k: AmpCoefs,
     ch: [AmpChannel; 2],
@@ -399,7 +449,25 @@ pub struct Amp {
     presence: Biquad,
 }
 
+impl Default for Amp {
+    fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
 impl Amp {
+    /// An Amp for sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            s: AmpSettings::default(),
+            k: AmpCoefs::default(),
+            ch: Default::default(),
+            bright: Biquad::default(),
+            presence: Biquad::default(),
+        }
+    }
+
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -408,10 +476,12 @@ impl Amp {
         let model_changed = s.model != self.s.model;
         self.s = *s;
         let v = voice(s.model);
-        let (b, a) = tone_stack(&v.stack, s.bass, s.middle, s.treble);
+        let fs = self.fs as f64;
+        let pole = |freq: f32| one_pole_at(freq, self.fs);
+        let (b, a) = tone_stack_at(&v.stack, s.bass, s.middle, s.treble, fs);
         // The stack loses level; the loss with the knobs at noon (at 500 Hz) is made up.
-        let (nb, na) = tone_stack(&v.stack, 0.5, 0.5, 0.5);
-        let makeup = 1.0 / magnitude3(&nb, &na, 500.0).max(1e-4);
+        let (nb, na) = tone_stack_at(&v.stack, 0.5, 0.5, 0.5, fs);
+        let makeup = 1.0 / magnitude3_at(&nb, &na, 500.0, fs).max(1e-4);
         let stack_b = b.map(|x| x * makeup);
         // More drive into the stages turns down what comes out (they're levelled by ear: a
         // driven amp is about as loud as a clean one).
@@ -440,12 +510,13 @@ impl Amp {
                 c.stack.z = [0.0; 3];
             }
         }
-        self.bright.set(Coefs::high_shelf(
+        self.bright.set(Coefs::high_shelf_at(
             1500.0,
             v.bright_db * (1.0 - 0.5 * s.gain),
+            fs,
         ));
         self.presence
-            .set(Coefs::high_shelf(2800.0, (s.presence - 0.5) * 16.0));
+            .set(Coefs::high_shelf_at(2800.0, (s.presence - 0.5) * 16.0, fs));
     }
 
     #[inline]
@@ -512,269 +583,6 @@ impl Amp {
                 flush(v);
             }
             c.stack.flush();
-        }
-    }
-}
-
-// ---- Cabinet ----
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Speaker {
-    #[default]
-    OneByTwelve,
-    TwoByTwelve,
-    FourByTwelve,
-    FourByTen,
-    FourByTenBass,
-}
-
-impl Speaker {
-    pub const ALL: [Speaker; 5] = [
-        Speaker::OneByTwelve,
-        Speaker::TwoByTwelve,
-        Speaker::FourByTwelve,
-        Speaker::FourByTen,
-        Speaker::FourByTenBass,
-    ];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MicPosition {
-    #[default]
-    NearOnAxis,
-    NearOffAxis,
-    Far,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CabinetSettings {
-    pub on: bool,
-    pub speaker: Speaker,
-    /// A condenser microphone (else a dynamic).
-    pub condenser: bool,
-    pub position: MicPosition,
-    pub mix: f32,
-    pub output_db: f32,
-}
-
-impl Default for CabinetSettings {
-    fn default() -> Self {
-        Self {
-            on: false,
-            speaker: Speaker::TwoByTwelve,
-            condenser: false,
-            position: MicPosition::NearOnAxis,
-            mix: 1.0,
-            output_db: 0.0,
-        }
-    }
-}
-
-impl CabinetSettings {
-    /// on, speaker (1x12 2x12 4x12 4x10 4x10 bass), mic (dynamic condenser), position (near
-    /// on-axis, near off-axis, far), mix, output (dB).
-    pub fn from_floats(v: &[f32]) -> Option<Self> {
-        if v.len() < CABINET_FLOATS {
-            return None;
-        }
-        Some(Self {
-            on: v[0] != 0.0,
-            speaker: Speaker::ALL
-                .get(v[1].max(0.0) as usize)
-                .copied()
-                .unwrap_or_default(),
-            condenser: v[2] != 0.0,
-            position: match v[3] as u32 {
-                1 => MicPosition::NearOffAxis,
-                2 => MicPosition::Far,
-                _ => MicPosition::NearOnAxis,
-            },
-            mix: v[4].clamp(0.0, 1.0),
-            output_db: v[5].clamp(-36.0, 12.0),
-        })
-    }
-
-    pub fn to_floats(&self) -> [f32; CABINET_FLOATS] {
-        [
-            self.on as u32 as f32,
-            self.speaker as u32 as f32,
-            self.condenser as u32 as f32,
-            self.position as u32 as f32,
-            self.mix,
-            self.output_db,
-        ]
-    }
-}
-
-/// The cabinet's filter sections.
-pub const CAB_SECTIONS: usize = 9;
-
-/// A resonant high pass (the RBJ high pass with its Q).
-fn high_pass_q(freq: f32, q: f32) -> Coefs {
-    let w = std::f64::consts::TAU * freq as f64 / FS;
-    let (c, s) = (w.cos(), w.sin());
-    let alpha = s / (2.0 * q as f64);
-    let a0 = 1.0 + alpha;
-    Coefs {
-        b0: ((1.0 + c) / 2.0 / a0) as f32,
-        b1: (-(1.0 + c) / a0) as f32,
-        b2: ((1.0 + c) / 2.0 / a0) as f32,
-        a1: (-2.0 * c / a0) as f32,
-        a2: ((1.0 - alpha) / a0) as f32,
-    }
-}
-
-/// The filters for a cabinet: each speaker's resonance (Hz, Q), thump (Hz, dB), roll-off (Hz)
-/// and break-up peaks; then the microphone and where it stands.
-pub fn cabinet_coefs(s: &CabinetSettings) -> [Coefs; CAB_SECTIONS] {
-    // (resonance, Q, thump Hz, thump dB, roll-off, [(peak Hz, dB, Q); 3])
-    type Peaks = [(f32, f32, f32); 3];
-    let (res, q, thump, thump_db, rolloff, peaks): (f32, f32, f32, f32, f32, Peaks) =
-        match s.speaker {
-            Speaker::OneByTwelve => (
-                95.0,
-                1.1,
-                180.0,
-                1.0,
-                5200.0,
-                [(1400.0, 2.5, 1.2), (2600.0, 4.0, 1.6), (3900.0, -5.0, 3.0)],
-            ),
-            Speaker::TwoByTwelve => (
-                85.0,
-                1.0,
-                140.0,
-                2.0,
-                4900.0,
-                [(1200.0, 2.0, 1.0), (2400.0, 4.5, 1.5), (3600.0, -6.0, 3.0)],
-            ),
-            Speaker::FourByTwelve => (
-                75.0,
-                1.2,
-                110.0,
-                3.5,
-                4300.0,
-                [(900.0, -2.0, 1.0), (2100.0, 5.0, 1.4), (3300.0, -6.0, 2.5)],
-            ),
-            Speaker::FourByTen => (
-                90.0,
-                0.9,
-                160.0,
-                1.5,
-                5600.0,
-                [(1600.0, 3.0, 1.2), (3000.0, 4.0, 1.8), (4300.0, -4.0, 3.0)],
-            ),
-            Speaker::FourByTenBass => (
-                48.0,
-                0.8,
-                90.0,
-                3.0,
-                3800.0,
-                [(700.0, -2.5, 0.9), (1800.0, 3.0, 1.2), (2900.0, -5.0, 2.5)],
-            ),
-        };
-    let (mic_freq, mic_db, top) = if s.condenser {
-        (9000.0, 2.0, 1.25)
-    } else {
-        (5000.0, 4.0, 1.0)
-    };
-    // Off axis: duller; far: no proximity bass and a little duller.
-    let (lp_scale, presence_scale, prox_db) = match s.position {
-        MicPosition::NearOnAxis => (1.0, 1.0, 3.0),
-        MicPosition::NearOffAxis => (0.62, 0.5, 2.5),
-        MicPosition::Far => (0.85, 0.7, -2.0),
-    };
-    let lp = (rolloff * top * lp_scale).min(16_000.0);
-    [
-        high_pass_q(res, q),
-        Coefs::peak(thump, thump_db, 1.4),
-        Coefs::low_pass(lp),
-        Coefs::low_pass(lp * 1.15),
-        Coefs::peak(peaks[0].0, peaks[0].1, peaks[0].2),
-        Coefs::peak(peaks[1].0, peaks[1].1 * presence_scale, peaks[1].2),
-        Coefs::peak(peaks[2].0, peaks[2].1, peaks[2].2),
-        Coefs::peak(mic_freq * lp_scale.max(0.75), mic_db * presence_scale, 1.5),
-        Coefs::low_shelf(160.0, prox_db),
-    ]
-}
-
-/// The far microphone's two early reflections: delays (frames) and levels.
-const ROOM: [(usize, f32); 2] = [(110, 0.32), (247, 0.18)];
-const ROOM_LEN: usize = 256;
-
-#[derive(Debug, Clone)]
-pub struct Cabinet {
-    s: CabinetSettings,
-    filters: [Biquad; CAB_SECTIONS],
-    room: [[f32; ROOM_LEN]; 2],
-    room_lp: [f32; 2],
-    at: usize,
-}
-
-impl Default for Cabinet {
-    fn default() -> Self {
-        Self {
-            s: CabinetSettings::default(),
-            filters: [Biquad::default(); CAB_SECTIONS],
-            room: [[0.0; ROOM_LEN]; 2],
-            room_lp: [0.0; 2],
-            at: 0,
-        }
-    }
-}
-
-impl Cabinet {
-    pub fn on(&self) -> bool {
-        self.s.on
-    }
-
-    pub fn set(&mut self, s: &CabinetSettings) {
-        self.s = *s;
-        for (f, c) in self.filters.iter_mut().zip(cabinet_coefs(s)) {
-            f.set(c);
-        }
-    }
-
-    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        if !self.s.on {
-            return;
-        }
-        let s = self.s;
-        let out = db_to_gain(s.output_db);
-        let (dry, wet) = (1.0 - s.mix, s.mix * out);
-        let n = left.len().min(right.len());
-        let mut done = 0;
-        while done < n {
-            let len = (n - done).min(256);
-            let (l, r) = (&mut left[done..done + len], &mut right[done..done + len]);
-            let mut dl = [0.0f32; 256];
-            let mut dr = [0.0f32; 256];
-            dl[..len].copy_from_slice(l);
-            dr[..len].copy_from_slice(r);
-            Biquad::cascade(&mut self.filters, l, r);
-            if s.position == MicPosition::Far {
-                let a = 0.35;
-                for i in 0..len {
-                    for (c, x) in [&mut l[i], &mut r[i]].into_iter().enumerate() {
-                        let buf = &mut self.room[c];
-                        buf[self.at] = *x;
-                        let mut e = 0.0;
-                        for &(d, g) in &ROOM {
-                            e += g * buf[(self.at + ROOM_LEN - d) % ROOM_LEN];
-                        }
-                        self.room_lp[c] += a * (e - self.room_lp[c]);
-                        *x = 0.85 * *x + self.room_lp[c];
-                    }
-                    self.at = (self.at + 1) % ROOM_LEN;
-                }
-            }
-            for i in 0..len {
-                l[i] = dl[i] * dry + l[i] * wet;
-                r[i] = dr[i] * dry + r[i] * wet;
-            }
-            done += len;
-        }
-        for v in &mut self.room_lp {
-            flush(v);
         }
     }
 }
@@ -913,48 +721,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cabinet_rolls_off_the_fizz_and_keeps_the_body() {
-        for sp in Speaker::ALL {
-            let s = CabinetSettings {
-                on: true,
-                speaker: sp,
-                ..Default::default()
-            };
-            let c = cabinet_coefs(&s);
-            let gain = |f: f32| c.iter().map(|k| k.magnitude(f)).product::<f32>();
-            let db = |f| 20.0 * gain(f).log10();
-            assert!(db(10_000.0) < db(1000.0) - 18.0, "{sp:?}");
-            assert!(db(25.0) < db(400.0) - 6.0, "{sp:?}");
-        }
-        // Off axis is darker than on axis.
-        let on = cabinet_coefs(&CabinetSettings::default());
-        let off = cabinet_coefs(&CabinetSettings {
-            position: MicPosition::NearOffAxis,
-            ..Default::default()
-        });
-        let g = |c: &[Coefs], f| c.iter().map(|k| k.magnitude(f)).product::<f32>();
-        assert!(g(&off, 4000.0) < 0.7 * g(&on, 4000.0));
-    }
-
-    #[test]
-    fn a_far_microphone_hears_the_room() {
-        let mut c = Cabinet::default();
-        c.set(&CabinetSettings {
-            on: true,
-            position: MicPosition::Far,
-            ..Default::default()
-        });
-        let mut l = vec![0.0f32; 1024];
-        l[0] = 1.0;
-        let mut r = l.clone();
-        // Twice: the filters glide to their coefficients over the first block.
-        c.process(&mut vec![0.0; 1024], &mut vec![0.0; 1024]);
-        c.process(&mut l, &mut r);
-        let energy = |a: &[f32]| a.iter().map(|x| x * x).sum::<f32>();
-        assert!(energy(&l[105..140]) > 0.01 * energy(&l[..100]));
-    }
-
-    #[test]
     fn settings_come_back_from_their_numbers() {
         let a = AmpSettings {
             on: true,
@@ -962,13 +728,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(AmpSettings::from_floats(&a.to_floats()), Some(a));
-        let c = CabinetSettings {
-            on: true,
-            speaker: Speaker::FourByTenBass,
-            condenser: true,
-            position: MicPosition::Far,
-            ..Default::default()
-        };
-        assert_eq!(CabinetSettings::from_floats(&c.to_floats()), Some(c));
     }
 }
