@@ -16,6 +16,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Separate to Stems takes only what a clip plays; Separate Stems for Time Selection only what the selection covers.
 - Pick which stems to make; Merge to Single Track sums two or three of them into one track.
 - Bounce as in Live 12: Bounce Track in Place, Bounce to New Track (Ctrl+B), group bounces and Paste Bounced Audio. Bounces sound exactly as the song did.
+- The song is now held in Rust: open, save, edits, undo. A newer Flowstate's fields are kept, undoing a deletion restores its comments, and 12,000 clips add in seconds.
 
 ## M26 · December 2026
 
