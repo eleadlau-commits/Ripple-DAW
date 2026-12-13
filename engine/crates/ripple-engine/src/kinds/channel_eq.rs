@@ -21,8 +21,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 87;
 pub const FLOATS: usize = CHANNEL_EQ_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "channelEq", FLOATS, Role::Audio, |_| {
-    Box::<ChannelEqUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "channelEq", FLOATS, Role::Audio, |m| {
+    Box::new(ChannelEqUnit(ChannelEq::at_rate(m.sample_rate)))
 })
 .bench("Channel EQ (high pass, every band moved)", || {
     ChannelEqSettings {
@@ -132,19 +132,24 @@ pub fn high_cut_hz(db: f32) -> f32 {
 
 /// The sections for `s`, in order: high pass, low shelf, mid bell, high shelf, high cut.
 pub fn sections(s: &ChannelEqSettings) -> [Coefs; 5] {
+    sections_at(s, crate::SAMPLE_RATE as f64)
+}
+
+/// [`sections`] at sample rate `fs`.
+pub fn sections_at(s: &ChannelEqSettings, fs: f64) -> [Coefs; 5] {
     let cut = high_cut_hz(s.high_db);
     [
         if s.high_pass {
-            Coefs::high_pass(HIGH_PASS_HZ)
+            Coefs::high_pass_at(HIGH_PASS_HZ, fs)
         } else {
             Coefs::IDENTITY
         },
-        Coefs::low_shelf(LOW_HZ, s.low_db),
-        Coefs::peak(s.mid_freq, s.mid_db, mid_q(s.mid_db)),
+        Coefs::low_shelf_at(LOW_HZ, s.low_db, fs),
+        Coefs::peak_at(s.mid_freq, s.mid_db, mid_q(s.mid_db), fs),
         // Cutting, half of the cut is the shelf and the low pass does the rest.
-        Coefs::high_shelf(HIGH_HZ, if s.high_db < 0.0 { 0.5 * s.high_db } else { s.high_db }),
+        Coefs::high_shelf_at(HIGH_HZ, if s.high_db < 0.0 { 0.5 * s.high_db } else { s.high_db }, fs),
         if cut > 0.0 && cut < 19_000.0 {
-            Coefs::low_pass(cut)
+            Coefs::low_pass_at(cut, fs)
         } else {
             Coefs::IDENTITY
         },
@@ -159,17 +164,39 @@ pub fn response_db(s: &ChannelEqSettings, freq: f32) -> f32 {
 
 // ---- The DSP ----
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ChannelEq {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ChannelEqSettings,
     filters: [Biquad; 5],
     gain: f32,
     target: f32,
 }
 
+impl Default for ChannelEq {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            s: Default::default(),
+            filters: Default::default(),
+            gain: Default::default(),
+            target: Default::default(),
+        }
+    }
+}
+
 impl ChannelEq {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &ChannelEqSettings) {
-        for (f, c) in self.filters.iter_mut().zip(sections(s)) {
+        for (f, c) in self.filters.iter_mut().zip(sections_at(s, self.fs as f64)) {
             f.set(c);
         }
         self.target = db_to_gain(s.output_db);

@@ -46,8 +46,8 @@ use crate::shifter::{ShiftMode, Shifter, ShifterLines, ShifterSettings};
 pub const CODE: u16 = 90;
 pub const FLOATS: usize = AUTO_SHIFT_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoShift", FLOATS, Role::Audio, |_| {
-    Box::new(AutoShiftUnit(AutoShift::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoShift", FLOATS, Role::Audio, |m| {
+    Box::new(AutoShiftUnit(AutoShift::at_rate(m.sample_rate)))
 })
 .notes()
 .bench("Auto Shift (C major, fast retune, vibrato)", || {
@@ -84,10 +84,8 @@ impl Unit for AutoShiftUnit {
 
 // ---- The pitch tracker (YIN on a 12 kHz copy) ----
 
-const FS: f32 = crate::SAMPLE_RATE as f32;
-/// The copy is every 4th frame (12 kHz).
-const DECIMATE: usize = 4;
-const RATE: f32 = FS / DECIMATE as f32;
+/// The copy's rate, Hz: every 4th frame at 48 kHz (every `fs / COPY_RATE`th at any rate).
+const COPY_RATE: f32 = 12_000.0;
 /// The copy's ring, the frames each look compares, and how often it looks (input frames).
 const RING: usize = 512;
 const WINDOW: usize = 192;
@@ -99,6 +97,9 @@ const MAX_LAG: usize = RING - WINDOW - 2;
 /// [`PitchTracker::pitch`]; it allocates nothing.
 #[derive(Debug, Clone)]
 pub struct PitchTracker {
+    /// The copy is every `decimate`th frame, `rate` Hz.
+    decimate: usize,
+    rate: f32,
     ring: [f32; RING],
     write: usize,
     /// Two one-pole low passes before the copy is taken (about 2 kHz).
@@ -115,11 +116,21 @@ pub struct PitchTracker {
 
 impl Default for PitchTracker {
     fn default() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+}
+
+impl PitchTracker {
+    /// One following what it hears at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        let decimate = ((fs / COPY_RATE).round() as usize).max(1);
         Self {
+            decimate,
+            rate: fs / decimate as f32,
             ring: [0.0; RING],
             write: 0,
             lp: [0.0; 2],
-            a: crate::fx2::one_pole(2000.0),
+            a: ripple_dsp::smooth::one_pole_at(2000.0, fs),
             count: 0,
             low: 60.0,
             high: 1000.0,
@@ -128,12 +139,10 @@ impl Default for PitchTracker {
             voiced: false,
         }
     }
-}
 
-impl PitchTracker {
     /// Looks only between `low` and `high` Hz (60..1500).
     pub fn range(&mut self, low: f32, high: f32) {
-        self.low = low.clamp(RATE / MAX_LAG as f32, 1500.0);
+        self.low = low.clamp(self.rate / MAX_LAG as f32, 1500.0);
         self.high = high.clamp(self.low * 1.5, 1500.0);
     }
 
@@ -143,7 +152,7 @@ impl PitchTracker {
         self.lp[0] += self.a * (x - self.lp[0]);
         self.lp[1] += self.a * (self.lp[0] - self.lp[1]);
         self.count += 1;
-        if self.count.is_multiple_of(DECIMATE) {
+        if self.count.is_multiple_of(self.decimate) {
             self.ring[self.write] = self.lp[1];
             self.write = (self.write + 1) % RING;
         }
@@ -174,8 +183,8 @@ impl PitchTracker {
         x[..b.len()].copy_from_slice(b);
         x[b.len()..].copy_from_slice(a);
         let (lo, hi) = (
-            ((RATE / self.high) as usize).max(2),
-            ((RATE / self.low).ceil() as usize).min(MAX_LAG),
+            ((self.rate / self.high) as usize).max(2),
+            ((self.rate / self.low).ceil() as usize).min(MAX_LAG),
         );
         let x = &x[RING - WINDOW - hi - 2..];
         let energy: f32 = x[..WINDOW + hi].iter().map(|v| v * v).sum::<f32>();
@@ -186,7 +195,7 @@ impl PitchTracker {
         }
         match yin(x, WINDOW, lo, hi) {
             Some((lag, clear)) => {
-                self.hz = RATE / lag;
+                self.hz = self.rate / lag;
                 self.clarity = clear;
                 self.voiced = true;
             }
@@ -384,12 +393,18 @@ pub fn nearest_in_scale(note: f32, root: u32, mask: u16) -> f32 {
     best
 }
 
-/// How far a glide with time constant `ms` moves over `n` frames (1: all the way).
+/// How far a glide with time constant `ms` moves over `n` frames (1: all the way), at the
+/// standard rate.
 pub fn retune_step(ms: f32, n: usize) -> f32 {
+    retune_step_at(ms, n, crate::SAMPLE_RATE as f32)
+}
+
+/// [`retune_step`] at sample rate `fs`.
+pub fn retune_step_at(ms: f32, n: usize, fs: f32) -> f32 {
     if ms <= 0.0 {
         1.0
     } else {
-        1.0 - (-(n as f32) / (ms * 0.001 * FS)).exp()
+        1.0 - (-(n as f32) / (ms * 0.001 * fs)).exp()
     }
 }
 
@@ -557,6 +572,8 @@ impl Formants {
 const STEP: usize = 64;
 
 pub struct AutoShift {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: AutoShiftSettings,
     tracker: PitchTracker,
     shifter: Shifter,
@@ -577,13 +594,19 @@ impl Default for AutoShift {
 }
 
 impl AutoShift {
-    /// Makes its rings (allocates: control side).
+    /// Makes its rings at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its rings for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
         let mut shifter = Shifter::default();
         drop(shifter.give(Box::new(ShifterLines::default())));
         let mut a = Self {
+            fs,
             s: AutoShiftSettings::default(),
-            tracker: PitchTracker::default(),
+            tracker: PitchTracker::at_rate(fs),
             shifter,
             formants: Formants::new(),
             held: [false; 128],
@@ -678,8 +701,8 @@ impl AutoShift {
                     };
                 }
             }
-            self.corr += (self.aim - self.corr) * retune_step(s.retune_ms, m);
-            self.vib = (self.vib + s.vibrato_hz * m as f32 / FS).fract();
+            self.corr += (self.aim - self.corr) * retune_step_at(s.retune_ms, m, self.fs);
+            self.vib = (self.vib + s.vibrato_hz * m as f32 / self.fs).fract();
             let vibrato = s.vibrato * (std::f32::consts::TAU * self.vib).sin();
             let semis = s.amount * self.corr + s.semis + s.cents * 0.01 + vibrato;
             self.shift(semis);
@@ -710,6 +733,9 @@ impl AutoShift {
         crate::fx2::flush(&mut self.corr);
     }
 }
+
+#[cfg(test)]
+const FS: f32 = crate::SAMPLE_RATE as f32;
 
 #[cfg(test)]
 mod tests {

@@ -250,6 +250,7 @@ mod tests {
         let m = MakeCtx {
             max_block: 256,
             lookahead: false,
+            sample_rate: crate::SAMPLE_RATE as f32,
         };
         let floats: [(u16, Vec<f32>); 8] = [
             (
@@ -342,6 +343,7 @@ mod tests {
                 lookahead: false,
                 cpu: None,
                 io: crate::external::Io::NONE,
+                sample_rate: crate::SAMPLE_RATE as f32,
             };
             for _ in 0..40 {
                 u.process(&mut l, &mut r, &ctx);

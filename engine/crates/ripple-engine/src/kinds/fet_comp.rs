@@ -20,7 +20,8 @@
 //! Nothing is allocated.
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
-use crate::fx::{coef_ms, db_to_gain, fast_db, fast_gain, gain_reduction};
+use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction};
+use ripple_dsp::smooth::coef_ms_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/fet-comp.js` has the same). Never
@@ -28,8 +29,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 124;
 pub const FLOATS: usize = FET_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "fetComp", FLOATS, Role::Audio, |_| {
-    Box::<FetUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "fetComp", FLOATS, Role::Audio, |m| {
+    Box::new(FetUnit(FetComp::at_rate(m.sample_rate)))
 })
 .bench("FET Compressor (+18 dB in, 8:1, fast)", || {
     FetSettings {
@@ -158,8 +159,10 @@ pub fn fet_colour(y: f32, gr_db: f32) -> f32 {
 
 // ---- The DSP ----
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FetComp {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: FetSettings,
     input: f32,
     output: f32,
@@ -173,14 +176,39 @@ pub struct FetComp {
     pub reduction: f32,
 }
 
+impl Default for FetComp {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            s: Default::default(),
+            input: Default::default(),
+            output: Default::default(),
+            att: Default::default(),
+            rel: Default::default(),
+            env: Default::default(),
+            busy: Default::default(),
+            busy_coef: Default::default(),
+            reduction: Default::default(),
+        }
+    }
+}
+
 impl FetComp {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &FetSettings) {
         self.s = *s;
         self.input = db_to_gain(s.input_db);
         self.output = db_to_gain(s.output_db);
-        self.att = coef_ms(attack_ms(s.attack));
-        self.rel = coef_ms(release_ms(s.release));
-        self.busy_coef = coef_ms(400.0);
+        self.att = coef_ms_at(attack_ms(s.attack), self.fs);
+        self.rel = coef_ms_at(release_ms(s.release), self.fs);
+        self.busy_coef = coef_ms_at(400.0, self.fs);
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {

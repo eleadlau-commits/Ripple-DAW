@@ -6,7 +6,7 @@
 //! As Max for Live's CV Envelope Follower (CV Tools, studied through Ableton's public pages
 //! only). The follower: U. Zölzer, ed., *DAFX*, 2nd ed., Wiley 2011, ch. 4.
 
-use super::cv_io::{self, board_slot, board_write, out_channel, slew_step};
+use super::cv_io::{self, board_slot, board_write, out_channel, slew_step_at};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::modulators::{follower_value, FollowerSettings, FOLLOWER_N};
@@ -20,7 +20,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     "cvEnvFollower",
     FLOATS,
     Role::Audio,
-    |m| Box::new(CvFollowerUnit::new(m.max_block)),
+    |m| Box::new(CvFollowerUnit::at_rate(m.max_block, m.sample_rate)),
 )
 .modulator()
 .bench("CV Envelope Follower", || {
@@ -83,6 +83,8 @@ impl CvFollowerSettings {
 }
 
 pub struct CvFollowerUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: CvFollowerSettings,
     gain: f32,
     rise: f32,
@@ -93,7 +95,13 @@ pub struct CvFollowerUnit {
 
 impl CvFollowerUnit {
     pub fn new(max_block: usize) -> Self {
+        Self::at_rate(max_block, crate::SAMPLE_RATE as f32)
+    }
+
+    /// The same, at sample rate `fs`.
+    pub fn at_rate(max_block: usize, fs: f32) -> Self {
         let mut u = Self {
+            fs,
             s: CvFollowerSettings::default(),
             gain: 1.0,
             rise: 1.0,
@@ -126,8 +134,8 @@ impl Unit for CvFollowerUnit {
         if let Some(s) = CvFollowerSettings::from_floats(&clean::<FLOATS>(v)) {
             self.s = s;
             self.gain = crate::fx::db_to_gain(s.follow.gain_db);
-            self.rise = slew_step(s.follow.rise_ms);
-            self.fall = slew_step(s.follow.fall_ms);
+            self.rise = slew_step_at(s.follow.rise_ms, self.fs);
+            self.fall = slew_step_at(s.follow.fall_ms, self.fs);
         }
     }
     fn always(&self) -> bool {

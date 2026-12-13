@@ -128,7 +128,7 @@ mod tests {
             // 0..5 are the fixed kinds (sampler::Kind), 1 also the Sampler's modes.
             assert!(k.code > 5, "{k:?}");
             assert!(k.floats <= SYNTH3_FLOATS, "{k:?}");
-            let mut u = (k.make)(4);
+            let mut u = (k.make)(&crate::instrument::InstrumentCtx::standard(4));
             let v = vec![0.0; SYNTH3_FLOATS];
             u.set(&v);
             assert!(!u.active());

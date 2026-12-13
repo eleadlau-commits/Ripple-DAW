@@ -277,6 +277,7 @@ mod tests {
         let m = crate::chain::MakeCtx {
             max_block: 64,
             lookahead: false,
+            sample_rate: crate::SAMPLE_RATE as f32,
         };
         let mut pool: Vec<Option<Box<Instance>>> = (0..80).map(|_| None).collect();
         for e in [3, 9, 20] {

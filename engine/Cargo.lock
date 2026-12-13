@@ -2165,9 +2165,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripple-device-sdk"
+version = "0.1.0"
+dependencies = [
+ "ripple-dsp",
+]
+
+[[package]]
+name = "ripple-dsp"
+version = "0.1.0"
+
+[[package]]
 name = "ripple-engine"
 version = "0.1.0"
 dependencies = [
+ "ripple-device-sdk",
+ "ripple-dsp",
  "ripple-pd",
  "rtrb",
 ]

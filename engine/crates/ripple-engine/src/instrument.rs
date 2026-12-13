@@ -18,83 +18,8 @@ use crate::instparams as ip;
 use crate::sampler::{DrumRack, Kind, PadSettings, Sampler, SamplerSettings};
 use crate::wavetable::{Wavetable, WavetableSynth};
 use crate::{drift, fm, synth, EventKind, NoteEvent};
+pub use ripple_device_sdk::instrument::{Instrument, InstrumentCtx, InstrumentInfo};
 use std::sync::Arc;
-
-/// An instrument in the device registry: notes in, sound out. Made on the control side
-/// ([`InstrumentInfo::make`]); nothing here may allocate, free, lock or block.
-pub trait Instrument: Send {
-    /// New settings, as its numbers (at least [`InstrumentInfo::floats`] of them; held to
-    /// their ranges here).
-    fn set(&mut self, v: &[f32]);
-    fn note_on(&mut self, pitch: u8, velocity: f32);
-    fn note_off(&mut self, pitch: u8);
-    /// A controller: pitch bend, channel pressure, a CC ([`EventKind`]).
-    fn control(&mut self, _kind: EventKind, _number: u8, _value: f32) {}
-    /// Pitch bend, mod wheel and pedal back to rest.
-    fn reset_controls(&mut self) {}
-    /// Lets every held note go.
-    fn release_all(&mut self);
-    /// The MPE channel (plus one; 0: none) of the notes and per-note expression that follow,
-    /// until it is set again: with the pitch, which note they are (M21 referee bug 3: two
-    /// fingers on one pitch are two notes). True if it keys its voices by it; one that doesn't
-    /// keeps one voice a pitch, and [`Builtin`] holds that voice until the last finger lifts.
-    fn set_channel(&mut self, _ch: u8) -> bool {
-        false
-    }
-    /// A block starts at this place on the audio interface's clock ([`crate::external`]):
-    /// called before the block's first stretch, for an instrument that plays through the
-    /// interface (the External Instrument).
-    fn block(&mut self, _io: crate::external::Io) {}
-    /// Frames it makes its sound late (for delay compensation).
-    fn latency(&self) -> usize {
-        0
-    }
-    /// It hears the interface's inputs, so its track must run inside the callback.
-    fn live_only(&self) -> bool {
-        false
-    }
-    /// It sends to the interface's outputs (CV, M23): its track goes no more than one block
-    /// ahead ([`crate::ahead`]), so what it sent for a block that is never heard (a seek) is
-    /// as little as it is for the CV effects.
-    fn sends_io(&self) -> bool {
-        false
-    }
-    /// Whether it still sounds.
-    fn active(&self) -> bool;
-    /// Adds its sound for one stretch of a block; whether it made any.
-    fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool;
-    /// An instrument that plays a sample (the Granulator) takes it here and gives back the one
-    /// it held, to be freed off the audio thread ([`crate::Command::SetInstrumentSample`]).
-    /// One that plays none gives the sample straight back.
-    fn set_sample(&mut self, sample: Option<Arc<crate::Sample>>) -> Option<Arc<crate::Sample>> {
-        sample
-    }
-    /// Takes buffers made for it on the control side that follow its settings (a Patch
-    /// Instrument's loaded patch: [`crate::Command::SetInstrumentMemory`]), giving back the ones
-    /// they replace; buffers that aren't its kind's come straight back.
-    fn give(
-        &mut self,
-        memory: Box<dyn std::any::Any + Send>,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
-        Some(memory)
-    }
-}
-
-/// One registered instrument: its code (the page's `rl_instrument_kind` and `rl_synth3` kind,
-/// saved nowhere: songs keep its name), its name (the page's instrument kind), how many numbers
-/// its settings take (at most [`SYNTH3_FLOATS`]) and how to make one with `voices` voices.
-pub struct InstrumentInfo {
-    pub code: u8,
-    pub name: &'static str,
-    pub floats: usize,
-    pub make: fn(voices: usize) -> Box<dyn Instrument>,
-}
-
-impl std::fmt::Debug for InstrumentInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({})", self.name, self.code)
-    }
-}
 
 /// Every registered instrument, in the order [`Kind::Unit`] counts them.
 pub fn instruments() -> impl Iterator<Item = &'static InstrumentInfo> {
@@ -104,12 +29,6 @@ pub fn instruments() -> impl Iterator<Item = &'static InstrumentInfo> {
 /// Where the registered instrument with this code is in [`instruments`].
 pub fn instrument_index(code: u8) -> Option<u8> {
     instruments().position(|i| i.code == code).map(|i| i as u8)
-}
-
-impl std::fmt::Debug for dyn Instrument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Instrument")
-    }
 }
 
 /// Every built-in instrument kind, and which one plays.
@@ -418,7 +337,7 @@ impl Builtin {
     pub fn make_unit(&mut self, i: u8, voices: usize) {
         if let Some(info) = instruments().nth(i as usize) {
             if !self.has_unit(i) {
-                let _ = self.put_unit(i, (info.make)(voices));
+                let _ = self.put_unit(i, (info.make)(&InstrumentCtx::standard(voices)));
             }
         }
     }
@@ -762,7 +681,7 @@ mod tests {
             let mut fresh = Builtin::new(4, None);
             fresh.make_unit(i, 4);
             fresh.set_kind(Kind::Unit(i));
-            let mut plain = (info.make)(4);
+            let mut plain = (info.make)(&InstrumentCtx::standard(4));
             let (mut l, mut r) = (vec![0.0f32; 3000], vec![0.0f32; 3000]);
             plain.note_on(57, 0.8);
             plain.note_on(64, 0.6);
@@ -790,10 +709,16 @@ mod tests {
         assert!(b.has_unit(i));
         // A second one for a taken place goes back.
         assert!(b
-            .put_unit(i, (instruments().nth(i as usize).unwrap().make)(4))
+            .put_unit(
+                i,
+                (instruments().nth(i as usize).unwrap().make)(&InstrumentCtx::standard(4))
+            )
             .is_some());
         assert!(b
-            .put_unit(250, (instruments().nth(i as usize).unwrap().make)(4))
+            .put_unit(
+                250,
+                (instruments().nth(i as usize).unwrap().make)(&InstrumentCtx::standard(4))
+            )
             .is_some());
     }
 

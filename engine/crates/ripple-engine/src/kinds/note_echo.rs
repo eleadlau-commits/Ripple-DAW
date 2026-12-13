@@ -22,15 +22,14 @@ use crate::NoteEvent;
 pub const CODE: u16 = 42;
 pub const FLOATS: usize = ECHO_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "noteEcho", FLOATS, Role::Midi, |_| {
-    Box::<NoteEchoUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "noteEcho", FLOATS, Role::Midi, |m| {
+    Box::new(NoteEchoUnit::at_rate(m.sample_rate))
 })];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 pub const ECHO_FLOATS: usize = 9;
 /// The queue: echoes due (starts and ends), plus the ends promised to notes still held.
 pub const QUEUE: usize = 512;
-const FS: f64 = crate::SAMPLE_RATE as f64;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EchoSettings {
@@ -96,12 +95,12 @@ impl EchoSettings {
         }
     }
 
-    /// The echo spacing, frames.
-    pub fn delay_frames(&self, beat: f64) -> u64 {
+    /// The echo spacing, frames at sample rate `fs`.
+    pub fn delay_frames(&self, beat: f64, fs: f64) -> u64 {
         let d = if self.sync {
             self.beats as f64 * beat
         } else {
-            self.ms as f64 * 0.001 * FS
+            self.ms as f64 * 0.001 * fs
         };
         d.round().max(1.0) as u64
     }
@@ -140,6 +139,8 @@ struct Echoed {
 }
 
 pub struct NoteEchoUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: EchoSettings,
     queue: Box<[Due; QUEUE]>,
     len: usize,
@@ -151,6 +152,7 @@ pub struct NoteEchoUnit {
 impl Default for NoteEchoUnit {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: EchoSettings::default(),
             queue: Box::new([Due::default(); QUEUE]),
             len: 0,
@@ -161,6 +163,14 @@ impl Default for NoteEchoUnit {
 }
 
 impl NoteEchoUnit {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     fn add(&mut self, d: Due) {
         if self.len < QUEUE {
             self.queue[self.len] = d;
@@ -196,7 +206,7 @@ impl Unit for NoteEchoUnit {
     ) {
         let s = self.s;
         let now = clock.clock;
-        let every = s.delay_frames(clock.beat);
+        let every = s.delay_frames(clock.beat, self.fs as f64);
         spare.clear();
         for e in events.iter() {
             if e.is_note() {

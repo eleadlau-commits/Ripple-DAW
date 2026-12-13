@@ -16,10 +16,9 @@ use crate::NoteEvent;
 /// Its code: saved by the page in songs (`core/devices/cv-shaper.js`). Never change it.
 pub const CODE: u16 = 115;
 pub const FLOATS: usize = SHAPER_N + 6;
-const FS: f64 = crate::SAMPLE_RATE as f64;
 
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvShaper", FLOATS, Role::Audio, |m| {
-    Box::new(CvShaperUnit::new(m.max_block))
+    Box::new(CvShaperUnit::at_rate(m.max_block, m.sample_rate))
 })
 .modulator()
 .notes()
@@ -113,6 +112,8 @@ pub fn shaper_volts(s: &CvShaperSettings, y: f32) -> f32 {
 }
 
 pub struct CvShaperUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: CvShaperSettings,
     phase: f64,
     /// Frames into the block where notes started it again this block (at most 32).
@@ -127,7 +128,13 @@ pub struct CvShaperUnit {
 
 impl CvShaperUnit {
     pub fn new(max_block: usize) -> Self {
+        Self::at_rate(max_block, crate::SAMPLE_RATE as f32)
+    }
+
+    /// The same, at sample rate `fs`.
+    pub fn at_rate(max_block: usize, fs: f32) -> Self {
         Self {
+            fs,
             s: CvShaperSettings::default(),
             // At its end: a One Shot waits for a note.
             phase: 1.0,
@@ -149,9 +156,9 @@ impl CvShaperUnit {
         let step = if sh.sync {
             1.0 / (sh.beats.max(1.0 / 64.0) as f64 * fpb)
         } else {
-            sh.hz.max(0.0) as f64 / FS
+            sh.hz.max(0.0) as f64 / self.fs as f64
         };
-        let smooth = cv_io::slew_step(500.0 * sh.smooth);
+        let smooth = cv_io::slew_step_at(500.0 * sh.smooth, self.fs);
         let mut next = 0;
         for (i, o) in self.buf[..n].iter_mut().enumerate() {
             while next < self.nstarts && self.starts[next] as usize <= i {

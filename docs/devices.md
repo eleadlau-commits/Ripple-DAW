@@ -47,8 +47,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 22;
 pub const FLOATS: usize = AUTO_PAN_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |_| {
-    Box::<AutoPanUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |m| {
+    Box::new(AutoPanUnit(AutoPan::at_rate(m.sample_rate)))
 })
 .bench("Auto Pan (synced square, pushed)", || {
     AutoPanSettings { on: true, amount: 1.0, shape: Shape::Square, push: 0.5, ..Default::default() }
@@ -84,11 +84,18 @@ Then one line in `src/kinds.rs`:
 - **`KindInfo::new(code, name, floats, role, make)`**: `name` is the page's `kind` key;
   `floats` how many numbers `set` reads (at most `chain::FLOATS`, 96); `make` builds the unit on
   the control side, so this is where every buffer it will ever need is allocated
-  (`MakeCtx::max_block` says how long a block can be).
+  (`MakeCtx::max_block` says how long a block can be, `MakeCtx::sample_rate` the rate it runs
+  at: size buffers and work out coefficients from it, never from a constant).
 - **`Unit`**: `set(&[f32])` takes new numbers (automation and macros call it too: hold every
   number to its range, never allocate); `process` runs a block in place. Optional: `tail`
   (frames it rings on), `latency` (for delay compensation), `reduction` (a meter),
-  `modulation` (a modulator's value, 0..1), `give` (buffers made for it later).
+  `modulation` (a modulator's value, 0..1), `give` (buffers made for it later), `reset`
+  (forget what rings: a host's stop or a rate change; by default `midi_reset`).
+  `Ctx::sample_rate` is the rate in the block, too.
+- **The SDK**: `Unit`, `Ctx`, `KindInfo`, `Instrument`, `InstrumentInfo` live in
+  `crates/ripple-device-sdk` and the pure arithmetic (filters, LFOs, smoothing, oversampling,
+  FFT) in `crates/ripple-dsp`; the engine re-exports them (`crate::chain`, `crate::instrument`,
+  `crate::fx`, ...), so `use crate::chain::...` keeps working. See `docs/device-sdk.md`.
 - **Settings as numbers**: a `XxxSettings` struct with `from_floats` / `to_floats` in the
   page's `layout` order, and a round-trip test. Pure arithmetic goes in small tested functions.
 - **Options on the kind**: `.bench(what, floats)` gives it a row in the bench and in the speed
@@ -121,7 +128,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: 14,                // the page's rl_instrument_kind / rl_synth3 kind: a free one (below)
     name: "mySynth",         // the page's instrument kind (native: Msg::Instrument's kind)
     floats: MY_SYNTH_FLOATS, // at most instrument::SYNTH3_FLOATS
-    make: |voices| Box::new(MySynth::new(voices)),
+    make: |m| Box::new(MySynth::at_rate(m.voices, m.sample_rate)), // InstrumentCtx
 }];
 
 impl Instrument for MySynth {

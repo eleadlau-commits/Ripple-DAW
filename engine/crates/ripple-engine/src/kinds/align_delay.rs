@@ -20,8 +20,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 70;
 pub const FLOATS: usize = ALIGN_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "alignDelay", FLOATS, Role::Audio, |_| {
-    Box::new(AlignDelayUnit(AlignDelay::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "alignDelay", FLOATS, Role::Audio, |m| {
+    Box::new(AlignDelayUnit(AlignDelay::at_rate(m.sample_rate)))
 })
 .bench("Align Delay (12.5 m against 3 ms)", || {
     AlignSettings {
@@ -46,7 +46,7 @@ impl Unit for AlignDelayUnit {
     }
     fn tail(&self, _frames_per_beat: f64) -> u64 {
         if self.0.s.on {
-            MAX_FRAMES as u64
+            self.0.fs as u64
         } else {
             0
         }
@@ -56,10 +56,9 @@ impl Unit for AlignDelayUnit {
 // ---- Settings ----
 
 pub const ALIGN_FLOATS: usize = 10;
-const FS: f32 = crate::SAMPLE_RATE as f32;
-/// The longest delay, frames (one second).
+/// The most samples Samples mode takes (one second at the standard rate; the delay itself is
+/// held to a second at the rate it runs at).
 pub const MAX_FRAMES: usize = 48_000;
-const RING: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AlignMode {
@@ -141,18 +140,18 @@ impl AlignSettings {
         }
     }
 
-    /// Each channel's delay, frames (fractional), at most a second.
-    pub fn frames(&self) -> [f32; 2] {
+    /// Each channel's delay, frames (fractional) at sample rate `fs`, at most a second.
+    pub fn frames(&self, fs: f32) -> [f32; 2] {
         let (l, r) = match self.mode {
-            AlignMode::Time => (ms_frames(self.left_ms), ms_frames(self.right_ms)),
+            AlignMode::Time => (ms_frames(self.left_ms, fs), ms_frames(self.right_ms, fs)),
             AlignMode::Samples => (self.left_samples, self.right_samples),
             AlignMode::Distance => (
-                metres_frames(self.left_dist, self.celsius),
-                metres_frames(self.right_dist, self.celsius),
+                metres_frames_at(self.left_dist, self.celsius, fs),
+                metres_frames_at(self.right_dist, self.celsius, fs),
             ),
         };
         let r = if self.link { l } else { r };
-        [l.clamp(0.0, MAX_FRAMES as f32), r.clamp(0.0, MAX_FRAMES as f32)]
+        [l.clamp(0.0, fs), r.clamp(0.0, fs)]
     }
 }
 
@@ -163,18 +162,25 @@ pub fn sound_speed(celsius: f32) -> f32 {
     331.3 * (1.0 + celsius / 273.15).max(0.0).sqrt()
 }
 
-pub fn ms_frames(ms: f32) -> f32 {
-    ms * 0.001 * FS
+pub fn ms_frames(ms: f32, fs: f32) -> f32 {
+    ms * 0.001 * fs
 }
 
-/// The frames sound takes to cross `metres` at `celsius`.
+/// The frames sound takes to cross `metres` at `celsius`, at the standard rate.
 pub fn metres_frames(metres: f32, celsius: f32) -> f32 {
-    metres / sound_speed(celsius) * FS
+    metres_frames_at(metres, celsius, crate::SAMPLE_RATE as f32)
+}
+
+/// The frames sound takes to cross `metres` at `celsius`, at sample rate `fs`.
+pub fn metres_frames_at(metres: f32, celsius: f32, fs: f32) -> f32 {
+    metres / sound_speed(celsius) * fs
 }
 
 // ---- The DSP ----
 
 pub struct AlignDelay {
+    /// The sample rate, Hz.
+    fs: f32,
     s: AlignSettings,
     ring: [Box<[f32]>; 2],
     write: usize,
@@ -186,11 +192,19 @@ pub struct AlignDelay {
 }
 
 impl AlignDelay {
-    /// Makes its rings (allocates: control side).
+    /// Makes its rings at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its rings for sample rate `fs`: room for a second, rounded up to a power of two
+    /// (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let ring = (fs.max(1.0) as usize + 4).next_power_of_two();
         Self {
+            fs,
             s: AlignSettings::default(),
-            ring: [vec![0.0; RING].into_boxed_slice(), vec![0.0; RING].into_boxed_slice()],
+            ring: [vec![0.0; ring].into_boxed_slice(), vec![0.0; ring].into_boxed_slice()],
             write: 0,
             now: [0.0; 2],
             aim: [0.0; 2],
@@ -200,11 +214,11 @@ impl AlignDelay {
 
     pub fn set(&mut self, s: &AlignSettings) {
         if s.on && (!self.s.on || self.fresh) {
-            self.now = s.frames();
+            self.now = s.frames(self.fs);
             self.fresh = false;
         }
         self.s = *s;
-        self.aim = s.frames();
+        self.aim = s.frames(self.fs);
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -215,7 +229,7 @@ impl AlignDelay {
         if n == 0 {
             return;
         }
-        let mask = RING - 1;
+        let mask = self.ring[0].len() - 1;
         // A small change glides (at most 1/8 frame a frame, so it never jumps in pitch); a big
         // one crossfades from the old delay to the new over the block.
         let jump: [bool; 2] = std::array::from_fn(|c| (self.aim[c] - self.now[c]).abs() > 4.0);
