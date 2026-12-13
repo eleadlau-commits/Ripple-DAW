@@ -16,6 +16,19 @@ const ripple_value = (pts, t) => {
   return pts.at(-1)[1];
 };
 const shot = process.argv[3];
+// The loudest a track's own meter reads while the song plays `ms` from `at` seconds (then
+// stopped, the playhead back where it was).
+async function trackPeak(page, lane, at = 0, ms = 2000) {
+  const was = await page.evaluate((at) => { const was = ripple.engine.position(); ripple.engine.seek(Math.round(at * 48000)); if (!ripple.ui.playing) ripple.commands.run('play'); return was; }, at);
+  let peak = 0;
+  for (let i = 0; i < ms / 100; i++) {
+    await page.waitForTimeout(100);
+    peak = Math.max(peak, await page.evaluate((l) => ripple.engine.status.peaks?.[l] || 0, lane));
+  }
+  await page.evaluate((was) => { if (ripple.ui.playing) ripple.commands.run('play'); ripple.engine.seek(was); }, was);
+  await page.waitForTimeout(200);
+  return peak;
+}
 
 (async () => {
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
@@ -1028,6 +1041,51 @@ const shot = process.argv[3];
     assert.equal(notes.length, 1, 'one note drawn');
     assert.ok(notes[0].d > 0.5, `dragged long: ${notes[0].d}`);
     await page.keyboard.press('b');
+    // ...and it is heard: track 5's own meter, played from the clip's start.
+    const drawnAt = await page.evaluate(() => ripple.song.midiClips()[0].at + ripple.song.midiClips()[0].notes[0].t);
+    const drawnPeak = await trackPeak(page, 4, drawnAt);
+    assert.ok(drawnPeak > 0.02, `the drawn note plays through the synth (track 5 peak ${drawnPeak.toFixed(3)})`);
+
+    // The song the app starts with (no template yet, the engine not started until the first
+    // Space): an instrument track made there sounds, as from a template (M25 referee bug 1:
+    // silent while its export had the notes). From the startup song with Ctrl+Alt+I, after
+    // Alt+N, and with Insert MIDI track; each from a fresh page.
+    for (const how of ['startup', 'alt-n', 'insert-midi-track']) {
+      const fctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      await fctx.addInitScript(() => { localStorage.setItem('ripple-lite:firstrun', 'done'); localStorage.setItem('ripple-lite:tour', 'done'); });
+      const fp = await fctx.newPage();
+      fp.on('dialog', (d) => d.accept());
+      fp.on('pageerror', (e) => errors.push(`${how}: ${e.message}`));
+      await fp.goto(url);
+      await fp.waitForFunction(() => window.ripple?.song?.roomId && ripple.song.tracks().length > 1, null, { timeout: 15000 });
+      await fp.waitForTimeout(300);
+      if (how === 'alt-n') {
+        await fp.keyboard.press('Alt+n');
+        await fp.waitForTimeout(300);
+      }
+      if (how === 'insert-midi-track') {
+        await fp.click('.head >> nth=0 >> .name');
+        await fp.evaluate(() => ripple.commands.run('insert-midi-track'));
+      } else {
+        await fp.click('.head >> nth=1 >> .name');
+        await fp.keyboard.press('Control+Alt+i');
+      }
+      await fp.waitForTimeout(200);
+      const lane = await fp.evaluate(() => ripple.ui.lane);
+      assert.equal(lane, 1, `${how}: track 2 is selected`);
+      assert.ok(await fp.evaluate((l) => !!ripple.song.tracks()[l].instrument, lane), `${how}: track 2 plays an instrument`);
+      await fp.keyboard.press('Home');
+      await fp.keyboard.press('Control+Shift+M');
+      await fp.waitForTimeout(200);
+      await fp.keyboard.press('Escape');
+      await fp.evaluate(() => {
+        const c = ripple.song.midiClips().find((x) => x.notes.length === 0);
+        return ripple.song.change('Notes', (w) => ripple.L.updateMidi(w, c.id, { notes: [48, 52, 55, 60].map((p, i) => ({ p, t: i * 0.45, d: 0.4, v: 110 })) }));
+      });
+      const peak = await trackPeak(fp, lane, 0);
+      assert.ok(peak > 0.02, `${how}: the new instrument track sounds (track peak ${peak.toFixed(3)})`);
+      await fctx.close();
+    }
 
     // MIDI editing: quantise (one undo step), transpose with the arrows, velocity from the field
     // and the velocity lane, scale mode; all checked in the song.
