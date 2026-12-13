@@ -20,7 +20,7 @@ Arm an instrument track and record. What you play, with pitch bend, the mod whee
 
 ## Loop recording, takes and comping
 
-Set the loop and record over it. Each pass becomes a take, shown as a lane under the track (**Ctrl+Shift+T** shows or hides them). The last take plays.
+Set the loop and record over it. Each pass becomes a take, shown as a lane under the track. **Show or hide the take lanes** (palette) shows or hides them. The last take plays.
 
 To build a comp from the best parts:
 

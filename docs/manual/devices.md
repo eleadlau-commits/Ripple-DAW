@@ -2,13 +2,14 @@
 
 Devices shape a track's sound. They sit in a chain in the device panel at the bottom, which shows the selected track's devices. **Shift+Tab** shows or hides it.
 
-Drag the panel's top edge to make it taller or shorter; double-click the edge to reset it. With the edge focused, the arrow keys, Page Up and Page Down, Home and End move it. The device panel and the piano roll (with the step sequencer and clip envelopes) each keep their own height, and both come back the next time the app opens. The timeline always keeps some room above. A label cut short with "…" anywhere in the app shows its whole text when you rest the mouse on it.
+The panel opens tall enough for the selected track's tallest device. Drag its top edge, marked by a grip, to make it taller or shorter; your height then wins. Double-click the edge to reset it. With the edge focused, the arrow keys, Page Up and Page Down, Home and End move it. The device panel and the piano roll (with the step sequencer and clip envelopes) each keep their own height, and both come back the next time the app opens. The timeline always keeps some room above. A label cut short with "…" anywhere in the app shows its whole text when you rest the mouse on it.
 
 ## The chain
 
 - MIDI effects come first, then the instrument (on an instrument track), then audio effects.
 - The **+** button at the end of the chain adds a device. It opens a menu over the page with a search box: type part of a name and the best matches come first. The arrow keys move through the list, Enter adds, and Esc closes it. Categories (Dynamics, EQ & Filters, Delay & Loop, Reverb & Resonance, Modulators, Patches, Racks, Instruments and so on) sit down its side, and **Recent** lists the last devices you added. You can also drag one from the browser.
 - An instrument's picker on its card is a list that scrolls, with each instrument's full name.
+- A device you add or open scrolls into view.
 - Click a device's title to see what else fits in its place. Drag the title to move the device along the chain or into a rack.
 - Click a device to pick it. Then **Ctrl+D** duplicates it, **Delete** removes it, and **←** and **→** pick the next one.
 - The switch on a device's title bar turns it off. A device that is off costs nothing.
@@ -28,7 +29,7 @@ Racks hold devices in parallel chains:
 
 - An **Audio Effect Rack** runs up to eight chains of effects side by side and mixes them. It can also split the sound by frequency band or into mid and side.
 - An **Instrument Rack** layers or splits instruments, each chain played by its key and velocity zones.
-- A **Drum Rack** has a pad for each note, each with its own sample or instrument and effects.
+- A **Drum Rack** has a pad for each note, each with its own sample or instrument and effects. An empty rack's card offers **Load a kit**: one click fills its pads with the Ripple Kit. Pads are named by note, from C1 (36) up.
 - A **MIDI Effect Rack** runs chains of MIDI effects.
 
 Every rack has macros: knobs that move many parameters inside it at once. Map a macro by clicking Map, then the control. Variations store the macros' settings to recall later, and Randomize tries new ones.
@@ -42,6 +43,7 @@ LFO, Envelope Follower, Shaper and the MIDI modulators (MIDI Shaper, Expression 
 **Ctrl+Alt+B** opens the browser on the left, and **Ctrl+F** searches it as you type. It lists instruments, audio and MIDI effects, plug-ins, clips, samples and your own folders.
 
 - Click a sample to preview it. **↑** and **↓** move, **Enter** loads onto the selected track.
+- Results fit what is selected: with an empty Drum Rack, kits and instruments come first. Names take the width before paths.
 - Drag a row onto a track, a Drum Rack pad, a slot or the device chain.
 - **1** to **7** put a row in a coloured collection; **T** tags it.
 - Right-click a sound for **Show Similar**: the sounds most like it.
@@ -55,7 +57,7 @@ The card has four tabs: **Knobs**, **Patch**, **Parameters** and **Console** (wh
 
 ### The patch view
 
-**Patch** shows the patch as boxes and wires; it grows as you make the device panel taller. Click it, or **Edit patch**, to open it large over the page (drag its corner to resize it):
+**Patch** shows the patch as boxes and wires; it grows as you make the device panel taller. Click it, or **Edit patch**, to open it large in a floating panel inside the window. Drag its title bar to move it and its corner to resize it:
 
 - Double-click a box to type in it. Enter keeps the change and Esc leaves it as it was. A number box opens its settings.
 - **Object** (**Ctrl+1**), **Message** (**Ctrl+2**), **Number** (**Ctrl+3**) and **Comment** (**Ctrl+5**) add a box.
