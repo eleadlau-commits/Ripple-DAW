@@ -384,7 +384,7 @@ const midi = createMidiInput({
   onClock: (data, device, t) => sync.feed(data, t),
   onChange: (m) => {
     const el = $('midi-status');
-    el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}${midi?.mpe ? ' · MPE' : ''}` : '';
+    el.textContent = m.computer ? `Keys ${L.noteName(m.octave)} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}${midi?.mpe ? ' · MPE' : ''}` : '';
     el.classList.toggle('on', m.computer);
   },
 });
@@ -2113,7 +2113,7 @@ async function endRecording() {
   if (items?.length) {
     ui.sel = new Set(items.map((i) => i.id));
     const passes = items.filter((i) => i.takeGroup).reduce((n, i) => Math.max(n, i.takes.length), 0);
-    toast(passes ? `Recorded ${passes} takes: they show under the track (Ctrl+Shift+T). Drag across a take and press Enter to comp it` : items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
+    toast(passes ? `Recorded ${passes} takes: they show under the track (Ctrl+Alt+U). Drag across a take and press Enter to comp it` : items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
   }
 }
 
@@ -2424,7 +2424,7 @@ add({ id: 'end', name: 'Go to the end of the song', keys: ['End'], run: () => se
 add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: () => $('open-file').click() });
 add({ id: 'save', name: 'Save the song', keys: ['Ctrl+S'], run: saveFile });
 add({ id: 'add-audio', name: 'Add audio files at the playhead…', keys: ['Ctrl+I'], run: () => $('add-file').click() });
-add({ id: 'new', name: 'New song', keys: ['Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { autosave.saved(); song.newSong(); view.fit(0); } } });
+add({ id: 'new', name: 'New song', keys: ['Ctrl+N', 'Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { autosave.saved(); song.newSong(); view.fit(0); } } });
 add({ id: 'undo', name: 'Undo', keys: ['Ctrl+Z'], when: () => song.undos.length > 0, run: async () => toast(`Undid ${await song.undo()}`) });
 add({ id: 'redo', name: 'Redo', keys: ['Ctrl+Shift+Z', 'Ctrl+Y'], when: () => song.redos.length > 0, run: async () => toast(`Redid ${await song.redo()}`) });
 add({ id: 'zoom-in', name: 'Zoom in', keys: ['='], run: () => view.zoom(1.5, view.x(engine.position() / RATE)) });
@@ -2570,7 +2570,7 @@ add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (on: a cr
 add({ id: 'pd-isolate', name: 'Isolate patches on or off (each Pd patch in a process of its own: a crashing patch is bypassed)', when: () => !!engine.native, run: () => togglePatchIsolation() });
 add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)', run: () => flatten() });
 add({ id: 'deactivate', name: 'Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)', keys: ['Ctrl+Alt+0'], run: () => toggleActive() });
-add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleTakeLanes() });
+add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Alt+U'], run: () => toggleTakeLanes() });
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
 add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });

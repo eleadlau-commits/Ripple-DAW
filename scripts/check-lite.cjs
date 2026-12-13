@@ -2658,9 +2658,9 @@ const shot = process.argv[3];
     await page.waitForTimeout(200);
     const stepped = await comped();
     assert.deepEqual(stepped[1], [2.5, 3, 1], `↓ picks the next take: ${JSON.stringify(stepped)}`);
-    await page.keyboard.press('Control+Shift+T');
+    await page.keyboard.press('Control+Alt+U');
     await page.waitForFunction(() => !ripple.song.tracks()[6].takeLanes);
-    assert.equal(await page.locator('.take-head').count(), 0, 'Ctrl+Shift+T hides them');
+    assert.equal(await page.locator('.take-head').count(), 0, 'Ctrl+Alt+U hides them');
     // Back as it was: undo the lanes, the comps and the recording; disarm; loop off.
     for (let i = 0; i < 4; i++) { await page.keyboard.press('Control+z'); await page.waitForTimeout(150); }
     await page.waitForFunction(() => !ripple.ui.takeGroups.length);
@@ -4503,6 +4503,20 @@ const shot = process.argv[3];
       assert.equal(await q.evaluate(() => ripple.song.bin().length), bin0 + 1, 'its recording in the bin');
       for (let i = 0; i < 5; i++) await q.evaluate(() => ripple.song.undo());
       assert.deepEqual(await lanesOf(), { Kick: 0, Bass: 1, Pad: 2 }, 'undone');
+      // Live's keys (M26 W3): Ctrl+Shift+T inserts a MIDI track that plays the synth, Ctrl+Alt+T a
+      // return, Ctrl+Alt+U the take lanes, Ctrl+N a new song (Alt+N and Ctrl+Alt+Shift+T kept).
+      await q.evaluate(() => { ripple.ui.lane = 0; ripple.ui.lanes = new Set([0]); });
+      await q.keyboard.press('Control+Shift+T');
+      await q.waitForFunction((n) => ripple.song.tracks().length === n + 1, n0, { timeout: 3000 });
+      assert.equal(await q.evaluate(() => ripple.song.tracks()[1].name), 'MIDI', 'Ctrl+Shift+T inserts a MIDI track');
+      await q.evaluate(() => ripple.song.undo());
+      const r0 = await q.evaluate(() => ripple.song.returns().length);
+      await q.keyboard.press('Control+Alt+T');
+      await q.waitForFunction((n) => ripple.song.returns().length === n + 1, r0, { timeout: 3000 });
+      await q.evaluate(() => ripple.song.undo());
+      assert.deepEqual(await q.evaluate(() => [ripple.song.tracks().length, ripple.song.returns().length]), [n0, r0], 'both undone');
+      assert.deepEqual(await q.evaluate(() => ['new', 'insert-midi-track', 'take-lanes', 'add-return'].map((id) => ripple.commands.get(id).keys)),
+        [['Ctrl+N', 'Alt+N'], ['Ctrl+Shift+T', 'Ctrl+Alt+Shift+T'], ['Ctrl+Alt+U'], ['Ctrl+Alt+T']], 'Live\'s keys first, the old ones kept');
 
       // Panels in their own windows: the mixer opens in a popup and works there (a mute, Ctrl+Z
       // in it); closing the window puts it back. The devices and the browser too.
