@@ -6,7 +6,7 @@
 use super::clips::{bpm_at, clips_of, copy_clip, midi_clips_of, ms, num, split_clip, EPS};
 use crate::js::{clamp, max, round, to_number, truthy};
 use crate::json::{Obj, Value};
-use crate::lite::{add_midi_clip, midi_index, move_clip, remove_clip, update_midi};
+use crate::lite::{add_midi_clip, midi_index, remove_clip, update_midi};
 use crate::model::update_item;
 use crate::obj;
 use crate::song::{err, Error, List, Root, Tx};
@@ -630,20 +630,20 @@ pub fn edit_time(tx: &mut Tx, kind: &str, a: f64, b: f64, now: f64) -> Result<Ve
             continue;
         }
         if *cat >= from - 0.001 {
-            move_clip(tx, id, Some(&Value::Num(at(*cat))), None, now)?;
+            // lite.js moveClip of a recording to a new start: on the beat grid.
+            let to = m1.grid_time(Some(&Value::Num(at(*cat))));
+            update_item(tx, id, &obj![("at", to)], &[], now)?;
         }
     }
+    let mut hint = 0;
     for (id, cat, len) in &midi {
         if kind == "delete" && inside(*cat, *len) {
             remove_clip(tx, id, now)?;
             continue;
         }
         if *cat >= from - 0.001 {
-            let ch = obj![
-                ("at", at(*cat)),
-                ("len", max(0.05, at(cat + len) - at(*cat)))
-            ];
-            update_midi(tx, id, &ch, now)?;
+            let span = max(0.05, at(cat + len) - at(*cat));
+            midi_span(tx, &m1, &mut hint, id, at(*cat), span, now)?;
         }
     }
     let mut made = Vec::new();
@@ -789,6 +789,52 @@ pub fn edit_time(tx: &mut Tx, kind: &str, a: f64, b: f64, now: f64) -> Result<Ve
         .into_iter()
         .map(|x| current(tx, &x).unwrap_or(x))
         .collect())
+}
+
+/// lite.js updateMidi(id, { at, len }) (both given): the clip's span on the beat grid. Finds the
+/// clip from where it was last (a time edit walks the clips in order).
+fn midi_span(
+    tx: &mut Tx,
+    map: &TempoMap,
+    hint: &mut usize,
+    id: &Value,
+    at: f64,
+    len: f64,
+    now: f64,
+) -> Result<(), Error> {
+    let here = tx
+        .room()
+        .get("midi")
+        .and_then(Value::as_arr)
+        .and_then(|a| a.get(*hint))
+        .and_then(|c| c.get("id"))
+        == Some(id);
+    let Some(j) = (if here {
+        Some(*hint)
+    } else {
+        midi_index(tx, id)
+    }) else {
+        return Ok(());
+    };
+    *hint = j + 1;
+    let Some(Value::Obj(mut c)) = tx
+        .room()
+        .get("midi")
+        .and_then(Value::as_arr)
+        .map(|a| a[j].clone())
+    else {
+        return Ok(());
+    };
+    let len = max(0.05, num(Some(&Value::Num(len)), 2.0));
+    let (a, l) = map.grid_span(
+        Some(&Value::Num(num(Some(&Value::Num(at)), 0.0))),
+        Some(&Value::Num(len)),
+    );
+    c.insert("at", a);
+    c.insert("len", l);
+    let next = crate::lite::norm_midi_keep(&Value::Obj(c));
+    tx.arr_set(Root::Room, &["midi".into()], j, Value::Obj(next))?;
+    tx.touch(now)
 }
 
 /// A clip (item or MIDI clip) as it is now.
