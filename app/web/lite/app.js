@@ -1073,7 +1073,7 @@ function selectLane(lane, add = false) {
 
 // Inserting, moving (and dragging heads) and deleting tracks (tracks-ui.js).
 const tracksUi = createTracks({
-  ui, song, change, toast: (t) => toast(t), selectLane: (l, add) => selectLane(l, add), disarmAll: () => disarmAll(), rows: $('head-rows'),
+  ui, song, toast: (t) => toast(t), selectLane: (l, add) => selectLane(l, add), disarmAll: () => disarmAll(), rows: $('head-rows'),
   // The lane a drop at clientY lands before: the first shown head whose middle is below it.
   laneAtY: (y) => {
     for (const row of $('head-rows').querySelectorAll('.head:not([hidden])')) {

@@ -281,7 +281,7 @@ pub extern "C" fn song_log(h: u32, on: u32) {
 pub extern "C" fn song_changes(h: u32) -> u32 {
     match with_song(h, |s| s.take_log()) {
         Some(ops) => {
-            answer(&Value::Arr(ops.iter().map(|o| o.to_value()).collect()).to_json());
+            answer(&ripple_song::song::ops_json(&ops));
             1
         }
         None => 0,

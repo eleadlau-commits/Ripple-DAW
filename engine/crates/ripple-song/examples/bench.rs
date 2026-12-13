@@ -174,6 +174,54 @@ fn tracks() {
         r#"{"cmd":"deleteTracks","lanes":[100]}"#,
         20,
     );
+    // check-lite's big set (every other track an instrument with a MIDI clip), as the page
+    // makes these edits: the command, the ops its copy replays (as JSON), and undo with its ops.
+    let mut b = Song::new_song("Big", NOW, 1);
+    let synth = r#"{"osc":"saw","cutoff":0.7,"res":0.2,"env":{"a":0.01,"d":0.3,"s":0.6,"r":0.4},"lfo":{"rate":2,"depth":0},"voices":8,"glide":0,"unison":{"n":1,"detune":0.1}}"#;
+    let list: Vec<String> = (0..500)
+        .map(|l| {
+            if l % 2 == 1 {
+                format!(r#"{{"lane":{l},"name":"T{l}","instrument":"synth","synth":{synth}}}"#)
+            } else {
+                format!(r#"{{"lane":{l},"name":"T{l}"}}"#)
+            }
+        })
+        .collect();
+    b.apply_json(&format!(
+        r#"{{"cmd":"updateRoom","changes":{{"tracks":[{}]}}}}"#,
+        list.join(",")
+    ))
+    .unwrap();
+    for l in (1..500).step_by(2) {
+        b.apply_json(&format!(
+            r#"{{"cmd":"addMidiClip","lane":{l},"at":{},"len":2,"notes":[{{"p":60,"t":0,"d":1,"v":100}}]}}"#,
+            l % 8
+        ))
+        .unwrap();
+    }
+    b.set_logging(true);
+    for (name, cmd) in [
+        (
+            "big set: insert a track + the page's ops, undo",
+            r#"{"cmd":"insertTrack","lane":3}"#,
+        ),
+        (
+            "big set: group 10 + the page's ops, undo",
+            r#"{"cmd":"groupTracks","lanes":[10,11,12,13,14,15,16,17,18,19]}"#,
+        ),
+    ] {
+        let c = parse(cmd).unwrap();
+        let mut bytes = 0;
+        time(name, 20, || {
+            for _ in 0..20 {
+                b.apply(&c).unwrap();
+                bytes = ripple_song::song::ops_json(&b.take_log()).len();
+                b.undo();
+                ripple_song::song::ops_json(&b.take_log());
+            }
+        });
+        println!("  ({bytes} bytes of ops)");
+    }
 }
 
 // Device chains (src/devices, M29), with the small registry (the page's asks the page's

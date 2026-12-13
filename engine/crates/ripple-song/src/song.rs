@@ -23,7 +23,7 @@ pub enum List {
 
 /// Where an op starts: the room, an entry of one of the lists (by position), the files, or the
 /// file's own top-level fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Root {
     Room,
     Item(usize),
@@ -34,7 +34,7 @@ pub enum Root {
 }
 
 /// A step into a value: an object's key or an array's index.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Seg {
     Key(String),
     Idx(usize),
@@ -817,6 +817,127 @@ impl Op {
     }
 }
 
+/// The ops as the JSON list of their [`Op::to_value`]s, written straight out (the page asks for
+/// them after every command: a renumbering of 500 tracks is a thousand ops).
+pub fn ops_json(ops: &[Op]) -> String {
+    use crate::json::{write_str, write_value};
+    use std::fmt::Write;
+    fn head(out: &mut String, op: &str, root: Root) {
+        let (r, i) = match root {
+            Root::Room => ("room", None),
+            Root::Item(i) => ("items", Some(i)),
+            Root::Link(i) => ("links", Some(i)),
+            Root::Comment(i) => ("comments", Some(i)),
+            Root::Files => ("files", None),
+            Root::Head => ("head", None),
+        };
+        let _ = write!(out, r#"{{"op":"{op}","r":"{r}""#);
+        if let Some(i) = i {
+            let _ = write!(out, r#","i":{i}"#);
+        }
+    }
+    fn path(out: &mut String, path: &[Seg]) {
+        out.push_str(r#","path":["#);
+        for (n, s) in path.iter().enumerate() {
+            if n > 0 {
+                out.push(',');
+            }
+            match s {
+                Seg::Key(k) => write_str(k, out),
+                Seg::Idx(i) => {
+                    let _ = write!(out, "{i}");
+                }
+            }
+        }
+        out.push(']');
+    }
+    let mut out = String::with_capacity(ops.len() * 64);
+    out.push('[');
+    for (n, op) in ops.iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        match op {
+            Op::Put {
+                root,
+                path: p,
+                key,
+                value,
+            }
+            | Op::PutAt {
+                root,
+                path: p,
+                key,
+                value,
+                ..
+            } => {
+                let put = matches!(op, Op::Put { .. });
+                head(&mut out, if put { "put" } else { "putAt" }, *root);
+                path(&mut out, p);
+                out.push_str(r#","key":"#);
+                write_str(key, &mut out);
+                out.push_str(r#","value":"#);
+                write_value(value, &mut out);
+                if let Op::PutAt { pos, .. } = op {
+                    let _ = write!(out, r#","pos":{pos}"#);
+                }
+            }
+            Op::Del { root, path: p, key } => {
+                head(&mut out, "del", *root);
+                path(&mut out, p);
+                out.push_str(r#","key":"#);
+                write_str(key, &mut out);
+            }
+            Op::ArrSet {
+                root,
+                path: p,
+                idx,
+                value,
+            }
+            | Op::ArrIns {
+                root,
+                path: p,
+                idx,
+                value,
+            } => {
+                let set = matches!(op, Op::ArrSet { .. });
+                head(&mut out, if set { "arrSet" } else { "arrIns" }, *root);
+                path(&mut out, p);
+                let _ = write!(out, r#","idx":{idx},"value":"#);
+                write_value(value, &mut out);
+            }
+            Op::ArrDel { root, path: p, idx } => {
+                head(&mut out, "arrDel", *root);
+                path(&mut out, p);
+                let _ = write!(out, r#","idx":{idx}"#);
+            }
+            Op::SetRoot { root, value } => {
+                head(&mut out, "setRoot", *root);
+                out.push_str(r#","value":"#);
+                write_value(value, &mut out);
+            }
+            Op::ListIns { list, idx, value } => {
+                let _ = write!(
+                    out,
+                    r#"{{"op":"listIns","list":"{}","idx":{idx},"value":"#,
+                    list_name(*list)
+                );
+                write_value(value, &mut out);
+            }
+            Op::ListDel { list, idx } => {
+                let _ = write!(
+                    out,
+                    r#"{{"op":"listDel","list":"{}","idx":{idx}"#,
+                    list_name(*list)
+                );
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn system_now() -> f64 {
     std::time::SystemTime::now()
@@ -1006,6 +1127,17 @@ impl Tx<'_> {
 /// still reaches the same song: nothing between them goes inside that entry or moves the
 /// entries of its list (or of a list above it), and no whole root or list entry changes.
 pub fn coalesce(ops: Vec<Op>) -> Vec<Op> {
+    // Nothing to drop unless an entry is set twice (the usual case: looked at in one pass).
+    let mut seen = std::collections::HashSet::new();
+    let twice = ops.iter().any(|op| match op {
+        Op::ArrSet {
+            root, path, idx, ..
+        } => !seen.insert((*root, path.as_slice(), *idx)),
+        _ => false,
+    });
+    if !twice {
+        return ops;
+    }
     // The ArrSets after the op being looked at that still stand: (root, path, idx).
     let mut later: Vec<(Root, &[Seg], usize)> = Vec::new();
     let mut drop = vec![false; ops.len()];
@@ -1148,5 +1280,99 @@ mod coalesce_tests {
             ])),
             [9.0, 4.0]
         );
+    }
+}
+
+#[cfg(test)]
+mod ops_json_tests {
+    use super::*;
+    use crate::json::parse;
+
+    #[test]
+    fn written_as_their_values_are() {
+        let v = parse(r#"{"a":[1,2.5,-3e-7,"x\"y\n"],"b":null,"c":true,"d":1e21,"e":-0}"#).unwrap();
+        let p = vec![
+            Seg::Key("tracks".into()),
+            Seg::Idx(37),
+            Seg::Key("ü \"k\"".into()),
+        ];
+        let ops = vec![
+            Op::Put {
+                root: Root::Room,
+                path: p.clone(),
+                key: "lane".into(),
+                value: Value::Num(38.0),
+            },
+            Op::Put {
+                root: Root::Item(4),
+                path: vec![],
+                key: "k".into(),
+                value: v.clone(),
+            },
+            Op::Del {
+                root: Root::Link(2),
+                path: p.clone(),
+                key: "color".into(),
+            },
+            Op::PutAt {
+                root: Root::Comment(9),
+                path: vec![],
+                key: "x".into(),
+                value: v.clone(),
+                pos: 3,
+            },
+            Op::ArrSet {
+                root: Root::Room,
+                path: p.clone(),
+                idx: 5,
+                value: v.clone(),
+            },
+            Op::ArrIns {
+                root: Root::Files,
+                path: vec![],
+                idx: 0,
+                value: Value::Num(0.1 + 0.2),
+            },
+            Op::ArrDel {
+                root: Root::Head,
+                path: p.clone(),
+                idx: 7,
+            },
+            Op::SetRoot {
+                root: Root::Room,
+                value: v.clone(),
+            },
+            Op::ListIns {
+                list: List::Items,
+                idx: 2,
+                value: v.clone(),
+            },
+            Op::ListDel {
+                list: List::Comments,
+                idx: 1,
+            },
+        ];
+        assert_eq!(
+            ops_json(&ops),
+            Value::Arr(ops.iter().map(Op::to_value).collect()).to_json()
+        );
+        assert_eq!(ops_json(&[]), "[]");
+    }
+
+    #[test]
+    fn whole_numbers_as_javascript_writes_them() {
+        use crate::json::num_to_string;
+        for (x, s) in [
+            (38.0, "38"),
+            (-12.0, "-12"),
+            (1_765_000_000_000.0, "1765000000000"),
+            (9_007_199_254_740_992.0, "9007199254740992"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (0.5, "0.5"),
+            (-0.0, "0"),
+        ] {
+            assert_eq!(num_to_string(x), s);
+        }
     }
 }

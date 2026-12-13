@@ -17,7 +17,7 @@ const str = (v) => (v === undefined ? undefined : JSON.stringify(v));
 // An entry of a list as JSON (undefined in a list is written as null).
 const el = (v) => (v === undefined || typeof v === 'function' ? 'null' : JSON.stringify(v));
 const LISTS = ['items', 'links', 'comments'];
-const OWNERS = new Set(['tracks', 'returns', 'master']);
+const OWNERS = new Set(['tracks', 'returns', 'master', 'midi']);
 
 // A command as JSON text, its value given as JSON text already (no second stringify).
 const cmdText = (head, valueJson) => (valueJson === undefined ? JSON.stringify(head) : `${JSON.stringify(head).slice(0, -1)},"value":${valueJson}}`);
@@ -72,6 +72,7 @@ export class SongStore {
   // ---- What Rust holds, as JSON ----
 
   cacheAll() {
+    this.stale?.clear();
     this.roomJson = new Map();
     for (const [k, v] of Object.entries(this.room)) this.cacheKey(k, v);
     this.listJson = {};
@@ -85,10 +86,32 @@ export class SongStore {
   // ---- Rust → the copy ----
 
   // Replays on the copy what Rust applied since last asked. Whether anything was.
+  // Within one pull, an object copied on the way down (under the tracks, returns and master) is
+  // copied once, and an entry of a room list touched by many ops is written as JSON once, at
+  // the end (`stale`): a renumbering of 500 tracks costs the tracks, not tracks times ops.
   pull() {
     const ops = this.rs.changes();
-    for (const op of ops) this.replay(op);
-    return ops.length > 0;
+    if (!ops.length) return false;
+    this.fresh = new WeakSet();
+    this.stale = new Map();
+    try {
+      for (const op of ops) this.replay(op);
+    } finally {
+      for (const k of [...this.stale.keys()]) this.flush(k);
+      this.fresh = null;
+      this.stale = null;
+    }
+    return true;
+  }
+
+  // The JSON kept of the room list field `k`'s entries that ops changed since (pull's `stale`).
+  flush(k) {
+    const idx = this.stale?.get(k);
+    if (!idx) return;
+    this.stale.delete(k);
+    const c = this.roomJson.get(k), list = this.room[k];
+    if (!Array.isArray(c) || !Array.isArray(list)) { this.cacheKey(k, list); return; }
+    for (const i of idx) c[i] = el(list[i]);
   }
 
   replay(op) {
@@ -116,10 +139,19 @@ export class SongStore {
       return;
     }
     let o = room ? w.rooms[0] : w[op.r][op.i];
-    // Under the tracks, returns and master, what an op changes is made anew (copied on the way
-    // down, as lite.js's edits do): lite.js keeps their readings by the objects (tracksOf).
+    // Under the tracks, returns, master and MIDI clips, what an op changes is made anew (copied
+    // on the way down, as lite.js's edits do): lite.js keeps their readings by the objects
+    // (tracksOf, the MIDI clips' views).
     if (room && op.path.length && OWNERS.has(op.path[0])) {
-      for (const s of op.path) { const c = Array.isArray(o[s]) ? o[s].slice() : { ...o[s] }; o[s] = c; o = c; }
+      const fresh = this.fresh;
+      for (const s of op.path) {
+        const cur = o[s];
+        if (fresh?.has(cur)) { o = cur; continue; }
+        const c = Array.isArray(cur) ? cur.slice() : { ...cur };
+        fresh?.add(c);
+        o[s] = c;
+        o = c;
+      }
     } else for (const s of op.path) o = o[s];
     switch (op.op) {
       case 'put': o[op.key] = op.value; break;
@@ -133,17 +165,22 @@ export class SongStore {
     if (!room) { this.listJson[op.r][op.i] = el(w[op.r][op.i]); return; }
     // The room: the field it touched, or just the entry of a list field.
     const r = w.rooms[0];
-    if (!op.path.length) { this.cacheKey(op.key, r[op.key]); return; }
+    if (!op.path.length) { this.stale?.delete(op.key); this.cacheKey(op.key, r[op.key]); return; }
     const k = op.path[0], c = this.roomJson.get(k);
-    if (!Array.isArray(c)) { this.cacheKey(k, r[k]); return; }
+    if (!Array.isArray(c)) { this.stale?.delete(k); this.cacheKey(k, r[k]); return; }
     if (op.path.length === 1) {
+      this.flush(k); // (the entries move: what is stale is written where it is first)
       if (op.op === 'arrIns') c.splice(op.idx, 0, el(op.value));
       else if (op.op === 'arrDel') c.splice(op.idx, 1);
       else if (op.op === 'arrSet') c[op.idx] = el(op.value);
       else this.cacheKey(k, r[k]);
     } else if (typeof op.path[1] === 'number') {
-      c[op.path[1]] = el(r[k][op.path[1]]);
+      if (!this.stale) { c[op.path[1]] = el(r[k][op.path[1]]); return; }
+      let idx = this.stale.get(k);
+      if (!idx) this.stale.set(k, (idx = new Set()));
+      idx.add(op.path[1]);
     } else {
+      this.stale?.delete(k);
       this.cacheKey(k, r[k]);
     }
   }
