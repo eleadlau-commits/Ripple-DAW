@@ -68,9 +68,16 @@ golden tests confirm.
 
 **Still at the standard rate** (M28, or retired with the legacy kinds):
 
-- the 53 legacy kinds and the shared modules they and the built-in synths use: `fx.rs`
-  (Eq, Comp, Delay, Reverb), `effects.rs`, `units.rs`, and the built-in instruments (`synth.rs`, `sampler.rs`, `wavetable.rs`,
-  `fm.rs`, `corpus.rs`);
+- the shared modules the legacy kinds and the built-in synths use: `shifter`, `vocoder`,
+  `spectral` (Stft), and the built-in instruments (`synth.rs`, `sampler.rs`, `wavetable.rs`,
+  `fm.rs`, `corpus.rs`). All 53 legacy kinds are files of their own in `src/kinds/` on the
+  context's rate since M28: the 34 that lived in `units.rs`, `fx.rs`, `effects.rs`,
+  `devices.rs`, `inserts.rs`, `midifx.rs`, `modulators.rs`, `chain.rs` and `instparams.rs` (EQ
+  to Redux, the MIDI effects, the racks, the modulators and the instruments' parameters'
+  holders; legacy-a) and the 19 of `fx2`/`fx3`/`fx4` (legacy-b, below); the old modules
+  re-export them under their old names, and the track's built-in chain (`devices::Chain`,
+  `effects::Effects`) makes them at the engine's rate;
+- the Limiter's 64-frame look-ahead (the master's: 1.33 ms at 48 kHz, 0.67 ms at 96 kHz);
 - Pd devices run at Pd's own rate (libpd is opened at 48 kHz);
 - frame counts fixed in a few devices: Transient Shaper's 96-frame lookahead, External FX's
   line and ping lengths, the 2048-frame string lines of Meld, Poli's chorus and Tension (the

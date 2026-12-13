@@ -65,7 +65,6 @@ pub mod sampler;
 pub mod stretch;
 pub mod synth;
 pub mod taps;
-pub mod units;
 pub use kinds::vocoder;
 use routing::{Routing, RtView};
 pub use routing::{Side, Source, Tap};

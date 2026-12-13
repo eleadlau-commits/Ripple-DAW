@@ -925,6 +925,60 @@ impl MidiFx {
     }
 }
 
+// ---- One MIDI effect as a device ----
+
+/// One MIDI effect as a free-chain device (`crate::kinds::midi_arp` and the five after it): this
+/// stage with that effect alone. Its numbers are the effect's part of
+/// [`MidiFxSettings::from_floats`]'s, from where that part starts. Nothing here counts frames in
+/// seconds (every time is in beats of [`FxClock`]), so it runs at any sample rate as it is.
+pub struct MidiFxUnit {
+    fx: Box<MidiFx>,
+    kind: usize,
+}
+
+/// Where each MIDI effect's numbers start in [`MidiFxSettings::from_floats`]'s list.
+const MIDI_AT: [usize; KINDS] = [8, 16, 24, 28, 32, 40];
+
+impl MidiFxUnit {
+    /// The stage with effect `kind` (0 arpeggiator .. 5 velocity) alone (control side).
+    pub fn new(kind: usize) -> Self {
+        Self {
+            fx: Box::default(),
+            kind,
+        }
+    }
+}
+
+impl crate::chain::Unit for MidiFxUnit {
+    fn set(&mut self, v: &[f32]) {
+        let mut all = [0.0f32; MIDIFX_FLOATS];
+        all[0] = 1.0;
+        all[1] = self.kind as f32;
+        let at = MIDI_AT[self.kind];
+        let n = (all.len() - at).min(8).min(v.len());
+        all[at..at + n].copy_from_slice(&v[..n]);
+        self.fx.set(&MidiFxSettings::from_floats(&all));
+    }
+    fn midi(
+        &mut self,
+        events: &mut Vec<NoteEvent>,
+        spare: &mut Vec<NoteEvent>,
+        scratch: &mut [NoteEvent],
+        clock: &FxClock,
+    ) {
+        self.fx.process(events, spare, scratch, clock);
+    }
+    fn midi_active(&self) -> bool {
+        self.fx.active()
+    }
+    fn midi_busy(&self) -> bool {
+        self.fx.busy()
+    }
+    fn midi_reset(&mut self) {
+        self.fx.reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
