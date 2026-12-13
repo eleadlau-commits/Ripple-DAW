@@ -748,6 +748,24 @@ fn returns_family() {
     run(&mut s, "500 tracks: flatten 100 tracks", 100, &|l| {
         format!(r#"{{"cmd":"flattenTrack","lane":{l}}}"#)
     });
+    // Bounce in Place (M30 integration): frozen and flattened, its effects kept, switched off.
+    for l in 100..200 {
+        s.apply_json(&format!(
+            r#"{{"cmd":"insertDevice","lane":{l},"kind":"reverb"}}"#
+        ))
+        .unwrap();
+    }
+    run(
+        &mut s,
+        "500 tracks: Bounce in Place 100 tracks",
+        100,
+        &|i| {
+            let l = 100 + i;
+            format!(
+                r#"{{"cmd":"batch","cmds":[{{"cmd":"setFrozen","lane":{l},"frozen":{{"media":"m-f","at":0,"len":8}}}},{{"cmd":"flattenTrack","lane":{l},"bypass":true}}]}}"#
+            )
+        },
+    );
 }
 
 /// Recording and capture (M30 songrec) in a 500-track song with 2,000 MIDI clips: a take

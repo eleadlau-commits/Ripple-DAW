@@ -45,6 +45,7 @@ import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced, lostSends } from './bounce.js';
 import { createConvert } from './convert.js';
+import { synthCommands } from './presets.js';
 import { createFirstRun } from './firstrun.js';
 import { createReporter, captureConsole, log as pageLog } from './report.js';
 import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
@@ -671,10 +672,7 @@ async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   const tempo = song.tempo();
   const at = snap(t, tempo, view.pps, ui.gridPx);
   const len = L.barLength(L.tempoMap(tempo), Math.max(0, at));
-  const made = await change('New MIDI clip', (w, r) => {
-    if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
-    return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
-  });
+  const made = (await command('New MIDI clip', [...synthCommands(ui.tracks, [lane]), { cmd: 'addMidiClip', lane, at: Math.max(0, at), len }]))?.at(-1);
   if (made) { selectOnly(made.id); openRoll(made.id); }
 }
 
@@ -2234,12 +2232,12 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
 // The record quantisation's grid in beats (0: as played).
 const recGrid = () => L.REC_QUANTS.find(([n]) => n === ui.recQuant)?.[1] || 0;
 
-// A step that gives the lanes without an instrument one (lite.js setTrack: a track's instrument
-// isn't a ripple-song command yet) and then runs Rust's `cmd`: one undo step.
+// A step that gives the lanes without an instrument the synth (ripple-song's setTrackInstrument)
+// and then runs Rust's `cmd`: one undo step. Resolves with what `cmd` returns.
 function withInstruments(label, lanes, cmd) {
   const bare = lanes.filter((l) => !ui.tracks[l]?.instrument);
   if (!bare.length) return command(label, cmd);
-  return song.editThen(label, (w, r) => { for (const lane of bare) L.setTrack(w, r, lane, { instrument: L.synthOf(null) }); }, cmd);
+  return command(label, [...synthCommands(ui.tracks, bare), cmd]).then((out) => out?.at(-1));
 }
 
 // Capture MIDI (Ctrl+Shift+C): what was just played on the armed tracks becomes a clip, without

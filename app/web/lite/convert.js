@@ -292,10 +292,8 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
     const preset = k.preset();
     if (kind === 'drums') for (const key of Object.keys(SOUND_NAMES)) if (!song.files[mediaId(key)]) await song.addFileAs(mediaId(key), soundWav(key), 'audio/wav');
     // The track, its name and the clip in Rust (convertToMidi), then the instrument preset
-    // (presetCommand: setInstrument and applyPreset) in the same step.
-    const made = await song.commandAnd(`Convert ${k.name.toLowerCase()} to MIDI`, { cmd: 'convertToMidi', id: c.id, kind: k.name, notes }, (w, roomId, clip) => {
-      if (clip) song.rust(presetCommand(clip.lane, preset));
-    });
+    // (presetCommand: devices/inst.rs applyPreset) in the same step.
+    const made = await song.commandThen(`Convert ${k.name.toLowerCase()} to MIDI`, { cmd: 'convertToMidi', id: c.id, kind: k.name, notes }, (clip) => (clip ? [presetCommand(clip.lane, preset)] : []));
     if (made) {
       ui.sel = new Set([made.id]);
       selectLane?.(made.lane);

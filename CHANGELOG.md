@@ -3,6 +3,14 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M30 · December 2026
+
+- A track's own instrument in Rust: switching instruments, pads, Slice to Drum Rack, MIDI effects, presets, kits and modulator maps are each one quick step.
+- Returns and the master in Rust: their faders, sends, envelopes, adding and removing returns, and Track Delay on a return.
+- Freeze, Flatten and Bounce in Place run in Rust; Bounce in Place keeps the track's effects, switched off.
+- Recording and capture in Rust: MIDI takes, Capture MIDI, Session recording, Record Session into Arrangement and Comp to Arrangement.
+- Separate to Stems, bounces, Import MIDI, Convert to MIDI and Push's step and quantise edits now edit the song in Rust.
+
 ## M29 · December 2026
 
 - Track Delay, as in Live: each track can be heard up to a second later or earlier, set in ms or samples under the mixer's In/Out.

@@ -14,6 +14,7 @@
 //! Which tracks are a group's is `lite.rs`'s (`Lanes::group_members`); a track's mixer fields
 //! are written through tracks.rs and its devices through the device owner (setTrack's writers).
 
+use crate::devices::norm::kind_of;
 use crate::devices::owner::{self, Edit};
 use crate::devices::schema::Reg;
 use crate::js::{clamp, finite, max, round, truthy};
@@ -235,7 +236,54 @@ pub fn set_frozen(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
 /// What setTrack's `{ frozen: null, instrument: null, instrumentKind: 'synth', plugins: [],
 /// devices: [], midiChain: [] }` (and for a group `group: false, folded: false`) writes: the
 /// fields taken off the saved track, then its devices and plug-ins written as none.
-fn drop_sound(tx: &mut Tx, reg: &Reg, lane: usize, group: bool, now: f64) -> Result<(), Error> {
+/// bounce.js bypassedChain: what Bounce in Place keeps of a track's devices once its sound is
+/// in the recording (Live's: its audio effects, switched off; not its instrument, MIDI effects or
+/// a VST3 instrument), with their plug-in slots. (devices, plugins).
+fn bypassed(reg: &Reg, o: &owner::Owner) -> (Vec<Value>, Vec<Value>) {
+    let sch = reg.s();
+    let slot = |d: &Value| d.get("slot").and_then(Value::as_f64).unwrap_or(f64::NAN);
+    let devices: Vec<Value> = o
+        .devices
+        .iter()
+        .filter(|d| {
+            let k = kind_of(d);
+            !sch.is_instrument(k)
+                && !sch.is_midi(k)
+                && !sch.midi_fx.iter().any(|x| x == k)
+                && k != "midiRack"
+                && !(k == "plugin" && slot(d) < 0.0)
+        })
+        .map(|d| {
+            let mut x = d.as_obj().cloned().unwrap_or_default();
+            x.insert("on", false);
+            Value::Obj(x)
+        })
+        .collect();
+    let plugins = o
+        .plugins
+        .iter()
+        .filter(|p| {
+            let s = slot(p);
+            s >= 0.0
+                && devices
+                    .iter()
+                    .any(|d| kind_of(d) == "plugin" && slot(d) == s)
+        })
+        .cloned()
+        .collect();
+    (devices, plugins)
+}
+
+/// The track's sound dropped (flattenTrack's setTrack): its frozen recording, instrument, MIDI
+/// effects, devices and plug-ins; `keep` (Bounce in Place) the devices and plug-ins it keeps.
+fn drop_sound(
+    tx: &mut Tx,
+    reg: &Reg,
+    lane: usize,
+    group: bool,
+    keep: Option<(Vec<Value>, Vec<Value>)>,
+    now: f64,
+) -> Result<(), Error> {
     let sch = reg.s();
     let mut gone: Vec<String> = ["frozen", "instrument", "instrumentKind", "midiChain"]
         .iter()
@@ -271,9 +319,10 @@ fn drop_sound(tx: &mut Tx, reg: &Reg, lane: usize, group: bool, now: f64) -> Res
     let Some(o) = owner::read(tx, reg, lane as f64)? else {
         return Ok(());
     };
+    let (devices, plugins) = keep.unwrap_or_default();
     let e = Edit {
-        devices: Some(Vec::new()),
-        plugins: Some(Vec::new()),
+        devices: Some(devices),
+        plugins: Some(plugins),
         ..Edit::default()
     };
     owner::write(tx, reg, &o, e, now)
@@ -336,6 +385,11 @@ pub fn flatten_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let seconds = c.get("seconds").and_then(Value::as_f64);
     let name = crate::tracks::norm("name", &saved, lane);
     let reg = Reg::get()?;
+    // `bypass` (Bounce in Place): its audio effects kept, switched off.
+    let keep = match truthy(c.get("bypass")) {
+        true => owner::read(tx, &reg, lane as f64)?.map(|o| bypassed(&reg, &o)),
+        false => None,
+    };
     if lanes.t[lane].group {
         if !f.has("media") {
             return Ok(Value::Null);
@@ -344,7 +398,7 @@ pub fn flatten_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
         let lanes_v: Vec<Value> = members.iter().map(|l| Value::Num(*l as f64)).collect();
         let del = crate::tracks::delete_tracks(tx, &obj![("lanes", lanes_v)], now)?;
         let at = lane - members.iter().filter(|l| **l < lane).count();
-        drop_sound(tx, &reg, at, true, now)?;
+        drop_sound(tx, &reg, at, true, keep, now)?;
         let item = place(tx, &f, at, &name, seconds, now)?;
         let relanes = del.get("relanes").cloned().unwrap_or_default();
         return Ok(Value::Obj(obj![("value", item), ("relanes", relanes)]));
@@ -398,7 +452,7 @@ pub fn flatten_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     } else {
         None
     };
-    drop_sound(tx, &reg, lane, false, now)?;
+    drop_sound(tx, &reg, lane, false, keep, now)?;
     tx.touch(now)?;
     Ok(item.unwrap_or(Value::Bool(true)))
 }

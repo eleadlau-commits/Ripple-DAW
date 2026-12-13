@@ -265,11 +265,16 @@ export function placeSegments(world, roomId, { lane, kept, start, segments, warp
 
 const clipsOn = (song, lanes) => song.clips().filter((c) => lanes.has(c.lane));
 
-// Flatten inside a change (fn of song.change): ripple-song's flattenTrack (M30) through
+// Flatten inside a change (fn of song.change) keeping track `t`'s audio effects, switched off
+// (bypassedChain: Live's Bounce in Place): ripple-song's flattenTrack {bypass} (M30) through
 // song.rust, so the copy has its clip at once; lite.js's without Rust (Node tests).
-function flattenIn(song, w, r, lane, seconds) {
-  if (song.store) return song.rust({ cmd: 'flattenTrack', lane, ...(seconds != null ? { seconds } : {}) });
-  return L.flattenTrack(w, r, lane, seconds != null ? { seconds } : {});
+function flattenIn(song, w, r, t, seconds) {
+  const lane = t.lane;
+  if (song.store) return song.rust({ cmd: 'flattenTrack', lane, bypass: true, ...(seconds != null ? { seconds } : {}) });
+  const chain = bypassedChain(t);
+  const made = L.flattenTrack(w, r, lane, seconds != null ? { seconds } : {});
+  if (made) L.setTrack(w, r, lane, chain);
+  return made;
 }
 
 // Bounce Track in Place (a group: Bounce Group in Place). Resolves with the clips made (or true
@@ -286,11 +291,8 @@ export async function bounceInPlace(song, lane, progress = () => {}) {
   if (t.frozen) {
     const f = t.frozen;
     return song.change(label, (w, r) => {
-      const chain = bypassedChain(t);
-      const made = flattenIn(song, w, r, lane, f.media ? f.len : null);
-      if (!made) return null;
-      L.setTrack(w, r, lane, chain);
-      if (made === true) return true;
+      const made = flattenIn(song, w, r, t, f.media ? f.len : null);
+      if (!made || made === true) return made;
       return song.rust({ cmd: 'layoutBounce', id: made.id, from: f.at, seconds: f.len, segments: [{ at: f.at, end: f.at + f.len, name: t.name }] });
     });
   }
@@ -302,13 +304,10 @@ export async function bounceInPlace(song, lane, progress = () => {}) {
   const f = made.frozen;
   const segments = made.render ? layoutSegments(spans, { start: 0, left: made.render.left, right: made.render.right }) : [];
   return song.change(label, (w, r) => {
-    const chain = bypassedChain(t);
     if (song.store) song.rust({ cmd: 'setFrozen', lane, frozen: f, members: made.members });
     else L.setFrozen(w, r, lane, f, made.members);
-    const flat = flattenIn(song, w, r, lane, f.media ? made.render.seconds : null);
-    if (!flat) return null;
-    L.setTrack(w, r, lane, chain);
-    if (flat === true) return true;
+    const flat = flattenIn(song, w, r, t, f.media ? made.render.seconds : null);
+    if (!flat || flat === true) return flat;
     // The one clip flatten made, cut to the layout: each segment a copy of it, trimmed
     // (ripple-song's layoutBounce).
     return song.rust({ cmd: 'layoutBounce', id: flat.id, from: f.at, seconds: made.render.seconds, segments });
