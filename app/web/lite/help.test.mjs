@@ -248,6 +248,9 @@ const MERGED = {
     ['W7 The Live user\'s first song as a check', /Drum Synth's default level/],
     ['W8 Docs and lessons', /lesson, Beat from Empty/],
   ],
+  M28: [
+    ['W3 Stem separation as in Live 12.4', /Separate Stems for Time Selection/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {

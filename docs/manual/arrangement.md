@@ -90,4 +90,4 @@ A track that plays outboard gear freezes in real time, through the audio interfa
 
 ## Audio to stems and MIDI
 
-Right-click an audio clip for **Separate to Stems**, which splits it into vocals, drums, bass and other on new tracks. **Convert Harmony**, **Melody** or **Drums to New MIDI Track** writes what the clip plays as notes on a new track.
+Right-click an audio clip for **Separate to Stems**, which splits what it plays (between its start and end) into vocals, drums, bass and other on new tracks, and mutes the original track. With a time selection over audio clips, **Separate Stems for Time Selection** separates only that part: the stems' clips cover the selection, and the original's part is split off and silenced while the rest of it plays on. In the dialog, tick the stems to make; with two or three ticked, **Merge to Single Track** sums them into one clip on one track (Drums + Bass + Other makes an instrumental). **Convert Harmony**, **Melody** or **Drums to New MIDI Track** writes what the clip plays as notes on a new track.

@@ -3,6 +3,11 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- Separate to Stems takes only what a clip plays; Separate Stems for Time Selection only what the selection covers.
+- Pick which stems to make; Merge to Single Track sums two or three of them into one track.
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.
