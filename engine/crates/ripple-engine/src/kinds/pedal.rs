@@ -9,6 +9,7 @@
 //! pedals", DAFx-07). The tone stack's shelves and bell are Robert Bristow-Johnson's cookbook
 //! biquads (`fx::Coefs`).
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::fx2::flush;
@@ -24,10 +25,51 @@ pub const CODE: u16 = 78;
 pub const FLOATS: usize = PEDAL_N;
 pub const PEDAL_N: usize = 10;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/pedal.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 78,
+    key: "pedal",
+    name: "Pedal",
+    role: Role::Audio,
+    about: "A guitar pedal: overdrive, distortion or fuzz. Gain sets how hard it breaks up, a three-band EQ with a choice of mid frequency shapes it, and Sub keeps the low end.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("type", "Type", &["overdrive", "distortion", "fuzz"], 0),
+        Field::linear("gain", "Gain", 0.0, 1.0, 0.5, "")
+            .param("Pedal gain"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, "dB")
+            .param("Pedal output"),
+        Field::linear("bass", "Bass", -1.0, 1.0, 0.0, "")
+            .param("Pedal bass"),
+        Field::linear("mid", "Mid", -1.0, 1.0, 0.0, "")
+            .param("Pedal mid"),
+        Field::choice("midFreq", "Mid freq", &["low", "mid", "high"], 1),
+        Field::linear("treble", "Treble", -1.0, 1.0, 0.0, "")
+            .param("Pedal treble"),
+        Field::flag("sub", "Sub", false),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Pedal dry/wet"),
+    ],
+    presets: &[
+        ("Warm Overdrive", &[("type", Value::Name("overdrive")), ("gain", Value::Num(0.4)), ("mid", Value::Num(0.3)), ("treble", Value::Num(-0.1))]),
+        ("Crunch Distortion", &[("type", Value::Name("distortion")), ("gain", Value::Num(0.6)), ("bass", Value::Num(0.2)), ("treble", Value::Num(0.2)), ("output", Value::Num(-4.0))]),
+        ("Fuzz Wall", &[("type", Value::Name("fuzz")), ("gain", Value::Num(0.85)), ("mid", Value::Num(-0.4)), ("sub", Value::Flag(true)), ("output", Value::Num(-6.0))]),
+        ("Bass Drive", &[("type", Value::Name("overdrive")), ("gain", Value::Num(0.5)), ("sub", Value::Flag(true)), ("midFreq", Value::Name("low")), ("mix", Value::Num(0.7))]),
+    ],
+    round_trip: Some(|v| {
+        PedalSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pedal", FLOATS, Role::Audio, |m| {
     Box::new(PedalUnit(Pedal::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

@@ -351,6 +351,176 @@ pub extern "C" fn song_snapshot(h: u32) -> u32 {
     }
 }
 
+// ---- Lanes, groups and routing for the page's views (core/lanes.js; ripple_song::lite::Lanes):
+// the page loads its tracks' routes as a table of i32 (`lanes_load`), then asks. Answers that are
+// lists are left in an i32 buffer (`lanes_out_ptr`, `lanes_out_len`). ----
+
+type Reach = (Vec<bool>, Vec<bool>);
+
+thread_local! {
+    static LANES: RefCell<(ripple_song::lite::Lanes, std::collections::HashMap<usize, Reach>)> =
+        RefCell::new(Default::default());
+    static OUT32: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn answer32(v: impl IntoIterator<Item = i32>) -> u32 {
+    OUT32.with(|o| {
+        let mut o = o.borrow_mut();
+        o.clear();
+        o.extend(v);
+        o.len() as u32
+    })
+}
+
+/// Room for `n` i32s for `lanes_load` / `lanes_members` (the next such call owns it).
+#[no_mangle]
+pub extern "C" fn lanes_alloc(n: usize) -> *mut i32 {
+    let mut v = Vec::<i32>::with_capacity(n.max(1));
+    let p = v.as_mut_ptr();
+    std::mem::forget(v);
+    p
+}
+
+/// # Safety
+/// `ptr`/`n` must come from `lanes_alloc(n)`, every i32 written.
+unsafe fn take32(ptr: *mut i32, n: usize) -> Vec<i32> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    Vec::from_raw_parts(ptr, n, n.max(1))
+}
+
+#[no_mangle]
+pub extern "C" fn lanes_out_ptr() -> *const i32 {
+    OUT32.with(|o| o.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn lanes_out_len() -> usize {
+    OUT32.with(|o| o.borrow().len())
+}
+
+/// Loads a table of routes (Lanes::decode). Whether it read.
+///
+/// # Safety
+/// As `take32`.
+#[no_mangle]
+pub unsafe extern "C" fn lanes_load(ptr: *mut i32, n: usize) -> u32 {
+    let v = take32(ptr, n);
+    match ripple_song::lite::Lanes::decode(&v) {
+        Some(l) => {
+            LANES.with(|x| *x.borrow_mut() = (l, Default::default()));
+            1
+        }
+        None => 0,
+    }
+}
+
+fn with_lanes<R>(
+    f: impl FnOnce(&mut ripple_song::lite::Lanes, &mut std::collections::HashMap<usize, Reach>) -> R,
+) -> R {
+    LANES.with(|x| {
+        let mut x = x.borrow_mut();
+        let (l, r) = &mut *x;
+        f(l, r)
+    })
+}
+
+/// The loaded routes fixed (fixRoutes), loaded in their place and left in the buffer as a table.
+#[no_mangle]
+pub extern "C" fn lanes_fix() -> u32 {
+    let t = with_lanes(|l, r| {
+        l.fix();
+        r.clear();
+        l.encode()
+    });
+    answer32(t)
+}
+
+/// Whether the loaded routes loop (routesLoop).
+#[no_mangle]
+pub extern "C" fn lanes_loops() -> u32 {
+    with_lanes(|l, _| l.loops() as u32)
+}
+
+/// Whether `lane` can take route `x` (-1: none) without a loop; `into` 1 for Audio To and MIDI
+/// To, 0 for Audio From, MIDI From and sidechains (routeReach's fits).
+#[no_mangle]
+pub extern "C" fn lanes_fits(lane: i32, into: u32, x: i32) -> u32 {
+    with_lanes(|l, cache| {
+        let x = (x >= 0).then_some(x as i64);
+        let n = l.len() as i32;
+        let reach = if lane >= 0 && lane < n && x.is_some_and(|x| x < n as i64 && x != lane as i64)
+        {
+            Some(
+                &*cache
+                    .entry(lane as usize)
+                    .or_insert_with(|| l.reach(lane as usize)),
+            )
+        } else {
+            None
+        };
+        l.fits(lane as i64, into != 0, x, reach) as u32
+    })
+}
+
+fn lanes_list(v: Vec<usize>) -> u32 {
+    answer32(v.into_iter().map(|x| x as i32))
+}
+
+/// groupsOf, in the buffer.
+#[no_mangle]
+pub extern "C" fn lanes_groups(lane: u32) -> u32 {
+    lanes_list(with_lanes(|l, _| l.groups_of(lane as usize)))
+}
+
+/// hiddenLanes, in the buffer.
+#[no_mangle]
+pub extern "C" fn lanes_hidden() -> u32 {
+    lanes_list(with_lanes(|l, _| {
+        l.hidden()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, h)| *h)
+            .map(|(i, _)| i)
+            .collect()
+    }))
+}
+
+/// withMembers of the lanes given, in the buffer.
+///
+/// # Safety
+/// As `take32`.
+#[no_mangle]
+pub unsafe extern "C" fn lanes_members(ptr: *mut i32, n: usize) -> u32 {
+    let v: Vec<f64> = take32(ptr, n).into_iter().map(f64::from).collect();
+    lanes_list(with_lanes(|l, _| l.with_members(&v)))
+}
+
+/// groupMembers, in the buffer.
+#[no_mangle]
+pub extern "C" fn lanes_group_members(lane: u32) -> u32 {
+    lanes_list(with_lanes(|l, _| l.group_members(lane as usize)))
+}
+
+/// frozenGroupAbove (-1: none).
+#[no_mangle]
+pub extern "C" fn lanes_frozen_above(lane: u32) -> i32 {
+    with_lanes(|l, _| l.frozen_group_above(lane as usize).map_or(-1, |x| x as i32))
+}
+
+/// groupAbove (-1: none).
+#[no_mangle]
+pub extern "C" fn lanes_group_above(lane: u32) -> i32 {
+    with_lanes(|l, _| l.group_above(lane as usize).map_or(-1, |x| x as i32))
+}
+
+/// clipLane (-1: nowhere).
+#[no_mangle]
+pub extern "C" fn lanes_clip_lane(lane: i32) -> i32 {
+    with_lanes(|l, _| l.clip_lane(lane as f64).map_or(-1, |x| x as i32))
+}
+
 // ---- The device registry (M29: the device commands, docs/song.md "Devices") ----
 //
 // The page hands in its registry's data once (`song_devices`, core/song-devices.js

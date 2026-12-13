@@ -4992,8 +4992,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const tries = {
         insert: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-track').run(); }),
         move: await timed((r) => r.tracks.moveTo([2], 20)),
-        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.change('Group', (w, room) => r.L.groupTracks(w, room, [...r.ui.lanes])); }),
-        route: await timed((r) => r.song.change('Output', (w, room) => r.L.setTrack(w, room, 5, { output: 1 }))),
+        // (Ctrl+G and Audio To as the page makes them: Rust's groupTracks and setTrack, M29.)
+        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.command('Group', { cmd: 'groupTracks', lanes: [...r.ui.lanes] }); }),
+        route: await timed((r) => r.song.setTrack('Output', 5, { output: 1 })),
       };
       console.log(`  500 tracks: this machine ${calib.toFixed(1)} ms for the reference copy (${REF_MS} ms on the reference machine), gate ${gate.toFixed(1)} ms`);
       console.log(`  500 tracks (ms, median of 11${Object.values(tries).some((t) => t.length > 1) ? '; tries' : ''}): ${Object.entries(tries).map(([k, v]) => `${k} ${v.map((x) => x.toFixed(1)).join(' / ')}`).join(', ')}`);
@@ -5025,6 +5026,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // The mixer as Live 13 (M28 W5: Unsolo, sends as sliders, Configure Mixer) and at 1280 × 800.
     await require('./check-mixer.cjs')(browser, url, errors);
+
+    // Track Delay in the mixer (M29 W1) and the keyboard-automation focus across songs (M28 bug 2).
+    await require('./check-trackdelay.cjs')(browser, url, errors);
 
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);

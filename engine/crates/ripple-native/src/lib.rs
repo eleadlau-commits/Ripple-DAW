@@ -808,6 +808,12 @@ pub enum Msg {
         track: usize,
         on: bool,
     },
+    /// Track Delay: the track heard `frames` later (negative: earlier).
+    #[serde(rename = "trackDelay")]
+    TrackDelay {
+        track: usize,
+        frames: i32,
+    },
     /// A track heard only through its sends (a frozen group's track that sends to returns).
     #[serde(rename = "sendsOnly")]
     SendsOnly {
@@ -1664,6 +1670,11 @@ impl Backend {
             Msg::Pan { track, pan } => self.send(Command::SetTrackPan { track, pan }),
             Msg::Mute { track, on } => self.send(Command::SetTrackMute { track, mute: on }),
             Msg::SendsOnly { track, on } => self.send(Command::SetTrackSendsOnly { track, on }),
+            Msg::TrackDelay { track, frames } => self.send(Command::SetTrackDelay {
+                track,
+                frames,
+                line: None,
+            }),
             Msg::Active { track, on } => self.send(Command::SetTrackActive {
                 track,
                 active: on,

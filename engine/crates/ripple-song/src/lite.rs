@@ -178,31 +178,280 @@ pub fn set_warp(tx: &mut Tx, id: &Value, changes: &Obj, now: f64) -> Result<Valu
     update_item(tx, id, &obj![("warp", next)], &[], now)
 }
 
-// ---- Tracks: just what placing a clip needs ----
+// ---- Lanes, groups and routing (lite.js tracksOf's routes, fixRoutes, routeReach, groupsOf,
+// hiddenLanes, withMembers, clipLane...): the one place these rules live. The page's views ask
+// them of the tracks they show (`Lanes::decode`, through ripple_song.wasm's `lanes_*`); the
+// commands (crate::tracks) of the saved tracks (`Lanes::of_room`). ----
 
-/// Lanes that are group tracks and where each track sends (lite.js tracksOf's `group` and
-/// `output`, with fixRoutes' rules), worked out only when a clip is aimed at a group: (count,
-/// [(group, output)]). Session lanes are read from the saved slots.
-fn routes(tx: &Tx) -> (usize, Vec<(bool, Option<usize>)>) {
-    let room = tx.room();
-    let mut saved: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
-    if let Some(Value::Arr(ts)) = room.get("tracks") {
-        for t in ts {
-            if let Some(Value::Num(l)) = t.get("lane") {
-                if l.fract() == 0.0 && l.is_finite() && *l >= 0.0 && *l < 1e9 {
-                    saved.insert(*l as usize, t.clone());
+/// A return's lane (RETURN_LANE + r) and the master's (lite.js RETURN_LANE, MASTER_LANE).
+pub const RETURN_LANE: f64 = 4096.0;
+pub const MAX_RETURNS: f64 = 8.0;
+pub const MASTER_LANE: f64 = 65535.0;
+/// How many tracks one sidechain hears (lite.js KEY_SOURCES).
+pub const KEY_SOURCES: usize = 3;
+pub const TRACK_COLORS: [&str; 8] = [
+    "#46d1e0", "#6f8cff", "#b77dff", "#ff7ac6", "#ff6b6b", "#ffb547", "#f5e663", "#5ee3a1",
+];
+/// Devices that can listen to other tracks (lite.js KEYED_KINDS) and the racks that hold chains.
+const KEYED_KINDS: [&str; 5] = ["comp", "gate", "vocoder", "plugin", "transientShaper"];
+const RACK_KINDS: [&str; 4] = ["rack", "instrumentRack", "drumRack", "midiRack"];
+const SIDECHAIN_KINDS: [&str; 2] = ["comp", "gate"];
+/// An Audio From that is no lane (the master, Link Audio); none is -1.
+pub const FROM_OTHER: i64 = -2;
+
+pub fn is_int(x: f64) -> bool {
+    x.is_finite() && x.fract() == 0.0
+}
+/// lite.js isReturnLane.
+pub fn is_return_lane(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Num(l)) if is_int(*l) && *l >= RETURN_LANE && *l < RETURN_LANE + MAX_RETURNS)
+}
+/// lite.js laneOrNull: a track's lane, or None.
+pub fn lane_or_null(v: Option<&Value>) -> Option<usize> {
+    match v {
+        Some(Value::Num(l)) if is_int(*l) && *l >= 0.0 && *l < MAX_TRACKS => Some(*l as usize),
+        _ => None,
+    }
+}
+pub fn lane_value(l: Option<usize>) -> Value {
+    l.map_or(Value::Null, |l| Value::Num(l as f64))
+}
+/// lite.js alsoOf: up to two more lanes.
+fn also_of(v: Option<&Value>) -> Vec<usize> {
+    match v {
+        Some(Value::Arr(a)) => a
+            .iter()
+            .filter_map(|x| lane_or_null(Some(x)))
+            .take(2)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+/// lite.js sidechainOf's `from`: distinct lanes, at most KEY_SOURCES.
+fn sidechain_from(x: Option<&Value>) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    if let Some(Value::Arr(a)) = at(x, "from") {
+        for l in a.iter().filter_map(|v| lane_or_null(Some(v))) {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out.truncate(KEY_SOURCES);
+    out
+}
+/// lite.js inputOf's `from` as a number: a lane or a return's lane, FROM_OTHER for the master or
+/// Link Audio, -1 for none.
+pub fn input_from(x: Option<&Value>) -> i64 {
+    let f = at(x, "from");
+    if matches!(f, Some(Value::Str(s)) if s == "master" || s == "link") {
+        return FROM_OTHER;
+    }
+    if let Some(l) = lane_or_null(f) {
+        return l as i64;
+    }
+    if is_return_lane(f) {
+        return to_number(f) as i64;
+    }
+    -1
+}
+/// A rack's chains (lite.js subChains: a Drum Rack's returns too).
+pub fn sub_chains(d: &Value) -> Vec<&Value> {
+    let mut out: Vec<&Value> = Vec::new();
+    for k in ["chains", "returns"] {
+        if k == "returns" && d.get("kind") != Some(&s("drumRack")) {
+            continue;
+        }
+        if let Some(Value::Arr(a)) = d.get(k) {
+            out.extend(a.iter());
+        }
+    }
+    out
+}
+pub fn is_rack(d: &Value) -> bool {
+    matches!(d.get("kind"), Some(Value::Str(k)) if RACK_KINDS.contains(&k.as_str()))
+}
+/// Every device of a chain, racks' too, each rack before what it holds (lite.js keyableDevices).
+fn keyable<'a>(list: &'a [Value], out: &mut Vec<&'a Value>) {
+    for d in list {
+        out.push(d);
+        if is_rack(d) {
+            for c in sub_chains(d) {
+                if let Some(Value::Arr(l)) = c.get("devices") {
+                    keyable(l, out);
                 }
             }
         }
     }
+}
+fn kind_of(d: &Value) -> &str {
+    d.get("kind").and_then(Value::as_str).unwrap_or("")
+}
+
+/// Where a track's sidechains listen: one keyed device's sidechain, or the track-level field of
+/// a kind it has no device of. `listens`: it counts as a route (a Vocoder only while its carrier
+/// is external).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Holder {
+    pub listens: bool,
+    pub from: Vec<usize>,
+}
+
+/// One track's routes as the rules read them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Route {
+    pub group: bool,
+    pub folded: bool,
+    pub frozen: bool,
+    /// The group it plays into (None: the master).
+    pub output: Option<usize>,
+    /// Audio From: a lane or return lane, FROM_OTHER, or -1.
+    pub input: i64,
+    pub midi_from: Option<usize>,
+    pub midi_to: Option<usize>,
+    pub holders: Vec<Holder>,
+    /// The track-level sidechain of a kind it has a device of (lite.js keysOf): heard as a
+    /// route, but the routing fix leaves it as it is (syncSidechains sets it afterwards).
+    pub extra: Vec<usize>,
+}
+
+/// Every track's routes, lane by lane.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lanes {
+    pub t: Vec<Route>,
+}
+
+impl Route {
+    /// A saved track's routes (lite.js normTrackFields and syncSidechains, for these fields
+    /// only: the devices are read as saved).
+    pub fn of_saved(x: Option<&Value>) -> Route {
+        let sc = at(x, "sidechain");
+        let track_keys = |k: &str| -> Vec<usize> {
+            let mut v: Vec<usize> = lane_or_null(at(sc, k)).into_iter().collect();
+            v.extend(also_of(at(sc, &format!("{k}Also"))));
+            v
+        };
+        let mut holders = Vec::new();
+        let mut extra = Vec::new();
+        let mut has = [false; 2];
+        match at(x, "devices") {
+            Some(Value::Arr(list)) => {
+                let mut flat = Vec::new();
+                keyable(list, &mut flat);
+                // The first compressor and gate at the top take the track-level sidechain when
+                // they have none of their own (syncSidechains).
+                let first: Vec<Option<&Value>> = SIDECHAIN_KINDS
+                    .iter()
+                    .map(|k| list.iter().find(|d| kind_of(d) == *k))
+                    .collect();
+                for d in flat {
+                    let kind = kind_of(d);
+                    if !KEYED_KINDS.contains(&kind) {
+                        continue;
+                    }
+                    let own = truthy(d.get("sidechain"));
+                    let top = first
+                        .iter()
+                        .position(|f| f.is_some_and(|f| std::ptr::eq(f, d)));
+                    let from = if own {
+                        sidechain_from(d.get("sidechain"))
+                    } else if let Some(k) = top {
+                        let mut out: Vec<usize> = Vec::new();
+                        for l in track_keys(SIDECHAIN_KINDS[k]) {
+                            if !out.contains(&l) {
+                                out.push(l);
+                            }
+                        }
+                        out.truncate(KEY_SOURCES);
+                        out
+                    } else {
+                        continue;
+                    };
+                    let listens = kind != "vocoder" || d.get("carrier") == Some(&s("external"));
+                    if let Some(k) = top {
+                        has[k] = true;
+                        extra.extend(from.iter().copied());
+                    }
+                    holders.push(Holder { listens, from });
+                }
+            }
+            _ => {
+                // No devices saved: the chain's compressor and gate (lite.js chainOf) take the
+                // track-level sidechain.
+                let chain: Vec<String> = match at(x, "chain") {
+                    Some(Value::Arr(c)) => c
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect(),
+                    _ => vec!["plugins".into(), "eq".into(), "comp".into()],
+                };
+                let mut seen = Vec::new();
+                for k in chain {
+                    if let Some(i) = SIDECHAIN_KINDS.iter().position(|x| *x == k) {
+                        if seen.contains(&i) {
+                            continue;
+                        }
+                        seen.push(i);
+                        let mut out: Vec<usize> = Vec::new();
+                        for l in track_keys(SIDECHAIN_KINDS[i]) {
+                            if !out.contains(&l) {
+                                out.push(l);
+                            }
+                        }
+                        out.truncate(KEY_SOURCES);
+                        has[i] = true;
+                        extra.extend(out.iter().copied());
+                        holders.push(Holder {
+                            listens: true,
+                            from: out,
+                        });
+                    }
+                }
+            }
+        }
+        for (i, k) in SIDECHAIN_KINDS.iter().enumerate() {
+            if !has[i] {
+                holders.push(Holder {
+                    listens: true,
+                    from: track_keys(k),
+                });
+            }
+        }
+        Route {
+            group: truthy(at(x, "group")),
+            folded: truthy(at(x, "folded")),
+            frozen: false,
+            output: lane_or_null(at(x, "output")),
+            input: input_from(at(x, "input")),
+            midi_from: lane_or_null(at(x, "midiFrom")),
+            midi_to: lane_or_null(at(x, "midiTo")),
+            holders,
+            extra,
+        }
+    }
+}
+
+/// How many tracks the song has (lite.js trackCount): at least MIN_TRACKS, enough for every lane
+/// in use (saved tracks, placed clips, MIDI clips, Session slots), at most MAX_TRACKS.
+pub fn track_count(song: &crate::Song) -> usize {
+    let room = song.room();
     let mut count = MIN_TRACKS;
     let mut used = |l: f64| {
         if l + 1.0 > count {
             count = l + 1.0;
         }
     };
-    let rid = tx.song.room_id();
-    for it in tx.song.items.iter() {
+    if let Some(Value::Arr(ts)) = room.get("tracks") {
+        for t in ts {
+            if let Some(Value::Num(l)) = t.get("lane") {
+                if is_int(*l) && *l < MAX_TRACKS {
+                    used(*l);
+                }
+            }
+        }
+    }
+    let rid = song.room_id();
+    for it in song.items().iter() {
         if it.get("room") == Some(&rid)
             && it.get("kind") == Some(&s("memo"))
             && it.get("at").is_some_and(|a| !a.is_null())
@@ -216,97 +465,457 @@ fn routes(tx: &Tx) -> (usize, Vec<(bool, Option<usize>)>) {
             used(clamp(round(num(c.get("lane"), 0.0)), 0.0, MAX_TRACKS - 1.0));
         }
     }
+    for l in session_lanes(room) {
+        used(l as f64);
+    }
+    clamp(count, MIN_TRACKS, MAX_TRACKS) as usize
+}
+
+/// The lanes with Session slots (lite.js sessionLanes, read from the saved slots).
+pub fn session_lanes(room: &Value) -> Vec<usize> {
+    let mut out = Vec::new();
     if truthy(room.get("session")) {
         if let Some(Value::Obj(slots)) = at(room.get("session"), "slots") {
-            for k in slots.keys() {
-                if let Ok(l) = k.parse::<f64>() {
-                    if l < MAX_TRACKS {
-                        used(l);
+            for (k, row) in slots.iter() {
+                if !matches!(row, Value::Obj(r) if !r.is_empty()) {
+                    continue;
+                }
+                if let Ok(l) = k.parse::<usize>() {
+                    if (l as f64) < MAX_TRACKS {
+                        out.push(l);
                     }
                 }
             }
         }
     }
-    for l in saved.keys() {
-        used(*l as f64);
-    }
-    let count = clamp(count, MIN_TRACKS, MAX_TRACKS) as usize;
-    let mut t: Vec<(bool, Option<usize>)> = (0..count)
-        .map(|lane| match saved.get(&lane) {
-            Some(x) => {
-                let out = match x.get("output") {
-                    Some(Value::Num(o)) if o.fract() == 0.0 && *o >= 0.0 && *o < MAX_TRACKS => {
-                        Some(*o as usize)
-                    }
-                    _ => None,
-                };
-                (truthy(x.get("group")), out)
-            }
-            None => (false, None),
-        })
-        .collect();
-    for lane in 0..count {
-        if let Some(o) = t[lane].1 {
-            if o == lane || !t.get(o).is_some_and(|x| x.0) {
-                t[lane].1 = None;
+    out
+}
+
+/// The saved track of each lane (the last saved for a lane wins, as tracksOf's Map).
+pub fn saved_tracks(room: &Value) -> std::collections::HashMap<usize, &Value> {
+    let mut saved = std::collections::HashMap::new();
+    if let Some(Value::Arr(ts)) = room.get("tracks") {
+        for t in ts {
+            if let Some(Value::Num(l)) = t.get("lane") {
+                if is_int(*l) && *l >= 0.0 && *l < MAX_TRACKS {
+                    saved.insert(*l as usize, t);
+                }
             }
         }
     }
-    for lane in 0..count {
-        let mut seen = vec![lane];
-        let mut g = t[lane].1;
+    saved
+}
+
+impl Lanes {
+    /// The song's tracks' routes as tracksOf shows them (fixed).
+    pub fn of_song(song: &crate::Song) -> Lanes {
+        let n = track_count(song);
+        let saved = saved_tracks(song.room());
+        let mut lanes = Lanes {
+            t: (0..n)
+                .map(|l| Route::of_saved(saved.get(&l).copied()))
+                .collect(),
+        };
+        lanes.fix();
+        lanes
+    }
+
+    pub fn len(&self) -> usize {
+        self.t.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.t.is_empty()
+    }
+
+    /// lite.js fixRoutes: a track sending into something that isn't a group, or round in a
+    /// loop, goes to the master; a sidechain, Audio From or MIDI From/To from itself or a track
+    /// that isn't there is let go; then, if the routes still make a loop the engine would
+    /// refuse, each sidechain, Audio From and MIDI From/To is put back in turn and kept only if
+    /// it makes none.
+    pub fn fix(&mut self) {
+        let n = self.t.len();
+        for lane in 0..n {
+            if let Some(o) = self.t[lane].output {
+                if o == lane || !self.t.get(o).is_some_and(|x| x.group) {
+                    self.t[lane].output = None;
+                }
+            }
+            for h in self.t[lane].holders.iter_mut() {
+                h.from.retain(|l| *l != lane && *l < n);
+            }
+            let i = self.t[lane].input;
+            if i >= 0
+                && (i as usize == lane
+                    || (!is_return_lane(Some(&Value::Num(i as f64))) && i as usize >= n))
+            {
+                self.t[lane].input = -1;
+            }
+            let t = &mut self.t[lane];
+            for m in [&mut t.midi_from, &mut t.midi_to] {
+                if m.is_some_and(|x| x == lane || x >= n) {
+                    *m = None;
+                }
+            }
+        }
+        for lane in 0..n {
+            let mut seen = vec![lane];
+            let mut g = self.t[lane].output;
+            while let Some(x) = g {
+                if seen.contains(&x) {
+                    self.t[lane].output = None;
+                    break;
+                }
+                seen.push(x);
+                g = self.t[x].output;
+            }
+        }
+        if self.loops() {
+            let wanted: Vec<Vec<Vec<usize>>> = self
+                .t
+                .iter()
+                .map(|t| t.holders.iter().map(|h| h.from.clone()).collect())
+                .collect();
+            let wanted_in: Vec<(i64, Option<usize>, Option<usize>)> = self
+                .t
+                .iter()
+                .map(|t| (t.input, t.midi_from, t.midi_to))
+                .collect();
+            for t in self.t.iter_mut() {
+                for h in t.holders.iter_mut() {
+                    h.from.clear();
+                }
+                t.input = -1;
+                t.midi_from = None;
+                t.midi_to = None;
+            }
+            for i in 0..n {
+                for j in 0..wanted[i].len() {
+                    for &l in &wanted[i][j] {
+                        self.t[i].holders[j].from.push(l);
+                        if self.loops() {
+                            self.t[i].holders[j].from.pop();
+                        }
+                    }
+                }
+                self.t[i].input = wanted_in[i].0;
+                if self.loops() {
+                    self.t[i].input = -1;
+                }
+                self.t[i].midi_from = wanted_in[i].1;
+                if self.loops() {
+                    self.t[i].midi_from = None;
+                }
+                self.t[i].midi_to = wanted_in[i].2;
+                if self.loops() {
+                    self.t[i].midi_to = None;
+                }
+            }
+        }
+    }
+
+    /// The routes as edges, from → to (from plays first): a track into its group and its MIDI
+    /// To; the tracks its sidechains hear, its Audio From (not a return) and MIDI From into it.
+    pub fn edges(&self) -> Vec<Vec<usize>> {
+        let n = self.t.len();
+        let mut edges = vec![Vec::new(); n];
+        for (lane, t) in self.t.iter().enumerate() {
+            if let Some(o) = t.output.filter(|o| *o < n) {
+                edges[lane].push(o);
+            }
+            if let Some(o) = t.midi_to.filter(|o| *o < n) {
+                edges[lane].push(o);
+            }
+            let keys = t
+                .holders
+                .iter()
+                .filter(|h| h.listens)
+                .flat_map(|h| h.from.iter().copied())
+                .chain(t.extra.iter().copied());
+            let input = (t.input >= 0 && !is_return_lane(Some(&Value::Num(t.input as f64))))
+                .then_some(t.input as usize);
+            for k in keys.chain(input).chain(t.midi_from) {
+                if k < n {
+                    edges[k].push(lane);
+                }
+            }
+        }
+        edges
+    }
+
+    /// lite.js routesLoop: whether the routes make a loop the engine would refuse.
+    pub fn loops(&self) -> bool {
+        let edges = self.edges();
+        let n = edges.len();
+        let mut indeg = vec![0usize; n];
+        for list in &edges {
+            for &to in list {
+                indeg[to] += 1;
+            }
+        }
+        let mut queue: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+        let mut i = 0;
+        while i < queue.len() {
+            for &to in &edges[queue[i]] {
+                indeg[to] -= 1;
+                if indeg[to] == 0 {
+                    queue.push(to);
+                }
+            }
+            i += 1;
+        }
+        queue.len() < n
+    }
+
+    /// The lanes reachable from `start` along `adj` (start included).
+    fn walk(adj: &[Vec<usize>], start: usize) -> Vec<bool> {
+        let mut seen = vec![false; adj.len()];
+        seen[start] = true;
+        let mut stack = vec![start];
+        while let Some(x) = stack.pop() {
+            for &y in &adj[x] {
+                if !seen[y] {
+                    seen[y] = true;
+                    stack.push(y);
+                }
+            }
+        }
+        seen
+    }
+
+    /// The lanes that play into `lane` (up: a route into it would come back) and those it plays
+    /// into (down), for the route menus (lite.js routeReach).
+    pub fn reach(&self, lane: usize) -> (Vec<bool>, Vec<bool>) {
+        let edges = self.edges();
+        let mut back = vec![Vec::new(); edges.len()];
+        for (from, list) in edges.iter().enumerate() {
+            for &to in list {
+                back[to].push(from);
+            }
+        }
+        (Self::walk(&back, lane), Self::walk(&edges, lane))
+    }
+
+    /// lite.js routeReach's fits: whether `lane` can take route `x` without a loop. `into`:
+    /// a route from the track into x (Audio To, MIDI To); otherwise one from x into the track
+    /// (Audio From, MIDI From, a sidechain). `reach`: [`Lanes::reach`] of `lane`.
+    pub fn fits(
+        &self,
+        lane: i64,
+        into: bool,
+        x: Option<i64>,
+        reach: Option<&(Vec<bool>, Vec<bool>)>,
+    ) -> bool {
+        let Some(x) = x else { return true };
+        if x == lane {
+            return false;
+        }
+        let n = self.t.len() as i64;
+        if x >= n || lane >= n || x < 0 || lane < 0 {
+            return true;
+        }
+        let own;
+        let r = match reach {
+            Some(r) => r,
+            None => {
+                own = self.reach(lane as usize);
+                &own
+            }
+        };
+        if into {
+            !r.0[x as usize]
+        } else {
+            !r.1[x as usize]
+        }
+    }
+
+    /// lite.js groupsOf: the group a track plays into, then that group's, and so on.
+    pub fn groups_of(&self, lane: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut g = self.t.get(lane).and_then(|t| t.output);
         while let Some(x) = g {
-            if seen.contains(&x) {
-                t[lane].1 = None;
+            if out.contains(&x) {
                 break;
             }
-            seen.push(x);
-            g = t.get(x).and_then(|y| y.1);
+            out.push(x);
+            g = self.t.get(x).and_then(|t| t.output);
+        }
+        out
+    }
+
+    /// lite.js hiddenLanes: every track inside a folded group.
+    pub fn hidden(&self) -> Vec<bool> {
+        (0..self.t.len())
+            .map(|l| self.groups_of(l).iter().any(|g| self.t[*g].folded))
+            .collect()
+    }
+
+    /// lite.js withMembers: the lanes `lanes` stand for when moved or deleted (a group's tracks
+    /// go with it, and theirs), in order.
+    pub fn with_members(&self, lanes: &[f64]) -> Vec<usize> {
+        let n = self.t.len();
+        let mut out = vec![false; n];
+        for &l in lanes {
+            if is_int(l) && l >= 0.0 && (l as usize) < n {
+                out[l as usize] = true;
+            }
+        }
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (lane, t) in self.t.iter().enumerate() {
+                if let Some(o) = t.output {
+                    if out[o] && !out[lane] {
+                        out[lane] = true;
+                        grew = true;
+                    }
+                }
+            }
+        }
+        (0..n).filter(|l| out[*l]).collect()
+    }
+
+    /// lite.js groupMembers: a group's tracks, nested groups' too (not the group itself).
+    pub fn group_members(&self, lane: usize) -> Vec<usize> {
+        if !self.t.get(lane).is_some_and(|t| t.group) {
+            return Vec::new();
+        }
+        self.with_members(&[lane as f64])
+            .into_iter()
+            .filter(|l| *l != lane)
+            .collect()
+    }
+
+    /// lite.js frozenGroupAbove: the outermost frozen group a track plays into.
+    pub fn frozen_group_above(&self, lane: usize) -> Option<usize> {
+        self.groups_of(lane)
+            .into_iter()
+            .rfind(|g| self.t[*g].frozen)
+    }
+
+    /// lite.js groupAbove: the group a new or moved track at `lane` lands in, from the track
+    /// above it (an open group takes it in; a track in a group, that group).
+    pub fn group_above(&self, lane: usize) -> Option<usize> {
+        let above = self.t.get(lane.checked_sub(1)?)?;
+        if above.group && !above.folded {
+            Some(lane - 1)
+        } else {
+            above.output
         }
     }
-    (count, t)
+
+    /// lite.js clipLane: where a clip aimed at `lane` goes (never onto a group: its first
+    /// track, or the first ordinary track below it); None if nowhere.
+    pub fn clip_lane(&self, lane: f64) -> Option<f64> {
+        let group =
+            is_int(lane) && lane >= 0.0 && self.t.get(lane as usize).is_some_and(|t| t.group);
+        if !group {
+            return Some(lane);
+        }
+        let l = lane as usize;
+        if let Some(c) = self.t.iter().position(|x| x.output == Some(l) && !x.group) {
+            return Some(c as f64);
+        }
+        self.t
+            .iter()
+            .enumerate()
+            .find(|(i, x)| *i > l && !x.group)
+            .map(|(i, _)| i as f64)
+    }
+
+    /// The table the page sends (core/lanes.js): [n, then per track: flags (1 group, 2 folded,
+    /// 4 frozen), output, input, midiFrom, midiTo (-1 none), extra count, extra lanes, holder
+    /// count, then per holder: listens, count, lanes]. None if it doesn't read.
+    pub fn decode(v: &[i32]) -> Option<Lanes> {
+        let mut i = 0;
+        let mut next = || -> Option<i32> {
+            let x = *v.get(i)?;
+            i += 1;
+            Some(x)
+        };
+        let lane = |x: i32| (x >= 0).then_some(x as usize);
+        let n = next()?;
+        let mut t = Vec::with_capacity(n.max(0) as usize);
+        for _ in 0..n {
+            let flags = next()?;
+            let output = lane(next()?);
+            let input = next()? as i64;
+            let midi_from = lane(next()?);
+            let midi_to = lane(next()?);
+            let ne = next()?;
+            let mut extra = Vec::new();
+            for _ in 0..ne {
+                extra.push(lane(next()?)?);
+            }
+            let nh = next()?;
+            let mut holders = Vec::new();
+            for _ in 0..nh {
+                let listens = next()? != 0;
+                let k = next()?;
+                let mut from = Vec::new();
+                for _ in 0..k {
+                    from.push(lane(next()?)?);
+                }
+                holders.push(Holder { listens, from });
+            }
+            t.push(Route {
+                group: flags & 1 != 0,
+                folded: flags & 2 != 0,
+                frozen: flags & 4 != 0,
+                output,
+                input,
+                midi_from,
+                midi_to,
+                holders,
+                extra,
+            });
+        }
+        Some(Lanes { t })
+    }
+
+    /// The table back, as [`Lanes::decode`] reads it.
+    pub fn encode(&self) -> Vec<i32> {
+        let l = |x: Option<usize>| x.map_or(-1, |x| x as i32);
+        let mut out = vec![self.t.len() as i32];
+        for t in &self.t {
+            out.push(t.group as i32 | (t.folded as i32) << 1 | (t.frozen as i32) << 2);
+            out.extend([l(t.output), t.input as i32, l(t.midi_from), l(t.midi_to)]);
+            out.push(t.extra.len() as i32);
+            out.extend(t.extra.iter().map(|x| *x as i32));
+            out.push(t.holders.len() as i32);
+            for h in &t.holders {
+                out.push(h.listens as i32);
+                out.push(h.from.len() as i32);
+                out.extend(h.from.iter().map(|x| *x as i32));
+            }
+        }
+        out
+    }
+}
+
+/// lite.js isGroupLane, from the saved tracks (worked out only when the lane is saved as one).
+fn is_group_lane(tx: &Tx, lane: f64) -> bool {
+    group_lane_saved(tx, lane)
+        && Lanes::of_song(tx.song())
+            .t
+            .get(lane as usize)
+            .is_some_and(|t| t.group)
 }
 
 fn group_lane_saved(tx: &Tx, lane: f64) -> bool {
-    if !(lane.fract() == 0.0 && (0.0..MAX_TRACKS).contains(&lane)) {
+    if !(is_int(lane) && (0.0..MAX_TRACKS).contains(&lane)) {
         return false;
     }
-    let Some(Value::Arr(ts)) = tx.room().get("tracks") else {
-        return false;
-    };
-    // The last saved entry for the lane wins (tracksOf's Map).
-    ts.iter()
-        .rev()
-        .find(|t| t.get("lane") == Some(&Value::Num(lane)))
+    saved_tracks(tx.song().room())
+        .get(&(lane as usize))
         .is_some_and(|t| truthy(t.get("group")))
 }
 
-/// lite.js isGroupLane.
-fn is_group_lane(tx: &Tx, lane: f64) -> bool {
-    if !group_lane_saved(tx, lane) {
-        return false;
-    }
-    let (_, t) = routes(tx);
-    t.get(lane as usize).is_some_and(|x| x.0)
-}
-
-/// lite.js clipLane: where a clip aimed at `lane` goes (never onto a group); None if nowhere.
+/// lite.js clipLane for a clip aimed at `lane` in the song; None if nowhere.
 pub fn clip_lane(tx: &Tx, lane: f64) -> Option<f64> {
     if !group_lane_saved(tx, lane) {
         return Some(lane);
     }
-    let (_, t) = routes(tx);
-    let l = lane as usize;
-    if !t.get(l).is_some_and(|x| x.0) {
-        return Some(lane);
-    }
-    if let Some(c) = t.iter().position(|x| x.1 == Some(l) && !x.0) {
-        return Some(c as f64);
-    }
-    t.iter()
-        .enumerate()
-        .find(|(i, x)| *i > l && !x.0)
-        .map(|(i, _)| i as f64)
+    Lanes::of_song(tx.song()).clip_lane(lane)
 }
 
 // ---- Audio clips ----
@@ -945,12 +1554,4 @@ fn seq_of(x: Option<&Value>, keep: bool) -> Option<Value> {
         keep_unknown(&mut seq, x, &["mode", "lanes"]);
     }
     Some(Value::Obj(seq))
-}
-
-// ---- Helpers for other families (M29) ----
-
-/// How many tracks the song shows (lite.js tracksOf's count: at least MIN_TRACKS, and every
-/// lane in use). For the device commands (devices/owner.rs).
-pub fn track_count(tx: &Tx) -> usize {
-    routes(tx).0
 }

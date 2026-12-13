@@ -598,7 +598,7 @@ pub fn read(tx: &Tx, reg: &Reg, lane: f64) -> Result<Option<Owner>, Error> {
 }
 
 fn read_track(tx: &Tx, reg: &Reg, lane: usize) -> Result<Option<Owner>, Error> {
-    let count = lite::track_count(tx);
+    let count = lite::track_count(tx.song());
     if lane >= count {
         return Ok(None);
     }

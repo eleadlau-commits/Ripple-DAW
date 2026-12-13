@@ -235,13 +235,21 @@ export class SongStore {
 
   // Hands what changed on the copy to Rust (into the step under way, or `quiet`: as no undo
   // step). Whether anything had ('moved' when entries of a list moved: steps made before a
-  // quiet one may then no longer apply where they did).
-  push({ keys = null, quiet = false, lists = true } = {}) {
+  // quiet one may then no longer apply where they did). With `stepIfMoved` (a label), a quiet
+  // edit that moved entries of a list becomes an undo step of its own instead ('step'), so the
+  // steps before it still apply: the history is kept (M28 referee bug 6).
+  push({ keys = null, quiet = false, lists = true, stepIfMoved = null } = {}) {
     const { cmds, undo, moved } = this.diff(keys, lists);
     if (!cmds.length) return false;
     const text = cmds.length === 1 ? cmds[0] : `{"cmd":"batch","cmds":[${cmds.join(',')}]}`;
+    const asStep = quiet && moved && stepIfMoved != null;
     this.rs.log(false); // the copy has it already
     try {
+      if (asStep) {
+        this.rs.begin(stepIfMoved);
+        try { this.rs.applyText(text); } catch (e) { this.rs.abort(); throw e; }
+        return this.rs.end() ? 'step' : true;
+      }
       if (quiet) this.rs.applyQuiet(text);
       else this.rs.applyText(text);
     } catch (e) {

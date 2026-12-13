@@ -37,7 +37,7 @@ import { simplerFloats } from '../../../core/sound4.js';
 import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
-import { DeviceSlots, devicesMessage, masterDevices, sendsOnly } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, masterDevices, sendsOnly, trackDelayFrames } from '../../../core/lite.js';
 import { WASM_ENV, wasmEnv } from './wasmenv.js';
 import { PdBridge, registerPatch } from './pd-bridge.js';
 
@@ -132,6 +132,7 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
     if (t.active === false) sendCmd(() => w.rl_track_active(t.lane, 0));
     if (sendsOnly(t)) sendCmd(() => w.rl_track_sends_only(t.lane, 1));
+    if (trackDelayFrames(t)) sendCmd(() => w.rl_track_delay(t.lane, trackDelayFrames(t)));
     sendCmd(() => applyTrackFx(w, t.lane, t));
     const dm = devicesOf(t);
     if (dm) sendCmd(() => applyDevices(w, t.lane, dm));

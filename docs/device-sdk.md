@@ -147,13 +147,17 @@ give exactly the same.
 
 **In plug-ins.** `ripple_plugin::spec::Device::of(&MANIFEST)` makes a plug-in device from a
 manifest (its kind, name and fields); its state writes saved settings only, numeric choices as
-numbers (`ripple-plugin/tests/manifests.rs` makes one of every registry device). Ripple Spectral's
-two kinds are legacy kinds without manifests and keep their lists until they get one.
+numbers (`ripple-plugin/tests/manifests.rs` makes one of every registry device). Ripple Spectral
+takes its two devices' fields from their manifests too, with `on` starting on
+(`spec::switched_on`).
 
-**Which devices.** Every device in `src/kinds/` (42 kinds) and every registered instrument (the
-13 in `src/kinds/`, Analog and Electric). The 53 legacy kinds (`chain`, `units`, `fx2`..`fx4`,
-`modulators`, `instparams`) have none yet: each gets one by adding a `const MANIFEST` and
-`.manifest(&MANIFEST)` on its kind, then switching its page module to the generated one.
+**Which devices.** Every kind in the registry (`tests/manifests.rs` checks it) and every
+registered instrument. The 53 legacy kinds (M29) have no page module of their own: their
+generated modules are listed by `core/devices/legacy.js` and spread by `core/lite.js`
+(docs/devices.md); `core/tests/legacy-pages.json` is their snapshot from before and
+`core/tests/legacy-manifests.test.js` the check. Thirteen of them (the modulators LFO and
+Envelope Follower, round three's and round four's effects) round-trip through their settings
+structs.
 
 **By hand on purpose**, with the reason in a comment: a range that follows another field
 (Auto Shift's, Re-Enveloper's and Spectral Blur's high band; Drum Synth's defaults that follow

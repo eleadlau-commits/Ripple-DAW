@@ -2,6 +2,7 @@
 //! spreads every partial into sidebands (J. O. Smith, *Physical Audio Signal Processing*, CCRMA
 //! 2010, "Variable delay lines" and "Vibrato simulation"; no code copied).
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{FilterKind, Svf, SvfCoefs};
 use crate::fx2::{frames_at, Noise};
@@ -18,10 +19,42 @@ pub const CODE: u16 = 79;
 pub const FLOATS: usize = EROSION_N;
 pub const EROSION_N: usize = 5;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/erosion.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 79,
+    key: "erosion",
+    name: "Erosion",
+    role: Role::Audio,
+    about: "Roughens the sound with a very short delay that noise or a sine moves, spreading each tone into hissy or ringing sidebands. Frequency and Width set where, Amount how much.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("mode", "Mode", &["noise", "sine", "wide"], 0),
+        Field::log("freq", "Frequency", 800.0, 18000.0, 6000.0, "Hz")
+            .param("Erosion frequency"),
+        Field::linear("width", "Width", 0.01, 1.0, 0.5, "")
+            .param("Erosion width"),
+        Field::linear("amount", "Amount", 0.0, 1.0, 0.3, "")
+            .param("Erosion amount"),
+    ],
+    presets: &[
+        ("Digital Grit", &[("mode", Value::Name("noise")), ("freq", Value::Num(9000.0)), ("width", Value::Num(0.3)), ("amount", Value::Num(0.4))]),
+        ("Ring Fizz", &[("mode", Value::Name("sine")), ("freq", Value::Num(3200.0)), ("amount", Value::Num(0.5))]),
+        ("Wide Hiss", &[("mode", Value::Name("wide")), ("freq", Value::Num(12000.0)), ("width", Value::Num(0.8)), ("amount", Value::Num(0.25))]),
+    ],
+    round_trip: Some(|v| {
+        ErosionSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "erosion", FLOATS, Role::Audio, |m| {
     Box::new(ErosionUnit(Erosion::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

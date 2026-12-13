@@ -73,13 +73,104 @@ fn main() {
             m.apply(c).unwrap();
         }
     });
+    // M29 W1: Track Delay on a 500-track song (every track named, as songs have them).
+    let mut d = Song::new_song("Bench", NOW, 1);
+    let named = (0..500)
+        .map(|l| format!(r#"{{"lane":{l},"name":"Track {l}","gain":0.8}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    d.apply(
+        &parse(&format!(
+            r#"{{"cmd":"updateRoom","changes":{{"tracks":[{named}]}}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let delays: Vec<_> = (0..5_000)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"setTrackDelay","lane":{},"ms":{}}}"#,
+                (i * 37) % 500,
+                (i % 41) as f64 - 20.0
+            ))
+            .unwrap()
+        })
+        .collect();
+    time(
+        "set 5,000 Track Delays (500 tracks), a step each",
+        5_000,
+        || {
+            for c in &delays {
+                d.apply(c).unwrap();
+            }
+        },
+    );
     let mut text = String::new();
     time("save the 12,000-clip song", 1, || text = s.save(NOW));
     println!("  ({} bytes)", text.len());
     time("open it", 1, || {
         Song::open(&text, NOW, 1).unwrap();
     });
+    tracks();
     devices();
+}
+
+/// The track family (M29 songtracks) in a 500-track song: each a step of its own.
+fn tracks() {
+    let mut t = Song::new_song("Tracks", NOW, 1);
+    let named: Vec<String> = (0..500)
+        .map(|l| format!(r#"{{"cmd":"setTrack","lane":{l},"changes":{{"name":"T{l}"}}}}"#))
+        .collect();
+    time("500 tracks named, one step each", 500, || {
+        for c in &named {
+            t.apply_json(c).unwrap();
+        }
+    });
+    let run = |t: &mut Song, name: &str, cmd: &str, n: usize| {
+        let c = parse(cmd).unwrap();
+        time(name, n, || {
+            for _ in 0..n {
+                t.apply(&c).unwrap();
+                t.undo();
+            }
+        });
+    };
+    run(
+        &mut t,
+        "500 tracks: Volume (setTrack), and undo",
+        r#"{"cmd":"setTrack","lane":40,"changes":{"gain":0.5}}"#,
+        100,
+    );
+    run(
+        &mut t,
+        "500 tracks: Audio To a group, and undo",
+        r#"{"cmd":"setTrack","lane":40,"changes":{"output":20}}"#,
+        100,
+    );
+    run(
+        &mut t,
+        "500 tracks: insert a track, and undo",
+        r#"{"cmd":"insertTrack","lane":10}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: move a track, and undo",
+        r#"{"cmd":"moveTracks","lanes":[3],"to":400}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: group 10, and undo",
+        r#"{"cmd":"groupTracks","lanes":[20,21,22,23,24,25,26,27,28,29]}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: delete a track, and undo",
+        r#"{"cmd":"deleteTracks","lanes":[100]}"#,
+        20,
+    );
 }
 
 // Device chains (src/devices, M29), with the small registry (the page's asks the page's
