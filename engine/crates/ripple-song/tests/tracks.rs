@@ -152,3 +152,79 @@ fn the_routing_fix_lets_go_of_what_cannot_be() {
     assert!(!l.fits(3, true, Some(2), None), "3 can't send into 2");
     assert_eq!(Lanes::decode(&l.encode()), Some(l));
 }
+
+/// A song of `n` tracks as check-lite's big set has them: named, every other one with an
+/// instrument's settings and a MIDI clip.
+fn big_set(n: usize) -> Song {
+    let mut s = Song::new_song("Big", NOW, 1);
+    let synth = r#"{"osc":"saw","cutoff":0.7,"res":0.2,"env":{"a":0.01,"d":0.3,"s":0.6,"r":0.4},"lfo":{"rate":2,"depth":0}}"#;
+    let list: Vec<String> = (0..n)
+        .map(|l| {
+            if l % 2 == 1 {
+                format!(r#"{{"lane":{l},"name":"T{l}","instrument":"synth","synth":{synth}}}"#)
+            } else {
+                format!(r#"{{"lane":{l},"name":"T{l}"}}"#)
+            }
+        })
+        .collect();
+    cmd(
+        &mut s,
+        &format!(
+            r#"{{"cmd":"updateRoom","changes":{{"tracks":[{}]}}}}"#,
+            list.join(",")
+        ),
+    );
+    for l in (1..n).step_by(2) {
+        cmd(
+            &mut s,
+            &format!(
+                r#"{{"cmd":"addMidiClip","lane":{l},"at":{},"len":2}}"#,
+                l % 8
+            ),
+        );
+    }
+    s
+}
+
+#[test]
+fn a_renumbering_logs_the_fields_that_change_not_the_tracks() {
+    // What the page's copy replays after Insert or Group in a 200-track song: each track's new
+    // lane (and the colour or name keepLooks writes down), each MIDI clip's lane; never a whole
+    // track or clip again (M29 referee: 1,245 ops of whole tracks, 10 ms to read on the page).
+    for (c, n) in [
+        (r#"{"cmd":"insertTrack","lane":3}"#, 1),
+        (r#"{"cmd":"groupTracks","lanes":[10,11,12]}"#, 4),
+    ] {
+        let mut s = big_set(200);
+        let before = s.room().to_json();
+        s.set_logging(true);
+        cmd(&mut s, c);
+        let log = s.take_log();
+        let whole = log
+            .iter()
+            .map(|o| o.to_value())
+            .filter(|o| {
+                o.get("path").and_then(|p| p.as_arr()).is_some_and(|p| {
+                    p.first() == Some(&Value::from("tracks"))
+                        || p.first() == Some(&Value::from("midi"))
+                }) && matches!(o.get("value"), Some(Value::Obj(_)) | Some(Value::Arr(_)))
+            })
+            .count();
+        // Only the tracks the command itself sets write an object (the new track, its members'
+        // Audio To): none for the renumbering.
+        assert!(whole <= n, "{c}: {whole} ops write a whole value");
+        // A number or a short string each, but for those few.
+        let text = ripple_song::song::ops_json(&log);
+        assert!(
+            text.len() < log.len() * 80 + n * 400,
+            "{c}: {} bytes for {} ops",
+            text.len(),
+            log.len()
+        );
+        // Undone exactly, by as small ops.
+        s.undo();
+        assert_eq!(s.room().to_json(), before, "{c}: undone");
+        let back = s.take_log();
+        assert!(ripple_song::song::ops_json(&back).len() < back.len() * 80 + n * 400);
+    }
+}

@@ -1603,19 +1603,23 @@ export class Song {
   setTrack(label, lane, changes) { return this.setTracks(label, [[lane, changes]]); }
 
   // A Rust command (docs/song.md; or a list of them) as one undoable step, the page's copy
-  // following what it changed. Returns what the command returns.
-  async command(label, cmd) {
+  // following what it changed. Returns what the command returns. `then(result)`: the page's own
+  // state set from it inside the step, before anything is drawn (a new track selected); it
+  // doesn't edit the song (no compare of the copy follows, as change() makes).
+  async command(label, cmd, then = null) {
     return this.step1(label, false, () => {
-      const result = this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label });
-      return { result: this.trackAnswer(result), changed: true };
+      const result = this.trackAnswer(this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label }));
+      then?.(result);
+      return { result, changed: true };
     });
   }
 
   // Rust commands and then an edit in JS (`fn(world, roomId)`, of a family not yet in Rust:
-  // the automation that moves with clips) as one undoable step. Returns what the commands return.
+  // the automation that moves with clips) as one undoable step. Returns what the commands return
+  // (a track command's unwrapped: trackAnswer).
   async commandAnd(label, cmd, fn) {
     return this.step1(label, true, () => {
-      const result = this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label });
+      const result = this.trackAnswer(this.store.apply(Array.isArray(cmd) ? cmd.map((c) => ({ ...c, label })) : { ...cmd, label }));
       fn(this.world, this.roomId, result);
       this.store.push();
       return { result, changed: true };

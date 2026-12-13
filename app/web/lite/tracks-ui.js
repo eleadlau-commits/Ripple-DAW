@@ -8,9 +8,9 @@
 import * as L from '../../../core/lite.js';
 
 // ui: the page's state (tracks, lane, lanes, autoKeys, armed). selectLane(lane, add).
-// disarmAll(). change(label, fn). toast(text). rows: the head rows' element; laneAtY(clientY)
+// disarmAll(). toast(text). rows: the head rows' element; laneAtY(clientY)
 // → the lane under the pointer (or past the last).
-export function createTracks({ ui, song, change, toast, selectLane, disarmAll, rows, laneAtY }) {
+export function createTracks({ ui, song, toast, selectLane, disarmAll, rows, laneAtY }) {
   const picked = () => [...(ui.lanes.size ? ui.lanes : [ui.lane])].filter((l) => ui.tracks[l]).sort((a, b) => a - b);
 
   // Lane-keyed page state follows its tracks when they are renumbered (`to(old)` → new or null).
@@ -30,16 +30,15 @@ export function createTracks({ ui, song, change, toast, selectLane, disarmAll, r
       at = members.at(-1) + 1;
       if (t.group && t.folded) group = t.output ?? null;
     }
-    let made = null;
     // Selected as it is made, so the page draws the new track's devices once (not the old
     // track's, then the new one's on the next frame).
+    const select = (made) => { if (made != null) { ui.lane = made; ui.lanes.clear(); ui.lanes.add(made); } };
     // Rust's insertTrack (ripple-song tracks.rs); a MIDI track then gets the synth, in the
-    // same step.
-    await change(midi ? 'Insert MIDI track' : 'Insert audio track', (w, r) => {
-      made = song.rust({ cmd: 'insertTrack', lane: at, midi, ...(group !== undefined ? { group } : {}) });
-      if (made != null && midi) L.setInstrument(w, r, made, 'synth');
-      if (made != null) { ui.lane = made; ui.lanes.clear(); ui.lanes.add(made); }
-    });
+    // same step. (An audio track is the command alone: nothing edited in JS to compare.)
+    const cmd = { cmd: 'insertTrack', lane: at, midi, ...(group !== undefined ? { group } : {}) };
+    const made = midi
+      ? await song.commandAnd('Insert MIDI track', cmd, (w, r, made) => { if (made != null) L.setInstrument(w, r, made, 'synth'); select(made); })
+      : await song.command('Insert audio track', cmd, select);
     if (made == null) return toast(`No room for another track (${L.MAX_TRACKS} at most)`);
     relane((l) => (l >= made ? l + 1 : l));
     selectLane(made);

@@ -225,6 +225,11 @@ pub fn num_to_string(x: f64) -> String {
             "-Infinity".into()
         };
     }
+    // A whole number JavaScript writes in plain digits (lanes, counts, times in ms): as the
+    // integer it is, without the shortest-digits search below.
+    if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0 {
+        return format!("{}", x as i64);
+    }
     let mut out = String::new();
     if x < 0.0 {
         out.push('-');
@@ -264,7 +269,7 @@ pub fn num_to_string(x: f64) -> String {
     out
 }
 
-fn write_str(s: &str, out: &mut String) {
+pub(crate) fn write_str(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -284,7 +289,7 @@ fn write_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn write_value(v: &Value, out: &mut String) {
+pub(crate) fn write_value(v: &Value, out: &mut String) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),

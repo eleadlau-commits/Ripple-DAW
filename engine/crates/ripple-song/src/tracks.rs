@@ -426,11 +426,31 @@ fn any_sidechain_list(list: &[Value]) -> bool {
     })
 }
 
-/// A track's (a return's, the master's) routes renumbered (lite.js remapLanes' `routes`).
-fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
-    let mut n = t.clone();
+/// Whether a sidechain in the chain (racks' chains too) hears a lane `to` renumbers or takes
+/// away (any_sidechain_list, for those that would change).
+fn sidechains_move(list: &[Value], to: &dyn Fn(f64) -> Option<f64>) -> bool {
+    list.iter().any(|d| {
+        matches!(
+            d.get("sidechain").and_then(|x| x.get("from")),
+            Some(Value::Arr(a)) if move_list(a, to) != *a
+        ) || (is_rack(d)
+            && sub_chains(d).into_iter().any(|c| {
+                c.get("devices")
+                    .and_then(Value::as_arr)
+                    .is_some_and(|l| sidechains_move(l, to))
+            }))
+    })
+}
+
+/// A track's (a return's, the master's) routes renumbered (lite.js remapLanes' `routes`): the
+/// fields that change, each already on the track (so writing them keeps its key order).
+fn route_changes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Vec<(&'static str, Value)> {
+    let mut n: Vec<(&'static str, Value)> = Vec::new();
     if t.has("output") {
-        n.insert("output", move_or_null(t.get("output"), to));
+        let o = move_or_null(t.get("output"), to);
+        if Some(&o) != t.get("output") {
+            n.push(("output", o));
+        }
     }
     if truthy(t.get("sidechain")) {
         let was = t
@@ -447,7 +467,7 @@ fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
             }
         }
         if sc.keys().any(|k| sc.get(k) != was.get(k)) {
-            n.insert("sidechain", sc);
+            n.push(("sidechain", Value::Obj(sc)));
         }
     }
     if let Some(Value::Num(f)) = t.get("input").and_then(|i| i.get("from")) {
@@ -460,17 +480,21 @@ fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
                     .cloned()
                     .unwrap_or_default();
                 i.insert("from", from);
-                n.insert("input", i);
+                n.push(("input", Value::Obj(i)));
             }
         }
     }
     for k in ["midiFrom", "midiTo"] {
         if t.has(k) {
-            n.insert(k, move_or_null(t.get(k), to));
+            let m = move_or_null(t.get(k), to);
+            if Some(&m) != t.get(k) {
+                n.push((k, m));
+            }
         }
     }
     if let Some(Value::Arr(list)) = t.get("devices") {
-        if any_sidechain_list(list) {
+        // (Unchanged unless a sidechain moves, or a rack is there to be made whole.)
+        if any_sidechain_list(list) && (list.iter().any(is_rack) || sidechains_move(list, to)) {
             let f = |d: &Value| -> Value {
                 match d.get("sidechain").and_then(|x| x.get("from")) {
                     Some(Value::Arr(from)) => {
@@ -487,10 +511,52 @@ fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
                     _ => d.clone(),
                 }
             };
-            n.insert("devices", map_devices(list, &f));
+            n.push(("devices", Value::Arr(map_devices(list, &f))));
         }
     }
     n
+}
+
+/// A track's (a return's, the master's) routes renumbered, whole.
+fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
+    let mut n = t.clone();
+    for (k, v) in route_changes(t, to) {
+        n.insert(k, v);
+    }
+    n
+}
+
+/// The tracks renumbered field by field (`to` as remap's), when that keeps them in their order:
+/// for each saved track, the fields to write (its routes, then its lane). None when a track goes,
+/// has no whole lane or isn't an object, or the order changes (remap then rebuilds the list).
+fn track_writes(
+    ts: Option<&Value>,
+    to: &dyn Fn(f64) -> Option<f64>,
+) -> Option<Vec<Vec<(&'static str, Value)>>> {
+    let ts = ts?.as_arr()?;
+    let mut last = f64::NEG_INFINITY;
+    let mut out = Vec::with_capacity(ts.len());
+    for t in ts {
+        let o = t.as_obj()?;
+        let l = match o.get("lane") {
+            Some(Value::Num(l)) if is_int(*l) => *l,
+            _ => return None,
+        };
+        let n = match move_lane(Some(&Value::Num(l)), to)? {
+            Value::Num(n) => n,
+            _ => return None,
+        };
+        if n < last {
+            return None;
+        }
+        last = n;
+        let mut w = route_changes(o, to);
+        if n != l {
+            w.push(("lane", Value::Num(n)));
+        }
+        out.push(w);
+    }
+    Some(out)
 }
 
 /// lite.js remapLanes: renumbers the tracks (`to`: each old lane's new one, None for a track
@@ -518,43 +584,70 @@ fn remap(tx: &mut Tx, to: &dyn Fn(f64) -> Option<f64>, now: f64) -> Result<Value
     for (id, l) in moved {
         update_item(tx, &id, &obj![("lane", l)], &[], now)?;
     }
-    let room = tx.song().room().clone();
-    if let Some(Value::Arr(ms)) = room.get("midi") {
-        let next: Vec<Value> = ms
+    // MIDI clips: just the lane of each that moves (a field written in place, so the page's
+    // copy hears a number, not the clip).
+    let midi: Vec<(usize, Value)> = match tx.song().room().get("midi") {
+        Some(Value::Arr(ms)) => ms
             .iter()
-            .map(|c| {
-                if !truthy(Some(c)) {
-                    return c.clone();
-                }
-                match move_lane(c.get("lane"), to) {
-                    Some(l) if !l.is_null() && Some(&l) != c.get("lane") => {
-                        let mut o = c.as_obj().cloned().unwrap_or_default();
-                        o.insert("lane", l);
-                        Value::Obj(o)
-                    }
-                    _ => c.clone(),
-                }
+            .enumerate()
+            .filter(|(_, c)| matches!(c, Value::Obj(_)))
+            .filter_map(|(i, c)| match move_lane(c.get("lane"), to) {
+                Some(l) if !l.is_null() && Some(&l) != c.get("lane") => Some((i, l)),
+                _ => None,
             })
-            .collect();
-        put_list(tx, "midi", ms, next)?;
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (i, l) in midi {
+        tx.put(
+            Root::Room,
+            &[Seg::Key("midi".into()), Seg::Idx(i)],
+            "lane",
+            l,
+        )?;
     }
-    let mut tracks: Vec<Value> = Vec::new();
-    if let Some(Value::Arr(ts)) = room.get("tracks") {
-        for t in ts {
-            let lane = match t.get("lane") {
-                Some(Value::Num(l)) if is_int(*l) => move_lane(Some(&Value::Num(*l)), to),
-                v => v.cloned(),
-            };
-            let Some(lane) = lane.filter(|l| !l.is_null()) else {
-                continue;
-            };
-            let mut r = routes(t.as_obj().unwrap_or(&Obj::new()), to);
-            r.insert("lane", lane);
-            tracks.push(Value::Obj(r));
+    // The tracks: where they keep their order (every renumbering but a move or a deletion),
+    // only the fields that change are written, each in its place; otherwise the list is
+    // rebuilt and sorted (lite.js remapLanes).
+    match track_writes(tx.song().room().get("tracks"), to) {
+        Some(writes) => {
+            for (i, fields) in writes.into_iter().enumerate() {
+                for (k, v) in fields {
+                    tx.put(Root::Room, &[Seg::Key("tracks".into()), Seg::Idx(i)], k, v)?;
+                }
+            }
+        }
+        None => {
+            let mut tracks: Vec<Value> = Vec::new();
+            if let Some(Value::Arr(ts)) = tx.song().room().get("tracks") {
+                for t in ts {
+                    let lane = match t.get("lane") {
+                        Some(Value::Num(l)) if is_int(*l) => move_lane(Some(&Value::Num(*l)), to),
+                        v => v.cloned(),
+                    };
+                    let Some(lane) = lane.filter(|l| !l.is_null()) else {
+                        continue;
+                    };
+                    let mut r = routes(t.as_obj().unwrap_or(&Obj::new()), to);
+                    r.insert("lane", lane);
+                    tracks.push(Value::Obj(r));
+                }
+            }
+            sort_by_lane(&mut tracks);
+            put_tracks(tx, tracks)?;
         }
     }
-    sort_by_lane(&mut tracks);
-    put_tracks(tx, tracks)?;
+    // The rest that names a lane (small: returns, the master, MIDI mappings, Session slots).
+    let room = {
+        let r = tx.song().room();
+        let mut o = Obj::new();
+        for k in ["returns", "master", "midiMap", "session"] {
+            if let Some(v) = r.get(k) {
+                o.insert(k, v.clone());
+            }
+        }
+        Value::Obj(o)
+    };
     if let Some(Value::Arr(rs)) = room.get("returns") {
         let next: Vec<Value> = rs
             .iter()
@@ -659,9 +752,54 @@ fn shift(tx: &mut Tx, at: f64, by: f64, now: f64) -> Result<Value, Error> {
     )
 }
 
+/// keep_looks' writes when every one of `lanes` has a saved track that is an object: (entry,
+/// field, value). None otherwise (keep_looks then adds the entries and sorts).
+fn look_writes(
+    list: Option<&Vec<Value>>,
+    lanes: &[usize],
+) -> Option<Vec<(usize, &'static str, Value)>> {
+    let list = list?;
+    let mut at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (i, t) in list.iter().enumerate() {
+        if let Some(Value::Num(l)) = t.get("lane") {
+            if is_int(*l) && *l >= 0.0 {
+                at.insert(*l as usize, i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for &l in lanes {
+        let i = *at.get(&l)?;
+        let t = list[i].as_obj()?;
+        if !matches!(t.get("name"), Some(Value::Str(n)) if !js_trim(n).is_empty()) {
+            out.push((i, "name", Value::from(format!("Track {}", l + 1))));
+        }
+        if !truthy(t.get("color")) {
+            out.push((
+                i,
+                "color",
+                Value::from(TRACK_COLORS[l % TRACK_COLORS.len()]),
+            ));
+        }
+    }
+    Some(out)
+}
+
 /// lite.js keepLooks: a name or colour that came from the lane number (Track 3, the third
 /// colour) written down for each of `lanes` before they move.
 fn keep_looks(tx: &mut Tx, lanes: &[usize], now: f64) -> Result<(), Error> {
+    // Each of them saved already (as songs have them): just the name and colour written, in
+    // place, on the entries that need them.
+    if let Some(writes) = look_writes(saved_list(tx), lanes) {
+        let changed = !writes.is_empty();
+        for (i, k, v) in writes {
+            tx.put(Root::Room, &[Seg::Key("tracks".into()), Seg::Idx(i)], k, v)?;
+        }
+        if changed {
+            tx.touch(now)?;
+        }
+        return Ok(());
+    }
     let mut list: Vec<Value> = saved_list(tx).cloned().unwrap_or_default();
     let mut at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for (i, t) in list.iter().enumerate() {

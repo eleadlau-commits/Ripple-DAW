@@ -111,7 +111,12 @@ relaneNow (song.js `trackAnswer`). A saved track is written as setTrack writes i
 normalised mixer fields that differ from a new track's, in setTrack's order; the fields Rust
 doesn't normalise yet (devices, instruments, automation...) as saved; fields no app knows kept
 after them. Renumbering keeps the MIDI mappings and Session slots as saved (lite.js rewrote them
-normalised). Where Rust and lite.js write a track differently: a track whose devices come back to
+normalised). It writes only what changes, field by field, in place: each track's `lane` (and
+routes that name a moved lane), the name and colour keepLooks writes down, each MIDI clip's
+`lane`; so Insert or Group in a 500-track song logs about 1,200 ops of a number or a short string
+each (90 kB of JSON), not every track and clip again (M29 referee: 750 ops of whole tracks,
+310 kB, about 17 ms in the wasm and on the page). Where the tracks change order (a move, a
+deletion) the list is rebuilt as before. Where Rust and lite.js write a track differently: a track whose devices come back to
 a new track's (a sidechain let go) keeps them in Rust (it doesn't know the devices' defaults yet:
 the devices family's); lite.js leaves them out. The song reads the same either way
 (`core/tests/lanes.test.js` compares those songs as tracksOf reads them, the rest byte for byte).
@@ -365,7 +370,11 @@ reads, as before.
   edits and saves a song carrying a newer app's fields).
 - **The copy follows Rust.** With logging on (`set_logging`), Rust notes every primitive op it
   applies; `take_log` hands them to the page (`Op::to_value`), which replays them on its copy
-  (`SongStore.pull`): a command, an undo or a redo costs the page what the edit cost.
+  (`SongStore.pull`): a command, an undo or a redo costs the page what the edit cost. The log is
+  written as JSON straight from the ops (`song::ops_json`, no value tree built), an entry the
+  log has seen twice is sent as written last (`coalesce`), and within one pull an object under
+  the tracks, returns, master and MIDI clips is copied once however many ops change it, and a
+  room list's entry is written out as JSON for the compare once, at the end.
 - **Edits made in JS go to Rust as generic exact commands.** `change(label, fn)` runs `fn` on the
   copy; `SongStore.push` finds what it changed by comparing the copy with what Rust holds (kept
   as JSON per room field, per entry of the room's list fields, per item, link and comment) and

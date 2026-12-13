@@ -14,6 +14,8 @@ function same(song, what) {
   const fresh = JSON.parse(JSON.stringify(song.world));
   assert.equal(JSON.stringify(song.tracks()), JSON.stringify(L.tracksOf(fresh, song.roomId)), `${what}: tracks`);
   assert.equal(JSON.stringify(song.returns()), JSON.stringify(L.returnsOf(fresh.rooms[0])), `${what}: returns`);
+  // (The MIDI clips' views are kept by the clips too: a clip renumbered is a new object.)
+  assert.equal(JSON.stringify(song.midiClips()), JSON.stringify(L.midiViewsOf(fresh, song.roomId, song.tempo())), `${what}: MIDI clips`);
 }
 
 test('Rust\'s track, device and automation commands leave no stale readings of the tracks', async () => {
@@ -21,6 +23,7 @@ test('Rust\'s track, device and automation commands leave no stale readings of t
   song.newSong('Copies');
   same(song, 'new');
   const steps = [
+    ['MIDI clip', () => song.command('MIDI clip', { cmd: 'addMidiClip', lane: 3, at: 0, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }] })],
     ['name', () => song.setTrack('Name', 1, { name: 'Bass' })],
     ['volume', () => song.setTrack('Volume', 2, { gain: 0.5 })],
     ['insert', () => song.command('Insert track', { cmd: 'insertTrack', lane: 1 })],
@@ -41,9 +44,10 @@ test('Rust\'s track, device and automation commands leave no stale readings of t
   ];
   for (const [what, run] of steps) {
     song.tracks(); // read (and cached) before the command
+    song.midiClips();
     await run();
     same(song, what);
   }
-  for (let i = steps.length; i--;) { song.tracks(); assert.ok(await song.undo(), `undo ${steps[i][0]}`); same(song, `undo ${steps[i][0]}`); }
-  for (const [what] of steps) { song.tracks(); assert.ok(await song.redo(), `redo ${what}`); same(song, `redo ${what}`); }
+  for (let i = steps.length; i--;) { song.tracks(); song.midiClips(); assert.ok(await song.undo(), `undo ${steps[i][0]}`); same(song, `undo ${steps[i][0]}`); }
+  for (const [what] of steps) { song.tracks(); song.midiClips(); assert.ok(await song.redo(), `redo ${what}`); same(song, `redo ${what}`); }
 });
