@@ -3,6 +3,11 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- Automation from the keyboard, as in Live 12.2: click a lane, then arrows walk the grid, Enter makes or picks a point, Tab steps, typing sets its value.
+- Export Tempo and Time Signatures: Export adds `<name> tempo.mid` with the range's tempo map and meters, so the audio lines up in another DAW.
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.

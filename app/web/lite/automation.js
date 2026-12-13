@@ -135,3 +135,141 @@ export function paintStep(points, t, grid, v, key) {
   const a = Math.max(0, k * grid), b = (k + 1) * grid;
   return insertShape(points, [[a, v], [b - EPS, v]], a, b, key);
 }
+
+// ---- Editing from the keyboard (Live 12.2's "Automation and Modulation Keyboard Workflow") ----
+// A focused lane has an insert marker (seconds) and at most one selected breakpoint. With none
+// selected: Left/Right move the marker along the grid, Alt+Left/Right jump it to the previous or
+// next breakpoint, Enter selects the breakpoint at the marker or makes one there, Tab/Shift+Tab
+// select the next/previous one. With one selected: Left/Right move it in time by the grid,
+// Up/Down change its value, typing a number sets it, Delete deletes it, Enter commits, Escape
+// cancels. Alt+Up/Down show the track's next/previous automated parameter (Shift: any of them).
+
+// A breakpoint this close (seconds) to the insert marker is the one at it.
+export const AT_EPS = 0.0015;
+// What Up/Down change a value by, as a part of the lane's height (Shift: a tenth of that).
+export const VALUE_STEP = 0.01;
+
+// The breakpoint at time t (within AT_EPS, the nearest), or -1.
+export function pointAt(points, t) {
+  let best = -1, d = AT_EPS;
+  points.forEach((p, i) => { const x = Math.abs(p[0] - t); if (x <= d) { best = i; d = x; } });
+  return best;
+}
+
+// The breakpoint Tab (dir 1) or Shift+Tab (-1) selects: the one after (before) the selected one,
+// or with none selected the first after (last before) the insert marker at t. -1 when there is none.
+export function nextPoint(points, t, dir, sel = null) {
+  if (sel != null) { const i = sel + dir; return i >= 0 && i < points.length ? i : -1; }
+  if (dir > 0) return points.findIndex((p) => p[0] > t + AT_EPS);
+  return points.findLastIndex((p) => p[0] < t - AT_EPS);
+}
+
+// The next grid line from time t towards dir (±1), seconds, on the song's bars under its tempo
+// map. `unit` is the grid: { beats } (quarter notes, a beat or a part of one) or { bars }. A time
+// on a line goes to the next; one between lines to the nearer line that way. Never before 0.
+export function gridMove(map, t, dir, unit) {
+  const b = L.beatAt(map, Math.max(0, t));
+  let nb;
+  if (unit.bars) {
+    const ub = Math.max(1, Math.round(unit.bars));
+    const { bar } = L.barAt(map, b + 1e-9);
+    const lo = Math.floor(bar / ub) * ub;
+    if (dir > 0) nb = L.barBeatOf(map, lo + ub);
+    else nb = L.barBeatOf(map, b > L.barBeatOf(map, lo) + 1e-6 ? lo : lo - ub);
+  } else {
+    const step = unit.beats > 0 ? unit.beats : 1;
+    const bar = L.barAt(map, b + 1e-9);
+    const k = (b - bar.b0) / step;
+    if (dir > 0) nb = Math.min(bar.b0 + bar.beats, bar.b0 + (Math.floor(k + 1e-6) + 1) * step);
+    else if (k > 1e-6) nb = bar.b0 + (Math.ceil(k - 1e-6) - 1) * step;
+    else {
+      const prev = L.barAt(map, bar.b0 - 1e-6);
+      nb = prev.b0 + Math.floor((prev.beats - 1e-6) / step) * step;
+    }
+  }
+  return Math.max(0, L.timeAt(map, nb));
+}
+
+// Enter with nothing selected: the breakpoint at t, or a new one there on the envelope's line
+// (or at `fallback`, the setting it has without automation). [points, index, added].
+export function enterAt(points, t, fallback) {
+  const i = pointAt(points, t);
+  if (i >= 0) return [points, i, false];
+  const v = L.valueAt(points, t) ?? fallback;
+  const [next, k] = addPoint(points, t, v);
+  return [next, k, true];
+}
+
+// Point i's value moved by dy (a part of the lane's height, as the lane draws it: dB for
+// volume, a log scale for frequencies), in range.
+export function stepValue(points, i, key, dy) {
+  return points.map((p, k) => (k === i ? [p[0], L.autoValue(key, L.autoY(key, p[1]) + dy), ...p.slice(2)] : p));
+}
+
+// The lowest and highest values an envelope of `key` can be drawn at.
+export const autoRange = (key) => [L.autoValue(key, 0), L.autoValue(key, 1)];
+
+// Point i's value set to v (kept in the parameter's range, as the song keeps it).
+export function setValue(points, i, key, v) {
+  const x = L.pointsOf([[0, v]], key)[0]?.[1] ?? v;
+  return points.map((p, k) => (k === i ? [p[0], x, ...p.slice(2)] : p));
+}
+
+// A value as the lane's readout shows it: volume and sends in dB, pan as 50L..C..50R, a
+// plug-in's 0..1 as a percentage, a device setting in its unit.
+export function autoValueText(key, v) {
+  if (key === 'gain' || /^send[A-H]$/.test(key)) return v <= 0 ? '-inf dB' : `${(20 * Math.log10(v)).toFixed(1)} dB`;
+  if (key === 'pan') { const p = Math.round(v * 50); return p === 0 ? 'C' : `${Math.abs(p)}${p < 0 ? 'L' : 'R'}`; }
+  if (L.plugOfKey(key)) return `${Math.round(v * 100)}%`;
+  return L.autoText(key, v) ?? `${+v.toFixed(3)}`;
+}
+
+// What a typed value means, in the units autoValueText shows: dB for volume and sends ("-inf",
+// or a lone "-", is silence), -50..50 for pan (negative left; "12L", "12R" and "C" too), percent
+// where the readout is a percentage, else the setting's own unit ("1.2k" is 1200). null when it
+// isn't a number. Not clamped (setValue does that).
+export function parseAutoValue(key, text) {
+  const s = String(text ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!s) return null;
+  if (key === 'gain' || /^send[A-H]$/.test(key)) {
+    if (s === '-' || /^-?inf/.test(s)) return 0;
+    const db = Number(s.replace(/db$/, ''));
+    return Number.isFinite(db) ? 10 ** (db / 20) : null;
+  }
+  if (key === 'pan') {
+    if (s === 'c') return 0;
+    const m = s.match(/^(-?\d*\.?\d+)([lr]?)$/);
+    if (!m) return null;
+    const n = Number(m[1]) * (m[2] === 'l' ? -1 : 1);
+    return n / 50;
+  }
+  const m = s.match(/^(-?\d*\.?\d+)(k?)/);
+  if (!m) return null;
+  const n = Number(m[1]) * (m[2] ? 1000 : 1);
+  const percent = L.plugOfKey(key) || /%$/.test(autoValueText(key, autoRange(key)[1]));
+  return percent ? n / 100 : n;
+}
+
+// The parameters a track's lane can show, in the lane picker's order: the mixer's, each
+// device's in the chain, any automated device that has left the chain, automated plug-in
+// parameters (and `current`, when it is a plug-in's).
+export function laneParamKeys(t, current = null) {
+  const keys = L.AUTOMATABLE.filter((a) => !a.device).map((a) => a.key);
+  for (const d of L.flatDevices(t.devices || [])) for (const p of L.deviceParams(d)) keys.push(L.devKey(d.id, p.field));
+  const auto = Object.keys(t.automation || {});
+  for (const k of auto) if (L.devOfKey(k) && !L.findDevice(t.devices || [], L.devOfKey(k).id)) keys.push(k);
+  for (const k of new Set([...auto, current])) if (k && L.plugOfKey(k)) keys.push(k);
+  return [...new Set(keys)];
+}
+
+// Alt+Up/Down: the next (dir 1) or previous (-1) of the track's automated parameters after
+// `current`, round and round; with `all`, of every parameter it has (Shift+Alt). `current` when
+// there is no other.
+export function cycleParam(t, current, dir, all = false) {
+  const every = laneParamKeys(t, current);
+  const list = all ? every : every.filter((k) => t.automation?.[k]?.length || k === current);
+  if (list.length < 2) return current;
+  const i = list.indexOf(current);
+  const at = i < 0 ? (dir > 0 ? -1 : 0) : i;
+  return list[(at + dir + list.length) % list.length];
+}
