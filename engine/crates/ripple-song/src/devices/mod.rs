@@ -15,9 +15,9 @@
 //! - `simple`: a small registry for Rust's own tests and benches.
 
 mod cmd;
-mod norm;
-mod owner;
-mod schema;
+pub(crate) mod norm;
+pub(crate) mod owner;
+pub(crate) mod schema;
 #[doc(hidden)]
 pub mod simple;
 
