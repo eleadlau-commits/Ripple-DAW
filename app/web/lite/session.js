@@ -38,6 +38,7 @@ import { timingMessage } from './song.js';
 import { exprInBeats } from './mpe.js';
 import { slotPasses, playedPass, renderComp } from './takes.js';
 import { createSlotTakes } from './slottakes-ui.js';
+import { grooveList } from '../../../core/groove.js';
 
 // ---- Pure timing, tested on its own (session.test.mjs) ----
 
@@ -1772,7 +1773,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
           <span class="pp-sub">A</span>${action('a')}<span class="pp-sub">B</span>${action('b')}</div>
         <div class="pp-group"><span class="pp-label">Loop</span><label class="pp-field" title="Loop length: bars.beats.sixteenths"><input data-k="loop" class="bbs" value="${fmtBBS(slot.loop, L.barQuarters(t))}"></label>
           ${slot.kind === 'audio' ? `<label class="pp-field" title="Clip gain"><span>Gain</span><input data-k="gain" type="number" min="-70" max="12" step="0.5" value="${(20 * Math.log10(Math.max(1e-4, slot.gain))).toFixed(1)}"> dB</label>` : ''}
-          ${slot.kind === 'midi' ? `<select data-k="groove" title="Groove: swing from the groove pool, applied as the clip plays (the notes stay where they are)">${opt(['', ...L.GROOVES.map((g) => g.id)], { '': 'No groove', ...Object.fromEntries(L.GROOVES.map((g) => [g.id, g.name])) }, slot.groove || '')}</select>` : ''}
+          ${slot.kind === 'midi' ? `<select data-k="groove" title="Groove: from the groove pool, applied as the clip plays (the notes stay where they are)">${((gs) => opt(['', ...gs.map((g) => g.id)], { '': 'No groove', ...Object.fromEntries(gs.map((g) => [g.id, g.name])) }, slot.groove || ''))(grooveList(song.room?.groove).grooves)}</select>` : ''}
           <button class="ghost small" data-k="env" title="Clip envelopes: ${slot.kind === 'midi' ? 'device parameters, volume, pan and sends' : 'volume, pan and device parameters'} that loop with the clip (Alt+E)">Envelopes${Object.keys(slot.envelopes || {}).length ? ` · ${Object.keys(slot.envelopes).length}${slot.envLoop ? ' unlinked' : ''}` : ''}</button></div>`;
       const lane = sel.lane, scene = id;
       const upd = (label, changes) => change(label, (w, r) => L.updateSlot(w, r, lane, scene, changes));

@@ -77,6 +77,11 @@ export async function loadSong(source) {
 
   return {
     exports: x,
+    // The groove pool's questions (ripple-song cmd/groove.rs query; core/groove.js asks them).
+    groove(q) {
+      if (!x.song_groove(...put(JSON.stringify(q)))) throw new Error(out());
+      return json();
+    },
     // A .ripple (or .briktion) file's text; throws an Error with a message for people.
     // `s`, `counter`: new ids' generator (tests keep it in step with model.js newId).
     open(text, now = Date.now(), s = seed(), counter = 0) {

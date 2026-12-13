@@ -24,6 +24,7 @@ import { soundCards4, instrumentCards4, withUserIr, mapLister } from './devices4
 import { granulatorCards } from './granular-cards.js';
 import { drumSynthCards } from './drumsynth-ui.js';
 import { tensionCard } from './devices-tension.js';
+import { audioHits, createGroovePanel, fillGrooveSelect } from './groovepool.js';
 import { splitStrip } from './racks-split-ui.js';
 import { araLanes } from './ara.js';
 import { cardMeters } from './cpumeter.js';
@@ -484,7 +485,44 @@ export function createDevices({ root, song, engine, change, ui }) {
     more.append(clear);
     row.append(more);
     d.append(row);
+    d.append(clipGroove(c));
     return d;
+  }
+
+  // Its groove (Live's groove pool on audio: it moves the clip's transients by its warping, so
+  // only while warp is on), Commit (warp markers where the groove plays them) and the pool.
+  function clipGroove(c) {
+    const row = h('div', 'params dev-groove');
+    const box = h('label', 'param');
+    box.append(h('small', null, 'Groove'));
+    const sel = document.createElement('select');
+    sel.className = 'dev-groove-select';
+    fillGrooveSelect(sel, song.room?.groove, c.groove || '');
+    sel.title = c.warp.on ? 'Groove: from the groove pool, moving this clip\'s transients as it plays' : 'Groove: applies while warp is on';
+    sel.onclick = (e) => e.stopPropagation();
+    sel.onchange = () => song.command(sel.value ? 'Groove' : 'No groove', { cmd: 'setClipGroove', id: c.id, groove: sel.value });
+    box.append(sel);
+    const commit = h('button', 'dev-btn', 'Commit');
+    commit.title = 'Write the groove into warp markers at the transients and take it off the clip';
+    commit.disabled = !c.groove || !c.warp.on;
+    commit.onclick = async (e) => {
+      e.stopPropagation();
+      const { hits } = await audioHits(song, c.media);
+      song.command('Commit groove', { cmd: 'commitGroove', id: c.id, hits });
+    };
+    const poolBtn = h('button', 'dev-btn', 'Pool');
+    poolBtn.title = 'The groove pool: Global Amount, the groove\'s Base, Quantize, Timing, Random and Velocity; Extract, Import, Export';
+    const panel = createGroovePanel({ song, clip: () => song.audioClips().find((x) => x.id === c.id) || null, run: (label, cmd) => song.command(label, cmd) });
+    panel.root.classList.add('dev-groove-pool');
+    panel.root.hidden = !ui.groovePool;
+    panel.root.onclick = (e) => e.stopPropagation();
+    panel.root.addEventListener('pointerdown', (e) => e.stopPropagation());
+    if (!panel.root.hidden) panel.sync();
+    poolBtn.onclick = (e) => { e.stopPropagation(); ui.groovePool = panel.root.hidden; panel.root.hidden = !ui.groovePool; if (ui.groovePool) panel.sync(); };
+    const buttons = h('div', 'dev-buttons');
+    buttons.append(commit, poolBtn);
+    row.append(box, buttons, panel.root);
+    return row;
   }
 
   // The one audio clip selected, if exactly one is.

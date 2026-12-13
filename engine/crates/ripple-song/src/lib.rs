@@ -17,8 +17,10 @@
 
 pub mod json;
 
+pub mod cmd;
 pub mod command;
 pub mod format;
+pub mod groove;
 pub mod js;
 pub mod lite;
 pub mod model;

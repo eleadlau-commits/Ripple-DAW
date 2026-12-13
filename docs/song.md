@@ -93,6 +93,26 @@ a group track) · `moveClip {id, at?, lane?}` · `trimClip {id, start, end}` ·
 `fadeClip {id, fadeIn, fadeOut}` · `setWarp {id, changes}` · `removeClip {id}` ·
 `addMidiClip {lane, at, len?, name?, notes?, offset?}` (no `len`: a bar) · `updateMidi {id, changes}`
 
+The groove pool (M29, `src/cmd/groove.rs`; the arithmetic in `src/groove.rs`; the page reads it
+through `core/groove.js`):
+
+`setGroovePool {amount?, groove?, changes?}` (Global Amount 0..1.3; a groove's `base` (beats:
+1, 1/2, 1/3, 1/4, 1/6, 1/8), `quantize`, `timing`, `random` 0..1, `velocity` -1..1) ·
+`addGroove {name, len, hits: [[beat, velocity]], base?, ...}` · `importGroove {text, name?}` ·
+`extractGroove {id, hits?, levels?}` (a MIDI clip's notes, or an audio clip's transients: seconds
+of its recording and their levels 0..1) · `renameGroove {groove, name}` ·
+`removeGroove {groove}` (its clips and slots play straight) · `setClipGroove {id, groove}` (a
+MIDI or audio clip; `''` none) · `commitGroove {id, hits?}` (MIDI: the notes move; audio: warp
+markers at the transients).
+
+Saved: `room.groove {amount, grooves: {[id]: {timing, random, velocity, base?, quantize?}},
+custom?: [{id, name, len, hits, base}]}` and a clip's `groove` (MIDI clips, MIDI slots, and memo
+items). The pool's questions need no song: `song_groove` (`lib.groove({q})` in
+`core/song-wasm.js`): `list`, `notes` (a clip's notes under its groove), `points` (a warped
+clip's engine warp points with its transients moved), `file`, `bases`. The groove file (`.agr`)
+is Ripple's own JSON (`{"format": "ripple-groove/1", ...}`): Live's `.agr` format isn't
+published, so Live's own files are refused with a message saying so.
+
 Clip starts, loops and MIDI lengths land on the beat grid as `lite.js gridTime`/`gridSpan` put
 them (a millionth of a beat, through the room's tempo map: `ripple-song/src/tempo.rs`), not on
 the millisecond.

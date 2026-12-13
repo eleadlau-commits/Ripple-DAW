@@ -79,4 +79,61 @@ fn main() {
     time("open it", 1, || {
         Song::open(&text, NOW, 1).unwrap();
     });
+    groove_rows();
+}
+
+/// The groove pool (cmd/groove.rs): a 64-note clip played under an extracted groove (what the
+/// page asks for each grooved clip it shows), 1,000 times; extract and commit as steps.
+fn groove_rows() {
+    use ripple_song::cmd::groove::query;
+    let mut s = Song::new_song("Grooves", NOW, 1);
+    let notes: Vec<String> = (0..64)
+        .map(|i| {
+            format!(
+                r#"{{"p":{},"t":{},"d":0.2,"v":{}}}"#,
+                36 + i % 12,
+                f64::from(i) * 0.25 + 0.01 * f64::from(i % 3),
+                60 + i % 60
+            )
+        })
+        .collect();
+    let clip = s
+        .apply(
+            &parse(&format!(
+                r#"{{"cmd":"addMidiClip","lane":0,"at":0,"len":8,"notes":[{}]}}"#,
+                notes.join(",")
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let id = clip.get("id").unwrap().as_str().unwrap().to_string();
+    let mut gid = String::new();
+    time("extract a groove from a 64-note clip", 1, || {
+        let g = s
+            .apply(&parse(&format!(r#"{{"cmd":"extractGroove","id":"{id}"}}"#)).unwrap())
+            .unwrap();
+        gid = g.get("id").unwrap().as_str().unwrap().to_string();
+    });
+    let pool = s.room().get("groove").unwrap().to_json();
+    let q = parse(&format!(
+        r#"{{"q":"notes","groove":"{gid}","pool":{pool},"b0":0,"notes":[{}]}}"#,
+        notes.join(",")
+    ))
+    .unwrap();
+    time("play 64 notes under it, 1,000 clips", 1_000, || {
+        for _ in 0..1_000 {
+            query(&q).unwrap();
+        }
+    });
+    s.apply(
+        &parse(&format!(
+            r#"{{"cmd":"setClipGroove","id":"{id}","groove":"{gid}"}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    time("commit it", 1, || {
+        s.apply(&parse(&format!(r#"{{"cmd":"commitGroove","id":"{id}"}}"#)).unwrap())
+            .unwrap();
+    });
 }

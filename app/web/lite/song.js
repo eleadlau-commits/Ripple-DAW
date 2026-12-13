@@ -20,12 +20,17 @@ import { pdJobOf } from './pd-web.js';
 import { runsInApp } from './sandbox-mode.js';
 import { loadSong } from '../../../core/song-wasm.js';
 import { SongStore } from './songstore.js';
+import * as G from '../../../core/groove.js';
 
 // The song's Rust module (app/web/ripple_song.wasm), loaded once.
 const SONG_WASM = new URL('../ripple_song.wasm', import.meta.url);
 const songLib = await loadSong(globalThis.process?.versions?.node
   ? (await import('node:fs')).readFileSync(SONG_WASM)
   : await fetch(SONG_WASM).then((r) => { if (!r.ok) throw new Error('Build the song module first: scripts/build-web.sh'); return r; }));
+G.useGrooveMaths(songLib); // the groove pool's arithmetic (core/groove.js)
+const NO_POOL = Object.freeze({});
+// The groove pool as saved (room.groove): what Rust applies grooves from.
+const poolOf = (room) => room?.groove || NO_POOL;
 
 // A new track as the engine plays it (Song.goneLanes), made once.
 let plainTrack = null;
@@ -37,7 +42,7 @@ function readable(world, roomId) {
   L.tracksOf(world, roomId);
   L.returnsOf(room);
   L.clipsOf(world, roomId);
-  L.midiViewsOf(world, roomId, tempo, L.groovePoolOf(room));
+  L.midiViewsOf(world, roomId, tempo, poolOf(room));
   L.sessionOf(room);
   M.mediaOf(world, roomId);
 }
@@ -296,7 +301,7 @@ export class Song {
   clips() { return [...this.audioClips(), ...this.midiClips()]; }
   audioClips() { return this.roomId ? L.clipsOf(this.world, this.roomId) : []; }
   // Grooves from the pool move the notes as the clips play.
-  midiClips() { return this.roomId ? L.midiViewsOf(this.world, this.roomId, this.tempo(), L.groovePoolOf(this.room)) : []; }
+  midiClips() { return this.roomId ? L.midiViewsOf(this.world, this.roomId, this.tempo(), poolOf(this.room)) : []; }
   // A track with its MIDI effects as the engine's numbers (a following Scale takes its clips' key).
   // With devCtx, what its devices' numbers need: the clip scale a following Scale takes, and
   // which of their parameters are automated (an automated delay time leaves the tempo).
@@ -775,7 +780,7 @@ export class Song {
     if (slot.kind === 'env') return { len, ...env };
     if (slot.kind === 'midi') {
       // A groove from the pool moves the slot's notes as an arrangement clip's (on its loop).
-      const grooved = slot.groove ? L.slotTiming({ ...slot, notes: L.grooveNotes(slot.notes, slot.groove, L.groovePoolOf(this.room), 0) }, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 }) : t;
+      const grooved = slot.groove ? L.slotTiming({ ...slot, notes: G.playedNotes(slot.notes, slot.groove, poolOf(this.room), 0) }, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 }) : t;
       const notes = grooved.notes.map((n) => L.noteFrames(n, RATE));
       return { len, midi: { len, notes, controls: controlFrames(t.controls) }, ...env };
     }
@@ -948,8 +953,13 @@ export class Song {
       // Beats and Complex play with the recording's hits: found once per recording, off the
       // page's thread.
       const spectral = c.warp?.on && c.map && ['beats', 'complex', 'complexpro'].includes(L.warpMode(c.warp));
-      const marks = spectral && !this.offline ? warpMarks(c, await this.transients(c.media), Math.round((c.raw || 0) * RATE)) : null;
-      const warp = warpOf(c, e, tempo, { marks, offline: this.offline });
+      // A groove (Live's, on a warped clip) moves its transients: the engine warps it as it
+      // plays, exported too, with the groove's points (core/groove.js playedPoints).
+      const grooved = !!(c.groove && c.warp?.on && c.map);
+      const live1 = grooved || !this.offline;
+      const marks = spectral && live1 ? warpMarks(c, await this.transients(c.media), Math.round((c.raw || 0) * RATE)) : null;
+      const warp = warpOf(c, e, tempo, { marks, offline: this.offline && !grooved });
+      if (grooved && warp?.points) warp.points = G.playedPoints(warp.points, await this.transients(c.media), c.beat0, c.groove, poolOf(this.room));
       const live = warp && warp.mode !== 4;
       const was = this.placed.get(c.id);
       let a;
