@@ -232,10 +232,19 @@ fn a_failed_command_changes_nothing() {
     );
     assert_eq!(s.snapshot(), before);
     assert!(
-        s.apply(&parse(r#"{"cmd":"addMidiClip","lane":0}"#).unwrap())
+        s.apply(&parse(r#"{"cmd":"addMidiClip","lane":0,"at":"x"}"#).unwrap())
             .is_err(),
-        "len is needed"
+        "len is needed when at isn't a number"
     );
+    assert_eq!(s.snapshot(), before);
+    // With no len, a bar of the tempo map (lite.js barLength).
+    let c = s
+        .apply(&parse(r#"{"cmd":"addMidiClip","lane":0,"at":0}"#).unwrap())
+        .unwrap();
+    assert!(c
+        .get("len")
+        .and_then(Value::as_f64)
+        .is_some_and(|l| l > 0.05));
 }
 
 #[test]

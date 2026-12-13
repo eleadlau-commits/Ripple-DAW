@@ -287,6 +287,8 @@ function randomCommand(R, w) {
     () => ({ cmd: 'setWarp', id: pick(memo.map((i) => i.id)), changes: { on: R() < 0.7, bpm: R.range(70, 160), mode: pick(['beats', 'tones', 'repitch', 'complex', 'nope']), transpose: R.int(5) - 2, markers: [{ s: 0, b: 0 }, { s: R.range(0.1, 2), b: R.range(0.1, 4) }] } }),
     () => ({ cmd: 'removeClip', id: pick([...memo.map((i) => i.id), ...midi]) }),
     () => ({ cmd: 'addMidiClip', lane: R.int(8), at: R.int(16), len: 1 + R.int(8), notes: notes(R), name: `M${R.int(9)}` }),
+    () => ({ cmd: 'addMidiClip', lane: R.int(8), at: R.range(0, 30), notes: notes(R) }),
+    () => ({ cmd: 'updateMidi', id: pick(midi), changes: pick([{ at: R.range(0, 30) }, { len: R.range(0.01, 9) }]) }),
     () => ({ cmd: 'updateMidi', id: pick(midi), changes: pick([{ notes: notes(R) }, { at: R.int(20), lane: R.int(6) }, { scale: { on: true, root: R.int(12), mode: 'minor' } }, { groove: 'swing16-62' }, { groove: '' }, { cc: { cc1: [[0, 10], [1, 100.6]], bend: [[0.5, 9000]] } }, { name: `X${R.int(9)}` }, { envelopes: { gain: [[0, 1], [2, 0.5]] }, envLoop: 4 }, { seq: { mode: 'drum', lanes: [{ p: 36, steps: 16, hits: [{ s: 0 }, { s: 4, v: 90, c: 0.5 }] }] } }]) }),
     () => ({ cmd: 'makeItem', fields: { kind: pick(['words', 'lyrics', 'picture', 'memo']), text: `hello ${R.int(9)}`, x: R.int(500), y: R.int(500), ...(R() < 0.3 ? { media: 'm-p', mime: 'image/png' } : {}) } }),
     () => ({ cmd: 'updateItem', id: pick(all), changes: pick([{ x: R.int(900) }, { text: `new ${R.int(9)}` }, { color: '#fff' }, { binned: R() < 0.5 }, { versions: [] }]) }),
@@ -446,8 +448,21 @@ function groupedSong() {
   });
 }
 
+// A tempo map with steps, ramps and time signatures: clips land on its beat grid (gridTime) and a
+// MIDI clip added with no length is a bar of it (barLength).
+function meteredSong() {
+  return inStep(13, () => {
+    const w = M.emptyWorld();
+    const r = M.makeRoom(w, { title: 'Meters' }, NOW).id;
+    L.setTempo(w, r, { bpm: 97.3, beats: 3, startOffset: 0.37, ramp: true, points: [{ b: 6, bpm: 141, ramp: true }, { b: 13.5, bpm: 88 }, { b: 22, bpm: 123.7 }], sigs: [{ bar: 3, beats: 7, unit: 8 }, { bar: 6, beats: 5 }] });
+    M.makeItem(w, r, { kind: 'memo', media: 'm-a', mime: 'audio/wav', seconds: 6, at: 1.2345678, lane: 0 }, NOW);
+    L.addMidiClip(w, r, { lane: 1, at: 2.71828 }, NOW);
+    return pack({ room: M.roomOf(w, r), items: M.itemsIn(w, r), links: [], comments: [] }, {});
+  });
+}
+
 check('random commands with undo and redo leave JS and Rust identical after every step', () => {
-  const songs = [['Flowstate song', flowstateSong()], ['rich song 3', rich[2][1]], ['template beat', templates[0][1]], ['demo', demo], ['grouped song', groupedSong()]];
+  const songs = [['Flowstate song', flowstateSong()], ['rich song 3', rich[2][1]], ['template beat', templates[0][1]], ['demo', demo], ['grouped song', groupedSong()], ['metered song', meteredSong()]];
   const total = { cmd: 0, undo: 0, redo: 0, noop: 0 };
   for (let n = 0; n < RUNS; n++) {
     for (const [i, [name, text]] of songs.entries()) {

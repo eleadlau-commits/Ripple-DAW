@@ -8,6 +8,7 @@ use crate::json::{Obj, Value};
 use crate::model::{s, update_item};
 use crate::obj;
 use crate::song::{err, Error, Root, Tx};
+use crate::tempo::TempoMap;
 
 pub const MAX_TRACKS: f64 = 512.0;
 pub const MIN_TRACKS: f64 = 8.0;
@@ -368,7 +369,8 @@ pub fn move_clip(
     }
     let mut ch = Obj::new();
     if let Some(a) = a.filter(|a| !a.is_null()) {
-        ch.insert("at", max(0.0, round(num(Some(a), 0.0) * 1000.0) / 1000.0));
+        // On the beat grid (lite.js gridTime), not the millisecond.
+        ch.insert("at", TempoMap::of_room(tx.room()).grid_time(Some(a)));
     }
     if let Some(l) = lane.filter(|l| !l.is_null()) {
         ch.insert(
@@ -428,7 +430,7 @@ fn midi_pos(tx: &Tx, id: &Value) -> Option<usize> {
 }
 
 /// lite.js addMidiClip: { lane, at, len, name, notes, offset } (seconds; notes in beats).
-/// `len` is needed (the JS takes a bar of the tempo map when it is missing; not here yet).
+/// Both ends land on the beat grid (gridSpan); with no `len`, a bar of the tempo map.
 pub fn add_midi_clip(tx: &mut Tx, f: &Obj, now: f64) -> Result<Value, Error> {
     let lane = match f.get("lane") {
         None => Value::Num(0.0),
@@ -438,15 +440,22 @@ pub fn add_midi_clip(tx: &mut Tx, f: &Obj, now: f64) -> Result<Value, Error> {
         },
         Some(v) => v.clone(),
     };
-    let Some(len) = f.get("len").cloned() else {
-        return err("addMidiClip needs len");
-    };
     let d = |k: &str, v: Value| f.get(k).cloned().unwrap_or(v);
+    let map = TempoMap::of_room(tx.room());
+    let at_v = d("at", Value::Num(0.0));
+    let len = match f.get("len").filter(|l| !l.is_null()) {
+        Some(l) => l.clone(),
+        None => match &at_v {
+            Value::Num(a) => Value::Num(map.bar_length(*a)),
+            _ => return err("addMidiClip needs len when at isn't a number"),
+        },
+    };
+    let (at, len) = map.grid_span(Some(&at_v), Some(&len));
     let id = tx.new_id("x", now);
     let raw = obj![
         ("id", id),
         ("lane", lane),
-        ("at", d("at", Value::Num(0.0))),
+        ("at", at),
         ("len", len),
         ("name", d("name", s("MIDI"))),
         ("notes", d("notes", Value::Arr(Vec::new()))),
@@ -487,6 +496,19 @@ pub fn update_midi(tx: &mut Tx, id: &Value, changes: &Obj, now: f64) -> Result<V
             continue;
         }
         c.insert(k.clone(), v.clone());
+    }
+    // A new start or length lands on the beat grid (gridSpan): the clip's end keeps its place.
+    if ["at", "len"]
+        .iter()
+        .any(|k| changes.get(k).is_some_and(|v| !v.is_null()))
+    {
+        let len = max(0.05, num(c.get("len"), 2.0));
+        let (a, l) = TempoMap::of_room(tx.room()).grid_span(
+            Some(&Value::Num(num(c.get("at"), 0.0))),
+            Some(&Value::Num(len)),
+        );
+        c.insert("at", a);
+        c.insert("len", l);
     }
     let mut next = norm_midi_keep(&Value::Obj(c));
     if changes.get("groove") == Some(&s("")) {
@@ -547,7 +569,7 @@ fn norm_midi_with(c: &Value, keep: bool) -> Obj {
         "lane",
         clamp(round(num(g("lane"), 0.0)), 0.0, MAX_TRACKS - 1.0),
     );
-    out.insert("at", max(0.0, round(num(g("at"), 0.0) * 1000.0) / 1000.0));
+    out.insert("at", max(0.0, num(g("at"), 0.0)));
     out.insert("len", max(0.05, num(g("len"), 2.0)));
     out.insert("offset", max(0.0, num(g("offset"), 0.0)));
     out.insert(

@@ -90,7 +90,11 @@ From `core/lite.js` (Workspace's clips):
 `addClip {lane, at, media, mime, seconds, takeName, text, warp?}` (song.js Add audio: never onto
 a group track) · `moveClip {id, at?, lane?}` · `trimClip {id, start, end}` ·
 `fadeClip {id, fadeIn, fadeOut}` · `setWarp {id, changes}` · `removeClip {id}` ·
-`addMidiClip {lane, at, len, name?, notes?, offset?}` · `updateMidi {id, changes}`
+`addMidiClip {lane, at, len?, name?, notes?, offset?}` (no `len`: a bar) · `updateMidi {id, changes}`
+
+Clip starts, loops and MIDI lengths land on the beat grid as `lite.js gridTime`/`gridSpan` put
+them (a millionth of a beat, through the room's tempo map: `ripple-song/src/tempo.rs`), not on
+the millisecond.
 
 Generic, exact edits (any field, so every edit the page makes can be a command before its own
 command is ported):
