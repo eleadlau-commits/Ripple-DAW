@@ -153,3 +153,46 @@ fn a_device_moved_live_is_heard_and_let_go_of() {
     let again = play_from_start(&mut b, 48_000 * 3);
     assert_eq!(first_difference(&again, &play_from_start(&mut fresh, 48_000 * 3)), None);
 }
+
+/// The FLAC port writes what the page's encoder (flac.js) writes for the same samples: the
+/// demo rendered, rounded without dither to 16 and 24 bits (node runs flac.js; skipped
+/// without node).
+#[test]
+fn flac_is_the_pages() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        eprintln!("no node: skipped");
+        return;
+    }
+    let song = demo();
+    let mut b = manual();
+    b.open_song(&song);
+    let r = b
+        .render(&song, &RenderRequest { start: 0, frames: 48_000 * 3 + 1234 })
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("ripple-flac-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for bits in [16, 24] {
+        let mut d = ripple_bridge::encode::Dither::new(false);
+        let l = ripple_bridge::encode::quantise(&r.audio.left, bits, &mut d);
+        let rr = ripple_bridge::encode::quantise(&r.audio.right, bits, &mut d);
+        let mut raw = (l.len() as u32).to_le_bytes().to_vec();
+        for x in l.iter().chain(&rr) {
+            raw.extend_from_slice(&x.to_le_bytes());
+        }
+        let (inp, out) = (dir.join("in.bin"), dir.join("out.flac"));
+        std::fs::write(&inp, raw).unwrap();
+        let ok = std::process::Command::new("node")
+            .arg(format!("{root}/scripts/flac-of.mjs"))
+            .args([&inp, &out])
+            .arg(bits.to_string())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let page = std::fs::read(&out).unwrap();
+        let ours = ripple_bridge::encode::flac(&l, &rr, bits);
+        assert_eq!(ours.len(), page.len(), "{bits} bit");
+        assert!(ours == page, "{bits} bit: the same bytes");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

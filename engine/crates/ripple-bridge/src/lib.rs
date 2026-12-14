@@ -31,6 +31,7 @@
 //! ```
 
 pub mod devices;
+pub mod encode;
 pub mod instruments;
 pub mod media;
 pub mod msg;
@@ -175,6 +176,12 @@ pub struct Rendered {
 }
 
 impl Rendered {
+    /// As a file in an export format (WAV, FLAC, MP3: [`encode::Format`]), dithered where it
+    /// becomes integers.
+    pub fn encode(&self, format: encode::Format) -> Result<Vec<u8>, String> {
+        encode::encode(&self.audio, format, true)
+    }
+
     /// As a WAV file: 48 kHz, 32-bit float, stereo (the project's own format).
     pub fn wav(&self) -> Vec<u8> {
         let n = self.audio.frames();
