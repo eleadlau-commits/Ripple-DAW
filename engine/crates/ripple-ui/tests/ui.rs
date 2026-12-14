@@ -46,6 +46,10 @@ fn opens_the_demo_song_and_lists_its_tracks() {
         "Undo",
         "Redo",
         "Commands",
+        "Metronome",
+        "Master level",
+        "Playhead",
+        "Audio setup",
     ] {
         h.get_by_label(name);
     }
@@ -60,7 +64,7 @@ fn space_toggles_play_on_the_null_bridge() {
     h.run_steps(3);
     let tr = h.state().bridge().transport();
     assert!(tr.playing);
-    assert!(tr.seconds > 0.0, "the playhead moves while playing");
+    assert!(tr.position > 0.0, "the playhead moves while playing");
     assert_eq!(
         h.get_by_label("Play").accesskit_node().toggled(),
         Some(Toggled::True)
@@ -77,7 +81,7 @@ fn space_toggles_play_on_the_null_bridge() {
     assert!(!h.state().bridge().transport().playing);
     h.get_by_label("Back to the start").click();
     h.run_steps(2);
-    assert_eq!(h.state().bridge().transport().seconds, 0.0);
+    assert_eq!(h.state().bridge().transport().position, 0.0);
 }
 
 #[test]

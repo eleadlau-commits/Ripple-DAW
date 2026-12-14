@@ -1,7 +1,10 @@
 // The native UI in the browser (engine/crates/ripple-ui built by scripts/build-native-web.sh):
 // the page starts it on its canvas (WebGPU, or WebGL2 on SwiftShader here), nothing throws, and
-// it draws the Workspace (the top bar's panel colour, a track's colour strip). The UI's own
-// behaviour is checked natively (cargo test in the crate: egui_kittest on its AccessKit tree).
+// it draws the Workspace (the top bar's panel colour, a track's colour strip), and it plays the
+// demo through the page's engine (ripple-bridge's WebBridge on engine-worklet.js and
+// ripple_wasm.wasm, built by scripts/build-web.sh): after Space the playhead moves and the master
+// meter reads sound. The UI's own behaviour is checked natively (cargo test in the crate:
+// egui_kittest on its AccessKit tree).
 // Usage: serve the repo root, then node scripts/check-native-ui.cjs [url] [screenshot.png]
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
@@ -10,7 +13,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/native/';
 const shot = process.argv[3];
 
 (async () => {
-  const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
   const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -23,6 +26,17 @@ const shot = process.argv[3];
   await page.waitForTimeout(1500);
   await page.mouse.click(800, 500);
   await page.keyboard.press('Space');
+  // The click started the engine (a gesture); Space played the demo through it.
+  await page.waitForFunction(() => { const s = window.rippleEngineState(); return s.error || (s.playing && s.seconds > 1 && s.heard > 0.01); }, null, { timeout: 30000 })
+    .catch(() => {});
+  const played = await page.evaluate(() => window.rippleEngineState());
+  assert.equal(played.error, null, 'the engine started');
+  assert.ok(played.playing, 'it plays');
+  assert.ok(played.seconds > 1, `the playhead moves (${played.seconds} s)`);
+  assert.ok(played.heard > 0.01, `the master meter reads sound (${played.heard})`);
+  await page.keyboard.press('Space');
+  await page.waitForFunction(() => !window.rippleEngineState().playing, null, { timeout: 15000 }).catch(() => {});
+  assert.equal((await page.evaluate(() => window.rippleEngineState())).playing, false, 'Space stops it');
   await page.keyboard.press('Control+K');
   await page.keyboard.type('undo');
   await page.waitForTimeout(500);
@@ -45,5 +59,5 @@ const shot = process.argv[3];
   assert.ok(seen.strip, 'the first track\'s colour is drawn');
   assert.deepEqual(errors, [], 'no errors');
   await browser.close();
-  console.log('native UI in the browser: ok');
+  console.log(`native UI in the browser: ok (played to ${played.seconds.toFixed(2)} s, master peak ${played.heard.toFixed(3)})`);
 })().catch((e) => { console.error(e); process.exit(1); });

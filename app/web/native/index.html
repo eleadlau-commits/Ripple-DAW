@@ -14,11 +14,14 @@
 </style>
 </head>
 <body>
-<!-- The native UI (engine/crates/ripple-ui) built for the browser by scripts/build-native-web.sh. -->
+<!-- The native UI (engine/crates/ripple-ui) built for the browser by scripts/build-native-web.sh. It
+     plays through the page's engine (../engine-worklet.js on ../ripple_wasm.wasm: scripts/build-web.sh). -->
 <canvas id="ripple"></canvas>
 <div id="loading">Loading Ripple Workspace…</div>
 <script type="module">
-  import init from './pkg/ripple_ui.js';
+  import init, { engineState } from './pkg/ripple_ui.js';
+  // The engine as the UI last saw it (scripts/check-native-ui.cjs reads it).
+  window.rippleEngineState = () => JSON.parse(engineState());
   init().catch((e) => {
     document.getElementById('loading').textContent =
       'Ripple Workspace couldn’t start (build it with scripts/build-native-web.sh): ' + e;
