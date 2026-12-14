@@ -115,3 +115,41 @@ fn the_demo_renders() {
         "the render is what plays live: {a} and {b}"
     );
 }
+
+#[test]
+fn a_device_moved_live_is_heard_and_let_go_of() {
+    use ripple_bridge::LiveTarget;
+    let mut song = demo();
+    ripple_bridge::registry::install();
+    // A gain stage on the master: Utility.
+    let cmd = ripple_song::json::parse(r#"{"cmd":"insertDevice","lane":65535,"kind":"utility"}"#);
+    song.apply(&cmd.unwrap()).unwrap();
+    let on = r#"{"cmd":"setDevice","lane":65535,"id":"utility","changes":{"on":true}}"#;
+    song.apply(&ripple_song::json::parse(on).unwrap()).unwrap();
+    let mut b = manual();
+    b.open_song(&song);
+    let quiet = LiveTarget::Device {
+        lane: ripple_bridge::sync::MASTER_TRACK,
+        device: "utility".into(),
+        field: "gain".into(),
+    };
+    let a = play_from_start(&mut b, 48_000 * 3);
+    assert!(b.live(&quiet, -60.0), "the device's chain went with it moved");
+    let muted = play_from_start(&mut b, 48_000 * 3);
+    assert!(rms(&muted.left) < rms(&a.left), "the song is heard no more: {} {}", rms(&muted.left), rms(&a.left));
+    assert!(!b.live(
+        &LiveTarget::Device {
+            lane: 2,
+            device: "nothing".into(),
+            field: "gain".into()
+        },
+        1.0
+    ));
+    // Let go of: the song's own setting again, as a fresh open has it.
+    b.end_live(&song, &quiet);
+    let mut fresh = manual();
+    fresh.open_song(&song);
+    assert_eq!(b.sync_state().memory(), fresh.sync_state().memory());
+    let again = play_from_start(&mut b, 48_000 * 3);
+    assert_eq!(first_difference(&again, &play_from_start(&mut fresh, 48_000 * 3)), None);
+}

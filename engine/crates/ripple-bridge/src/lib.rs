@@ -100,8 +100,9 @@ pub enum LiveTarget {
     Crossfader,
     /// A VST3 plug-in's parameter (normalised 0..1), on the desktop.
     Plugin { lane: usize, slot: i32, id: u32 },
-    /// A device's parameter by its id and field (as automation keys name it). Not yet: device
-    /// chains aren't synced by the bridge (`live` answers false).
+    /// A device's parameter by its id and field (as automation keys name it): its owner's
+    /// chain sent with the parameter moved (a track's lane, a return's `RETURN_LANE + r`, the
+    /// master's `MASTER_TRACK`).
     Device {
         lane: usize,
         device: String,

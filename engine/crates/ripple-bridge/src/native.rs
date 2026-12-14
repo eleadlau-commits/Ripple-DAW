@@ -293,7 +293,11 @@ impl EngineBridge for NativeBridge {
     fn live(&mut self, target: &LiveTarget, value: f64) -> bool {
         let m = match target {
             LiveTarget::Send { lane, send } => self.sync.live_send(*lane, *send, value as f32),
-            LiveTarget::Device { .. } => None,
+            LiveTarget::Device {
+                lane,
+                device,
+                field,
+            } => self.sync.live_device(*lane, device, field, value),
             t => live_message(t, value),
         };
         let Some(m) = m else { return false };

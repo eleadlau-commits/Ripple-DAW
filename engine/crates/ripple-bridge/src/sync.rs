@@ -228,6 +228,9 @@ pub struct SongSync {
     /// Per lane: the devices message as sent, and as a fresh engine's slots would number it
     /// (what [`SongSync::memory`] compares: slots are kept per device, so they depend on history).
     devices_sent: HashMap<usize, (String, String)>,
+    /// Per lane: the devices (and what their numbers need) the last devices message was made
+    /// from, so a parameter moved live can be sent as the chain with it moved.
+    devices_in: HashMap<usize, (Vec<Value>, DevCtx)>,
     probes: Probes,
     /// The master's fixed chain as sent (engine.js masterKey).
     master_fx: Option<String>,
@@ -918,6 +921,7 @@ impl SongSync {
         self.inst.relane(&|l| relane_lane(to, l));
         by_lane(&mut self.slots, to);
         by_lane(&mut self.devices_sent, to);
+        by_lane(&mut self.devices_in, to);
         self.auto_placed = self
             .auto_placed
             .drain()
@@ -1363,6 +1367,7 @@ impl SongSync {
             ctx,
         );
         self.devices_sent.insert(lane, (key, fresh.to_string()));
+        self.devices_in.insert(lane, (devices.to_vec(), ctx.clone()));
         let mut m = serde_json::json!({ "type": "devices", "track": lane });
         if let (Some(o), serde_json::Value::Object(b)) = (m.as_object_mut(), body) {
             o.extend(b);
@@ -1766,6 +1771,7 @@ impl SongSync {
             self.inst.forget_from(count);
             self.slots.retain(|l, _| !gone(l));
             self.devices_sent.retain(|l, _| !gone(l));
+            self.devices_in.retain(|l, _| !gone(l));
             self.auto_placed.retain(|(l, _), _| !gone(l));
         }
         if native {
@@ -2043,6 +2049,50 @@ impl SongSync {
         })
     }
 
+    /// A device's parameter moved live (a knob dragged, before the song has it): the lane's
+    /// chain as last sent with the device's `field` at `value` (none if the lane's devices
+    /// were never sent or have no such device). The sync sends the song's again next time.
+    pub fn live_device(
+        &mut self,
+        lane: usize,
+        device: &str,
+        field: &str,
+        value: f64,
+    ) -> Option<EngineMsg> {
+        fn set(list: &mut [Value], id: &str, field: &str, value: f64) -> bool {
+            for d in list.iter_mut() {
+                let Some(o) = d.as_obj_mut() else { continue };
+                if o.get("id").and_then(Value::as_str) == Some(id) {
+                    o.insert(field, Value::Num(value));
+                    return true;
+                }
+                if let Some(chains) = o.get_mut("chains").and_then(Value::as_arr_mut) {
+                    for c in chains.iter_mut() {
+                        let inner = c
+                            .as_obj_mut()
+                            .and_then(|c| c.get_mut("devices"))
+                            .and_then(Value::as_arr_mut);
+                        if inner.is_some_and(|l| set(l, id, field, value)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        let (mut devices, ctx) = self.devices_in.get(&lane)?.clone();
+        if !set(&mut devices, device, field, value) {
+            return None;
+        }
+        let slots = self.slots.entry(lane).or_default();
+        let body = dev::devices_message(&devices, slots, &mut self.probes, &ctx);
+        let mut m = serde_json::json!({ "type": "devices", "track": lane });
+        if let (Some(o), serde_json::Value::Object(b)) = (m.as_object_mut(), body) {
+            o.extend(b);
+        }
+        Some(EngineMsg::json(m, Vec::new()))
+    }
+
     /// What a live change moved is sent again at the next sync.
     pub fn forget_live(&mut self, target: &crate::LiveTarget) {
         use crate::LiveTarget::*;
@@ -2054,7 +2104,9 @@ impl SongSync {
                 // the song's automation (if any) moves it back instead.
                 let _ = (lane, slot);
             }
-            Device { .. } => {}
+            Device { lane, .. } => {
+                self.devices_sent.remove(lane);
+            }
         }
     }
 
