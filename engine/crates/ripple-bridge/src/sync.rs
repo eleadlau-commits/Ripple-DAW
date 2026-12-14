@@ -241,6 +241,10 @@ pub struct SongSync {
     /// Per lane: the devices message as sent, and as a fresh engine's slots would number it
     /// (what [`SongSync::memory`] compares: slots are kept per device, so they depend on history).
     devices_sent: HashMap<usize, (String, String)>,
+    /// The media a full sync asked for (what it didn't is let go of at its end).
+    used_media: HashSet<String>,
+    /// Media a client decoded and handed over (kept: the bridge can't decode it again).
+    client_media: HashSet<String>,
     /// The song's undo steps' renumberings, so an undo or redo moves the tracks back.
     history: RelaneHistory,
     /// Per lane: the devices (and what their numbers need) the last devices message was made
@@ -943,11 +947,33 @@ impl SongSync {
     pub fn add_media(&mut self, sink: &mut dyn Sink, id: &str, audio: Audio) -> SampleId {
         let s = sink.add_sample(audio);
         self.media.insert(id.to_string(), Ok(s));
+        self.client_media.insert(id.to_string());
         s
+    }
+
+    /// The samples of media nothing played at the last full sync let go of (engine.js free):
+    /// the engine drops its own reference on the control side and the audio goes when the
+    /// last clip that held it has (the engine's garbage path; nothing is freed on the audio
+    /// thread). Decoded again from the song's files if it comes back (an undo).
+    fn free_unused(&mut self, sink: &mut dyn Sink) {
+        let mut gone: Vec<(String, SampleId)> = self
+            .media
+            .iter()
+            .filter(|(id, _)| !self.used_media.contains(*id) && !self.client_media.contains(*id))
+            .filter_map(|(id, m)| m.as_ref().ok().map(|s| (id.clone(), *s)))
+            .collect();
+        gone.sort_unstable();
+        for (id, sample) in gone {
+            self.media.remove(&id);
+            sink.send(EngineMsg::Free { sample });
+        }
     }
 
     /// The engine's sample for a recording: decoded from the song's files the first time.
     fn media(&mut self, song: &Song, sink: &mut dyn Sink, id: &str) -> Result<SampleId, String> {
+        if !self.used_media.contains(id) {
+            self.used_media.insert(id.to_string());
+        }
         if let Some(m) = self.media.get(id) {
             return m.clone();
         }
@@ -1562,6 +1588,7 @@ impl SongSync {
     /// A wavetable WAV's cycles as written (its first channel), handed over once.
     fn wavetable_media(&mut self, song: &Song, sink: &mut dyn Sink, id: &str) -> Option<SampleId> {
         let key = format!("wt:{id}");
+        self.used_media.insert(key.clone());
         if let Some(m) = self.media.get(&key) {
             return m.clone().ok();
         }
@@ -1727,6 +1754,7 @@ impl SongSync {
     /// Everything compared (song.js syncNow + syncRest).
     pub fn sync_all(&mut self, song: &Song, sink: &mut dyn Sink) {
         self.skipped.clear();
+        self.used_media.clear();
         let room = song.room();
         // The tempo first: a keep-beat change moves the playhead before anything else.
         self.send_timing(song, sink);
@@ -1945,6 +1973,7 @@ impl SongSync {
         if room.get("session").is_some_and(|s| truthy(s.get("slots"))) {
             self.skipped.push("the Session view's slots".into());
         }
+        self.free_unused(sink);
         self.skipped.sort();
         self.skipped.dedup();
     }
@@ -2144,6 +2173,8 @@ impl SongSync {
     /// copy sharing them): not decoded or sent again.
     pub fn share_media(&mut self, other: &SongSync) {
         self.media = other.media.clone();
+        // (Not this sync's to let go of.)
+        self.client_media = self.media.keys().cloned().collect();
     }
 
     /// A send moved live: the lane's sends as last sent with send `send` at `value` (none if

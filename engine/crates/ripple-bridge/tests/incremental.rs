@@ -183,3 +183,34 @@ fn an_undone_renumbering_moves_the_tracks_back() {
         assert_eq!(sync.memory(), fresh.memory());
     }
 }
+
+#[test]
+fn media_no_longer_played_is_let_go_of() {
+    use ripple_bridge::EngineMsg::*;
+    let mut song = demo();
+    let mut sync = ripple_bridge::SongSync::new();
+    let mut rec = Recorder::default();
+    sync.open(&song, &mut rec);
+    assert!(!rec.sent.iter().any(|m| matches!(m, Free { .. })));
+    let added = rec.samples;
+    // The pad's clip goes: its recording is played by nothing else.
+    let cmd = ripple_song::json::parse(r#"{"cmd":"removeClip","id":"i-m-pad"}"#).unwrap();
+    song.apply(&cmd).unwrap();
+    let change = ripple_bridge::SongChange::ops(song.take_log());
+    sync.sync(&song, &change, &mut rec);
+    // An items-only change keeps it until the next full sync.
+    let cmd = ripple_song::json::parse(r#"{"cmd":"setTempo","changes":{"bpm":100}}"#).unwrap();
+    song.apply(&cmd).unwrap();
+    let change = ripple_bridge::SongChange::ops(song.take_log());
+    sync.sync(&song, &change, &mut rec);
+    let freed: Vec<_> = rec.sent.iter().filter(|m| matches!(m, Free { .. })).collect();
+    assert_eq!(freed.len(), 1, "{freed:?}");
+    // Undone, it is decoded and handed over again.
+    song.undo();
+    song.undo();
+    let change = ripple_bridge::SongChange::ops(song.take_log());
+    rec.sent.clear();
+    sync.sync(&song, &change, &mut rec);
+    assert_eq!(rec.samples, added + 1);
+    assert!(rec.sent.iter().any(|m| matches!(m, Clip { .. })));
+}
