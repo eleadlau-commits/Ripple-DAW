@@ -241,6 +241,13 @@ pub enum EngineMsg {
         id: u32,
         value: f64,
     },
+    /// Any other of the page's messages, as the page writes it (devices, instruments, session
+    /// slots...): `samples` are the bridge's ids it names (under a key `sample`, anywhere in it),
+    /// which the WebBridge puts the worklet's own ids in place of.
+    Json {
+        msg: Value,
+        samples: Vec<SampleId>,
+    },
 }
 
 fn env_json(e: &[(u64, f32)]) -> Value {
@@ -248,6 +255,10 @@ fn env_json(e: &[(u64, f32)]) -> Value {
 }
 
 impl Synth {
+    /// As the `instrument` message's `synth`.
+    pub fn to_json_value(&self) -> Value {
+        self.to_json()
+    }
     fn to_json(&self) -> Value {
         let adsr = |a: &[f64; 4]| json!({ "attack": a[0], "decay": a[1], "sustain": a[2], "release": a[3] });
         json!({
@@ -260,12 +271,49 @@ impl Synth {
 }
 
 impl EngineMsg {
-    /// Whether it names a sample (so it waits for that sample's engine id on the web).
-    pub fn sample(&self) -> Option<SampleId> {
+    /// The samples it names (so it waits for their engine ids on the web).
+    pub fn samples(&self) -> Vec<SampleId> {
         match self {
-            EngineMsg::Clip { sample, .. } | EngineMsg::Free { sample } => Some(*sample),
-            _ => None,
+            EngineMsg::Clip { sample, .. } | EngineMsg::Free { sample } => vec![*sample],
+            EngineMsg::Json { samples, .. } => samples.clone(),
+            _ => Vec::new(),
         }
+    }
+
+    /// A page message naming `samples` (the bridge's ids, under keys `sample`).
+    pub fn json(msg: Value, samples: Vec<SampleId>) -> Self {
+        EngineMsg::Json { msg, samples }
+    }
+
+    /// The message with each sample id (a key `sample` holding one of `samples`) mapped.
+    pub fn with_samples(&self, map: &dyn Fn(SampleId) -> u32) -> Value {
+        fn walk(v: &mut Value, ids: &[SampleId], map: &dyn Fn(SampleId) -> u32) {
+            match v {
+                Value::Object(o) => {
+                    for (k, x) in o.iter_mut() {
+                        if k == "sample" {
+                            if let Some(s) = x.as_u64() {
+                                if ids.contains(&(s as SampleId)) {
+                                    *x = json!(map(s as SampleId));
+                                    continue;
+                                }
+                            }
+                        }
+                        walk(x, ids, map);
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(|x| walk(x, ids, map)),
+                _ => {}
+            }
+        }
+        let mut v = self.to_json();
+        let ids = self.samples();
+        if let EngineMsg::Json { .. } = self {
+            walk(&mut v, &ids, map);
+        } else if let Some(&s) = ids.first() {
+            v["sample"] = json!(map(s));
+        }
+        v
     }
 
     /// The message as the AudioWorklet (and ripple_native::Msg's JSON) takes it. `sample` is
@@ -422,6 +470,7 @@ impl EngineMsg {
                 id,
                 value,
             } => json!({ "type": "param", "track": track, "slot": slot, "id": id, "value": value }),
+            Json { msg, .. } => msg.clone(),
         }
     }
 }
@@ -674,6 +723,7 @@ mod native {
                     velocity,
                 },
                 Relane { .. } => return None,
+                Json { msg, .. } => return serde_json::from_value(msg).ok(),
                 Plugin {
                     track,
                     slot,
