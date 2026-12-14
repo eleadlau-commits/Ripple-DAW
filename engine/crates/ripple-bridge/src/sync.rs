@@ -54,6 +54,18 @@ pub trait Sink {
 pub struct SongChange {
     pub ops: Vec<Op>,
     pub relanes: Vec<Value>,
+    /// What made it, where the caller knows: an undo or a redo moves the tracks a step
+    /// renumbered back or again. None: worked out from the song's history.
+    pub step: Option<StepKind>,
+}
+
+/// What a change was, for the renumberings undo and redo make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    /// A command (a new step, or one joined to the last).
+    Made,
+    Undo,
+    Redo,
 }
 
 impl SongChange {
@@ -62,6 +74,7 @@ impl SongChange {
         SongChange {
             ops,
             relanes: Vec::new(),
+            step: None,
         }
     }
     /// Gathers a command's answer's renumberings (`{ value, relanes }`; any other answer adds
@@ -228,6 +241,8 @@ pub struct SongSync {
     /// Per lane: the devices message as sent, and as a fresh engine's slots would number it
     /// (what [`SongSync::memory`] compares: slots are kept per device, so they depend on history).
     devices_sent: HashMap<usize, (String, String)>,
+    /// The song's undo steps' renumberings, so an undo or redo moves the tracks back.
+    history: RelaneHistory,
     /// Per lane: the devices (and what their numbers need) the last devices message was made
     /// from, so a parameter moved live can be sent as the chain with it moved.
     devices_in: HashMap<usize, (Vec<Value>, DevCtx)>,
@@ -824,6 +839,87 @@ pub fn relane_lane(to: &[u32], l: usize) -> usize {
     l
 }
 
+/// The renumbering each of the song's undo steps made (song.js keeps `relane` on its steps),
+/// kept in step with the song's history by its depths: an undo moves the tracks back by the
+/// inverse (relaneInverse), a redo moves them again.
+#[derive(Clone, Debug, Default)]
+struct RelaneHistory {
+    undos: Vec<Option<Vec<u32>>>,
+    redos: Vec<Option<Vec<u32>>>,
+    /// (undo steps, redo steps) the song had at the last sync.
+    depth: (usize, usize),
+    /// The label of the step a redo would make again, at the last sync.
+    redo_top: Option<String>,
+}
+
+impl RelaneHistory {
+    /// A command made a step (or joined the last one: then nothing changes).
+    fn made(&mut self, to: Option<Vec<u32>>) {
+        self.undos.push(to);
+        self.redos.clear();
+    }
+
+    /// Whether the song has a new step since the last sync (not one joined to the last).
+    fn stepped(&self, song: &Song) -> bool {
+        // (A step joined to the last one leaves the depths as they were.)
+        let (u, r) = (song.undo_labels().len(), song.redo_labels().len());
+        r == 0 && (u > self.depth.0 || self.depth.1 > 0)
+    }
+
+    /// An undo or redo since the last sync: the renumbering it makes, if any.
+    fn moved(&mut self, song: &Song, said: Option<StepKind>) -> Option<Option<Vec<u32>>> {
+        let undos = song.undo_labels();
+        let (u, r) = (undos.len(), song.redo_labels().len());
+        let (u0, r0) = self.depth;
+        let undo = said.map_or(r == r0 + 1 && u + 1 == u0, |k| k == StepKind::Undo);
+        // A new step after an undo also leaves one fewer step to redo: with one there was, it
+        // was a redo if the step made is the one that was undone.
+        let redo = said.map_or(
+            r + 1 == r0
+                && (u == u0 + 1 || u == u0)
+                && (r0 > 1 || undos.last() == self.redo_top.as_ref()),
+            |k| k == StepKind::Redo,
+        );
+        if undo {
+            let s = self.undos.pop().flatten();
+            self.redos.push(s.clone());
+            return Some(s.map(|to| {
+                let mut back = vec![0u32; to.len()];
+                for (l, &t) in to.iter().enumerate() {
+                    back[t as usize] = l as u32;
+                }
+                back
+            }));
+        }
+        if redo {
+            let s = self.redos.pop().flatten();
+            self.undos.push(s.clone());
+            return Some(s);
+        }
+        None
+    }
+
+    /// Kept to the song's depths (a step joined to the last, the oldest let go of at the
+    /// limit, a history cleared).
+    fn seen(&mut self, song: &Song) {
+        let (u, r) = (song.undo_labels().len(), song.redo_labels().len());
+        if self.undos.len() > u {
+            self.undos.drain(..self.undos.len() - u);
+        }
+        while self.undos.len() < u {
+            self.undos.insert(0, None);
+        }
+        if self.redos.len() > r {
+            self.redos.drain(..self.redos.len() - r);
+        }
+        while self.redos.len() < r {
+            self.redos.insert(0, None);
+        }
+        self.depth = (u, r);
+        self.redo_top = song.redo_labels().last().cloned();
+    }
+}
+
 fn by_lane<V>(m: &mut HashMap<usize, V>, to: &[u32]) {
     *m = m.drain().map(|(l, v)| (relane_lane(to, l), v)).collect();
 }
@@ -879,6 +975,8 @@ impl SongSync {
         self.midi_placed.clear();
         self.numbers.clear();
         self.timing_room = None;
+        self.history = RelaneHistory::default();
+        self.history.seen(song);
         self.sync_all(song, sink);
     }
 
@@ -886,14 +984,25 @@ impl SongSync {
     /// ops touched): renumberings first (the engine moves its tracks at once where it can),
     /// then only the changed items' clips when only items changed, else everything compared.
     pub fn sync(&mut self, song: &Song, change: &SongChange, sink: &mut dyn Sink) {
+        let mut moved = false;
         if !change.relanes.is_empty() {
-            if let Some(to) = relane_table(&change.relanes, track_count(song)) {
-                self.relane(&to, sink);
+            let to = relane_table(&change.relanes, track_count(song));
+            if let Some(to) = &to {
+                moved = self.relane(to, sink);
             }
+            self.history.made(to);
+        } else if let Some(went) = self.history.moved(song, change.step) {
+            // An undo or redo of a step that renumbered the tracks: they move back (or again).
+            if let Some(to) = went {
+                moved = self.relane(&to, sink);
+            }
+        } else if self.history.stepped(song) {
+            self.history.made(None);
         }
+        self.history.seen(song);
         match items_only(song, &change.ops) {
             // (A clip on a lane past the tracks makes a track: everything is compared then.)
-            Some(ids) if change.relanes.is_empty() && track_count(song) == self.lanes_synced => {
+            Some(ids) if change.relanes.is_empty() && !moved && track_count(song) == self.lanes_synced => {
                 self.sync_clips(song, &ids, sink)
             }
             _ => self.sync_all(song, sink),

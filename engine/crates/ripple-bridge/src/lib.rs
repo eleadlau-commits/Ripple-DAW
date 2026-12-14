@@ -49,7 +49,7 @@ pub use msg::EngineMsg;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::NativeBridge;
 pub use ripple_song::Song;
-pub use sync::{SongChange, SongSync};
+pub use sync::{SongChange, SongSync, StepKind};
 pub use web::{Port, WebBridge};
 
 /// Ripple's one sample rate.

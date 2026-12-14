@@ -140,3 +140,46 @@ fn a_track_inserted_moves_the_engines_tracks_at_once() {
     fresh.open(&song, &mut Recorder::default());
     assert_eq!(sync.memory(), fresh.memory());
 }
+
+#[test]
+fn an_undone_renumbering_moves_the_tracks_back() {
+    use ripple_bridge::EngineMsg::*;
+    let mut song = demo();
+    let mut sync = ripple_bridge::SongSync::new();
+    let mut rec = Recorder::default();
+    sync.open(&song, &mut rec);
+    let cmd = ripple_song::json::parse(r#"{"cmd":"moveTracks","lanes":[0],"to":2}"#).unwrap();
+    let answer = song.apply(&cmd).unwrap();
+    let mut change = ripple_bridge::SongChange::ops(song.take_log());
+    change.note_answer(&answer);
+    sync.sync(&song, &change, &mut rec);
+    let there = rec.relanes[0].clone();
+    for (undo, want) in [(true, 2), (false, 3), (true, 4)] {
+        rec.sent.clear();
+        if undo {
+            song.undo();
+        } else {
+            song.redo();
+        }
+        let change = ripple_bridge::SongChange::ops(song.take_log());
+        sync.sync(&song, &change, &mut rec);
+        assert_eq!(rec.relanes.len(), want, "one renumbering a step");
+        let to = rec.relanes.last().unwrap();
+        if undo {
+            for (l, &t) in there.iter().enumerate() {
+                assert_eq!(to[t as usize] as usize, l, "back where it was");
+            }
+        } else {
+            assert_eq!(to, &there);
+        }
+        let clips: Vec<_> = rec
+            .sent
+            .iter()
+            .filter(|m| matches!(m, Clip { .. } | Remove { .. } | Midi { .. } | MidiRemove { .. }))
+            .collect();
+        assert!(clips.is_empty(), "nothing sent again: {clips:?}");
+        let mut fresh = ripple_bridge::SongSync::new();
+        fresh.open(&song, &mut Recorder::default());
+        assert_eq!(sync.memory(), fresh.memory());
+    }
+}
