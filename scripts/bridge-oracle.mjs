@@ -5,12 +5,12 @@
 //   node scripts/bridge-oracle.mjs <out dir> [song files...]
 //
 // With no files: the demo (core/samples/demo.briktion), the templates (Beat, Song, Live set) and
-// the oracle songs ripple-bridge's tests write (engine/crates/ripple-bridge/tests/songs/*.ripple).
+// the songs scripts/bridge-songs.mjs makes (every instrument, effects, racks, grooves).
 // Each song gets <out>/<name>/ with song.ripple (the song as opened), messages.json (the
 // messages in order) and samples.bin ([count u32] then per sample [id u32][frames u32][left
 // f32 × frames][right f32 × frames], little-endian). Build the wasm first (scripts/build-web.sh).
 
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Song } from '../app/web/lite/song.js';
@@ -20,6 +20,7 @@ import { resample } from '../app/web/lite/spectral.js';
 import { renderWith, transientsWith, stretchWith } from '../app/web/lite/warp.js';
 import { WASM_ENV } from '../app/web/lite/wasmenv.js';
 import { buildTemplate, TEMPLATES } from '../app/web/lite/templates/index.js';
+import { extraSongs } from './bridge-songs.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const wasm = readFileSync(join(root, 'app/web/ripple_wasm.wasm'));
@@ -29,7 +30,7 @@ const buffer = (left, right) => ({ numberOfChannels: 2, length: left.length, dur
 
 // The desktop's message list (native.js NativeLink) with every message kept and the audio kept
 // here: what a fresh desktop engine is told.
-class Oracle extends NativeLink {
+export class Oracle extends NativeLink {
   constructor() {
     super({});
     this.messages = [];
@@ -92,8 +93,7 @@ async function main() {
   } else {
     songs.push(['demo', readFileSync(join(root, 'core/samples/demo.briktion'), 'utf8')]);
     for (const t of TEMPLATES) if (t.build) songs.push([`template-${t.id}`, buildTemplate(t.id, 1700000000000)]);
-    const dir = join(root, 'engine/crates/ripple-bridge/tests/songs');
-    if (existsSync(dir)) for (const f of readdirSync(dir).sort()) if (f.endsWith('.ripple')) songs.push([f.replace(/\.ripple$/, ''), readFileSync(join(dir, f), 'utf8')]);
+    songs.push(...(await extraSongs(Oracle)));
   }
   for (const [name, text] of songs) {
     const { messages, samples } = await oracle(text);

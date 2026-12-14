@@ -1088,14 +1088,18 @@ impl SongSync {
         if x.has("envelopes") {
             return Err(format!("the clip envelopes of the slot {name}"));
         }
-        if x.has("groove") {
-            return Err(format!("the groove of the slot {name}"));
-        }
+
         let lp = num(x.get("loop"), 4.0);
         let len = (lp * beat * RATE).round().max(1.0);
         match x.get("kind").and_then(Value::as_str) {
             Some("midi") => {
-                let notes: Vec<Value> = x.get("notes").and_then(Value::as_arr).cloned().unwrap_or_default();
+                let mut notes: Vec<Value> = x.get("notes").and_then(Value::as_arr).cloned().unwrap_or_default();
+                // Its groove moves its notes from the loop's start (song.js sessionClip).
+                if let Some(Value::Str(gid)) = x.get("groove") {
+                    if let Some((amount, gr)) = ripple_song::groove::find(song.room().get("groove"), gid) {
+                        notes = ripple_song::groove::apply_notes(&notes, &gr, amount, 0.0);
+                    }
+                }
                 if notes.iter().any(|n| {
                     ["bend", "slide", "pressure"]
                         .iter()
@@ -2004,9 +2008,15 @@ impl SongSync {
             .cloned()
             .unwrap_or_default();
         for c in raw.iter().filter(|c| truthy(c.get("id"))) {
-            let c = lite::norm_midi(c);
-            if c.has("groove") {
-                self.skipped.push("a MIDI clip's groove".into());
+            let mut c = lite::norm_midi(c);
+            // A groove moves the notes (in beats) as the clip plays (lite.js midiView,
+            // groove.js playedNotes: ripple-song's groove arithmetic).
+            if let Some(Value::Str(gid)) = c.get("groove").cloned() {
+                if let Some((amount, gr)) = ripple_song::groove::find(room.get("groove"), &gid) {
+                    let notes: Vec<Value> = c.get("notes").and_then(Value::as_arr).cloned().unwrap_or_default();
+                    let b0 = tm.beat_at(num(c.get("at"), 0.0)) - num(c.get("offset"), 0.0);
+                    c.insert("notes", Value::Arr(ripple_song::groove::apply_notes(&notes, &gr, amount, b0)));
+                }
             }
             let (id, lane, at, len, notes, controls) = midi_clip(&c, &tm, steady.then_some(bpm));
             seen_midi.insert(id.clone());
