@@ -1363,7 +1363,6 @@ impl SongSync {
             ctx,
         );
         self.devices_sent.insert(lane, (key, fresh.to_string()));
-        if std::env::var("BRIDGE_DBG").is_ok_and(|v| v == lane.to_string()) { eprintln!("DEV {lane} {}", self.devices_sent[&lane].0); }
         let mut m = serde_json::json!({ "type": "devices", "track": lane });
         if let (Some(o), serde_json::Value::Object(b)) = (m.as_object_mut(), body) {
             o.extend(b);
@@ -1788,7 +1787,8 @@ impl SongSync {
         if let Some(o) = &owners {
             self.sync_master_fx(o, sink);
         }
-        let xf = clamp(num(m.and_then(|m| m.get("crossfader")), 0.0), -1.0, 1.0) as f32;
+        // (+ 0.0: a -0 is the 0 a fresh sync remembers.)
+        let xf = clamp(num(m.and_then(|m| m.get("crossfader")), 0.0), -1.0, 1.0) as f32 + 0.0;
         if self.crossfader != Some(xf) {
             sink.send(EngineMsg::Crossfader { pos: xf });
             self.crossfader = Some(xf);

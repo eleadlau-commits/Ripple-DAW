@@ -250,10 +250,10 @@ fn applied(song: &mut Song, cmd: &str) -> SongChange {
 
 /// Effects and racks the device edits insert: those whose sound depends only on what they were
 /// told and heard. (Not the ones with a free-running LFO or noise, such as Chorus, Phaser,
-/// Auto Filter, Redux, Erosion, the Vocoder's noise or MIDI Random, nor Gate, which a new one opens from where one that heard silence holds shut: they run on while the engine is stopped, so an engine that
+/// Auto Filter, Redux, Erosion, the Vocoder's noise or MIDI Random, nor Gate, which a new one opens from where one that heard silence holds shut, nor Delay, whose time glides to a new tempo's as it plays: they run on while the engine is stopped, so an engine that
 /// ran longer holds another phase and the two renders differ by it, as two page engines do.)
 const EFFECTS: [&str; 14] = [
-    "eq", "comp", "saturator", "reverb", "delay", "eqThree", "channelEq", "rack", "eq8",
+    "eq", "comp", "saturator", "reverb", "echo", "eqThree", "channelEq", "rack", "eq8",
     "utility", "limiter", "overdrive", "glue", "cabinet",
 ];
 /// Instruments `setInstrument` puts on a track.

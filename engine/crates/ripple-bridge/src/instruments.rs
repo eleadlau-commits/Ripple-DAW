@@ -541,10 +541,10 @@ mod tests {
     #[test]
     fn drift_and_fm_numbers_have_their_engine_lengths() {
         let d = settings_of("drift", &Value::Null);
-        assert_eq!(drift_floats(&d).len(), 38);
+        assert_eq!(drift_floats(&d).len(), ripple_engine::drift::DRIFT_FLOATS);
         let f = settings_of("fm", &Value::Null);
-        assert_eq!(fm_floats(&f).len(), 1 + 4 * 10 + 5 + 4 + 4);
+        assert_eq!(fm_floats(&f).len(), ripple_engine::fm::FM_FLOATS);
         let w = settings_of("wavetable", &Value::Null);
-        assert_eq!(wavetable_floats(&w).len(), 75);
+        assert_eq!(wavetable_floats(&w).len(), ripple_engine::wavetable::WAVETABLE_FLOATS);
     }
 }
