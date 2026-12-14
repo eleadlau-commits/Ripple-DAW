@@ -206,9 +206,10 @@ fn the_palette_lists_commands_this_build_cant_run_disabled() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::K);
     h.run_steps(2);
     // Typing never runs the keys' commands (Space plays, 0 zooms to fit).
-    search(&h, "zoom to fit 0 ");
+    search(&h, "switch the selected tracks 0 ");
     h.run_steps(2);
     assert!(!h.state().bridge().transport().playing);
-    let hit = h.get_by_label("Zoom to fit the song");
+    assert_eq!(h.state().view.arrange.time.pps, 60.0);
+    let hit = h.get_by_label_contains("Switch the selected tracks off or on");
     assert!(hit.accesskit_node().is_disabled());
 }

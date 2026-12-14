@@ -7,6 +7,7 @@
 //! (`tests/ui.rs`, egui_kittest) find controls the way a screen reader does.
 
 pub mod app;
+pub mod arrange;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 pub mod bridge;
