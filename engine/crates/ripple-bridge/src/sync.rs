@@ -181,6 +181,10 @@ struct TrackView {
     /// Its devices' parameters' automation: (key `dev:<id>:<field>`, points in frames).
     dev_automation: Vec<(String, Vec<[f64; 3]>)>,
     plugins: Vec<PluginRef>,
+    /// A group track (its slots are scene launchers, not clips).
+    group: bool,
+    /// An instrument track (MIDI slots fit it, audio ones don't).
+    instrument_track: bool,
 }
 
 /// A VST3 plug-in in a track's slot as the song keeps it.
@@ -241,6 +245,11 @@ pub struct SongSync {
     /// Per lane: the devices message as sent, and as a fresh engine's slots would number it
     /// (what [`SongSync::memory`] compares: slots are kept per device, so they depend on history).
     devices_sent: HashMap<usize, (String, String)>,
+    /// Session view: each lane's table in the engine, row by row (the slot's id and what it
+    /// was sent as; session.js putSlot's `table`).
+    slot_table: HashMap<usize, Vec<Option<(String, String)>>>,
+    /// The follow actions' dice seeded (once, as session.js does before its first slot).
+    seeded: bool,
     /// The media a full sync asked for (what it didn't is let go of at its end).
     used_media: HashSet<String>,
     /// Media a client decoded and handed over (kept: the bridge can't decode it again).
@@ -843,6 +852,42 @@ pub fn relane_lane(to: &[u32], l: usize) -> usize {
     l
 }
 
+/// How many rows the engine's slot tables hold (session.rs SCENES; session.js SLOT_ROWS).
+pub const SLOT_ROWS: usize = 256;
+
+/// The engine's numbers for the follow actions (session.js FOLLOW_CODES).
+const FOLLOW_CODES: [&str; 10] = [
+    "none", "stop", "again", "previous", "next", "first", "last", "any", "other", "jump",
+];
+
+/// A slot's settings as the engine's table takes them (session.js slotInfo).
+fn slot_info(slot: &Obj, scenes: &[String]) -> serde_json::Value {
+    let f = slot.get("follow");
+    let g = |k: &str| f.and_then(|f| f.get(k));
+    let code = |k: &str| {
+        let a = g(k).and_then(Value::as_str).unwrap_or("");
+        FOLLOW_CODES.iter().position(|c| *c == a).unwrap_or(0)
+    };
+    let row = |k: &str| {
+        g(k).and_then(Value::as_str)
+            .and_then(|id| scenes.iter().position(|s| s == id))
+    };
+    let times = match num(g("times"), 1.0) {
+        t if t < 1.0 => 1u32,
+        t => t as u32,
+    };
+    serde_json::json!({
+        "on": truthy(g("on")), "linked": truthy(g("linked")),
+        "times": times,
+        "time": num(g("time"), 0.0),
+        "a": code("a"), "b": code("b"),
+        "chanceA": num(g("chanceA"), 0.0), "chanceB": num(g("chanceB"), 0.0),
+        "jumpA": row("jumpA"), "jumpB": row("jumpB"),
+        "legato": truthy(slot.get("launch").and_then(|l| l.get("legato"))),
+        "beats": num(slot.get("loop"), 0.0),
+    })
+}
+
 /// The renumbering each of the song's undo steps made (song.js keeps `relane` on its steps),
 /// kept in step with the song's history by its depths: an undo moves the tracks back by the
 /// inverse (relaneInverse), a redo moves them again.
@@ -951,6 +996,177 @@ impl SongSync {
         s
     }
 
+    /// Session view (session.js syncSlots): each track's table in the engine brought in line
+    /// with the song's slots, made at the song's tempo (at its start, under a tempo map), so
+    /// the engine launches them, runs their follow actions and Repeat on its own clock. Audio
+    /// slots play unwarped or warped at the song's own tempo; MIDI slots their notes and
+    /// controllers. A slot the bridge can't make yet (a warp that stretches, clip envelopes, a
+    /// groove, per-note expression, a return's envelope clip) is listed as skipped and left
+    /// empty.
+    fn sync_slots(&mut self, song: &Song, tracks: &[TrackView], sink: &mut dyn Sink) {
+        let empty = Obj::new();
+        let room = song.room().as_obj().unwrap_or(&empty);
+        let ses = ripple_song::session::session_of(room);
+        let scenes: Vec<String> = ses
+            .get("scenes")
+            .and_then(Value::as_arr)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|x| x.get("id").and_then(Value::as_str).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tempo = ripple_song::time::tempo_of(room.get("tempo"));
+        let bpm = (num(tempo.get("bpm"), 120.0) * 1000.0).round() / 1000.0;
+        let beat = 60.0 / bpm;
+        let mut lanes: Vec<(usize, bool, bool)> = tracks
+            .iter()
+            .filter(|t| !t.group && t.lane < self.lanes_synced)
+            .map(|t| (t.lane, t.instrument_track, false))
+            .collect();
+        lanes.extend((0..self.return_sent.len()).map(|r| (RETURN_LANE + r, false, true)));
+        for (lane, inst_track, ret) in lanes {
+            let had = self.slot_table.get(&lane).map_or(0, Vec::len);
+            let n = SLOT_ROWS.min(had.max(scenes.len()));
+            for row in 0..n {
+                let id = scenes.get(row);
+                let slot = id.and_then(|id| {
+                    ripple_song::session::session_slot(room, &Value::Num(lane as f64), &Value::from(id.as_str()))
+                });
+                let slot = slot.and_then(|x| ripple_song::session::slot_of(Some(&Value::Obj(x))));
+                let kind = slot.as_ref().and_then(|x| x.get("kind")).and_then(Value::as_str).unwrap_or("");
+                // lite.js fitsTrack.
+                let fits = if ret { kind == "env" } else { kind != "env" && (kind == "midi") == inst_track };
+                let made = match (&slot, fits) {
+                    (Some(x), true) => match self.slot_clip(song, sink, x, bpm, beat) {
+                        Ok(c) => Some((c, slot_info(x, &scenes))),
+                        Err(why) => {
+                            self.skipped.push(why);
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                let want = made.as_ref().map(|(c, i)| (id.cloned().unwrap_or_default(), format!("{c}|{i}")));
+                let rows = self.slot_table.entry(lane).or_default();
+                if rows.len() <= row {
+                    rows.resize(row + 1, None);
+                }
+                if rows[row] == want {
+                    continue;
+                }
+                rows[row] = want;
+                if !self.seeded && made.is_some() {
+                    self.seeded = true;
+                    sink.send(EngineMsg::json(serde_json::json!({ "type": "sessionseed", "seed": 1 }), vec![]));
+                }
+                let (clip, info, samples) = match made {
+                    Some((c, i)) => {
+                        let samples = c.get("audio").and_then(|a| a.get("sample")).and_then(serde_json::Value::as_u64).map(|s| vec![s as SampleId]).unwrap_or_default();
+                        (c, i, samples)
+                    }
+                    None => (serde_json::Value::Null, serde_json::json!({}), vec![]),
+                };
+                sink.send(EngineMsg::json(
+                    serde_json::json!({ "type": "slot", "track": lane, "scene": row, "clip": clip, "info": info }),
+                    samples,
+                ));
+            }
+        }
+    }
+
+    /// What the engine plays for a slot (song.js sessionClip), at `bpm`.
+    fn slot_clip(
+        &mut self,
+        song: &Song,
+        sink: &mut dyn Sink,
+        x: &Obj,
+        bpm: f64,
+        beat: f64,
+    ) -> Result<serde_json::Value, String> {
+        let name = x.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        if x.has("envelopes") {
+            return Err(format!("the clip envelopes of the slot {name}"));
+        }
+        if x.has("groove") {
+            return Err(format!("the groove of the slot {name}"));
+        }
+        let lp = num(x.get("loop"), 4.0);
+        let len = (lp * beat * RATE).round().max(1.0);
+        match x.get("kind").and_then(Value::as_str) {
+            Some("midi") => {
+                let notes: Vec<Value> = x.get("notes").and_then(Value::as_arr).cloned().unwrap_or_default();
+                if notes.iter().any(|n| {
+                    ["bend", "slide", "pressure"]
+                        .iter()
+                        .any(|k| n.get(k).and_then(Value::as_arr).is_some_and(|a| !a.is_empty()))
+                }) {
+                    return Err(format!("the per-note expression of the slot {name}"));
+                }
+                let mut out = Vec::new();
+                for n in notes.iter().filter(|n| to_number(n.get("t")) < lp) {
+                    let (t, d) = (to_number(n.get("t")), to_number(n.get("d")));
+                    out.push([
+                        round(t * beat * RATE),
+                        round(d.min(lp - t) * beat * RATE).max(1.0),
+                        pitch_code(n),
+                        to_number(n.get("v")) / 127.0,
+                    ]);
+                }
+                let controls = control_steps(x.get("cc"), 0.0, lp, beat);
+                Ok(serde_json::json!({ "len": len, "midi": { "len": len, "notes": out, "controls": controls } }))
+            }
+            Some("audio") => {
+                let w = x.get("warp");
+                let f = if w.is_some_and(|w| truthy(w.get("on"))) {
+                    num(w.and_then(|w| w.get("bpm")), bpm) / bpm
+                } else {
+                    1.0
+                };
+                if (f - 1.0).abs() >= 1e-4 {
+                    return Err(format!("the slot {name}, warped to another tempo"));
+                }
+                let media = x.get("media").and_then(Value::as_str).unwrap_or("");
+                let sample = self.media(song, sink, media)?;
+                let fr = |k: &str| (num(x.get(k), 0.0) * f * RATE).round();
+                Ok(serde_json::json!({ "len": len, "audio": {
+                    "sample": sample, "offset": fr("offset"), "len": fr("len"),
+                    "gain": num(x.get("gain"), 1.0), "fadeIn": fr("fadeIn"), "fadeOut": fr("fadeOut") } }))
+            }
+            _ => Err(format!("the envelope clip {name}")),
+        }
+    }
+
+    /// Session view: plays row `scene` of the track on `lane` (its table's, as the song's
+    /// slots are synced) from frame `at` (session.js launchSlot; `origin`: where its loop is
+    /// counted from, for legato).
+    pub fn launch_slot(lane: usize, scene: usize, at: u64, origin: Option<u64>) -> EngineMsg {
+        EngineMsg::json(
+            serde_json::json!({ "type": "launchslot", "track": lane, "scene": scene, "at": at, "origin": origin }),
+            vec![],
+        )
+    }
+
+    /// Session view: the track on `lane` stops at frame `at` (a stop button).
+    pub fn stop_slot(lane: usize, at: u64) -> EngineMsg {
+        EngineMsg::json(serde_json::json!({ "type": "launch", "track": lane, "at": at, "clip": null }), vec![])
+    }
+
+    /// Session view: every track back to the arrangement.
+    pub fn back_to_arrangement() -> EngineMsg {
+        EngineMsg::json(serde_json::json!({ "type": "arrangement" }), vec![])
+    }
+
+    /// The rows (scenes) of the song's session, top to bottom, by id.
+    pub fn scene_rows(song: &Song) -> Vec<String> {
+        let empty = Obj::new();
+        let ses = ripple_song::session::session_of(song.room().as_obj().unwrap_or(&empty));
+        ses.get("scenes")
+            .and_then(Value::as_arr)
+            .map(|l| l.iter().filter_map(|x| x.get("id").and_then(Value::as_str).map(String::from)).collect())
+            .unwrap_or_default()
+    }
+
     /// The samples of media nothing played at the last full sync let go of (engine.js free):
     /// the engine drops its own reference on the control side and the audio goes when the
     /// last clip that held it has (the engine's garbage path; nothing is freed on the audio
@@ -1057,6 +1273,7 @@ impl SongSync {
         by_lane(&mut self.slots, to);
         by_lane(&mut self.devices_sent, to);
         by_lane(&mut self.devices_in, to);
+        by_lane(&mut self.slot_table, to);
         self.auto_placed = self
             .auto_placed
             .drain()
@@ -1325,6 +1542,8 @@ impl SongSync {
                 automation: mixer_automation(s.and_then(|s| s.get("automation")), false),
                 dev_automation: device_automation(&automation),
                 plugins: plugins_of(s),
+                group: o.is_some_and(|o| o.group),
+                instrument_track: o.is_some_and(|o| o.inst_track()),
             });
         }
         out
@@ -1352,6 +1571,8 @@ impl SongSync {
             automation: Vec::new(),
             dev_automation: Vec::new(),
             plugins: Vec::new(),
+            group: false,
+            instrument_track: false,
         }
     }
 
@@ -1909,6 +2130,7 @@ impl SongSync {
             self.slots.retain(|l, _| !gone(l));
             self.devices_sent.retain(|l, _| !gone(l));
             self.devices_in.retain(|l, _| !gone(l));
+            self.slot_table.retain(|l, _| !gone(l));
             self.auto_placed.retain(|(l, _), _| !gone(l));
         }
         if native {
@@ -1970,9 +2192,7 @@ impl SongSync {
             });
             self.punch_sent = Some(punch);
         }
-        if room.get("session").is_some_and(|s| truthy(s.get("slots"))) {
-            self.skipped.push("the Session view's slots".into());
-        }
+        self.sync_slots(song, &tracks, sink);
         self.free_unused(sink);
         self.skipped.sort();
         self.skipped.dedup();
@@ -2326,6 +2546,15 @@ impl SongSync {
                 sorted(self.slots.iter().filter(|(_, v)| !v.sorted().is_empty()).map(|(l, t)| format!("{l}:{:?}", t.sorted().into_iter().map(|x| x.0).collect::<Vec<_>>())).collect()),
                 sorted(self.devices_sent.iter().map(|(l, t)| format!("{l}:{}", t.1)).collect()),
                 vec![format!("{:?}", self.master_fx)],
+                sorted(self.slot_table.iter().filter(|(_, r)| r.iter().any(Option::is_some)).map(|(l, r)| {
+                    // (Not the samples' ids: two engines number their samples as they come.)
+                    let rows: Vec<Option<(String, String)>> = r.iter().map(|x| x.as_ref().map(|(id, k)| {
+                        let mut v: serde_json::Value = serde_json::from_str(k.split_once('|').map_or(k.as_str(), |p| p.0)).unwrap_or_default();
+                        if let Some(a) = v.get_mut("audio") { a["sample"] = 0.into(); }
+                        (id.clone(), format!("{v}|{}", k.split_once('|').map_or("", |p| p.1)))
+                    })).collect();
+                    format!("{l}:{rows:?}")
+                }).collect()),
             ],
             sorted(self.auto_placed.iter().map(|((l, p), t)| format!("{l}:{}:{t:?}", self.param_name(*l, *p))).collect()),
             self.return_sent,

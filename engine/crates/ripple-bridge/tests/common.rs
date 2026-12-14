@@ -11,6 +11,7 @@ pub fn demo() -> Song {
         "/../../../core/samples/demo.briktion"
     );
     let text = std::fs::read_to_string(path).expect("the demo song");
+    ripple_bridge::registry::install();
     let mut song = Song::open(&text, 1_765_000_000_000.0, 7).expect("it opens");
     song.set_logging(true);
     song
@@ -91,7 +92,10 @@ pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
     let pick = |rng: &mut Rng, l: &[String]| l.get(rng.below(l.len() as u64) as usize).cloned();
     let media = ["m-kick", "m-bass", "m-pad", "m-idea"][rng.below(4) as usize];
     let r = rng.unit();
-    let k = rng.below(44);
+    let k = rng.below(48);
+    if k >= 44 {
+        return session_edit(song, rng, k - 44, lane, r);
+    }
     if k >= 30 {
         return device_edit(song, rng, k - 30, lane, r);
     }
@@ -246,6 +250,32 @@ fn applied(song: &mut Song, cmd: &str) -> SongChange {
     }
     change.ops = song.take_log();
     change
+}
+
+/// One random Session view edit: a MIDI or audio slot set, its follow action changed, a slot
+/// cleared or moved, a scene added.
+fn session_edit(song: &mut Song, rng: &mut Rng, k: u64, lane: u64, r: f64) -> SongChange {
+    let scene = format!("scene-{}", 1 + rng.below(4));
+    let media = ["m-kick", "m-bass", "m-pad", "m-idea"][rng.below(4) as usize];
+    let cmd = match k {
+        0 => format!(
+            r#"{{"cmd":"setSlot","lane":{lane},"scene":"{scene}","slot":{{"kind":"midi","loop":{},"notes":[{{"p":{},"t":0,"d":1,"v":100}},{{"p":64,"t":1.5,"d":0.5,"v":70,"chance":0.5}}]}}}}"#,
+            2 + rng.below(3) * 2,
+            48 + rng.below(24)
+        ),
+        1 => format!(
+            r#"{{"cmd":"setSlot","lane":{lane},"scene":"{scene}","slot":{{"kind":"audio","media":"{media}","seconds":2,"offset":{:.2},"len":1,"loop":4,"gain":{:.2}}}}}"#,
+            r * 0.5,
+            0.5 + r
+        ),
+        2 => format!(
+            r#"{{"cmd":"updateSlot","lane":{lane},"scene":"{scene}","changes":{{"follow":{{"on":true,"a":"next","times":{}}},"launch":{{"legato":{}}}}}}}"#,
+            1 + rng.below(3),
+            r < 0.5
+        ),
+        _ => format!(r#"{{"cmd":"clearSlot","lane":{lane},"scene":"{scene}"}}"#),
+    };
+    applied(song, &cmd)
 }
 
 /// Effects and racks the device edits insert: those whose sound depends only on what they were

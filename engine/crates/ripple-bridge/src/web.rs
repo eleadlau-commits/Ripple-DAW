@@ -316,6 +316,18 @@ impl<P: Port> EngineBridge for WebBridge<P> {
         self.sync.sync_all(song, &mut self.link);
         self.link.flush();
     }
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64) {
+        self.send(SongSync::launch_slot(lane, scene, at, None));
+        self.link.flush();
+    }
+    fn stop_slot(&mut self, lane: usize, at: u64) {
+        self.send(SongSync::stop_slot(lane, at));
+        self.link.flush();
+    }
+    fn back_to_arrangement(&mut self) {
+        self.send(SongSync::back_to_arrangement());
+        self.link.flush();
+    }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
         self.send(if audition {
             EngineMsg::Audition {

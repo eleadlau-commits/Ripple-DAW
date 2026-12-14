@@ -309,6 +309,15 @@ impl EngineBridge for NativeBridge {
         self.sync.forget_live(target);
         self.run(|s, h| s.sync_all(song, h));
     }
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64) {
+        self.send(SongSync::launch_slot(lane, scene, at, None));
+    }
+    fn stop_slot(&mut self, lane: usize, at: u64) {
+        self.send(SongSync::stop_slot(lane, at));
+    }
+    fn back_to_arrangement(&mut self) {
+        self.send(SongSync::back_to_arrangement());
+    }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
         self.send(if audition {
             EngineMsg::Audition {

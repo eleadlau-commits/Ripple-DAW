@@ -196,3 +196,48 @@ fn flac_is_the_pages() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Session view: a MIDI slot synced into the engine's table, launched on the first beat,
+/// plays its notes as the same notes in an arrangement clip do.
+#[test]
+fn a_launched_slot_plays_as_its_notes_in_the_arrangement() {
+    use ripple_song::json::parse;
+    let notes = r#"[{"p":60,"t":0,"d":1,"v":100},{"p":64,"t":1,"d":1,"v":90},{"p":67,"t":2,"d":2,"v":80}]"#;
+    // A MIDI track of its own (lane 0, moved down), in the session and in the arrangement.
+    let base = || {
+        let mut s = demo();
+        let cmd = parse(r#"{"cmd":"insertTrack","lane":0,"midi":true}"#).unwrap();
+        s.apply(&cmd).unwrap();
+        for id in ["i-m-kick", "i-m-bass", "i-m-pad", "i-m-idea"] {
+            let _ = s.apply(&parse(&format!(r#"{{"cmd":"removeClip","id":"{id}"}}"#)).unwrap());
+        }
+        s
+    };
+    let mut slot = base();
+    let cmd = format!(
+        r#"{{"cmd":"setSlot","lane":0,"scene":"scene-1","slot":{{"kind":"midi","notes":{notes},"loop":4}}}}"#
+    );
+    slot.apply(&parse(&cmd).unwrap()).unwrap();
+    assert_eq!(ripple_bridge::SongSync::scene_rows(&slot)[0], "scene-1");
+    let mut b = manual();
+    b.open_song(&slot);
+    assert!(b.skipped().is_empty(), "{:?}", b.skipped());
+    b.process(256);
+    b.locate(0);
+    b.launch_slot(0, 0, 0);
+    b.play();
+    let launched = b.process(48_000 * 2);
+    assert!(rms(&launched.left) > 1e-3, "the slot is heard");
+
+    let mut arr = base();
+    let cmd = format!(r#"{{"cmd":"addMidiClip","lane":0,"at":0,"len":2,"notes":{notes}}}"#);
+    arr.apply(&parse(&cmd).unwrap()).unwrap();
+    let mut a = manual();
+    a.open_song(&arr);
+    a.process(256);
+    a.locate(0);
+    a.play();
+    let played = a.process(48_000 * 2);
+    assert!(rms(&played.left) > 1e-3);
+    assert_eq!(first_difference(&launched, &played), None);
+}

@@ -258,6 +258,14 @@ pub trait EngineBridge {
     /// A note played now on a track's instrument (velocity 0..1; 0 lets it go): `audition`
     /// plays it armed or not.
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool);
+    /// Session view: plays row `scene` (the song's scenes top to bottom,
+    /// [`SongSync::scene_rows`]) of the track on `lane` from frame `at` (a quantised launch is
+    /// the caller's frame; the engine then runs its follow actions and Repeat itself).
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64);
+    /// Session view: the track on `lane` stops at frame `at`.
+    fn stop_slot(&mut self, lane: usize, at: u64);
+    /// Session view: every track back to the arrangement.
+    fn back_to_arrangement(&mut self);
 
     // ---- The audio interface ----
 
