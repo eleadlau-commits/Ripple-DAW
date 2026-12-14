@@ -134,9 +134,17 @@ fn a_device_moved_live_is_heard_and_let_go_of() {
         field: "gain".into(),
     };
     let a = play_from_start(&mut b, 48_000 * 3);
-    assert!(b.live(&quiet, -60.0), "the device's chain went with it moved");
+    assert!(
+        b.live(&quiet, -60.0),
+        "the device's chain went with it moved"
+    );
     let muted = play_from_start(&mut b, 48_000 * 3);
-    assert!(rms(&muted.left) < rms(&a.left), "the song is heard no more: {} {}", rms(&muted.left), rms(&a.left));
+    assert!(
+        rms(&muted.left) < rms(&a.left),
+        "the song is heard no more: {} {}",
+        rms(&muted.left),
+        rms(&a.left)
+    );
     assert!(!b.live(
         &LiveTarget::Device {
             lane: 2,
@@ -151,7 +159,10 @@ fn a_device_moved_live_is_heard_and_let_go_of() {
     fresh.open_song(&song);
     assert_eq!(b.sync_state().memory(), fresh.sync_state().memory());
     let again = play_from_start(&mut b, 48_000 * 3);
-    assert_eq!(first_difference(&again, &play_from_start(&mut fresh, 48_000 * 3)), None);
+    assert_eq!(
+        first_difference(&again, &play_from_start(&mut fresh, 48_000 * 3)),
+        None
+    );
 }
 
 /// The FLAC port writes what the page's encoder (flac.js) writes for the same samples: the
@@ -160,7 +171,11 @@ fn a_device_moved_live_is_heard_and_let_go_of() {
 #[test]
 fn flac_is_the_pages() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
-    if std::process::Command::new("node").arg("--version").output().is_err() {
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("no node: skipped");
         return;
     }
@@ -168,7 +183,13 @@ fn flac_is_the_pages() {
     let mut b = manual();
     b.open_song(&song);
     let r = b
-        .render(&song, &RenderRequest { start: 0, frames: 48_000 * 3 + 1234 })
+        .render(
+            &song,
+            &RenderRequest {
+                start: 0,
+                frames: 48_000 * 3 + 1234,
+            },
+        )
         .unwrap();
     let dir = std::env::temp_dir().join(format!("ripple-flac-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -202,7 +223,8 @@ fn flac_is_the_pages() {
 #[test]
 fn a_launched_slot_plays_as_its_notes_in_the_arrangement() {
     use ripple_song::json::parse;
-    let notes = r#"[{"p":60,"t":0,"d":1,"v":100},{"p":64,"t":1,"d":1,"v":90},{"p":67,"t":2,"d":2,"v":80}]"#;
+    let notes =
+        r#"[{"p":60,"t":0,"d":1,"v":100},{"p":64,"t":1,"d":1,"v":90},{"p":67,"t":2,"d":2,"v":80}]"#;
     // A MIDI track of its own (lane 0, moved down), in the session and in the arrangement.
     let base = || {
         let mut s = demo();

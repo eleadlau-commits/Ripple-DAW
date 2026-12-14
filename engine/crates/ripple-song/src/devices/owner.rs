@@ -671,7 +671,10 @@ pub fn song_owners(song: &crate::Song) -> Result<SongOwners, Error> {
         });
     }
     let room_obj = room.as_obj().unwrap_or(&empty);
-    let returns = returns_in(room_obj, &reg)?.into_iter().map(|r| r.owner).collect();
+    let returns = returns_in(room_obj, &reg)?
+        .into_iter()
+        .map(|r| r.owner)
+        .collect();
     let m = master_in(room_obj, &reg)?;
     Ok(SongOwners {
         tracks,

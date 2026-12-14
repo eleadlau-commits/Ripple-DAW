@@ -26,7 +26,8 @@ fn oracle_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(d));
     }
     let r = root();
-    if !r.join("app/web/ripple_wasm.wasm").exists() || !r.join("app/web/ripple_song.wasm").exists() {
+    if !r.join("app/web/ripple_wasm.wasm").exists() || !r.join("app/web/ripple_song.wasm").exists()
+    {
         eprintln!("oracle: the wasm isn't built (scripts/build-web.sh): not compared");
         return None;
     }
@@ -134,7 +135,11 @@ fn bridge_render(dir: &Path, frames: usize) -> (Vec<f32>, Vec<f32>, Vec<String>)
         // What the bridge says, beside the page's (to compare by eye).
         let mut w = ripple_bridge::WebBridge::new(Quiet, 64);
         let list = w.song_messages(&song);
-        std::fs::write(dir.join("bridge.json"), serde_json::to_string(&list).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("bridge.json"),
+            serde_json::to_string(&list).unwrap(),
+        )
+        .unwrap();
     }
     let mut b = NativeBridge::manual_with(config());
     b.open_song(&song);
@@ -179,5 +184,8 @@ fn the_bridge_plays_songs_as_the_page_does() {
             failed.push(name);
         }
     }
-    assert!(failed.is_empty(), "played otherwise than the page: {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "played otherwise than the page: {failed:?}"
+    );
 }

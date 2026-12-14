@@ -283,12 +283,32 @@ fn session_edit(song: &mut Song, rng: &mut Rng, k: u64, lane: u64, r: f64) -> So
 /// Auto Filter, Redux, Erosion, the Vocoder's noise or MIDI Random, nor Gate, which a new one opens from where one that heard silence holds shut, nor Delay or Echo, whose time glides to a new tempo's as it plays: they run on while the engine is stopped, so an engine that
 /// ran longer holds another phase and the two renders differ by it, as two page engines do.)
 const EFFECTS: [&str; 14] = [
-    "eq", "comp", "saturator", "reverb", "clipper", "eqThree", "channelEq", "rack", "eq8",
-    "utility", "limiter", "overdrive", "glue", "cabinet",
+    "eq",
+    "comp",
+    "saturator",
+    "reverb",
+    "clipper",
+    "eqThree",
+    "channelEq",
+    "rack",
+    "eq8",
+    "utility",
+    "limiter",
+    "overdrive",
+    "glue",
+    "cabinet",
 ];
 /// Instruments `setInstrument` puts on a track.
 const INSTRUMENTS: [&str; 9] = [
-    "synth", "sampler", "drums", "wavetable", "drift", "fm", "analog", "mallet", "electric",
+    "synth",
+    "sampler",
+    "drums",
+    "wavetable",
+    "drift",
+    "fm",
+    "analog",
+    "mallet",
+    "electric",
 ];
 
 /// The devices (ids, kinds) of the owner on `lane` (a track, a return, the master).
@@ -308,8 +328,16 @@ fn devices_of(song: &Song, lane: f64) -> Vec<(String, String)> {
         for d in list {
             let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             out.push((s("id"), s("kind")));
-            for c in d.get("chains").and_then(Value::as_arr).into_iter().flatten() {
-                walk(c.get("devices").and_then(Value::as_arr).map_or(&[], |v| v), out);
+            for c in d
+                .get("chains")
+                .and_then(Value::as_arr)
+                .into_iter()
+                .flatten()
+            {
+                walk(
+                    c.get("devices").and_then(Value::as_arr).map_or(&[], |v| v),
+                    out,
+                );
             }
         }
     }
@@ -331,8 +359,14 @@ fn device_edit(song: &mut Song, rng: &mut Rng, k: u64, lane: u64, r: f64) -> Son
         _ => lane as f64,
     };
     let have = devices_of(song, owner);
-    let pick = |rng: &mut Rng| have.get(rng.below(have.len().max(1) as u64) as usize).cloned();
-    let rack = have.iter().find(|(_, kind)| kind == "rack").map(|(id, _)| id.clone());
+    let pick = |rng: &mut Rng| {
+        have.get(rng.below(have.len().max(1) as u64) as usize)
+            .cloned()
+    };
+    let rack = have
+        .iter()
+        .find(|(_, kind)| kind == "rack")
+        .map(|(id, _)| id.clone());
     let effect = EFFECTS[rng.below(EFFECTS.len() as u64) as usize];
     // (Not Dry/Wet: a change of it ramps over the next block the device hears, and a device
     // nothing reaches isn't run, so it ramps when sound comes, where a fresh engine's device
@@ -340,7 +374,9 @@ fn device_edit(song: &mut Song, rng: &mut Rng, k: u64, lane: u64, r: f64) -> Son
     let field = ["drive", "size", "threshold", "time", "mid"][rng.below(5) as usize];
     let n = rng.below(4);
     let cmd = match k {
-        0 | 1 => format!(r#"{{"cmd":"insertDevice","lane":{owner},"kind":"{effect}","index":{n}}}"#),
+        0 | 1 => {
+            format!(r#"{{"cmd":"insertDevice","lane":{owner},"kind":"{effect}","index":{n}}}"#)
+        }
         2 => match pick(rng) {
             Some((id, _)) => format!(
                 r#"{{"cmd":"setDevice","lane":{owner},"id":"{id}","changes":{{"on":{},"drive":{:.1},"mid":{:.1},"size":{:.2},"time":{:.2},"threshold":{:.1}}}}}"#,
@@ -358,7 +394,9 @@ fn device_edit(song: &mut Song, rng: &mut Rng, k: u64, lane: u64, r: f64) -> Son
             None => return SongChange::default(),
         },
         4 => match pick(rng) {
-            Some((id, _)) => format!(r#"{{"cmd":"placeDevice","lane":{owner},"id":"{id}","index":{n}}}"#),
+            Some((id, _)) => {
+                format!(r#"{{"cmd":"placeDevice","lane":{owner},"id":"{id}","index":{n}}}"#)
+            }
             None => return SongChange::default(),
         },
         5 => match pick(rng) {
@@ -395,8 +433,14 @@ fn device_edit(song: &mut Song, rng: &mut Rng, k: u64, lane: u64, r: f64) -> Son
         ),
         11 => format!(
             r#"{{"cmd":"addMidiFx","lane":{lane},"key":"{}"}}"#,
-            ["midiArp", "midiChord", "midiScale", "midiLength", "midiPitch", "midiVelocity"]
-                [rng.below(6) as usize]
+            [
+                "midiArp",
+                "midiChord",
+                "midiScale",
+                "midiLength",
+                "midiPitch",
+                "midiVelocity"
+            ][rng.below(6) as usize]
         ),
         12 => match pick(rng) {
             Some((id, _)) => format!(

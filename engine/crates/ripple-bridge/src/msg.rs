@@ -244,7 +244,10 @@ pub enum EngineMsg {
     /// Any other of the page's messages, as the page writes it (devices, instruments, session
     /// slots...): `samples` are the bridge's ids it names (under a key `sample`, anywhere in it),
     /// which the WebBridge puts the worklet's own ids in place of.
-    Json { msg: Value, samples: Vec<SampleId> },
+    Json {
+        msg: Value,
+        samples: Vec<SampleId>,
+    },
 }
 
 fn env_json(e: &[(u64, f32)]) -> Value {

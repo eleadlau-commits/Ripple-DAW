@@ -236,10 +236,7 @@ impl DeviceSlots {
         }
     }
     pub fn slot(&self, id: &str) -> Option<usize> {
-        self.map
-            .get(id)
-            .or_else(|| self.pinned.get(id))
-            .copied()
+        self.map.get(id).or_else(|| self.pinned.get(id)).copied()
     }
     /// The slots by id, in order (tests compare memories).
     pub fn sorted(&self) -> Vec<(String, usize)> {
@@ -356,7 +353,10 @@ pub fn dev_of_key(key: &str) -> Option<(String, String)> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
     let ok_field = field.len() <= 32
-        && field.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && field
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
         && field
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
@@ -414,10 +414,7 @@ pub fn layout_floats(layout: &[Field], d: &Value) -> Vec<f64> {
             let x = get_path(d, path);
             if let Some(l) = choices {
                 let s = x.and_then(Value::as_str);
-                return l
-                    .iter()
-                    .position(|c| Some(c.as_str()) == s)
-                    .unwrap_or(0) as f64;
+                return l.iter().position(|c| Some(c.as_str()) == s).unwrap_or(0) as f64;
             }
             match x {
                 Some(Value::Bool(b)) => {
@@ -500,7 +497,10 @@ fn points_floats(d: &Value) -> (usize, Vec<f64>) {
 /// Kinds whose numbers the bridge doesn't work out as the page does yet (a CV board slot, a
 /// patch's hash, an External device's id): sent from their layout, listed as skipped.
 pub fn kind_skipped(kind: &str) -> bool {
-    kind.starts_with("cv") || kind.starts_with("pd") || kind.starts_with("external") || kind == "midiMonitor"
+    kind.starts_with("cv")
+        || kind.starts_with("pd")
+        || kind.starts_with("external")
+        || kind == "midiMonitor"
 }
 
 /// deviceFloats: a device's settings as the numbers the engine reads. `key`: 1 + its place in
@@ -536,7 +536,10 @@ pub fn device_floats(d: &Value, ctx: &DevCtx, key: usize, probe: u32) -> Vec<f64
         }
         "midiShaper" => {
             let (n, pts) = points_floats(d);
-            let (a, b) = (v.get(8).copied().unwrap_or(0.0), v.get(9).copied().unwrap_or(0.0));
+            let (a, b) = (
+                v.get(8).copied().unwrap_or(0.0),
+                v.get(9).copied().unwrap_or(0.0),
+            );
             v.truncate(6);
             v.push(n as f64);
             v.push(num(d.get("smooth"), 0.0));
@@ -649,7 +652,11 @@ fn chain_layout_floats(r: &Value, order: &dyn Fn(&[Value]) -> Vec<f64>) -> Vec<f
         ]);
         out.extend(fx);
     }
-    out.push(if truthy(r.get("roundRobin")) { 1.0 } else { 0.0 });
+    out.push(if truthy(r.get("roundRobin")) {
+        1.0
+    } else {
+        0.0
+    });
     out
 }
 
@@ -705,10 +712,15 @@ pub fn devices_message(
         .iter()
         .filter_map(|d| {
             let slot = slots.slot(id_of(d))?;
-            let key = keyed.iter().position(|k| *k == id_of(d)).map_or(0, |i| i + 1);
+            let key = keyed
+                .iter()
+                .position(|k| *k == id_of(d))
+                .map_or(0, |i| i + 1);
             let probe = slots.probes.get(id_of(d)).copied().unwrap_or(0);
-            Some(json!({ "slot": slot, "code": code(d), "on": truthy(d.get("on")),
-                "floats": device_floats(d, ctx, key, probe) }))
+            Some(
+                json!({ "slot": slot, "code": code(d), "on": truthy(d.get("on")),
+                "floats": device_floats(d, ctx, key, probe) }),
+            )
         })
         .collect();
     let plugs = all_plugins(devices);
@@ -725,20 +737,41 @@ pub fn devices_message(
             .strip_prefix("param:")
             .and_then(|n| n.parse::<u32>().ok())
         {
-            let plug = plugs.iter().find(|x| id_of(x) == device).copied().or_else(|| {
-                inside
-                    .iter()
-                    .find(|x| id_of(x) == device && kind_of(x) == "plugin")
-                    .copied()
-            })?;
-            return Some(json!([mi, INSERT_BASE as f64 + num(plug.get("slot"), 0.0), n,
-                clamp(min, 0.0, 1.0), clamp(max, 0.0, 1.0), 0, bend[0], bend[1]]));
+            let plug = plugs
+                .iter()
+                .find(|x| id_of(x) == device)
+                .copied()
+                .or_else(|| {
+                    inside
+                        .iter()
+                        .find(|x| id_of(x) == device && kind_of(x) == "plugin")
+                        .copied()
+                })?;
+            return Some(json!([
+                mi,
+                INSERT_BASE as f64 + num(plug.get("slot"), 0.0),
+                n,
+                clamp(min, 0.0, 1.0),
+                clamp(max, 0.0, 1.0),
+                0,
+                bend[0],
+                bend[1]
+            ]));
         }
         if let Some(r) = r.filter(|r| id_of(r) == device) {
             let k = macro_index(field)?;
             let s = slots.slot(id_of(r))?;
             return (k != mi).then(|| {
-                json!([mi, s, k, clamp(min, -1.0, 1.0), clamp(max, -1.0, 1.0), 0, bend[0], bend[1]])
+                json!([
+                    mi,
+                    s,
+                    k,
+                    clamp(min, -1.0, 1.0),
+                    clamp(max, -1.0, 1.0),
+                    0,
+                    bend[0],
+                    bend[1]
+                ])
             });
         }
         let target = inside
@@ -755,7 +788,16 @@ pub fn devices_message(
             .param(kind_of(target), field)
             .is_some_and(|p| p.2);
         let slot = slots.slot(id_of(target))?;
-        Some(json!([mi, slot, index, min, max, bool_num(log), bend[0], bend[1]]))
+        Some(json!([
+            mi,
+            slot,
+            index,
+            min,
+            max,
+            bool_num(log),
+            bend[0],
+            bend[1]
+        ]))
     };
     let mut racks: Vec<J> = flat
         .iter()
@@ -809,7 +851,8 @@ pub fn devices_message(
                 "returns": list(r.get("returns")).len(), "floats": chain_layout_floats(r, &order) })
         })
         .collect();
-    let mut m = json!({ "units": units, "order": order(devices), "racks": racks, "chains": chains });
+    let mut m =
+        json!({ "units": units, "order": order(devices), "racks": racks, "chains": chains });
     if !plugs.is_empty() {
         let keys: Vec<i64> = (0..INSERTS)
             .map(|s| {
@@ -852,7 +895,10 @@ mod tests {
         assert_eq!(kind_of_id("comp-2"), "comp");
         assert_eq!(macro_index("macro3"), Some(3));
         assert_eq!(macro_index("macro32"), None);
-        assert_eq!(scale_mask("minor"), (1 + 4 + 8 + 32 + 128 + 256 + 1024) as f64);
+        assert_eq!(
+            scale_mask("minor"),
+            (1 + 4 + 8 + 32 + 128 + 256 + 1024) as f64
+        );
         assert_eq!(layout_index("rack", "macro2"), Some(2));
         assert_eq!(layout_index("drumRack", "selector"), Some(MACROS));
         assert_eq!(layout_index("comp", "threshold"), Some(1));

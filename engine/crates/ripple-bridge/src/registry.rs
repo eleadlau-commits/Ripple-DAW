@@ -81,7 +81,12 @@ impl PageData {
         let v = parse(DATA).expect("page_registry.json");
         let schema = Schema::from_value(v.get("schema").expect("schema")).expect("schema");
         let mut kinds = HashMap::new();
-        for (k, x) in v.get("kinds").and_then(Value::as_obj).into_iter().flat_map(Obj::iter) {
+        for (k, x) in v
+            .get("kinds")
+            .and_then(Value::as_obj)
+            .into_iter()
+            .flat_map(Obj::iter)
+        {
             kinds.insert(
                 k.clone(),
                 KindData {
@@ -236,7 +241,8 @@ mod tests {
         assert!(d.instrument("analog").unwrap().synth3);
         assert!(!d.kind("autoPan").unwrap().layout.is_empty());
         let m = merged(
-            &parse(r#"{"a":1,"b":{"c":2,"d":"x"},"e":[{"f":1,"g":2},{"f":0,"g":0}],"h":[]}"#).unwrap(),
+            &parse(r#"{"a":1,"b":{"c":2,"d":"x"},"e":[{"f":1,"g":2},{"f":0,"g":0}],"h":[]}"#)
+                .unwrap(),
             Some(&parse(r#"{"a":5,"b":{"c":"no"},"e":[{"f":3}],"h":[1,2],"z":1}"#).unwrap()),
         );
         assert_eq!(

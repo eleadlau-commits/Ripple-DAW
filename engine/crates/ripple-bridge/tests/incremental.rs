@@ -33,7 +33,10 @@ fn an_incremental_sync_equals_a_fresh_one() {
         let mut rng = Rng::new(seed + run);
         let mut live = manual();
         live.open_song(&song);
-        let steps = std::env::var("BRIDGE_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEPS);
+        let steps = std::env::var("BRIDGE_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(STEPS);
         for step in 0..steps {
             let change = random_edit(&mut song, &mut rng);
             relanes += change.relanes.len();
@@ -62,7 +65,12 @@ fn an_incremental_sync_equals_a_fresh_one() {
         let b = play_from_start(&mut fresh, 48_000 * 4);
         assert!(rms(&b.left) + rms(&b.right) >= 0.0);
         if let Some(i) = first_difference(&a, &b) {
-            let most = a.left.iter().zip(&b.left).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            let most = a
+                .left
+                .iter()
+                .zip(&b.left)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max);
             panic!(
                 "seed {}: the engines differ from frame {i} ({} / {} vs {} / {}; at most {most})",
                 seed + run,
@@ -175,7 +183,12 @@ fn an_undone_renumbering_moves_the_tracks_back() {
         let clips: Vec<_> = rec
             .sent
             .iter()
-            .filter(|m| matches!(m, Clip { .. } | Remove { .. } | Midi { .. } | MidiRemove { .. }))
+            .filter(|m| {
+                matches!(
+                    m,
+                    Clip { .. } | Remove { .. } | Midi { .. } | MidiRemove { .. }
+                )
+            })
             .collect();
         assert!(clips.is_empty(), "nothing sent again: {clips:?}");
         let mut fresh = ripple_bridge::SongSync::new();
@@ -203,7 +216,11 @@ fn media_no_longer_played_is_let_go_of() {
     song.apply(&cmd).unwrap();
     let change = ripple_bridge::SongChange::ops(song.take_log());
     sync.sync(&song, &change, &mut rec);
-    let freed: Vec<_> = rec.sent.iter().filter(|m| matches!(m, Free { .. })).collect();
+    let freed: Vec<_> = rec
+        .sent
+        .iter()
+        .filter(|m| matches!(m, Free { .. }))
+        .collect();
     assert_eq!(freed.len(), 1, "{freed:?}");
     // Undone, it is decoded and handed over again.
     song.undo();

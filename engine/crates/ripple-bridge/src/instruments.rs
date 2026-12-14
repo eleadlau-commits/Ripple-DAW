@@ -73,7 +73,14 @@ pub fn targets(lane: usize, devices: &[Value], instrument: &Value, group: bool) 
         };
         let Some(d) = d else { return off };
         let on = d.get("on");
-        if plug || (chain && !truthy(on)) || on == Some(&Value::Bool(false)) {
+        if plug {
+            // (A plug-in plays it: named, so the sync can say it doesn't load it there yet.)
+            return Target {
+                kind: "plugin".into(),
+                ..off
+            };
+        }
+        if (chain && !truthy(on)) || on == Some(&Value::Bool(false)) {
             return off;
         }
         if kind_of(d) == "drumSampler" {
@@ -178,7 +185,9 @@ pub fn wavetable_floats(x: &Value) -> Vec<f64> {
     let mut out = Vec::new();
     for o in arr(x.get("osc")) {
         out.push(b(o.get("on")));
-        for k in ["position", "semis", "cents", "level", "pan", "unison", "detune", "spread"] {
+        for k in [
+            "position", "semis", "cents", "level", "pan", "unison", "detune", "spread",
+        ] {
             out.push(n(o.get(k)));
         }
     }
@@ -283,7 +292,13 @@ pub fn fm_floats(x: &Value) -> Vec<f64> {
     let mut v = vec![g("algorithm")];
     for o in arr(x.get("ops")) {
         let h = |k: &str| n(o.get(k));
-        v.extend([h("ratio"), h("fine"), b(o.get("fixed")), h("freq"), h("level")]);
+        v.extend([
+            h("ratio"),
+            h("fine"),
+            b(o.get("fixed")),
+            h("freq"),
+            h("level"),
+        ]);
         v.extend(adsr(o.get("amp")));
         v.push(h("velocity"));
     }
@@ -516,7 +531,8 @@ impl InstMemory {
         };
         self.chain_lanes.retain(|l, _| !gone(*l));
         self.instruments.retain(|l, _| !gone(*l));
-        self.sampled.retain(|k, _| !sampled_lane(k).is_some_and(gone));
+        self.sampled
+            .retain(|k, _| !sampled_lane(k).is_some_and(gone));
         self.wavetables.retain(|l, _| !gone(*l));
         self.synth2s.retain(|l, _| !gone(*l));
         self.synth3s.retain(|l, _| !gone(*l));
@@ -545,6 +561,9 @@ mod tests {
         let f = settings_of("fm", &Value::Null);
         assert_eq!(fm_floats(&f).len(), ripple_engine::fm::FM_FLOATS);
         let w = settings_of("wavetable", &Value::Null);
-        assert_eq!(wavetable_floats(&w).len(), ripple_engine::wavetable::WAVETABLE_FLOATS);
+        assert_eq!(
+            wavetable_floats(&w).len(),
+            ripple_engine::wavetable::WAVETABLE_FLOATS
+        );
     }
 }

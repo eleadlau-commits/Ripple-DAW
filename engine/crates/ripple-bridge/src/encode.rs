@@ -192,7 +192,11 @@ fn crc8(b: &[u8]) -> u8 {
     for &x in b {
         c ^= x;
         for _ in 0..8 {
-            c = if c & 0x80 != 0 { (c << 1) ^ 0x07 } else { c << 1 };
+            c = if c & 0x80 != 0 {
+                (c << 1) ^ 0x07
+            } else {
+                c << 1
+            };
         }
     }
     c
@@ -203,7 +207,11 @@ fn crc16(b: &[u8]) -> u16 {
     for &x in b {
         c ^= (x as u16) << 8;
         for _ in 0..8 {
-            c = if c & 0x8000 != 0 { (c << 1) ^ 0x8005 } else { c << 1 };
+            c = if c & 0x8000 != 0 {
+                (c << 1) ^ 0x8005
+            } else {
+                c << 1
+            };
         }
     }
     c
@@ -247,7 +255,7 @@ fn rice(sum: u64, count: usize) -> (u32, u64) {
 /// The cheapest partition order and Rice parameters for zigzagged residuals u[order..n).
 fn plan(u: &[u64], n: usize, order: usize) -> (u32, Vec<u32>, u64) {
     let mut max_p = 0;
-    while max_p < 8 && n % (1 << (max_p + 1)) == 0 && n >> (max_p + 1) > order {
+    while max_p < 8 && n.is_multiple_of(1 << (max_p + 1)) && n >> (max_p + 1) > order {
         max_p += 1;
     }
     let size = n >> max_p;
@@ -459,12 +467,17 @@ mod tests {
     #[test]
     fn integers_round_half_up_and_clamp() {
         let mut d = Dither::new(false);
-        assert_eq!(quantise(&[0.0, 1.0, -1.0, 0.5], 16, &mut d), vec![0, 32767, -32768, 16384]);
+        assert_eq!(
+            quantise(&[0.0, 1.0, -1.0, 0.5], 16, &mut d),
+            vec![0, 32767, -32768, 16384]
+        );
     }
 
     #[test]
     fn a_flac_stream_starts_as_flac_does() {
-        let x: Vec<i32> = (0..5000).map(|i| ((i as f64 * 0.01).sin() * 3000.0) as i32).collect();
+        let x: Vec<i32> = (0..5000)
+            .map(|i| ((i as f64 * 0.01).sin() * 3000.0) as i32)
+            .collect();
         let b = flac(&x, &x, 16);
         assert_eq!(&b[..4], b"fLaC");
         // Two frames, the second short: its header says so.
