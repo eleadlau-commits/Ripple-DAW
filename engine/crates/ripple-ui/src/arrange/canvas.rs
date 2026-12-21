@@ -1,0 +1,1462 @@
+//! Drawing the arrangement and reading the pointer over it.
+//!
+//! Laid out as the page: the heads' column (`HEAD_W`) at the left, under its corner; the ruler
+//! (`RULER_H`: the loop strip, the bar numbers, the sections strip) across the top; the lanes
+//! under it; thin scroll bars at the right and bottom. Every part a person can act on is a
+//! widget with an AccessKit name.
+
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, Id, Key, Modifiers, Rect, Response, Role, Sense,
+    Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
+};
+use ripple_song::json::Value;
+use ripple_song::time::loop_of;
+use ripple_song::Song;
+
+use super::clips::{self, ClipFrame, ClipPainter, ClipView};
+use super::grid::GRID_PX;
+use super::layout::TimeView;
+use super::select::{Pick, TimeSel};
+use super::{num, obj, sections_of, Action, Arrange, Drag, Editing, LoopDrag};
+use crate::app::View;
+use crate::bridge::{Transport, RATE};
+use crate::mirror::{Mirror, TrackRow};
+use crate::tokens as t;
+
+/// A head's buttons (mute, solo, arm).
+const BTN: Vec2 = vec2(20.0, 16.0);
+/// The band at a head's foot that drags its height.
+const GRIP: f32 = 4.0;
+/// The tallest a track is drawn.
+const TRACK_H_MAX: f32 = 320.0;
+
+/// Tells AccessKit whether a widget is the selected one.
+fn mark_selected(resp: &Response, selected: bool) {
+    resp.ctx
+        .accesskit_node_builder(resp.id, |b| b.set_selected(selected));
+}
+
+/// The modifiers held for this frame's click: the release's own (a click's modifiers travel with
+/// it), else those held now.
+fn click_modifiers(ui: &Ui) -> Modifiers {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
+fn info(resp: &Response, role: Role, label: &str, value: Option<String>) {
+    resp.widget_info(|| {
+        let mut i = WidgetInfo::labeled(role, true, label);
+        i.current_text_value = value.clone();
+        i
+    });
+}
+
+/// The arrangement in `ui`'s whole space. `enabled`: a dialog is not over it.
+pub fn show(
+    ui: &mut Ui,
+    view: &mut View,
+    mirror: &mut Mirror,
+    painter: &mut dyn ClipPainter,
+    tr: Transport,
+    enabled: bool,
+) -> Vec<Action> {
+    let mut out = Vec::new();
+    let a = &mut view.arrange;
+    a.refresh(mirror);
+    let version = mirror.version;
+    let (tracks, song) = mirror.view();
+    let n = tracks.len();
+
+    // The focused track is always among the selected ones.
+    a.sel.fit(n);
+    if n > 0 {
+        view.selected = view.selected.min(n - 1);
+        if !a.sel.lanes.contains(&view.selected) {
+            a.sel.lanes.clear();
+            a.sel.lanes.insert(view.selected);
+            a.sel.anchor = view.selected;
+        }
+    }
+    a.armed.retain(|l| *l < n);
+    let default_h = view.track_h.clamp(t::TRACK_H_MIN, TRACK_H_MAX);
+    {
+        let heights = &a.heights;
+        a.rows.rebuild(tracks, |l| {
+            heights
+                .get(&l)
+                .copied()
+                .unwrap_or(default_h)
+                .clamp(t::TRACK_H_MIN, TRACK_H_MAX)
+        });
+    }
+
+    // A gesture whose widget went away (scrolled off, a dialog over it) ends with the button.
+    if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+        a.drag = None;
+    }
+
+    // ---- Layout ----
+    let full = ui.max_rect();
+    let left = full.min.x;
+    let head_r = left + t::HEAD_W.min(full.width() * 0.5);
+    let right = full.max.x - t::SCROLLBAR;
+    let ruler = Rect::from_min_max(
+        pos2(head_r, full.min.y),
+        pos2(right, full.min.y + t::RULER_H),
+    );
+    let lanes = Rect::from_min_max(
+        pos2(head_r, ruler.max.y),
+        pos2(right, (full.max.y - t::SCROLLBAR).max(ruler.max.y + 1.0)),
+    );
+    let heads = Rect::from_min_max(pos2(left, lanes.min.y), pos2(head_r, lanes.max.y));
+    let corner = Rect::from_min_max(full.min, pos2(head_r, ruler.max.y));
+    a.width = lanes.width();
+    a.height = lanes.height();
+    a.lanes = lanes;
+    let w = lanes.width() as f64;
+
+    // ---- Vertical scroll: a scroll asked for, the focused track revealed ----
+    let total = a.rows.total();
+    let max_y = (total - lanes.height() + 24.0).max(0.0);
+    if let Some(y) = view.scroll_to.take() {
+        view.scroll_y = y;
+    }
+    if std::mem::take(&mut view.reveal_selected) {
+        if let Some(r) = a.rows.row(view.selected) {
+            let (top, bottom) = a.rows.span(r);
+            if top < view.scroll_y {
+                view.scroll_y = top;
+            } else if bottom > view.scroll_y + lanes.height() {
+                view.scroll_y = bottom - lanes.height();
+            }
+        }
+    }
+
+    // ---- Following the playhead ----
+    if tr.playing && !a.was_playing {
+        a.follow_paused = false;
+    }
+    a.was_playing = tr.playing;
+    if tr.playing && a.follow && !a.follow_paused && a.drag.is_none() {
+        a.time.follow(tr.position / RATE, w);
+    }
+
+    // ---- Wheel, trackpad, pinch ----
+    let hover = ui.input(|i| i.pointer.hover_pos());
+    if enabled {
+        if let Some(p) = hover.filter(|p| full.contains(*p)) {
+            let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+            if zoom != 1.0 && p.x >= head_r {
+                a.time.zoom(zoom as f64, (p.x - lanes.min.x) as f64);
+            }
+            if scroll.x != 0.0 && p.x >= head_r {
+                a.time.scroll_by(-scroll.x as f64);
+                if tr.playing {
+                    a.follow_paused = true;
+                }
+            }
+            if scroll.y != 0.0 && p.y >= lanes.min.y {
+                view.scroll_y -= scroll.y;
+            }
+        }
+    }
+    view.scroll_y = view.scroll_y.clamp(0.0, max_y);
+    let scroll_y = view.scroll_y;
+
+    // ---- Keys only the canvas has: Shift+Up/Down extend the track selection ----
+    if enabled && !a.typing() {
+        let (up, down) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::SHIFT, Key::ArrowUp),
+                i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
+            )
+        });
+        if let Some(r) = a.rows.row(view.selected).filter(|_| up || down) {
+            let next = if up {
+                r.saturating_sub(1)
+            } else {
+                (r + 1).min(a.rows.len() - 1)
+            };
+            let lane = a.rows.lanes[next];
+            let shown = a.rows.lanes.clone();
+            a.sel.lanes.clear();
+            let anchor = a.sel.anchor;
+            a.sel.pick(lane, Pick::Run, &shown);
+            a.sel.anchor = anchor;
+            view.selected = lane;
+            view.reveal_selected = true;
+        }
+    }
+
+    let free = ui.input(|i| i.modifiers.alt);
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let time_at = |a: &Arrange, x: f32| a.time.time((x - lanes.min.x) as f64);
+
+    // ---- The lanes: a click moves the playhead and picks the track, a drag selects time ----
+    let lanes_resp = ui.interact(lanes, Id::unique("arrange-lanes"), Sense::click_and_drag());
+    info(
+        &lanes_resp,
+        Role::Canvas,
+        "Arrangement",
+        Some(describe_sel(a, song)),
+    );
+    let row_at = |a: &Arrange, y: f32| a.rows.at(y - lanes.min.y + scroll_y);
+    if enabled {
+        if lanes_resp.drag_started() {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                let row = row_at(a, p.y).unwrap_or(a.rows.len().saturating_sub(1));
+                let t0 = a.snap(time_at(a, p.x), free);
+                a.drag = Some(Drag::Time { t0, row0: row });
+            }
+        }
+        if let (Some(Drag::Time { t0, row0 }), Some(p)) = (a.drag.clone(), pointer) {
+            if lanes_resp.dragged() && !a.rows.is_empty() {
+                let t1 = a.snap(time_at(a, p.x), free);
+                let row1 = row_at(a, p.y.clamp(lanes.min.y, lanes.max.y - 1.0))
+                    .unwrap_or(a.rows.len() - 1);
+                let (r0, r1) = (row0.min(row1), row0.max(row1));
+                let lanes_in = a.rows.lanes_between(r0, r1);
+                a.sel.time = Some(TimeSel {
+                    start: t0.min(t1),
+                    end: t0.max(t1),
+                    first: a.rows.lanes[r0],
+                    last: a.rows.lanes[r1],
+                });
+                a.sel.lanes = lanes_in.into_iter().collect();
+                a.sel.anchor = a.rows.lanes[row0];
+                view.selected = a.rows.lanes[row0];
+            }
+        }
+        if lanes_resp.drag_stopped() {
+            a.drag = None;
+        }
+        if lanes_resp.clicked() {
+            if let Some(p) = lanes_resp.interact_pointer_pos() {
+                let mods = click_modifiers(ui);
+                let t1 = a.snap(time_at(a, p.x), free);
+                match (mods.shift, a.sel.time) {
+                    // Shift extends the time selection to here.
+                    (true, Some(s)) => {
+                        let lane = row_at(a, p.y).map(|r| a.rows.lanes[r]).unwrap_or(s.last);
+                        a.sel.time = Some(TimeSel {
+                            start: s.start.min(t1),
+                            end: s.end.max(t1),
+                            first: s.first.min(lane),
+                            last: s.last.max(lane),
+                        });
+                    }
+                    _ => {
+                        a.sel.time = None;
+                        if let Some(r) = row_at(a, p.y) {
+                            let how = if mods.command {
+                                Pick::Toggle
+                            } else if mods.shift {
+                                Pick::Run
+                            } else {
+                                Pick::Only
+                            };
+                            let lane = a.rows.lanes[r];
+                            a.pick(&mut view.selected, lane, how);
+                        }
+                        out.push(Action::Seek(t1));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Drawing the lanes ----
+    let p = ui.painter_at(lanes);
+    p.rect_filled(lanes, CornerRadius::ZERO, t::BG);
+    let vis = a.rows.visible(scroll_y, scroll_y + lanes.height());
+    let row_rect = |a: &Arrange, r: usize| {
+        let (top, bottom) = a.rows.span(r);
+        Rect::from_min_max(
+            pos2(lanes.min.x, lanes.min.y + top - scroll_y),
+            pos2(lanes.max.x, lanes.min.y + bottom - scroll_y),
+        )
+    };
+    for r in vis.clone() {
+        let lane = a.rows.lanes[r];
+        let tr_ = &tracks[lane];
+        let rr = row_rect(a, r);
+        let fill = if a.sel.lanes.contains(&lane) {
+            t::LANE_SEL
+        } else if tr_.group {
+            t::LANE_GROUP
+        } else if r % 2 == 0 {
+            t::LANE
+        } else {
+            t::LANE_ALT
+        };
+        p.rect_filled(rr, CornerRadius::ZERO, fill);
+        if a.armed.contains(&lane) {
+            p.rect_filled(rr, CornerRadius::ZERO, t::ARMED_LANE);
+        }
+        p.hline(rr.x_range(), rr.max.y - 0.5, Stroke::new(1.0, t::LANE_SEP));
+    }
+    let rows_bottom = (lanes.min.y + a.rows.total() - scroll_y).min(lanes.max.y);
+    let (t0, t1) = (a.time.time(0.0), a.time.time(w));
+    // The grid.
+    let meter = a.meter.clone().expect("refreshed");
+    let mut lines = std::mem::take(&mut a.lines);
+    meter.lines_into(t0, t1, a.time.pps, GRID_PX, &mut lines);
+    for l in &lines {
+        let x = lanes.min.x + a.time.x(l.t) as f32;
+        p.vline(
+            x.round() + 0.5,
+            lanes.min.y..=rows_bottom,
+            Stroke::new(1.0, if l.bar { t::GRID_BAR } else { t::GRID_BEAT }),
+        );
+    }
+    // The loop's span.
+    let room = song.room();
+    let lp = room.as_obj().map(loop_of).unwrap_or_default();
+    let (ls, le, lon) = match &a.drag {
+        Some(Drag::Loop { start, end, .. }) => (*start, *end, true),
+        _ => (
+            num(lp.get("start")),
+            num(lp.get("end")),
+            ripple_song::js::truthy(lp.get("on")),
+        ),
+    };
+    let time = a.time;
+    let xs = |t: f64| lanes.min.x + time.x(t) as f32;
+    if lon && le > ls {
+        p.rect_filled(
+            Rect::from_x_y_ranges(xs(ls)..=xs(le), lanes.min.y..=rows_bottom),
+            CornerRadius::ZERO,
+            t::LOOP_LANE,
+        );
+    }
+    // The time selection over its tracks.
+    if let Some(s) = a.sel.time.filter(TimeSel::is_range) {
+        for r in vis.clone() {
+            if s.covers(a.rows.lanes[r]) {
+                let rr = row_rect(a, r);
+                p.rect_filled(
+                    Rect::from_x_y_ranges(
+                        xs(s.start)..=xs(s.end).max(xs(s.start) + 1.0),
+                        rr.y_range(),
+                    ),
+                    CornerRadius::ZERO,
+                    t::RANGE,
+                );
+            }
+        }
+    }
+    // The clips: each row's, and on a folded group's row its hidden tracks' too.
+    let index = a.index.as_ref().expect("refreshed");
+    painter.begin(ui.ctx(), song, version);
+    for r in vis.clone() {
+        let lane = a.rows.lanes[r];
+        let rr = row_rect(a, r);
+        let area = rr.intersect(lanes);
+        if area.height() <= 0.0 {
+            continue;
+        }
+        let rp = p.with_clip_rect(area);
+        let mut l = lane;
+        loop {
+            let folded = l != lane;
+            let tr_ = &tracks[l];
+            for e in index.in_window(l, t0, t1) {
+                let rect = Rect::from_min_max(
+                    pos2(xs(e.at), rr.min.y),
+                    pos2(xs(e.at + e.len), rr.max.y - 1.0),
+                );
+                let cv = ClipView {
+                    id: &e.id,
+                    kind: e.kind,
+                    lane: l,
+                    at: e.at,
+                    len: e.len,
+                    offset: e.offset,
+                    name: &e.name,
+                    color: tr_.color,
+                    muted: tr_.mute,
+                    frozen: tr_.frozen,
+                    folded,
+                    source: clips::source(song, e.src),
+                };
+                let frame = ClipFrame {
+                    rect,
+                    clip: area,
+                    pps: a.time.pps,
+                    song,
+                };
+                painter.paint(&rp, &cv, &frame);
+            }
+            l += 1;
+            if !(tracks[lane].folded
+                && l < n
+                && tracks[l].hidden
+                && a.rows.row_of.get(l) == Some(&r))
+            {
+                break;
+            }
+        }
+    }
+    // The time selection's edges over the clips.
+    if let Some(s) = a.sel.time {
+        for r in vis.clone() {
+            if s.covers(a.rows.lanes[r]) {
+                let rr = row_rect(a, r);
+                for x in [xs(s.start), xs(s.end)] {
+                    p.vline(
+                        x,
+                        rr.y_range(),
+                        Stroke::new(1.0, t::TEXT.gamma_multiply(0.6)),
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- The ruler ----
+    ruler_ui(
+        ui,
+        a,
+        &meter,
+        &lines,
+        song,
+        ruler,
+        lanes,
+        (ls, le, lon),
+        enabled,
+        free,
+        &mut out,
+    );
+    a.lines = lines;
+
+    // ---- The playhead, over lanes and ruler ----
+    let px = xs(tr.position / RATE);
+    if (lanes.min.x..=lanes.max.x).contains(&px) {
+        let pp = ui.painter_at(Rect::from_min_max(ruler.min, lanes.max));
+        pp.vline(
+            px,
+            ruler.min.y + t::LOOP_H..=rows_bottom.max(lanes.min.y),
+            Stroke::new(1.0, t::ACCENT),
+        );
+        pp.add(Shape::convex_polygon(
+            vec![
+                pos2(px - 5.0, ruler.min.y + t::LOOP_H),
+                pos2(px + 5.0, ruler.min.y + t::LOOP_H),
+                pos2(px, ruler.min.y + t::LOOP_H + 6.0),
+            ],
+            t::ACCENT,
+            Stroke::NONE,
+        ));
+    }
+
+    // ---- The heads ----
+    let hp = ui.painter_at(heads);
+    hp.rect_filled(heads, CornerRadius::ZERO, t::PANEL);
+    for r in vis {
+        let lane = a.rows.lanes[r];
+        let (top, bottom) = a.rows.span(r);
+        let rr = Rect::from_min_max(
+            pos2(heads.min.x, heads.min.y + top - scroll_y),
+            pos2(heads.max.x, heads.min.y + bottom - scroll_y),
+        );
+        head_ui(
+            ui,
+            a,
+            &mut view.selected,
+            &tracks[lane],
+            rr,
+            heads,
+            enabled,
+            &mut out,
+        );
+    }
+    hp.vline(
+        heads.max.x - 0.5,
+        heads.y_range(),
+        Stroke::new(1.0, t::LINE),
+    );
+
+    // ---- The corner: Follow ----
+    corner_ui(ui, a, corner);
+
+    // ---- Scroll bars ----
+    scrollbars(ui, a, &mut view.scroll_y, lanes, full, enabled);
+
+    // ---- Names being typed, the colour menu ----
+    editing_ui(ui, a, song, tracks, lanes, heads, scroll_y, &mut out);
+    colours_ui(ui, a, heads, scroll_y, &mut out);
+    out
+}
+
+/// The Arrangement canvas's value for AccessKit: the time selection, if any.
+fn describe_sel(a: &Arrange, _song: &Song) -> String {
+    match (a.sel.time, &a.meter) {
+        (Some(s), Some(m)) if s.is_range() => format!(
+            "time {} to {}, tracks {} to {}",
+            m.position(s.start),
+            m.position(s.end),
+            s.first + 1,
+            s.last + 1
+        ),
+        _ => "no time selection".into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ruler_ui(
+    ui: &mut Ui,
+    a: &mut Arrange,
+    meter: &super::grid::Meter,
+    lines: &[super::grid::Line],
+    song: &Song,
+    ruler: Rect,
+    lanes: Rect,
+    (ls, le, lon): (f64, f64, bool),
+    enabled: bool,
+    free: bool,
+    out: &mut Vec<Action>,
+) {
+    let x0 = lanes.min.x;
+    let xs = |a: &Arrange, t: f64| x0 + a.time.x(t) as f32;
+    let time_at = |a: &Arrange, x: f32| a.time.time((x - x0) as f64);
+    let strip = Rect::from_min_max(ruler.min, pos2(ruler.max.x, ruler.min.y + t::LOOP_H));
+    let bars = Rect::from_min_max(
+        pos2(ruler.min.x, strip.max.y),
+        pos2(ruler.max.x, ruler.min.y + t::SECTION_Y),
+    );
+    let secs_r = Rect::from_min_max(pos2(ruler.min.x, bars.max.y), ruler.max);
+
+    // The loop strip: drag a new brace, its body to move it, an end to resize; click it to
+    // switch it on or off.
+    let lr = ui.interact(strip, Id::unique("arrange-loop"), Sense::click_and_drag());
+    info(
+        &lr,
+        Role::Button,
+        "Loop brace",
+        Some(if le > ls {
+            format!(
+                "{} to {}, {}",
+                meter.position(ls),
+                meter.position(le),
+                if lon { "on" } else { "off" }
+            )
+        } else {
+            "none".into()
+        }),
+    );
+    if enabled {
+        if lr.drag_started() {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                let (bx0, bx1) = (xs(a, ls), xs(a, le));
+                let t = time_at(a, p.x);
+                let how = if le > ls && (p.x - bx0).abs() <= 5.0 {
+                    LoopDrag::Start
+                } else if le > ls && (p.x - bx1).abs() <= 5.0 {
+                    LoopDrag::End
+                } else if le > ls && p.x > bx0 && p.x < bx1 {
+                    LoopDrag::Move(t - ls)
+                } else {
+                    LoopDrag::New(a.snap(t, free))
+                };
+                a.drag = Some(Drag::Loop {
+                    how,
+                    start: ls,
+                    end: le,
+                });
+            }
+        }
+        if let (Some(Drag::Loop { how, .. }), Some(p), true) = (
+            a.drag.clone(),
+            ui.input(|i| i.pointer.interact_pos()),
+            lr.dragged(),
+        ) {
+            let t = time_at(a, p.x);
+            let (s, e) = match how {
+                LoopDrag::New(at) => {
+                    let b = a.snap(t, free);
+                    (at.min(b), at.max(b))
+                }
+                LoopDrag::Move(grab) => {
+                    let len = le - ls;
+                    let s = a.snap(t - grab, free);
+                    (s, s + len)
+                }
+                LoopDrag::Start => (a.snap(t, free).min(le), le),
+                LoopDrag::End => (ls, a.snap(t, free).max(ls)),
+            };
+            a.drag = Some(Drag::Loop {
+                how,
+                start: s,
+                end: e,
+            });
+        }
+        if lr.drag_stopped() {
+            if let Some(Drag::Loop { start, end, .. }) = a.drag.take() {
+                if end > start {
+                    out.push(Action::Apply(obj(&[
+                        ("cmd", "setLoop".into()),
+                        (
+                            "changes",
+                            obj(&[
+                                ("start", Value::Num(start)),
+                                ("end", Value::Num(end)),
+                                ("on", Value::Bool(true)),
+                            ]),
+                        ),
+                        ("label", "Set loop".into()),
+                    ])));
+                }
+            }
+        }
+        if lr.clicked() {
+            if let Some(p) = lr.interact_pointer_pos() {
+                let t = time_at(a, p.x);
+                if le > ls && t >= ls && t <= le {
+                    out.push(Action::Apply(obj(&[
+                        ("cmd", "setLoop".into()),
+                        ("changes", obj(&[("on", Value::Bool(!lon))])),
+                        ("label", if lon { "Loop off" } else { "Loop on" }.into()),
+                    ])));
+                }
+            }
+        }
+    }
+
+    // The bar numbers: a click moves the playhead; a drag down zooms in round where it
+    // started, sideways scrolls.
+    let br = ui.interact(bars, Id::unique("arrange-ruler"), Sense::click_and_drag());
+    info(
+        &br,
+        Role::Slider,
+        "Ruler",
+        Some(format!("{:.1} points a second", a.time.pps)),
+    );
+    if enabled {
+        if br.drag_started() {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                a.drag = Some(Drag::Ruler {
+                    x: (p.x - x0) as f64,
+                    view: a.time,
+                });
+            }
+        }
+        if let (Some(Drag::Ruler { x, view }), Some(p), Some(o), true) = (
+            a.drag.clone(),
+            ui.input(|i| i.pointer.interact_pos()),
+            ui.input(|i| i.pointer.press_origin()),
+            br.dragged(),
+        ) {
+            let d = p - o;
+            let mut v: TimeView = view;
+            v.zoom((d.y as f64 * 0.01).exp(), x);
+            v.scroll_by(-d.x as f64);
+            a.time = v;
+        }
+        if br.drag_stopped() {
+            a.drag = None;
+        }
+        if br.clicked() {
+            if let Some(p) = br.interact_pointer_pos() {
+                out.push(Action::Seek(a.snap(time_at(a, p.x), free)));
+            }
+        }
+    }
+
+    // Sections: a band each from its mark to the next. Click one to go there, drag it to move
+    // it, double-click to name it; double-click the empty strip to add one.
+    let sections = sections_of(song.room());
+    let sr = ui.interact(secs_r, Id::unique("arrange-sections"), Sense::click());
+    info(
+        &sr,
+        Role::Group,
+        "Sections",
+        Some(format!("{} sections", sections.len())),
+    );
+    if enabled && sr.double_clicked() {
+        if let Some(p) = sr.interact_pointer_pos() {
+            let t = a.snap(time_at(a, p.x), free);
+            a.name_next_section = true;
+            out.push(Action::Apply(obj(&[
+                ("cmd", "addSection".into()),
+                ("t", Value::Num(t)),
+                ("name", "Section".into()),
+                ("label", "Add section".into()),
+            ])));
+        }
+    }
+
+    // Drawing.
+    let p = ui.painter_at(ruler);
+    p.rect_filled(ruler, CornerRadius::ZERO, t::RULER);
+    p.hline(
+        ruler.x_range(),
+        ruler.max.y - 0.5,
+        Stroke::new(1.0, t::RULER_LINE),
+    );
+    p.hline(
+        ruler.x_range(),
+        secs_r.min.y + 0.5,
+        Stroke::new(1.0, t::RULER_LINE),
+    );
+    if le > ls {
+        p.rect_filled(
+            Rect::from_x_y_ranges(xs(a, ls)..=xs(a, le), strip.min.y + 2.0..=strip.max.y - 2.0),
+            CornerRadius::same(2),
+            if lon { t::LOOP } else { t::LOOP_OFF },
+        );
+    }
+    if let Some(s) = a.sel.time.filter(TimeSel::is_range) {
+        p.rect_filled(
+            Rect::from_x_y_ranges(xs(a, s.start)..=xs(a, s.end), bars.y_range()),
+            CornerRadius::ZERO,
+            t::RANGE_RULER,
+        );
+    }
+    let sigs = meter.sig_changes();
+    let mut last_x = f32::NEG_INFINITY;
+    for l in lines.iter().filter(|l| l.bar) {
+        let x = xs(a, l.t).round();
+        p.vline(
+            x + 0.5,
+            bars.max.y - 10.0..=bars.max.y,
+            Stroke::new(1.0, t::RULER_LINE),
+        );
+        if x - last_x >= 36.0 {
+            let sig = sigs.iter().find(|s| (s.0 - l.t).abs() < 1e-6);
+            let label = match sig {
+                Some((_, up, down)) => format!("{}  {}/{}", l.n, up, down),
+                None => l.n.to_string(),
+            };
+            p.text(
+                pos2(x + 4.0, bars.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                t::small(),
+                t::MUTED,
+            );
+            last_x = x;
+        }
+    }
+
+    // The sections' bands (widgets: a person can act on each).
+    let dragged_to = |id: &Value, at: f64, a: &Arrange| match &a.drag {
+        Some(Drag::Section { id: d, t, .. }) if d == id => *t,
+        _ => at,
+    };
+    for (i, (id, at, name)) in sections.iter().enumerate() {
+        let at = dragged_to(id, *at, a);
+        let next = sections
+            .get(i + 1)
+            .map_or(f64::INFINITY, |s| dragged_to(&s.0, s.1, a));
+        let bx0 = xs(a, at);
+        let bx1 = if next.is_finite() {
+            xs(a, next)
+        } else {
+            ruler.max.x
+        };
+        if bx1 < ruler.min.x || bx0 > ruler.max.x {
+            continue;
+        }
+        let band = Rect::from_min_max(
+            pos2(bx0.max(ruler.min.x), secs_r.min.y + 1.0),
+            pos2(bx1.min(ruler.max.x), secs_r.max.y - 1.0),
+        );
+        if band.width() < 1.0 {
+            continue;
+        }
+        let key = id.to_json();
+        let r = ui.interact(
+            band,
+            Id::unique(("arrange-section", &key)),
+            Sense::click_and_drag(),
+        );
+        info(
+            &r,
+            Role::Button,
+            &format!("Section {name}"),
+            Some(meter.position(at)),
+        );
+        p.rect_filled(
+            band,
+            CornerRadius::ZERO,
+            if i % 2 == 1 {
+                t::SECTION_ALT
+            } else {
+                t::SECTION
+            },
+        );
+        if bx0 >= ruler.min.x {
+            p.rect_filled(
+                Rect::from_min_size(pos2(bx0, band.min.y), vec2(2.0, band.height())),
+                CornerRadius::ZERO,
+                t::SECTION_MARK,
+            );
+        }
+        if band.width() >= 16.0 {
+            p.with_clip_rect(band.shrink2(vec2(2.0, 0.0))).text(
+                pos2(band.min.x + 6.0, band.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                t::small(),
+                t::SECTION_TEXT,
+            );
+        }
+        if !enabled {
+            continue;
+        }
+        if r.drag_started() {
+            a.drag = Some(Drag::Section {
+                id: id.clone(),
+                from: at,
+                t: at,
+            });
+        }
+        if r.dragged() {
+            if let (Some(Drag::Section { id: d, from, .. }), Some(p), Some(o)) = (
+                a.drag.clone(),
+                ui.input(|i| i.pointer.interact_pos()),
+                ui.input(|i| i.pointer.press_origin()),
+            ) {
+                let t = a.snap(from + ((p.x - o.x) as f64) / a.time.pps, free);
+                a.drag = Some(Drag::Section { id: d, from, t });
+            }
+        }
+        if r.drag_stopped() {
+            if let Some(Drag::Section { id, from, t }) = a.drag.take() {
+                if t != from {
+                    out.push(Action::Apply(obj(&[
+                        ("cmd", "moveSection".into()),
+                        ("id", id),
+                        ("t", Value::Num(t)),
+                        ("label", "Move section".into()),
+                    ])));
+                }
+            }
+        }
+        if r.clicked() {
+            out.push(Action::Seek(at));
+        }
+        if r.double_clicked() {
+            a.editing = Some(Editing::Section {
+                id: id.clone(),
+                text: name.clone(),
+            });
+            a.focus_edit = true;
+        }
+        r.context_menu(|ui| {
+            if ui.button("Rename").clicked() {
+                a.editing = Some(Editing::Section {
+                    id: id.clone(),
+                    text: name.clone(),
+                });
+                a.focus_edit = true;
+                ui.close();
+            }
+            if ui.button("Delete").clicked() {
+                out.push(Action::Apply(obj(&[
+                    ("cmd", "renameSection".into()),
+                    ("id", id.clone()),
+                    ("name", "".into()),
+                    ("label", "Delete section".into()),
+                ])));
+                ui.close();
+            }
+        });
+    }
+}
+
+/// One track's head: its colour strip (click: the colour menu), its name (double-click:
+/// rename), a group's fold arrow, mute, solo and arm, and its foot (drag: its height).
+#[allow(clippy::too_many_arguments)]
+fn head_ui(
+    ui: &mut Ui,
+    a: &mut Arrange,
+    selected: &mut usize,
+    tr: &TrackRow,
+    rect: Rect,
+    heads: Rect,
+    enabled: bool,
+    out: &mut Vec<Action>,
+) {
+    let lane = tr.lane;
+    let is_sel = a.sel.lanes.contains(&lane);
+    let armed = a.armed.contains(&lane);
+    let resp = ui.interact(
+        rect.intersect(heads),
+        Id::unique(("arrange-head", lane)),
+        Sense::click(),
+    );
+    let mut label = tr.name.clone();
+    if tr.group {
+        label.push_str(if tr.folded {
+            ", group, folded"
+        } else {
+            ", group"
+        });
+    }
+    if tr.mute {
+        label.push_str(", muted");
+    }
+    if tr.solo {
+        label.push_str(", soloed");
+    }
+    if armed {
+        label.push_str(", armed");
+    }
+    resp.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &label));
+    mark_selected(&resp, is_sel);
+    if enabled && resp.clicked() {
+        let mods = click_modifiers(ui);
+        let how = if mods.command {
+            Pick::Toggle
+        } else if mods.shift {
+            Pick::Run
+        } else {
+            Pick::Only
+        };
+        a.pick(selected, lane, how);
+    }
+    if enabled && resp.double_clicked() {
+        a.editing = Some(Editing::Track {
+            lane,
+            text: tr.name.clone(),
+        });
+        a.focus_edit = true;
+    }
+
+    // Drawing.
+    let p = ui.painter_at(heads);
+    let h = rect.height();
+    p.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        if is_sel { t::SELECTED } else { t::PANEL },
+    );
+    p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, t::LINE));
+    let indent = tr.depth as f32 * t::INDENT;
+    let strip = Rect::from_min_size(
+        pos2(rect.min.x + indent, rect.min.y),
+        vec2(t::STRIP_W, h - 1.0),
+    );
+    p.rect_filled(strip, CornerRadius::ZERO, tr.color);
+    if is_sel {
+        p.vline(
+            rect.max.x - 1.0,
+            rect.y_range(),
+            Stroke::new(2.0, t::ACCENT),
+        );
+    }
+    let top = rect.min.y + 14.0f32.min(h / 2.0);
+    let mut x = rect.min.x + indent + t::STRIP_W + 8.0;
+
+    // The buttons sit under the row for AccessKit.
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .id_salt(("arrange-head-ui", lane))
+            .accessibility_parent(resp.id),
+    );
+    let c = &mut child;
+    // The colour strip: its menu.
+    let sr = c.interact(
+        strip.expand2(vec2(3.0, 0.0)).intersect(heads),
+        Id::unique(("arrange-colour", lane)),
+        Sense::click(),
+    );
+    info(&sr, Role::Button, "Colour", None);
+    if enabled && sr.clicked() {
+        a.colours = if a.colours == Some(lane) {
+            None
+        } else {
+            Some(lane)
+        };
+        a.colours_opened = true;
+    }
+    if tr.group {
+        let cr = Rect::from_center_size(pos2(x + 5.0, top), vec2(16.0, 16.0));
+        let fr = c.interact(
+            cr.intersect(heads),
+            Id::unique(("arrange-fold", lane)),
+            Sense::click(),
+        );
+        let name = if tr.folded { "Unfold" } else { "Fold" };
+        info(&fr, Role::Button, name, None);
+        let col = if fr.hovered() { t::TEXT } else { t::MUTED };
+        let cc = cr.center();
+        let pts = if tr.folded {
+            vec![
+                pos2(cc.x - 3.0, cc.y - 5.0),
+                pos2(cc.x + 3.0, cc.y),
+                pos2(cc.x - 3.0, cc.y + 5.0),
+            ]
+        } else {
+            vec![
+                pos2(cc.x - 5.0, cc.y - 3.0),
+                pos2(cc.x + 5.0, cc.y - 3.0),
+                pos2(cc.x, cc.y + 3.0),
+            ]
+        };
+        p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+        if enabled && fr.clicked() {
+            out.push(Action::Apply(obj(&[
+                ("cmd", "setTrack".into()),
+                ("lane", Value::Num(lane as f64)),
+                ("changes", obj(&[("folded", Value::Bool(!tr.folded))])),
+                (
+                    "label",
+                    if tr.folded {
+                        "Unfold group"
+                    } else {
+                        "Fold group"
+                    }
+                    .into(),
+                ),
+            ])));
+        }
+        x += 14.0;
+    }
+    // Mute, solo, arm at the right.
+    let mut bx = rect.max.x - 8.0 - BTN.x;
+    let buttons: [(&str, bool, Color32, &str); 3] = [
+        ("Arm", armed, t::RECORD, "●"),
+        ("Solo", tr.solo, t::SOLO, "S"),
+        ("Mute", tr.mute, t::MUTE, "M"),
+    ];
+    for (name, on, col, glyph) in buttons {
+        if name == "Arm" && tr.group {
+            bx -= BTN.x + 4.0;
+            continue;
+        }
+        let br = Rect::from_center_size(pos2(bx + BTN.x / 2.0, top), BTN);
+        let r = c.interact(
+            br.intersect(heads),
+            Id::unique(("arrange-btn", name, lane)),
+            Sense::click(),
+        );
+        r.widget_info(|| {
+            let mut i = WidgetInfo::labeled(Role::Button, true, name);
+            i.selected = Some(on);
+            i
+        });
+        let (fill, stroke, fg) = if on {
+            (col, col, t::ON_ACCENT)
+        } else if r.hovered() {
+            (t::PANEL_2, t::LINE_HOVER, t::TEXT)
+        } else {
+            (t::PANEL_2, t::LINE, t::MUTED)
+        };
+        p.rect(
+            br,
+            CornerRadius::same(t::RADIUS_CHIP),
+            fill,
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        if name == "Arm" {
+            p.circle_filled(br.center(), 4.0, if on { t::ON_ACCENT } else { fg });
+        } else {
+            p.text(br.center(), Align2::CENTER_CENTER, glyph, t::small(), fg);
+        }
+        if enabled && r.clicked() {
+            match name {
+                "Arm" => {
+                    if on {
+                        a.armed.remove(&lane);
+                    } else {
+                        a.armed.insert(lane);
+                    }
+                    out.push(Action::Arm(lane, !on));
+                }
+                _ => {
+                    let key = if name == "Mute" { "mute" } else { "solo" };
+                    let label = match (name, on) {
+                        ("Mute", false) => "Mute",
+                        ("Mute", true) => "Unmute",
+                        (_, false) => "Solo",
+                        _ => "Unsolo",
+                    };
+                    out.push(Action::Apply(obj(&[
+                        ("cmd", "setTrack".into()),
+                        ("lane", Value::Num(lane as f64)),
+                        ("changes", obj(&[(key, Value::Bool(!on))])),
+                        ("label", label.into()),
+                    ])));
+                }
+            }
+        }
+        bx -= BTN.x + 4.0;
+    }
+    // The name.
+    let name_rect =
+        Rect::from_min_max(pos2(x, rect.min.y), pos2(bx + BTN.x, rect.max.y)).intersect(heads);
+    p.with_clip_rect(name_rect).text(
+        pos2(x, top),
+        Align2::LEFT_CENTER,
+        &tr.name,
+        t::body(),
+        if tr.group {
+            t::TEXT
+        } else {
+            t::TEXT.gamma_multiply(0.92)
+        },
+    );
+    // The foot: drag the height; double-click: back to the rest's.
+    let foot = Rect::from_min_max(pos2(rect.min.x, rect.max.y - GRIP), rect.max).intersect(heads);
+    if foot.height() > 0.0 {
+        let fr = c.interact(
+            foot,
+            Id::unique(("arrange-height", lane)),
+            Sense::click_and_drag(),
+        );
+        info(&fr, Role::Splitter, "Height", Some(format!("{:.0}", h)));
+        if fr.hovered() || fr.dragged() {
+            c.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if enabled {
+            if fr.drag_started() {
+                a.drag = Some(Drag::Height { lane, h0: h });
+            }
+            if let (Some(Drag::Height { lane: l, h0 }), true) = (a.drag.clone(), fr.dragged()) {
+                if l == lane {
+                    let dy = c.input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .zip(i.pointer.press_origin())
+                            .map_or(0.0, |(p, o)| p.y - o.y)
+                    });
+                    a.heights
+                        .insert(lane, (h0 + dy).clamp(t::TRACK_H_MIN, TRACK_H_MAX));
+                }
+            }
+            if fr.drag_stopped() {
+                a.drag = None;
+            }
+            if fr.double_clicked() {
+                a.heights.remove(&lane);
+            }
+        }
+    }
+}
+
+/// The corner over the heads: Follow (page along with the playhead).
+fn corner_ui(ui: &mut Ui, a: &mut Arrange, corner: Rect) {
+    let p = ui.painter_at(corner);
+    p.rect_filled(corner, CornerRadius::ZERO, t::PANEL);
+    p.hline(
+        corner.x_range(),
+        corner.max.y - 0.5,
+        Stroke::new(1.0, t::RULER_LINE),
+    );
+    p.vline(
+        corner.max.x - 0.5,
+        corner.y_range(),
+        Stroke::new(1.0, t::LINE),
+    );
+    let br = Rect::from_min_size(corner.min + vec2(t::PAD, 12.0), vec2(64.0, 24.0));
+    let r = ui.interact(br, Id::unique("arrange-follow"), Sense::click());
+    r.widget_info(|| {
+        let mut i = WidgetInfo::labeled(Role::Button, true, "Follow");
+        i.selected = Some(a.follow);
+        i
+    });
+    let r = r.on_hover_text("Follow: page along with the playhead while playing");
+    let (fill, fg) = if a.follow {
+        (t::ACCENT, t::ON_ACCENT)
+    } else if r.hovered() {
+        (t::PANEL_2, t::TEXT)
+    } else {
+        (t::PANEL_2, t::MUTED)
+    };
+    p.rect(
+        br,
+        CornerRadius::same(t::RADIUS_FIELD),
+        fill,
+        Stroke::new(1.0, if a.follow { t::ACCENT } else { t::LINE }),
+        StrokeKind::Inside,
+    );
+    p.text(br.center(), Align2::CENTER_CENTER, "Follow", t::small(), fg);
+    if r.clicked() {
+        a.follow = !a.follow;
+        a.follow_paused = false;
+    }
+}
+
+/// The scroll bars: sideways under the lanes, down beside them.
+fn scrollbars(
+    ui: &mut Ui,
+    a: &mut Arrange,
+    scroll_y: &mut f32,
+    lanes: Rect,
+    full: Rect,
+    enabled: bool,
+) {
+    let p = ui.painter_at(full);
+    // Sideways: the song (and a screen past it) against what shows.
+    let shown = a.width as f64 / a.time.pps;
+    let end = a.index.as_ref().map_or(0.0, |i| i.end);
+    let total = (end * 1.1).max(a.time.scroll_x + shown).max(shown);
+    let track = Rect::from_min_max(
+        pos2(lanes.min.x, lanes.max.y),
+        pos2(lanes.max.x, full.max.y),
+    );
+    p.rect_filled(track, CornerRadius::ZERO, t::PANEL);
+    let tx0 = track.min.x + (a.time.scroll_x / total) as f32 * track.width();
+    let tx1 = track.min.x + ((a.time.scroll_x + shown) / total) as f32 * track.width();
+    let thumb = Rect::from_min_max(
+        pos2(tx0, track.min.y + 2.0),
+        pos2(tx1.max(tx0 + 16.0), track.max.y - 2.0),
+    );
+    let r = ui.interact(track, Id::unique("arrange-hscroll"), Sense::drag());
+    info(
+        &r,
+        Role::ScrollBar,
+        "Scroll sideways",
+        Some(format!("{:.1} s", a.time.scroll_x)),
+    );
+    p.rect_filled(
+        thumb,
+        CornerRadius::same(4),
+        if r.dragged() || r.hovered() {
+            t::LINE_HOVER
+        } else {
+            t::LINE
+        },
+    );
+    if enabled && r.dragged() {
+        a.time.scroll_x =
+            (a.time.scroll_x + r.drag_delta().x as f64 * total / track.width() as f64).max(0.0);
+        a.follow_paused = true;
+    }
+    // Down: the rows.
+    let rows = a.rows.total() + 24.0;
+    let vtrack = Rect::from_min_max(
+        pos2(lanes.max.x, lanes.min.y),
+        pos2(full.max.x, lanes.max.y),
+    );
+    p.rect_filled(vtrack, CornerRadius::ZERO, t::PANEL);
+    let h = lanes.height();
+    if rows > h {
+        let ty0 = vtrack.min.y + *scroll_y / rows * vtrack.height();
+        let ty1 = vtrack.min.y + (*scroll_y + h) / rows * vtrack.height();
+        let thumb = Rect::from_min_max(
+            pos2(vtrack.min.x + 2.0, ty0),
+            pos2(vtrack.max.x - 2.0, ty1.max(ty0 + 16.0)),
+        );
+        let r = ui.interact(vtrack, Id::unique("arrange-vscroll"), Sense::drag());
+        info(
+            &r,
+            Role::ScrollBar,
+            "Scroll the tracks",
+            Some(format!("{:.0}", *scroll_y)),
+        );
+        p.rect_filled(
+            thumb,
+            CornerRadius::same(4),
+            if r.dragged() || r.hovered() {
+                t::LINE_HOVER
+            } else {
+                t::LINE
+            },
+        );
+        if enabled && r.dragged() {
+            *scroll_y = (*scroll_y + r.drag_delta().y * rows / vtrack.height())
+                .clamp(0.0, (rows - h).max(0.0));
+        }
+    }
+}
+
+/// A section's or track's name being typed: Enter keeps it, Escape doesn't; an empty
+/// section name deletes the section.
+#[allow(clippy::too_many_arguments)]
+fn editing_ui(
+    ui: &mut Ui,
+    a: &mut Arrange,
+    song: &Song,
+    tracks: &[TrackRow],
+    lanes: Rect,
+    heads: Rect,
+    scroll_y: f32,
+    out: &mut Vec<Action>,
+) {
+    let Some(ed) = a.editing.clone() else {
+        return;
+    };
+    let (pos, width, title, mut text) = match &ed {
+        Editing::Section { id, text } => {
+            let Some(at) = sections_of(song.room())
+                .iter()
+                .find(|s| &s.0 == id)
+                .map(|s| s.1)
+            else {
+                a.editing = None;
+                return;
+            };
+            let x = (lanes.min.x + a.time.x(at) as f32).clamp(lanes.min.x, lanes.max.x - 160.0);
+            (
+                pos2(x, lanes.min.y - (t::RULER_H - t::SECTION_Y) - 2.0),
+                160.0,
+                "Section name",
+                text.clone(),
+            )
+        }
+        Editing::Track { lane, text } => {
+            let Some(r) = a.rows.row(*lane).filter(|_| *lane < tracks.len()) else {
+                a.editing = None;
+                return;
+            };
+            let top = heads.min.y + a.rows.span(r).0 - scroll_y;
+            (
+                pos2(heads.min.x + 20.0, top + 2.0),
+                t::HEAD_W - 90.0,
+                "Track name",
+                text.clone(),
+            )
+        }
+    };
+    let mut done: Option<bool> = None;
+    egui::Area::new(Id::unique("arrange-editing"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(t::SUNKEN)
+                .stroke(Stroke::new(1.0, t::ACCENT))
+                .corner_radius(CornerRadius::same(t::RADIUS_CHIP))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let l =
+                            ui.label(egui::RichText::new(title).font(t::small()).color(t::MUTED));
+                        let f = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut text)
+                                    .desired_width(width - 70.0)
+                                    .font(t::small()),
+                            )
+                            .labelled_by(l.id);
+                        if std::mem::take(&mut a.focus_edit) {
+                            f.request_focus();
+                        }
+                        let (enter, escape) =
+                            ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+                        if escape {
+                            done = Some(false);
+                        } else if f.lost_focus() || (enter && f.has_focus()) {
+                            done = Some(true);
+                        }
+                    });
+                });
+        });
+    match done {
+        Some(true) => {
+            a.editing = None;
+            match ed {
+                Editing::Section { id, text: was } => {
+                    let name = sections_of(song.room())
+                        .iter()
+                        .find(|s| s.0 == id)
+                        .map(|s| s.2.clone())
+                        .unwrap_or(was);
+                    if text != name {
+                        let label = if text.trim().is_empty() {
+                            "Delete section"
+                        } else {
+                            "Rename section"
+                        };
+                        out.push(Action::Apply(obj(&[
+                            ("cmd", "renameSection".into()),
+                            ("id", id),
+                            ("name", text.into()),
+                            ("label", label.into()),
+                        ])));
+                    }
+                }
+                Editing::Track { lane, .. } => {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() && tracks.get(lane).is_some_and(|t| t.name != text) {
+                        out.push(Action::Apply(obj(&[
+                            ("cmd", "setTrack".into()),
+                            ("lane", Value::Num(lane as f64)),
+                            ("changes", obj(&[("name", text.into())])),
+                            ("label", "Rename track".into()),
+                        ])));
+                    }
+                }
+            }
+        }
+        Some(false) => a.editing = None,
+        None => {
+            a.editing = Some(match ed {
+                Editing::Section { id, .. } => Editing::Section { id, text },
+                Editing::Track { lane, .. } => Editing::Track { lane, text },
+            })
+        }
+    }
+}
+
+/// A track's colour menu: the song's track colours (lite.js TRACK_COLORS).
+fn colours_ui(ui: &mut Ui, a: &mut Arrange, heads: Rect, scroll_y: f32, out: &mut Vec<Action>) {
+    let Some(lane) = a.colours else {
+        return;
+    };
+    let Some(r) = a.rows.row(lane) else {
+        a.colours = None;
+        return;
+    };
+    let top = heads.min.y + a.rows.span(r).0 - scroll_y;
+    let mut close = false;
+    let area = egui::Area::new(Id::unique("arrange-colours"))
+        .fixed_pos(pos2(heads.min.x + 12.0, top + 4.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(t::PANEL)
+                .stroke(Stroke::new(1.0, t::LINE))
+                .corner_radius(CornerRadius::same(t::RADIUS_FIELD))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for hex in ripple_song::lite::TRACK_COLORS {
+                            let col = t::parse_hex(hex).unwrap_or(t::ACCENT);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            info(&resp, Role::Button, &format!("Colour {hex}"), None);
+                            ui.painter().rect(
+                                rect,
+                                CornerRadius::same(t::RADIUS_CHIP),
+                                col,
+                                Stroke::new(1.0, if resp.hovered() { t::TEXT } else { t::LINE }),
+                                StrokeKind::Inside,
+                            );
+                            if resp.clicked() {
+                                out.push(Action::Apply(obj(&[
+                                    ("cmd", "setTrack".into()),
+                                    ("lane", Value::Num(lane as f64)),
+                                    ("changes", obj(&[("color", hex.into())])),
+                                    ("label", "Track colour".into()),
+                                ])));
+                                close = true;
+                            }
+                        }
+                    });
+                });
+        });
+    let fresh = std::mem::take(&mut a.colours_opened);
+    if close
+        || (!fresh && area.response.clicked_elsewhere())
+        || ui.input(|i| i.key_pressed(Key::Escape))
+    {
+        a.colours = None;
+    }
+}

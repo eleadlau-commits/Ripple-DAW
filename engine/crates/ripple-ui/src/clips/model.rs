@@ -326,6 +326,11 @@ impl SongClips {
             .map(|c| c.2)
     }
 
+    /// Clip `id` on `lane`, starting at `at` (s): a search by start, as [`SongClips::visible`].
+    pub fn find(&self, lane: usize, at: f64, id: &str) -> Option<ClipIx> {
+        self.visible(lane, at, at).find(|&c| self.id(c) == id)
+    }
+
     /// The clip under time `t` on `lane` (the last drawn, so the one on top), if any.
     pub fn at(&self, lane: usize, t: f64) -> Option<ClipIx> {
         self.visible(lane, t, t).last()
