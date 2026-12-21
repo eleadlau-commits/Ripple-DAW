@@ -1,62 +1,167 @@
-//! The engine, as the UI sees it.
+//! The engine, as the UI sees it: ripple-bridge's [`EngineBridge`] (docs/bridge.md).
 //!
-//! The UI talks to the engine only through [`EngineBridge`]. The real bridges (the desktop's,
-//! on ripple-native; the browser's, on today's AudioWorklet engine) live in their own crate
-//! (`ripple-bridge`, written alongside this one); this module is the seam where that crate's
-//! trait replaces this one. [`NullBridge`] plays nothing: it keeps the transport's state and
-//! moves the playhead with the clock, for tests, the bench and until the real bridge is wired.
+//! - the desktop plays through [`ripple_bridge::NativeBridge`] (ripple-native in process: the
+//!   audio interface, ASIO on Windows with the `asio` feature; off Windows, where no interface
+//!   opens, the simulated one), made by [`desktop`];
+//! - the browser plays through [`ripple_bridge::WebBridge`] on today's AudioWorklet engine
+//!   (`src/web.rs` makes the node as `app/web/lite/engine.js` does);
+//! - [`NullBridge`] plays nothing: the transport's state and a playhead moved by the clock, for
+//!   tests that don't need sound, the frame-time bench, and a desktop with no audio at all.
 //!
-//! What the UI assumes of the engine (listed in the PR):
-//! - it is given the whole song once ([`EngineBridge::load`]) and then every change as the op
-//!   log ripple-song wrote ([`EngineBridge::song_changed`]); it never edits the song;
-//! - the transport is play, stop and seek in seconds, and reads back as a [`Transport`];
-//! - it is polled once a frame ([`EngineBridge::poll`]), never blocks the UI, and answers
-//!   from what it last heard from the audio thread.
+//! The Workspace holds any of them as a [`Bridge`] (an `EngineBridge` that can also be read as
+//! itself, so tests reach a `NativeBridge`'s sync memory).
 
-use ripple_song::song::Op;
-use ripple_song::Song;
+use ripple_bridge::{
+    Audio, PluginWindow, RenderRequest, Rendered, Song, Take, TrackInput, WindowParent,
+};
+pub use ripple_bridge::{
+    AudioRequest, AudioSetup, EngineBridge, LiveTarget, Meters, SongChange, Transport, RATE,
+};
+use std::any::Any;
 
-/// What the transport is doing.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Transport {
-    pub playing: bool,
-    /// The playhead, in seconds from the song's start.
-    pub seconds: f64,
+/// An engine bridge the Workspace holds: any [`EngineBridge`], readable as its own type.
+pub trait Bridge: EngineBridge {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-/// The engine, behind one small interface.
-pub trait EngineBridge {
-    /// A song was opened (or made new): the engine plays this one from now on.
-    fn load(&mut self, song: &Song);
-    /// The song changed by these ops (ripple-song's log, in order; undo and redo included).
-    fn song_changed(&mut self, song: &Song, ops: &[Op]);
-    fn play(&mut self);
-    fn stop(&mut self);
-    /// Moves the playhead (playing or not).
-    fn seek(&mut self, seconds: f64);
-    /// Once a frame: `dt` seconds since the last.
-    fn poll(&mut self, dt: f64);
-    fn transport(&self) -> Transport;
-    /// A short name for the status line ("No audio (null engine)", "ASIO: ...").
-    fn describe(&self) -> String;
+impl<T: EngineBridge + 'static> Bridge for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
-/// An engine that plays nothing: the transport's state, the playhead moved by the clock, and a
-/// count of what it was sent (tests read it).
-#[derive(Clone, Debug, Default)]
+/// The buffer sizes offered (frames at 48 kHz), as the desktop app offers them.
+pub const BUFFERS: [u32; 5] = [32, 64, 128, 256, 512];
+/// The buffer the desktop opens with.
+pub const BUFFER: u32 = 128;
+
+/// What the engine is, in a few words for the status line.
+pub fn describe(b: &dyn Bridge) -> String {
+    if b.as_any().is::<NullBridge>() {
+        return "No audio (null engine)".into();
+    }
+    match b.audio_setup() {
+        Some(s) => format!("{}, {} frames", s.device, s.buffer),
+        None if cfg!(target_arch = "wasm32") => "Browser audio".into(),
+        None => "Engine (no audio interface)".into(),
+    }
+}
+
+/// The first-run flow's "In use" line (`app/web/lite/report.js` `audioInUse`): the driver and
+/// buffer actually playing, or the browser's output (`browser`: its output latency in ms once
+/// the sound runs, `None` before), or why there is none.
+pub fn in_use_line(setup: Option<&AudioSetup>, browser: Option<Option<f64>>) -> String {
+    if let Some(out) = browser {
+        return match out {
+            None => "In use: the system output at 48 kHz, once the sound starts.".into(),
+            Some(ms) if ms > 0.0 => format!(
+                "In use: the system output, 48 kHz, about {ms:.0} ms out. The browser sets the buffer."
+            ),
+            Some(_) => "In use: the system output, 48 kHz. The browser sets the buffer.".into(),
+        };
+    }
+    let Some(s) = setup else {
+        return "No audio interface is open. Install your interface\u{2019}s ASIO driver (or ASIO4ALL), then choose it here.".into();
+    };
+    let ms = |f: u32| format!("{:.1} ms", f as f64 / 48.0);
+    let mut line = format!(
+        "In use: {}, {} frames ({}) at 48 kHz",
+        s.device,
+        s.buffer,
+        ms(s.buffer)
+    );
+    if let Some(out) = s.out_ms.filter(|m| *m > 0.0) {
+        line.push_str(&format!(", {out:.1} ms out"));
+    }
+    line.push('.');
+    if s.late > 0 {
+        line.push_str(&format!(
+            " {} late {} so far.",
+            s.late,
+            if s.late == 1 { "block" } else { "blocks" }
+        ));
+    }
+    line
+}
+
+/// The desktop's engine: the audio interface named `device` (or the default) at `buffer`
+/// frames; where none opens, the simulated interface off Windows (so the app and its tests run
+/// on a machine with no sound card), else the null engine. With a note for the status line
+/// when the interface didn't open.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn desktop(device: Option<&str>, buffer: u32) -> (Box<dyn Bridge>, Option<String>) {
+    match ripple_bridge::NativeBridge::open(device, buffer, true) {
+        Ok(b) => (Box::new(b), None),
+        Err(e) => {
+            #[cfg(not(windows))]
+            {
+                let b = simulated(buffer);
+                (
+                    b,
+                    Some(format!(
+                        "No audio interface ({e}): playing on a simulated one"
+                    )),
+                )
+            }
+            #[cfg(windows)]
+            {
+                (
+                    Box::new(NullBridge::default()),
+                    Some(format!("No audio interface: {e}")),
+                )
+            }
+        }
+    }
+}
+
+/// The engine on the simulated interface (real-time paced, its sound discarded): Linux with no
+/// sound card, and the tests.
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub fn simulated(buffer: u32) -> Box<dyn Bridge> {
+    let config = ripple_native::config(1024);
+    let options = ripple_native::sim::Options {
+        capture: 0,
+        ..ripple_native::sim::Options::at(buffer.clamp(32, 512))
+    };
+    Box::new(ripple_bridge::NativeBridge::simulated(config, options))
+}
+
+/// An engine that plays nothing: the transport's state, the playhead moved by the clock while
+/// playing, and a count of what it was sent (tests read it).
+#[derive(Debug, Default)]
 pub struct NullBridge {
     pub transport: Transport,
-    pub loads: usize,
+    pub opened: usize,
     pub ops_seen: usize,
+    pub metronome: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    last: Option<std::time::Instant>,
+}
+
+impl NullBridge {
+    /// Moves the playhead on by `seconds` while playing.
+    pub fn advance(&mut self, seconds: f64) {
+        if self.transport.playing && seconds.is_finite() && seconds > 0.0 {
+            self.transport.position += seconds * RATE;
+        }
+    }
 }
 
 impl EngineBridge for NullBridge {
-    fn load(&mut self, _song: &Song) {
-        self.loads += 1;
+    fn open_song(&mut self, _: &Song) {
+        self.opened += 1;
         self.transport = Transport::default();
     }
-    fn song_changed(&mut self, _song: &Song, ops: &[Op]) {
-        self.ops_seen += ops.len();
+    fn song_changed(&mut self, _: &Song, change: &SongChange) {
+        self.ops_seen += change.ops.len();
+    }
+    fn add_media(&mut self, _: &str, _: Audio) {}
+    fn skipped(&self) -> Vec<String> {
+        Vec::new()
     }
     fn play(&mut self) {
         self.transport.playing = true;
@@ -64,19 +169,68 @@ impl EngineBridge for NullBridge {
     fn stop(&mut self) {
         self.transport.playing = false;
     }
-    fn seek(&mut self, seconds: f64) {
-        self.transport.seconds = seconds.max(0.0);
+    fn locate(&mut self, frame: u64) {
+        self.transport.position = frame as f64;
     }
-    fn poll(&mut self, dt: f64) {
-        if self.transport.playing && dt.is_finite() && dt > 0.0 {
-            self.transport.seconds += dt;
-        }
+    fn preview_loop(&mut self, _: Option<(u64, u64)>) {}
+    fn preview_tempo(&mut self, _: f64) {}
+    fn end_preview(&mut self, _: &Song) {}
+    fn set_metronome(&mut self, on: bool) {
+        self.metronome = on;
     }
+    fn set_count_in(&mut self, _: u64) {}
     fn transport(&self) -> Transport {
         self.transport
     }
-    fn describe(&self) -> String {
-        "No audio (null engine)".into()
+    fn meters(&mut self) -> Meters {
+        Meters::default()
+    }
+    fn live(&mut self, _: &LiveTarget, _: f64) -> bool {
+        true
+    }
+    fn end_live(&mut self, _: &Song, _: &LiveTarget) {}
+    fn note(&mut self, _: usize, _: u8, _: f32, _: bool) {}
+    fn launch_slot(&mut self, _: usize, _: usize, _: u64) {}
+    fn stop_slot(&mut self, _: usize, _: u64) {}
+    fn back_to_arrangement(&mut self) {}
+    fn audio_devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn audio_setup(&self) -> Option<AudioSetup> {
+        None
+    }
+    fn set_audio(&mut self, _: &AudioRequest) -> Result<(), String> {
+        Err("the null engine plays nothing".into())
+    }
+    fn arm(&mut self, _: usize, _: Option<TrackInput>) {}
+    fn record(&mut self, on: bool) {
+        self.transport.recording = on;
+    }
+    fn take_recordings(&mut self) -> Vec<Take> {
+        Vec::new()
+    }
+    unsafe fn open_plugin_window(
+        &mut self,
+        _: usize,
+        _: i32,
+        _: WindowParent,
+    ) -> Result<PluginWindow, String> {
+        Err("the null engine has no plug-ins".into())
+    }
+    fn render(&mut self, _: &Song, _: &RenderRequest) -> Result<Rendered, String> {
+        Err("the null engine renders nothing".into())
+    }
+    /// The playhead moves with the wall clock (a frame at 60 Hz a poll in the browser).
+    fn poll(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = std::time::Instant::now();
+            let dt = self.last.map_or(0.0, |l| (now - l).as_secs_f64());
+            self.last = Some(now);
+            self.advance(dt);
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.advance(1.0 / 60.0);
     }
 }
 
@@ -87,16 +241,43 @@ mod tests {
     #[test]
     fn the_null_bridge_keeps_time_only_while_playing() {
         let mut b = NullBridge::default();
-        b.poll(1.0);
-        assert_eq!(b.transport().seconds, 0.0);
+        b.advance(1.0);
+        assert_eq!(b.transport().position, 0.0);
         b.play();
-        b.poll(0.5);
-        b.poll(0.25);
+        b.advance(0.5);
+        b.advance(0.25);
         assert!(b.transport().playing);
-        assert_eq!(b.transport().seconds, 0.75);
+        assert_eq!(b.transport().position, 0.75 * RATE);
         b.stop();
-        b.poll(1.0);
-        b.seek(-3.0);
+        b.advance(1.0);
+        b.locate(0);
         assert_eq!(b.transport(), Transport::default());
+        let any: Box<dyn Bridge> = Box::new(b);
+        assert!(any.as_any().is::<NullBridge>());
+        assert_eq!(describe(any.as_ref()), "No audio (null engine)");
+    }
+
+    #[test]
+    fn the_in_use_line_says_what_plays() {
+        let s = AudioSetup {
+            device: "Focusrite USB ASIO".into(),
+            buffer: 128,
+            in_ms: Some(4.2),
+            out_ms: Some(5.5),
+            outputs: 2,
+            late: 0,
+        };
+        assert_eq!(
+            in_use_line(Some(&s), None),
+            "In use: Focusrite USB ASIO, 128 frames (2.7 ms) at 48 kHz, 5.5 ms out."
+        );
+        let late = AudioSetup { late: 3, ..s };
+        assert!(in_use_line(Some(&late), None).ends_with(" 3 late blocks so far."));
+        assert!(in_use_line(None, None).starts_with("No audio interface is open."));
+        assert_eq!(
+            in_use_line(None, Some(None)),
+            "In use: the system output at 48 kHz, once the sound starts."
+        );
+        assert!(in_use_line(None, Some(Some(12.4))).contains("about 12 ms out"));
     }
 }

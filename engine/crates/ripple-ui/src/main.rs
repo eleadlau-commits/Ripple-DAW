@@ -1,7 +1,8 @@
 //! ripple-workspace-native: Ripple Workspace drawn natively (egui on wgpu; DX12 on Windows).
 //!
 //! `ripple-workspace-native [song.ripple | song folder]` opens a song (the demo song without
-//! one). `--bench [--out report.json]` plays the 500-track frame-time script in a window and
+//! one). `--device NAME` and `--buffer FRAMES` choose the audio interface (the default
+//! driver at 128 frames; off Windows a simulated one where none opens). `--bench [--out report.json]` plays the 500-track frame-time script in a window and
 //! writes its report; `--bench-headless [--out report.json] [--no-render]` runs it offscreen.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,12 +29,28 @@ fn main() -> Result<(), String> {
     if flag("--bench") {
         return bench::run_windowed(out);
     }
-    let song = args
-        .iter()
-        .find(|a| !a.starts_with("--") && Some(*a) != out.as_ref());
-    let mut ws = ripple_ui::Workspace::demo();
+    let song = args.iter().enumerate().find_map(|(i, a)| {
+        let after_flag = i > 0 && ["--out", "--device", "--buffer"].contains(&args[i - 1].as_str());
+        (!a.starts_with("--") && !after_flag).then_some(a)
+    });
+    // The audio interface (`--device NAME`, `--buffer FRAMES`; the default driver at 128).
+    let value = |f: &str| {
+        args.iter()
+            .position(|a| a == f)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let device = value("--device");
+    let buffer = value("--buffer")
+        .and_then(|b| b.parse().ok())
+        .unwrap_or(ripple_ui::bridge::BUFFER);
+    let (engine, note) = ripple_ui::bridge::desktop(device.as_deref(), buffer);
+    let mut ws = ripple_ui::Workspace::demo_on(engine);
     if let Some(p) = song {
         ws.open_path(std::path::Path::new(p))?;
+    }
+    if let Some(n) = note {
+        ws.set_status(n);
     }
     eframe::run_native(
         "Ripple Workspace",
