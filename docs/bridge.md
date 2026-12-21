@@ -58,7 +58,14 @@ Rules for a UI:
 - A loop brace or tempo dragged: `preview_loop` / `preview_tempo`, then `end_preview` (or the
   command).
 - Recordings: `arm`, `record`, then `take_recordings` each frame; the UI puts takes into the
-  song with ripple-song's recording commands.
+  song with ripple-song's recording commands. The input a track records is
+  `ripple_song::tracks::interface_input(track.input)`; the interface's inputs by name are
+  `ripple_native::recording::input_choices`. Ending a recording on `ripple_native::Backend`,
+  `finish_takes` turns the record switch off and waits for the engine before handing takes
+  out (none cut short), and `take_report` with `recording::take_note` says why one came back
+  empty (gaps-found 5 and 7).
+- A seek's `seq` in the native status is the engine's `Status::ack`: told once the engine has
+  moved, so a status from before it (the old position) is never taken for after it.
 - `open_plugin_window` is `unsafe`: `parent` must be a live window (an HWND) on the UI thread.
   A sandboxed plug-in opens its own window above `parent` (`handle` is none).
 - Audio the bridge can't read (it reads WAV of any rate and depth from the song's files and

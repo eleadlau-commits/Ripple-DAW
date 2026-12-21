@@ -20,6 +20,7 @@ pub mod mpe;
 pub mod pd_host;
 pub mod plugin;
 pub mod push_display;
+pub mod recording;
 pub mod report;
 pub mod routing;
 #[cfg(feature = "sim")]
@@ -1381,7 +1382,6 @@ pub struct Backend {
     ctl: Controller,
     samples: HashMap<u32, Arc<Sample>>,
     next_sample: u32,
-    seq: u64,
     tracks: usize,
     /// Plug-ins on tracks, by (track, slot).
     plugins: HashMap<(usize, i32), plugin::Control>,
@@ -1414,6 +1414,11 @@ pub struct Backend {
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
+    /// Armed tracks and the interface inputs tracks listen to, as last sent (to say why a
+    /// take came back empty), and the engine's record counters as of the last hand-out.
+    armed: std::collections::BTreeSet<usize>,
+    inputs: HashMap<usize, (usize, bool)>,
+    rec_seen: recording::TakeReport,
     /// The analyser while the page shows it: frames in, bands out.
     #[allow(clippy::type_complexity)]
     spectrum: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>, Vec<f32>)>,
@@ -1450,7 +1455,6 @@ impl Backend {
             ctl,
             samples: HashMap::new(),
             next_sample: 1,
-            seq: 0,
             tracks,
             plugins: HashMap::new(),
             plug_keys: HashMap::new(),
@@ -1467,6 +1471,9 @@ impl Backend {
             push_display: Default::default(),
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
+            armed: Default::default(),
+            inputs: HashMap::new(),
+            rec_seen: Default::default(),
             spectrum: None,
             probes: Vec::new(),
             probe_frames: Vec::new(),
@@ -1662,8 +1669,9 @@ impl Backend {
             Msg::Play => self.send(Command::Play),
             Msg::Stop => self.send(Command::Stop),
             Msg::Seek { frame, seq } => {
-                self.seq = seq;
                 self.send(Command::Seek(frames(frame)));
+                // The status says this seq only once the engine has moved (gaps-found 6).
+                self.send(Command::Ack(seq));
             }
             Msg::Master { gain } => self.send(Command::SetMasterGain(gain)),
             Msg::Gain { track, gain } => self.send(Command::SetTrackGain { track, gain }),
@@ -1690,9 +1698,20 @@ impl Backend {
                     channel: c as u16,
                     stereo,
                 });
+                match input {
+                    Some(i) => self.inputs.insert(track, (i.channel as usize, i.stereo)),
+                    None => self.inputs.remove(&track),
+                };
                 self.send(Command::SetTrackInput { track, input });
             }
-            Msg::Arm { track, on } => self.send(Command::SetTrackArm { track, arm: on }),
+            Msg::Arm { track, on } => {
+                if on {
+                    self.armed.insert(track);
+                } else {
+                    self.armed.remove(&track);
+                }
+                self.send(Command::SetTrackArm { track, arm: on })
+            }
             Msg::Monitor { track, mode } => {
                 let monitor = match mode.as_str() {
                     "in" => Monitor::In,
@@ -1929,9 +1948,6 @@ impl Backend {
                 at,
                 seq,
             } => {
-                if let Some(seq) = seq {
-                    self.seq = seq;
-                }
                 let map = tempo_map(offset, &points, &meters);
                 self.send(Command::Retime {
                     bpm,
@@ -1941,7 +1957,10 @@ impl Backend {
                     map,
                     keep,
                     at: at.filter(|a| *a >= 0.0).map(frames),
-                })
+                });
+                if let Some(seq) = seq {
+                    self.send(Command::Ack(seq));
+                }
             }
             Msg::Slot {
                 track,
@@ -2412,6 +2431,48 @@ impl Backend {
             }
         }
         None
+    }
+
+    /// The playhead as the engine last told it, frames.
+    pub fn position(&self) -> u64 {
+        self.ctl.status().position()
+    }
+
+    /// Recording ends now and every take comes back whole (gaps-found 5): the record switch
+    /// goes off here, and the takes wait for the engine to have turned it off (at most a
+    /// quarter of a second, should the interface have stopped), so a take is never cut while
+    /// the engine is still writing it. The desktop app's page asks this way (`GET
+    /// /takes?end=1`), as its own `record` message may come after the request.
+    pub fn finish_takes(&mut self) -> Vec<Recording> {
+        self.send(Command::SetRecording(false));
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while self.ctl.status().recording() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.take_takes()
+    }
+
+    /// What the engine lost recording since the last call: blocks the record ring had no room
+    /// for, and blocks armed tracks had no input for.
+    pub fn take_report(&mut self) -> recording::TakeReport {
+        let st = self.ctl.status();
+        let now = recording::TakeReport {
+            dropped: st.record_dropped(),
+            missed: st.record_missed(),
+        };
+        let seen = std::mem::replace(&mut self.rec_seen, now);
+        recording::TakeReport {
+            dropped: now.dropped - seen.dropped,
+            missed: now.missed - seen.missed,
+        }
+    }
+
+    /// The armed tracks recording the interface: (track, channel, stereo).
+    pub fn armed_inputs(&self) -> Vec<recording::ArmedInput> {
+        self.armed
+            .iter()
+            .filter_map(|&t| self.inputs.get(&t).map(|&(c, s)| (t, c, s)))
+            .collect()
     }
 
     /// The finished takes (ending any in progress), handed over once.
@@ -2920,7 +2981,9 @@ impl Backend {
             "playing": st.playing(),
             "counting": st.counting(),
             "cue": st.cue_playing(),
-            "seq": self.seq,
+            // The last seek (or tempo move) the engine has made: a status of an older seq has
+            // the position from before it, which the page skips (gaps-found 6).
+            "seq": st.ack(),
             "master": [master[0], master[1]],
             "peaks": peaks,
             "reductions": reductions,

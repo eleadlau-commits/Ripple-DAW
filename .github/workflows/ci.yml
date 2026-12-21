@@ -68,7 +68,7 @@ jobs:
         with:
           node-version: 22
       - name: Audio interface, MIDI and Link, simulated (release)
-        run: cargo test --release -p ripple-native --test sim_audio --test sim_midi --test sim_link --test sim_link_audio -- --nocapture --test-threads 1 2>&1 | tee sim.log
+        run: cargo test --release -p ripple-native --test sim_audio --test sim_midi --test sim_link --test sim_link_audio --test sim_record -- --nocapture --test-threads 1 2>&1 | tee sim.log
       - name: The song module (core/lite.js asks it the lane and routing rules, M29)
         run: |
           rustup target add wasm32-unknown-unknown

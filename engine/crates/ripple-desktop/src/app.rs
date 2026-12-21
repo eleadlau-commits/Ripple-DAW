@@ -315,6 +315,16 @@ fn write_takes(takes: &[ripple_engine::Recording]) -> Vec<u8> {
     out
 }
 
+/// [`write_takes`], then `[length: u32]` and `about` as JSON: what the recording lost and why
+/// (a page that doesn't read it stops after the takes).
+fn write_takes_with(takes: &[ripple_engine::Recording], about: &Value) -> Vec<u8> {
+    let mut out = write_takes(takes);
+    let text = about.to_string().into_bytes();
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(&text);
+    out
+}
+
 /// Separate to Stems (ripple_plugin_stems::jobs): GET /stems/model says whether Demucs is here
 /// yet; POST /stems?quality=&from=&to= with a recording (as POST /sample's body) starts a
 /// separation (only frames from..to of the stems kept, when given) and answers its job; GET /stems?job= its progress; GET /stems/result?job= its four stems (once);
@@ -570,6 +580,7 @@ pub fn run() -> Result<(), String> {
     // Separate to Stems: Demucs through ONNX Runtime on this machine, a job per recording.
     let stem_jobs = Arc::new(ripple_plugin_stems::jobs::Jobs::default());
     let log_proto = log.clone();
+    let audio_proto = audio.clone();
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
@@ -714,11 +725,37 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 ("GET", "/takes") => {
-                    let takes = b_proto.lock().unwrap().take_takes();
+                    // `end=1`: recording ends here and now, and the takes come back whole
+                    // whatever order the page's messages arrive in (gaps-found 5); with what
+                    // the recording lost and why, in words.
+                    let end = req
+                        .uri()
+                        .query()
+                        .and_then(|q| places::query_param(q, "end"))
+                        .is_some_and(|v| v == "1");
+                    let (device, inputs) = {
+                        let a = audio_proto.lock().unwrap();
+                        (a.device_name(), a.shared.in_channels.load(Ordering::Relaxed) as usize)
+                    };
+                    let mut b = b_proto.lock().unwrap();
+                    let takes = if end { b.finish_takes() } else { b.take_takes() };
+                    let report = b.take_report();
+                    let note = ripple_native::recording::take_note(
+                        report,
+                        &device,
+                        inputs,
+                        &b.armed_inputs(),
+                        &[],
+                    );
+                    drop(b);
+                    if let Some(n) = &note {
+                        log_proto.add(format!("recording: {n}"));
+                    }
+                    let about = json!({ "dropped": report.dropped, "missed": report.missed, "note": note });
                     respond(
                         StatusCode::OK,
                         "application/octet-stream",
-                        write_takes(&takes),
+                        write_takes_with(&takes, &about),
                     )
                 }
                 (_, p) => {
@@ -1113,6 +1150,13 @@ pub fn run() -> Result<(), String> {
                         "outMs": ms(sh.out_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
                         "late": sh.late.load(std::sync::atomic::Ordering::Relaxed),
                         "outputs": sh.out_channels.load(std::sync::atomic::Ordering::Relaxed),
+                        // The interface's inputs by name, for the tracks' input menus and
+                        // headers (gaps-found 7): none when it was opened without them.
+                        "inputs": ripple_native::recording::inputs_json(
+                            &a.device_name(),
+                            &[],
+                            sh.in_channels.load(Ordering::Relaxed) as usize,
+                        ),
                     });
                     backend
                         .lock()

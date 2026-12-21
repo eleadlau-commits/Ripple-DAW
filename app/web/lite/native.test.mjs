@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { packSample, unpackTakes, isNative, NativeLink } from './native.js';
+import { packSample, unpackTakes, readTakes, isNative, NativeLink } from './native.js';
 
 test('a sample goes up as frames, then left, then right', () => {
   const buf = packSample(new Float32Array([0.5, -0.5]), new Float32Array([0.25, 1]));
@@ -24,6 +24,31 @@ test('takes come down with their track and start', () => {
   assert.deepEqual([...t.left], [1, 2, 3]);
   assert.deepEqual([...t.right], [4, 5, 6]);
   assert.equal(unpackTakes(new Uint32Array([0]).buffer).length, 0);
+});
+
+test('takes come down with why a recording lost audio (gaps-found 5)', async () => {
+  const text = new TextEncoder().encode(JSON.stringify({ dropped: 0, missed: 40, note: 'Nothing was recorded' }));
+  const buf = new ArrayBuffer(4 + 4 + text.length);
+  const v = new DataView(buf);
+  v.setUint32(0, 0, true);
+  v.setUint32(4, text.length, true);
+  new Uint8Array(buf, 8).set(text);
+  assert.deepEqual(readTakes(buf), { takes: [], about: { dropped: 0, missed: 40, note: 'Nothing was recorded' } });
+  // An app without the trailer: nothing more.
+  assert.deepEqual(readTakes(new Uint32Array([0]).buffer).about, {});
+  // The end of a recording asks the app to end it with the hand-out.
+  const asked = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => { asked.push(url); return { arrayBuffer: async () => buf }; };
+  try {
+    const link = new NativeLink({ tracks: 4 });
+    const got = await link.takes({ end: true });
+    assert.deepEqual([got.takes, got.note], [[], 'Nothing was recorded']);
+    await link.takes();
+    assert.deepEqual(asked, ['/takes?end=1', '/takes']);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test('outside the desktop app the browser engine is used', () => {
