@@ -141,6 +141,8 @@ pub struct Arrange {
     /// The lanes' width and height last drawn (the keys zoom round what shows).
     pub width: f32,
     pub height: f32,
+    /// The lanes' area last drawn, on the screen (the playhead's x is `playhead_x`).
+    pub lanes: egui::Rect,
     /// The modifiers of the key that ran the command being run (Shift+Left: a bar).
     pub mods: Modifiers,
     rows: Rows,
@@ -172,6 +174,7 @@ impl Default for Arrange {
             zoom_back: Vec::new(),
             width: 1000.0,
             height: 600.0,
+            lanes: egui::Rect::NOTHING,
             mods: Modifiers::NONE,
             rows: Rows::default(),
             index: None,
@@ -190,6 +193,12 @@ impl Default for Arrange {
 }
 
 impl Arrange {
+    /// Where time `t` (s) is on the screen across the lanes last drawn, at this zoom and
+    /// scroll (the playhead's x).
+    pub fn screen_x(&self, t: f64) -> f32 {
+        self.lanes.min.x + self.time.x(t) as f32
+    }
+
     /// The song is about to change by these ops (before the mirror replays them).
     pub fn song_changed(&mut self, ops: &[Op]) {
         if ops.iter().any(clips::touches_clips) {

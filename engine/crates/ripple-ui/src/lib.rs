@@ -12,6 +12,7 @@ pub mod audio_setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 pub mod bridge;
+pub mod clips;
 pub mod commands;
 pub mod meter;
 pub mod mirror;

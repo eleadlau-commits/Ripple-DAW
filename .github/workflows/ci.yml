@@ -186,8 +186,12 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-linux.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Clip painting gate (500 tracks x 24 clips, release)
+        run: cargo test --release --test clips -- --nocapture
       - name: Screenshots
-        run: cargo run --example screenshot -- shots
+        run: |
+          cargo run --example screenshot -- shots
+          cargo run --example clip_shots -- shots
       - name: Browser build (wasm32, wasm-bindgen) and the engine it plays through (ripple_wasm.wasm)
         working-directory: .
         run: |
@@ -208,6 +212,7 @@ jobs:
           path: |
             engine/crates/ripple-ui/bench-linux.json
             engine/crates/ripple-ui/shots/
+            engine/crates/ripple-ui/tests/snapshots/
       - uses: actions/upload-artifact@v4
         with:
           name: ripple-workspace-native-web
@@ -384,6 +389,11 @@ jobs:
           $root = $header.Directory.Parent.FullName
           Write-Host "ASIO SDK at $root"
           "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # On a fresh runner asio-sys builds from scratch: the current SDK's host/asiodrivers.h
+          # includes "host/pc/asiolist.h" (from the SDK's root), which asio-sys 0.4 doesn't put
+          # on the include path; and the runner's LLVM is older than its MSVC STL wants.
+          "CXXFLAGS=/I$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$($root -replace '\\','/') -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-host and the desktop app with ASIO
         run: cargo build --release -p ripple-host -p ripple-desktop --features ripple-host/asio,ripple-desktop/asio
       - name: Ripple Stems' offline pass and ONNX Runtime beside the app (Separate to Stems)

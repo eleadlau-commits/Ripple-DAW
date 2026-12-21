@@ -25,8 +25,11 @@ const shot = process.argv[3];
   // A few frames, then Space (play) and the palette (Ctrl+K), which must not throw.
   await page.waitForTimeout(1500);
   await page.mouse.click(800, 500);
+  // The click (in the arrangement's lanes, so it moved the playhead there) started the engine
+  // (a gesture); Home puts the playhead back at the start, Space plays the demo through it.
+  await page.keyboard.press('Home');
+  await page.waitForTimeout(200);
   await page.keyboard.press('Space');
-  // The click started the engine (a gesture); Space played the demo through it.
   await page.waitForFunction(() => { const s = window.rippleEngineState(); return s.error || (s.playing && s.seconds > 1 && s.heard > 0.01); }, null, { timeout: 30000 })
     .catch(() => {});
   const played = await page.evaluate(() => window.rippleEngineState());
