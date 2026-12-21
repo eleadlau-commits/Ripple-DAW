@@ -84,6 +84,12 @@ impl Mirror {
         &self.rows
     }
 
+    /// The track list and the song together (the arrangement reads both in one frame).
+    pub fn view(&mut self) -> (&[TrackRow], &Song) {
+        self.tracks();
+        (&self.rows, &self.song)
+    }
+
     /// The song's title.
     pub fn title(&self) -> String {
         match self.song.room().get("title") {

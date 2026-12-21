@@ -2158,6 +2158,7 @@ dependencies = [
  "js-sys",
  "ripple-bridge",
  "ripple-engine",
+ "ripple-mp3",
  "ripple-native",
  "ripple-song",
  "serde_json",

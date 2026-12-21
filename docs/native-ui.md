@@ -5,7 +5,23 @@ DX12 on Windows) and the browser (wasm32: WebGPU, or WebGL2). Today's web UI (`a
 stays the daily driver until N7.
 
 It talks only to **ripple-song** (commands, queries, the op log: `docs/song.md`, "The API a
-native client uses") and to the engine through **`EngineBridge`** (`src/bridge.rs`).
+native client uses") and to the engine through ripple-bridge's **`EngineBridge`** ([bridge.md](bridge.md);
+`src/bridge.rs`):
+
+- the desktop plays through `NativeBridge` (ripple-native in process): the audio interface
+  (`--device NAME`, `--buffer FRAMES`; ASIO with the `asio` feature, as the Windows CI builds
+  it); off Windows, where none opens, the simulated interface; else the null engine;
+- the browser plays through `WebBridge` on today's AudioWorklet engine (`src/web.rs` makes the
+  node at the first click or key, as `app/web/lite/engine.js` does; it loads
+  `../engine-worklet.js` and `../ripple_wasm.wasm`, so run `scripts/build-web.sh` too);
+- `NullBridge` (tests that need no sound, the frame-time bench) plays nothing.
+
+Every edit goes to the bridge as the op log with its command's renumberings
+(`SongChange::note_answer`); undo and redo as their ops. The bridge is polled every frame;
+the master meter (dB scale, peak hold) and the playhead follow it (the arrangement draws the
+playhead at its own zoom and scroll; AccessKit reads it as the status "Playhead"). The
+audio setup panel (the palette's "Audio output and MIDI…", or the engine's name in the status
+line) chooses the driver and buffer and shows the first-run flow's "In use" line.
 
 - `src/app.rs` the Workspace: the song (runs every command, keeps undo), its **mirror**
   (`src/mirror.rs`: a copy only the op log writes; the views read only it), the bridge, the
@@ -14,20 +30,90 @@ native client uses") and to the engine through **`EngineBridge`** (`src/bridge.r
   names, keys), its keys as chords, the keymap (a key runs the first command of an active place)
   and the palette's search (Ctrl+K).
 - `src/tokens.rs` the design tokens (from `app/web/lite/lite.css`); widgets use nothing else.
-- `src/bench.rs` the 500-track frame-time bench (scroll and zoom script, as PR #135's).
+- `src/bench.rs` the 500-track frame-time bench (scroll, track-height zoom, timeline zoom and
+  play with Follow over the whole arrangement, as PR #135's script).
+- `src/clips/` clip painting (N1): painters for audio and MIDI clips (waveforms at any zoom,
+  gain, fades, crossfades, warp markers, reversed, frozen, unheard, dragging, take lanes; notes
+  by pitch or by Drum Rack pad), the clips read from the mirror (`model.rs`), and recordings'
+  overviews (`peaks.rs`: min/max per channel at seven resolutions, made off the UI thread and
+  kept in the song's folder as `Peaks/<media>.peaks`). The API is documented at the top of
+  `src/clips/mod.rs`; `tests/clips.rs` holds the snapshots (`tests/snapshots/clips_*.png`) and
+  the 500 tracks × 24 clips gate.
 
-N0 runs: play/stop, back to the start, undo, redo, the palette, track above/below, insert,
+Runs: play/stop, back to the start, the metronome (C), audio setup, undo, redo, the palette, track above/below, insert,
 delete, group, ungroup, fold, mute, solo, new, open, save (desktop). The palette lists every
 other command dimmed. Insert MIDI track waits for a native device registry (N2).
+
+## The arrangement (N1, `src/arrange/`)
+
+The central view: track heads beside their lanes under a ruler, as the page draws them
+(`app/web/lite/timeline.js`, `view.js`; its colours are tokens).
+
+- `layout.rs` time to points (`TimeView`: zoom 4 to 2000 points a second round a point, fit,
+  show a range, follow) and the rows (`Rows`: each track its own height, a folded group's
+  tracks none; binary search, so only the rows on screen are drawn: 500 tracks cost a screenful).
+- `grid.rs` bars and beats from ripple-song's `TempoMap` (tempo changes, ramps, time
+  signatures with their note value: a 7/8 bar's eighths), the grid at a zoom (view.js
+  gridUnit/gridLines), snapping, the position readout (`3.2.1`), the arrows' beat and bar steps.
+- `select.rs` the track selection (click, Shift: a run, Ctrl: one more or fewer; Shift+Up/Down)
+  and the time selection (a drag over the lanes); both follow ripple-song's `relanes` answers.
+- `clips.rs` the clip index (rebuilt only when an op touched `room.midi`, `room.tempo` or the
+  items; per lane in time order) and the `ClipPainter` hook (below).
+- `canvas.rs` drawing and the pointer: the ruler (loop strip: drag a brace, its body, an end;
+  click it on or off · bar numbers: click to move the playhead, drag down to zoom, sideways to
+  scroll · sections: click to go there, drag to move, double-click to name, double-click the
+  strip to add, right-click to rename or delete), the lanes (click: playhead and track; drag:
+  time selection; Shift-click extends it), the heads (colour strip: the colour menu; name:
+  double-click to rename; group arrow; Mute, Solo, Arm; the foot drags the height,
+  double-click resets it), Follow, the scroll bars.
+
+Zoom and scroll: Ctrl+wheel or a pinch zooms round the pointer, the wheel scrolls down,
+Shift+wheel or a trackpad sideways; `=` and `-` zoom round the playhead, `0` fits the song, Z
+zooms to the time selection and X goes back (Live's keys; the page has no Z, so they are this
+build's own commands). Arrows move the playhead a beat (Shift: a bar), End to the song's end,
+Ctrl+L loop on or off, Ctrl+Shift+L loop the selection (or four bars), Escape lets the time
+selection go, A arms. Group and Delete track act on every selected track.
+
+Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
+`renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
+`groupTracks`, `deleteTracks`. Zoom, scroll, the selection, track heights, Follow and arming
+are the view's, not saved. Arming goes to the engine as `Action::Arm`: ripple-bridge's
+`arm(lane, input)` with the interface's input 1, mono (the page's `listenToInput`); a frozen
+track isn't armed.
+
+### Drawing clips: `ClipPainter`
+
+```rust
+pub trait ClipPainter {
+    fn begin(&mut self, _ctx: &egui::Context, _song: &Song, _version: u64) {} // once a frame
+    fn paint(&mut self, painter: &egui::Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>);
+}
+```
+
+The Workspace draws with ui-clips' `clips::ClipPainter` (`src/clips/hook.rs`): waveforms from
+the recordings' overviews, MIDI notes, fades, crossfades, frozen, a folded group's clips
+see-through. It makes one for each song it opens (`ClipPainter::for_song`): recordings come from
+the song's own files (the demo, a dropped song) and, on the desktop, its folder (overviews kept
+in its `Peaks`). `Workspace::set_clip_painter(Box<dyn ClipPainter>)` swaps in another until the
+next song opens (`PlainClips`: a block in the track's colour, a header band with the name;
+`paint_block` for others to draw on). The canvas calls it only for clips that overlap
+the lanes on screen, once a frame, after the lanes and grid and before the selection and
+playhead. `frame.rect` is the whole clip (it may reach past the canvas), the painter's clip
+rect is `frame.clip`, and `x = frame.rect.left() + (t - clip.at) * frame.pps`. `ClipView` has
+the id, kind (audio or MIDI), lane, `at`, `len`, `offset` (audio: seconds into the rendered
+recording, ripple-song `clip_of`; MIDI: beats into its notes), name, track colour, muted, frozen, and
+`folded` (drawn on a folded group's row); `source` is the clip as saved (the item, or the
+`room.midi` entry) and `frame.song` the mirror, both read only.
 
 ## Run, test, bench
 
 ```sh
 cd engine/crates/ripple-ui
 cargo run --release --bin ripple-workspace-native -- [song.ripple | song folder]
-cargo test                                         # egui_kittest on the AccessKit tree
+cargo test                                         # egui_kittest on the AccessKit tree (tests/engine.rs: the demo on the simulated interface)
 cargo test --release --test frame_bench -- --nocapture   # the CI gate (llvmpipe on Linux)
 cargo run --example screenshot -- shots            # PNGs of the demo and the 500-track song
+cargo run --example clip_shots -- shots            # the clip painters' board at three zooms
 ../../target/release/ripple-workspace-native --bench --out bench.json   # in a window, vsync off
 scripts/build-native-web.sh   # then serve the repo root and open app/web/native/
 ```

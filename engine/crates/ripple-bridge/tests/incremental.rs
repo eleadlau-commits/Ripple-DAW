@@ -33,12 +33,16 @@ fn an_incremental_sync_equals_a_fresh_one() {
         let mut rng = Rng::new(seed + run);
         let mut live = manual();
         live.open_song(&song);
-        for step in 0..STEPS {
+        let steps = std::env::var("BRIDGE_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(STEPS);
+        for step in 0..steps {
             let change = random_edit(&mut song, &mut rng);
             relanes += change.relanes.len();
             live.song_changed(&song, &change);
             live.process(128); // the engine takes what was sent (stopped: silent)
-            if step % 20 == 19 || step == STEPS - 1 {
+            if step % 20 == 19 || step == steps - 1 {
                 let mut fresh = manual();
                 fresh.open_song(&song);
                 let (a, b) = (live.sync_state().memory(), fresh.sync_state().memory());
@@ -53,13 +57,22 @@ fn an_incremental_sync_equals_a_fresh_one() {
             }
         }
         let mut fresh = manual();
+        if std::env::var("BRIDGE_PRINT").is_ok() {
+            eprintln!("FRESH");
+        }
         fresh.open_song(&song);
         let a = play_from_start(&mut live, 48_000 * 4);
         let b = play_from_start(&mut fresh, 48_000 * 4);
         assert!(rms(&b.left) + rms(&b.right) >= 0.0);
         if let Some(i) = first_difference(&a, &b) {
+            let most = a
+                .left
+                .iter()
+                .zip(&b.left)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max);
             panic!(
-                "seed {}: the engines differ from frame {i} ({} / {} vs {} / {})",
+                "seed {}: the engines differ from frame {i} ({} / {} vs {} / {}; at most {most})",
                 seed + run,
                 a.left[i],
                 a.right[i],
@@ -134,4 +147,87 @@ fn a_track_inserted_moves_the_engines_tracks_at_once() {
     let mut fresh = ripple_bridge::SongSync::new();
     fresh.open(&song, &mut Recorder::default());
     assert_eq!(sync.memory(), fresh.memory());
+}
+
+#[test]
+fn an_undone_renumbering_moves_the_tracks_back() {
+    use ripple_bridge::EngineMsg::*;
+    let mut song = demo();
+    let mut sync = ripple_bridge::SongSync::new();
+    let mut rec = Recorder::default();
+    sync.open(&song, &mut rec);
+    let cmd = ripple_song::json::parse(r#"{"cmd":"moveTracks","lanes":[0],"to":2}"#).unwrap();
+    let answer = song.apply(&cmd).unwrap();
+    let mut change = ripple_bridge::SongChange::ops(song.take_log());
+    change.note_answer(&answer);
+    sync.sync(&song, &change, &mut rec);
+    let there = rec.relanes[0].clone();
+    for (undo, want) in [(true, 2), (false, 3), (true, 4)] {
+        rec.sent.clear();
+        if undo {
+            song.undo();
+        } else {
+            song.redo();
+        }
+        let change = ripple_bridge::SongChange::ops(song.take_log());
+        sync.sync(&song, &change, &mut rec);
+        assert_eq!(rec.relanes.len(), want, "one renumbering a step");
+        let to = rec.relanes.last().unwrap();
+        if undo {
+            for (l, &t) in there.iter().enumerate() {
+                assert_eq!(to[t as usize] as usize, l, "back where it was");
+            }
+        } else {
+            assert_eq!(to, &there);
+        }
+        let clips: Vec<_> = rec
+            .sent
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    Clip { .. } | Remove { .. } | Midi { .. } | MidiRemove { .. }
+                )
+            })
+            .collect();
+        assert!(clips.is_empty(), "nothing sent again: {clips:?}");
+        let mut fresh = ripple_bridge::SongSync::new();
+        fresh.open(&song, &mut Recorder::default());
+        assert_eq!(sync.memory(), fresh.memory());
+    }
+}
+
+#[test]
+fn media_no_longer_played_is_let_go_of() {
+    use ripple_bridge::EngineMsg::*;
+    let mut song = demo();
+    let mut sync = ripple_bridge::SongSync::new();
+    let mut rec = Recorder::default();
+    sync.open(&song, &mut rec);
+    assert!(!rec.sent.iter().any(|m| matches!(m, Free { .. })));
+    let added = rec.samples;
+    // The pad's clip goes: its recording is played by nothing else.
+    let cmd = ripple_song::json::parse(r#"{"cmd":"removeClip","id":"i-m-pad"}"#).unwrap();
+    song.apply(&cmd).unwrap();
+    let change = ripple_bridge::SongChange::ops(song.take_log());
+    sync.sync(&song, &change, &mut rec);
+    // An items-only change keeps it until the next full sync.
+    let cmd = ripple_song::json::parse(r#"{"cmd":"setTempo","changes":{"bpm":100}}"#).unwrap();
+    song.apply(&cmd).unwrap();
+    let change = ripple_bridge::SongChange::ops(song.take_log());
+    sync.sync(&song, &change, &mut rec);
+    let freed: Vec<_> = rec
+        .sent
+        .iter()
+        .filter(|m| matches!(m, Free { .. }))
+        .collect();
+    assert_eq!(freed.len(), 1, "{freed:?}");
+    // Undone, it is decoded and handed over again.
+    song.undo();
+    song.undo();
+    let change = ripple_bridge::SongChange::ops(song.take_log());
+    rec.sent.clear();
+    sync.sync(&song, &change, &mut rec);
+    assert_eq!(rec.samples, added + 1);
+    assert!(rec.sent.iter().any(|m| matches!(m, Clip { .. })));
 }

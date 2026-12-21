@@ -49,12 +49,21 @@ Rules for a UI:
   `undo`, `redo`, `rollback_step`...), with the log taken since the last one. Several changes
   may go as one (concatenate their ops and relanes): only the state at the end is synced.
 - Pass the answers' `relanes` (`SongChange::note_answer`): the engine then moves its tracks in
-  one step instead of being sent every renumbered track again. Undo and redo of a renumbering
-  carry no answer: the sync then sends the renumbered tracks again (correct, only slower).
+  one step instead of being sent every renumbered track again. Undo and redo of a step that
+  renumbered move them back and again the same way: the sync keeps each undo step's
+  renumbering in step with the song's history (song.js keeps `relane` on its steps). It works
+  out an undo or redo from the history's depths; a caller that knows can say so
+  (`SongChange::step = Some(StepKind::Undo)` / `Redo` / `Made`).
 - A drag that isn't committed yet goes through `live(target, value)` (faders, pan, sends, the
-  master, the crossfader, plug-in parameters); `end_live(song, target)` after the drag (after
-  `song_changed` if the drag committed a command) puts the song's value back. `live` answers
-  false for what can't move live yet (device parameters): commit a quiet command instead.
+  master, the crossfader, plug-in parameters, device parameters: `LiveTarget::Device` sends
+  the owner's chain with the parameter moved); `end_live(song, target)` after the drag (after
+  `song_changed` if the drag committed a command) puts the song's value back.
+- Session view: the sync keeps each track's slot table in the engine (`session.js` syncSlots);
+  `launch_slot(lane, row, at)`, `stop_slot(lane, at)` and `back_to_arrangement()` play it
+  (rows are `SongSync::scene_rows`; the engine runs follow actions and Repeat on its own
+  clock). A quantised launch's frame is the caller's to work out.
+- Export: `render` then `Rendered::encode(Format::Wav32 | Wav { bits } | Flac { bits } |
+  Mp3 { kbps })` (`encode.rs`: flac.js ported byte for byte, MP3 through `ripple-mp3`).
 - A loop brace or tempo dragged: `preview_loop` / `preview_tempo`, then `end_preview` (or the
   command).
 - Recordings: `arm`, `record`, then `take_recordings` each frame; the UI puts takes into the
@@ -117,32 +126,55 @@ changed for the bridge (it sends the same messages the page sends).
 
 ## What the sync covers
 
-Ported from the page (`sync.rs` names each function it ports):
+Ported from the page (`sync.rs`, `devices.rs`, `instruments.rs` name each function they port):
 
 - Tracks: fader, pan, mute, solo, Activator (and a deactivated group's tracks), Track Delay,
   sends (pre/post), Audio To (groups), Audio From with its tap, MIDI From/To, crossfader side,
-  Monitor, Ext. Out (desktop), mixer automation (fader, pan, sends), the built-in synth
-  (`synthOf`), VST3 plug-ins by slot (desktop), lanes past the song reset (`goneLanes`).
+  sidechain sources (`sidechainsOf`, its keys and taps), Monitor, Ext. Out (desktop), mixer
+  automation (fader, pan, sends), VST3 plug-ins by slot (desktop), lanes past the song reset
+  (`goneLanes`).
+- Device chains (`devicesMessage`) on tracks, returns and the master: every device kind's
+  numbers (`deviceFloats`, by the registry's layouts), racks with their chains, macros and
+  their maps, modulators, MIDI effects (a following Scale takes its clips' key), the chain
+  racks' layouts (`chainLayoutFloats`), meter probes, devices' engine slots kept per device
+  (`DeviceSlots`); device parameters' automation by slot (`autoTargets`, `dropStaleUnits`);
+  the master's EQ/glue/limiter (`masterfx`). The page's device registry
+  (`core/song-devices.js` `deviceSchema`, the kinds' layouts and defaults) is
+  `page_registry.json`, written by `node scripts/bridge-registry.mjs` (CI checks it is up to
+  date) and installed as ripple-song's registry when the client hasn't set one.
+- Instruments (`instrumentTargets`, engine.js `instrument`, `sampler`, `zone`, `pad`,
+  `wavetable`, `synth2`, `synth3`, `instsample`): the built-in synth, Sampler, Simpler-style
+  pads and Drum Rack (with Drum Sampler and Drum Synth pads), Wavetable (its tables, drawn or
+  from a WAV), Drift, FM, and every registered instrument (Analog, Electric, Mallet, Tension,
+  Collision, Bass, Poli, Meld, Granulator, Looplet...) on its lane, an Instrument Rack's and a
+  Drum Rack's chains on their chain lanes.
 - Audio clips (unwarped): place, trims, gain, fades, crossfades with equal-power fades
   (`crossfaded`), clip gain and pan envelopes; changed clips sent, moved ones moved, others left.
 - MIDI clips: notes (chance and velocity range packed in the pitch, `notePitchCode`), steady or
-  mapped tempo (`midiView`), controller lanes (`controlSteps`).
-- Returns' mixers and automation; the master fader, its automation, the crossfader.
+  mapped tempo (`midiView`), controller lanes (`controlSteps`), grooves (`playedNotes`, through
+  ripple-song's groove arithmetic).
+- Returns' mixers, devices and automation; the master fader, its devices, its automation, the
+  crossfader.
 - The tempo, its map and time signatures (`timingMessage`; a beat-moving change keeps the
   playhead on its beat), the loop, punch-in and punch-out.
-- Renumbering (`relaneTable`, `relaneNow`): what the sync remembers per lane moves with the
-  engine's tracks.
+- Session view: each track's slot table (`putSlot`, `slotInfo`): MIDI slots (with their
+  grooves) and audio slots at the song's tempo, follow actions, legato.
+- Renumbering (`relaneTable`, `relaneNow`), and undoing and redoing one (`relaneInverse`): what
+  the sync remembers per lane moves with the engine's tracks.
+- Media no longer played is let go of (engine.js `free`) at the end of a full sync: the engine
+  drops its reference on the control side and the audio goes by the engine's garbage path.
+  Media a client handed over (`add_media`) is kept.
 - Incremental: an edit that touched only items (a clip moved, trimmed, faded, added) compares
-  only those clips (and their track's, where crossfades join them: `syncClips`); anything else
-  compares everything, which costs only what changed to send.
+  only those clips (and their track's, where crossfades join them or joined them: `syncClips`);
+  anything else compares everything, which costs only what changed to send.
 
-Not yet (listed by `skipped()` when a song has them, so a UI can say so): warped clips,
-frozen tracks, device chains (`devicesMessage`: the free devices, racks, MIDI effects, the
-master's EQ/glue/limiter chain, returns' reverb and delay) and so device parameters live, the
-instruments other than the built-in synth (Sampler, Drum Rack, Wavetable, Drift, FM and the
-registered ones), sidechain sources, clip envelopes of MIDI clips on mixer parameters,
-unlinked clip envelopes, grooves and per-note expression, the Session view, ARA, Pd patches,
-Hybrid Reverb impulse responses. The browser bridge renders through the page's export worker.
+Not yet (listed by `skipped()` when a song has them, so a UI can say so): warped clips (realtime
+warp modes) and frozen tracks; clip envelopes of MIDI clips on mixer and device parameters and
+unlinked clip envelopes; per-note expression (MPE); ARA; Pd patches (Pd devices and the Pd
+instrument); a plug-in as a rack chain's instrument; the CV devices, External Audio Effect and
+Instrument, MIDI Monitor; Hybrid Reverb impulse responses; slots with clip envelopes, an audio
+slot warped to another tempo than the song's, returns' envelope clips. The browser bridge
+renders through the page's export worker.
 
 ## Tests
 
@@ -152,11 +184,29 @@ Hybrid Reverb impulse responses. The browser bridge renders through the page's e
   the playhead moves, the meters and the output carry sound), on an engine run by hand (sound
   where each clip is, a live fader move and its end), and rendered.
 - `incremental.rs`: random songs through random commands (tracks inserted, moved, deleted,
-  grouped, among clip, MIDI, mixer, tempo, loop, automation, return and master edits, undone
-  and redone), each synced from the op log alone; at checkpoints what the sync remembers equals
-  a fresh open's, and at the end both engines play the song bit for bit the same
-  (`BRIDGE_RUNS`, `BRIDGE_SEED`). A track insert moves the engine's tracks in one step and
-  sends no clip again.
+  grouped, among clip, MIDI, mixer, tempo, loop, automation, return and master edits; devices
+  inserted, set, moved, grouped, duplicated and removed on tracks, returns and the master, racks
+  and their chains, macros mapped and turned, instruments chosen and set, MIDI effects, device
+  automation; Session slots set, changed and cleared; all undone and redone), each synced from
+  the op log alone; at checkpoints what the sync remembers equals a fresh open's (devices by
+  id: their engine slots depend on history), and at the end both engines play the song bit for
+  bit the same (`BRIDGE_RUNS`, `BRIDGE_SEED`). A track insert, and its undo and redo, move the
+  engine's tracks in one step and send no clip again; media no longer played is let go of.
+  The random devices are those whose sound depends only on what they were told and heard:
+  free-running LFOs and noise (Chorus, Phaser, Auto Filter, Redux, Erosion, the Vocoder's
+  noise, MIDI Random), Gate (a new one opens from where one that heard silence holds shut),
+  tempo-synced delays (their time glides to a new tempo as they play) and Dry/Wet changes (the
+  ramp runs when sound first reaches the device) sound different in an engine that ran longer,
+  as two page engines do.
+- `oracle.rs`: the page itself as the oracle. `scripts/bridge-oracle.mjs` runs today's page
+  (`song.js` on the desktop's message list) in node for the demo, the templates and the songs
+  `scripts/bridge-songs.mjs` makes (every instrument, effects on tracks, returns and the master,
+  racks with chains, macros and LFOs, MIDI effects, grooves), and records what it sends a fresh
+  engine; the test plays those messages on one native engine and the bridge's sync on another,
+  bit for bit the same (`BRIDGE_ORACLE=<dir>`; without it the test runs the script itself
+  when the wasm is built, else skips).
+- `demo.rs` also: a device parameter moved live and let go of; a launched Session slot plays as
+  the same notes in the arrangement do; the FLAC port writes flac.js's bytes.
 - `web_protocol.rs`: the WebBridge's messages read by `ripple_native::Msg` (the protocol the
   worklet takes), samples answered late as the worklet answers; after random edits its engine
   plays as a fresh NativeBridge's does.
