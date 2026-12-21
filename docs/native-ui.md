@@ -31,6 +31,13 @@ line) chooses the driver and buffer and shows the first-run flow's "In use" line
 - `src/tokens.rs` the design tokens (from `app/web/lite/lite.css`); widgets use nothing else.
 - `src/bench.rs` the 500-track frame-time bench (scroll, track-height zoom, timeline zoom and
   play with Follow over the whole arrangement, as PR #135's script).
+- `src/clips/` clip painting (N1): painters for audio and MIDI clips (waveforms at any zoom,
+  gain, fades, crossfades, warp markers, reversed, frozen, unheard, dragging, take lanes; notes
+  by pitch or by Drum Rack pad), the clips read from the mirror (`model.rs`), and recordings'
+  overviews (`peaks.rs`: min/max per channel at seven resolutions, made off the UI thread and
+  kept in the song's folder as `Peaks/<media>.peaks`). The API is documented at the top of
+  `src/clips/mod.rs`; `tests/clips.rs` holds the snapshots (`tests/snapshots/clips_*.png`) and
+  the 500 tracks × 24 clips gate.
 
 Runs: play/stop, back to the start, the metronome (C), audio setup, undo, redo, the palette, track above/below, insert,
 delete, group, ungroup, fold, mute, solo, new, open, save (desktop). The palette lists every
@@ -99,6 +106,7 @@ cargo run --release --bin ripple-workspace-native -- [song.ripple | song folder]
 cargo test                                         # egui_kittest on the AccessKit tree (tests/engine.rs: the demo on the simulated interface)
 cargo test --release --test frame_bench -- --nocapture   # the CI gate (llvmpipe on Linux)
 cargo run --example screenshot -- shots            # PNGs of the demo and the 500-track song
+cargo run --example clip_shots -- shots            # the clip painters' board at three zooms
 ../../target/release/ripple-workspace-native --bench --out bench.json   # in a window, vsync off
 scripts/build-native-web.sh   # then serve the repo root and open app/web/native/
 ```
