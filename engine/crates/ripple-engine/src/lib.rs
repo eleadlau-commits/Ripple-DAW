@@ -971,6 +971,10 @@ pub enum Command {
     },
     /// The transport's record switch: armed tracks record while it is on and playing.
     SetRecording(bool),
+    /// A mark the controller numbers its requests with ([`Status::ack`]): stored once every
+    /// command sent before it has been applied, so a status read afterwards is known to show
+    /// them (a seek's new position, not the old one).
+    Ack(u64),
     /// Playback wraps from `end` back to `start` (frames) while set; `None` turns looping off.
     SetLoop(Option<(u64, u64)>),
     /// The tempo grid the metronome follows: beats (quarter notes) per minute, the time
@@ -1512,6 +1516,11 @@ pub struct Status {
     counting: AtomicU64,
     /// Recorded blocks lost because the record ring was full (collect wasn't called in time).
     record_dropped: AtomicU64,
+    /// Blocks an armed track couldn't record because its input channel isn't on the
+    /// interface (opened without inputs, or with fewer than it listens to).
+    record_missed: AtomicU64,
+    /// The last [`Command::Ack`] applied.
+    ack: AtomicU64,
     /// Whether the cue bus is playing a preview.
     cue: AtomicBool,
     /// Where the transport is in beats (quarter notes from bar one) and the tempo there, as of
@@ -1578,6 +1587,8 @@ impl Status {
             recording: AtomicBool::new(false),
             counting: AtomicU64::new(0),
             record_dropped: AtomicU64::new(0),
+            record_missed: AtomicU64::new(0),
+            ack: AtomicU64::new(0),
             cue: AtomicBool::new(false),
             beat: AtomicU64::new(0),
             bpm: AtomicU64::new(120f64.to_bits()),
@@ -1821,6 +1832,17 @@ impl Status {
 
     pub fn record_dropped(&self) -> u64 {
         self.record_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Blocks armed tracks couldn't record for want of their input channel. Should be 0.
+    pub fn record_missed(&self) -> u64 {
+        self.record_missed.load(Ordering::Relaxed)
+    }
+
+    /// The last [`Command::Ack`] the engine applied: every command sent before it is in effect
+    /// in what the status shows (0 before any).
+    pub fn ack(&self) -> u64 {
+        self.ack.load(Ordering::Acquire)
     }
 }
 
@@ -3224,6 +3246,8 @@ pub struct Engine {
     position: u64,
     playing: bool,
     recording: bool,
+    /// The last [`Command::Ack`] applied (the status shows it as the callback ends).
+    acked: u64,
     loop_range: Option<(u64, u64)>,
     tempo: dsp::Grid,
     tempo_map: Option<Arc<TempoMap>>,
@@ -3424,6 +3448,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         position: 0,
         playing: false,
         recording: false,
+        acked: 0,
         loop_range: None,
         tempo: dsp::Grid::default(),
         tempo_map: None,
@@ -4074,6 +4099,8 @@ impl Engine {
             .recording
             .store(self.recording, Ordering::Relaxed);
         self.status.counting.store(self.counting, Ordering::Relaxed);
+        // Last: what the status holds now includes every command up to this mark.
+        self.status.ack.store(self.acked, Ordering::Release);
         if sampled {
             cpu::add(&self.status.cpu_ticks, cpu::now().wrapping_sub(started));
             cpu::add(&self.status.cpu_sampled, n as u64);
@@ -4906,6 +4933,8 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SetRecording(on) => self.recording = on,
+                // Stored as the callback ends, with the position the commands before it made.
+                Command::Ack(n) => self.acked = n,
                 Command::SetLoop(range) => {
                     self.loop_range = range.filter(|(a, b)| b > a);
                 }
@@ -5811,8 +5840,12 @@ impl Engine {
                 if !t.arm || t.routed {
                     continue;
                 }
-                if let Some((l, r)) = t.input.and_then(|i| Self::track_input(&input, i, at, n)) {
-                    self.record(ti, l, r);
+                let Some(i) = t.input else { continue };
+                match Self::track_input(&input, i, at, n) {
+                    Some((l, r)) => self.record(ti, l, r),
+                    None => {
+                        self.status.record_missed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }

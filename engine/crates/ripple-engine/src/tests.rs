@@ -353,6 +353,62 @@ fn armed_tracks_record_only_while_playing_with_record_on() {
 }
 
 #[test]
+fn an_ack_is_shown_once_the_commands_before_it_are_in_effect() {
+    let (mut e, mut c) = small();
+    let inp = input_block(32, 0.0);
+    assert_eq!(c.status().ack(), 0);
+    c.send(Command::Seek(9600)).unwrap();
+    c.send(Command::Ack(7)).unwrap();
+    // Sent, not yet applied: the status still shows the old position, and says so.
+    assert_eq!(c.status().ack(), 0);
+    assert_eq!(c.status().position(), 0);
+    run_in(&mut e, &inp, 32);
+    assert_eq!(c.status().ack(), 7);
+    assert_eq!(
+        c.status().position(),
+        9600,
+        "the seek it marks is in the status"
+    );
+}
+
+#[test]
+fn an_armed_track_whose_input_channel_is_missing_counts_its_blocks() {
+    let (mut e, mut c) = small();
+    // Input 5 on a two-channel interface (or one opened without inputs).
+    c.send(Command::SetTrackInput {
+        track: 1,
+        input: Some(TrackInput {
+            channel: 4,
+            stereo: false,
+        }),
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 1,
+        arm: true,
+    })
+    .unwrap();
+    c.send(Command::SetRecording(true)).unwrap();
+    c.send(Command::Play).unwrap();
+    let inp = input_block(32, 0.1);
+    run_in(&mut e, &inp, 32);
+    run_in(&mut e, &inp, 32);
+    assert!(c.take_recordings().is_empty());
+    assert_eq!(c.status().record_missed(), 2);
+    // An instrument track armed (no audio input) misses nothing.
+    let (mut e, mut c) = small();
+    c.send(Command::SetTrackArm {
+        track: 2,
+        arm: true,
+    })
+    .unwrap();
+    c.send(Command::SetRecording(true)).unwrap();
+    c.send(Command::Play).unwrap();
+    run_in(&mut e, &inp, 32);
+    assert_eq!(c.status().record_missed(), 0);
+}
+
+#[test]
 fn stereo_input_and_latency_compensation() {
     let (mut e, mut c) = small();
     arm(&mut c, 0, true);

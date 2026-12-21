@@ -120,14 +120,29 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
   });
   const webModels = [];
   page.on('request', (r) => { if (/htdemucs-v1\.onnx|ort\.webgpu|ort-wasm/.test(r.url())) webModels.push(r.url()); });
-  await page.route('**/takes', (route) => {
-    const n = 4800;
-    const b = Buffer.alloc(4 + 16 + 8 * n);
-    b.writeUInt32LE(1, 0);
-    b.writeUInt32LE(1, 4);
-    b.writeDoubleLE(48000, 8);
-    b.writeUInt32LE(n, 16);
-    for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(i / 10), 20 + 4 * i);
+  // Takes: one on track 1 at 1 s; or (`?end=1`, a recording that ended: gaps-found 5) the take
+  // the stand-in recorded (window.__recTake), with what it lost and why (window.__takeNote).
+  const takeAsks = [];
+  await page.route((u) => u.pathname === '/takes', async (route) => {
+    const end = new URL(route.request().url()).searchParams.get('end') === '1';
+    takeAsks.push(end);
+    const note = end ? await page.evaluate(() => window.__takeNote || null) : null;
+    const recorded = end ? await page.evaluate(() => { const t = window.__recTake; window.__recTake = null; return t; }) : null;
+    // (Recording with nothing armed the stand-in hands out its usual take, unless it has a note.)
+    const rec = recorded || (note ? null : { track: 1, start: 48000, n: 4800 });
+    const n = rec?.n || 0;
+    const about = Buffer.from(JSON.stringify({ dropped: 0, missed: note ? 12 : 0, note }));
+    const b = Buffer.alloc(4 + (n ? 16 + 8 * n : 0) + 4 + about.length);
+    b.writeUInt32LE(n ? 1 : 0, 0);
+    if (n) {
+      b.writeUInt32LE(rec.track, 4);
+      b.writeDoubleLE(rec.start, 8);
+      b.writeUInt32LE(n, 16);
+      for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(i / 10), 20 + 4 * i);
+    }
+    const at = 4 + (n ? 16 + 8 * n : 0);
+    b.writeUInt32LE(about.length, at);
+    about.copy(b, at + 4);
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
   // A problem report, saved by the app in its Problem reports folder (Report a problem).
@@ -151,6 +166,15 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (m.type === 'play') playing = true;
         if (m.type === 'stop') playing = false;
         if (m.type === 'seek') position = m.frame;
+        // Recording (gaps-found 5): what the armed track would have recorded, handed out by
+        // GET /takes?end=1 (the app ends recording with the hand-out).
+        if (m.type === 'arm') { window.__armed ||= new Set(); if (m.on) window.__armed.add(m.track); else window.__armed.delete(m.track); }
+        if (m.type === 'record' && m.on) window.__recFrom = position;
+        if (m.type === 'record' && !m.on && window.__recFrom != null) {
+          const track = [...(window.__armed || [])][0];
+          if (track != null && position > window.__recFrom) window.__recTake = { track, start: window.__recFrom, n: Math.min(48000, position - window.__recFrom) };
+          window.__recFrom = null;
+        }
         if (m.type === 'plugin') { window.__crashed = []; window.__late = []; } // a plug-in loaded again runs again
         if (m.type === 'midiinputs') window.__midiOff = m.off; // the first-run flow's MIDI inputs
         if (m.type === 'sandbox') (window.__sandboxSaid ||= []).push(m.on);
@@ -208,7 +232,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], late: window.__late || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, frames: buffer, device: window.__device || 'Focusrite USB ASIO', route: `Sound goes to ${window.__device || 'Focusrite USB ASIO'} through ASIO, on outputs 1/2. ASIO plays only through this device: the PC's own speakers and other programs' sound stay separate.`, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], late: window.__late || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, frames: buffer, device: window.__device || 'Focusrite USB ASIO', route: `Sound goes to ${window.__device || 'Focusrite USB ASIO'} through ASIO, on outputs 1/2. ASIO plays only through this device: the PC's own speakers and other programs' sound stay separate.`, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2, inputs: window.__inputs || { device: 'Focusrite', channels: 2, list: [{ channel: 0, stereo: false, name: 'Focusrite In 1' }, { channel: 1, stereo: false, name: 'Focusrite In 2' }, { channel: 0, stereo: true, name: 'Focusrite In 1+2' }] } }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -227,6 +251,56 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const takes = await page.evaluate(() => ripple.engine.takes());
     assert.equal(takes.takes[0].track, 1);
     assert.equal(takes.takes[0].left.length, 4800);
+
+    // gaps-found 5: two recordings in a row, and one after a click elsewhere, each comes back
+    // and lands in the song; the app is asked to end recording with each hand-out.
+    {
+      const clips = () => page.evaluate(() => ripple.song.audioClips().length);
+      const before = await clips();
+      await page.evaluate(() => { ripple.ui.lane = 1; ripple.ui.sel = new Set(); });
+      takeAsks.length = 0;
+      for (let k = 0; k < 3; k++) {
+        if (k === 2) await page.evaluate(() => ripple.engine.seek(4800));
+        await page.evaluate(() => ripple.commands.run('record'));
+        await page.waitForFunction(() => ripple.engine.position() > (window.__recFrom ?? 0) + 4800, null, { timeout: 5000 });
+        await page.keyboard.press('Space');
+        await page.waitForFunction((n) => ripple.song.audioClips().length === n, before + k + 1, { timeout: 5000 });
+      }
+      assert.deepEqual(takeAsks, [true, true, true], 'each recording ended with its hand-out');
+      const recs = await page.evaluate(() => ripple.song.audioClips().filter((c) => c.lane === 1 && /^Recording/.test(c.text || c.name || '')).length);
+      assert.ok(recs >= 3, `three recordings on track 2 (${recs})`);
+      // A take that came back empty says why (the app's note), instead of vanishing silently.
+      await page.evaluate(() => { window.__takeNote = 'Nothing was recorded: Focusrite USB ASIO is open without its inputs.'; });
+      await page.evaluate(() => ripple.commands.run('record'));
+      await page.waitForTimeout(150);
+      await page.evaluate(() => { window.__recFrom = window.ripple.engine.position() + 1e9; }); // records nothing
+      await page.keyboard.press('Space');
+      await page.waitForFunction(() => /open without its inputs/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      await page.evaluate(() => { window.__takeNote = null; });
+    }
+
+    // gaps-found 7: the track header shows the interface input it records, by name, and
+    // picking another there is saved in the song and heard by the engine at once (armed).
+    {
+      await page.waitForSelector('#head-rows .head[data-lane="1"] select.rec-in');
+      const head = '#head-rows .head[data-lane="1"] select.rec-in';
+      assert.equal(await page.evaluate((q) => document.querySelector(q).selectedOptions[0].textContent, head), 'Focusrite In 1');
+      await page.evaluate(() => { window.__sent.length = 0; });
+      await page.selectOption(head, 'in:0:2');
+      await page.waitForFunction(() => ripple.song.tracks()[1].input.stereo === true && ripple.song.tracks()[1].input.channel === 0);
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'input' && m.track === 1 && m.channel === 0 && m.stereo === true));
+      await page.waitForFunction((q) => document.querySelector(q)?.selectedOptions[0]?.textContent === 'Focusrite In 1+2', head);
+      // An input the interface hasn't got (opened with fewer) is marked on the header.
+      await page.evaluate(() => { window.__inputs = { device: 'Focusrite', channels: 1, list: [{ channel: 0, stereo: false, name: 'Focusrite In 1' }] }; });
+      await page.waitForFunction((q) => document.querySelector(q)?.classList.contains('missing') && /not on the interface/.test(document.querySelector(q).selectedOptions[0].textContent), head, { timeout: 5000 });
+      await page.evaluate(() => { window.__inputs = null; });
+      await page.selectOption(head, 'in:1');
+      await page.waitForFunction(() => ripple.song.tracks()[1].input.channel === 1 && !ripple.song.tracks()[1].input.stereo);
+      // Undo takes it back.
+      await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => ripple.song.tracks()[1].input.stereo === true);
+      await page.evaluate(() => { ripple.ui.lane = 1; if (ripple.ui.armed.has(1)) ripple.commands.run('arm'); });
+    }
 
     const list = await page.evaluate(() => ripple.engine.plugins());
     assert.equal(list[0].name, 'Verb');

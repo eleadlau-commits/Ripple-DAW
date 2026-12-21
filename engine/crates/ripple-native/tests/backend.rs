@@ -40,8 +40,23 @@ fn a_clip_plays_and_the_status_reports_it() {
     b.handle(msg(json!({ "type": "spectrum", "on": true })));
     let bands = b.status()["spectrum"].as_array().unwrap().len();
     assert_eq!(bands, ripple_engine::master::BANDS);
-    b.handle(msg(json!({ "type": "seek", "frame": 0, "seq": 3 })));
+    // A seek's seq is told only once the engine has moved there (gaps-found 6): a status
+    // read before then has the old position, and the page skips it rather than snapping back.
+    b.handle(msg(json!({ "type": "seek", "frame": 4800, "seq": 3 })));
+    let s = b.status();
+    assert_eq!(
+        (s["seq"].as_u64(), s["position"].as_u64()),
+        (Some(0), Some(1024))
+    );
+    engine.process(&mut l, &mut r);
+    let s = b.status();
+    assert_eq!(s["seq"], 3);
+    assert_eq!(s["position"], 4800 + 256, "the seek, then one block played");
+    // A tempo change that moves the playhead (`timing` with a seq) the same way.
+    b.handle(msg(json!({ "type": "timing", "bpm": 90, "beats": 4, "offset": 0, "points": [], "meters": [], "keep": true, "seq": 4 })));
     assert_eq!(b.status()["seq"], 3);
+    engine.process(&mut l, &mut r);
+    assert_eq!(b.status()["seq"], 4);
 }
 
 /// The CPU meters in the status (cpumeter.js reads them): the engine's load, each track's
