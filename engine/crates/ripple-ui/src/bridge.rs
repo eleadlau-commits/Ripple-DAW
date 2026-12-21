@@ -190,6 +190,9 @@ impl EngineBridge for NullBridge {
     }
     fn end_live(&mut self, _: &Song, _: &LiveTarget) {}
     fn note(&mut self, _: usize, _: u8, _: f32, _: bool) {}
+    fn launch_slot(&mut self, _: usize, _: usize, _: u64) {}
+    fn stop_slot(&mut self, _: usize, _: u64) {}
+    fn back_to_arrangement(&mut self) {}
     fn audio_devices(&self) -> Vec<String> {
         Vec::new()
     }
