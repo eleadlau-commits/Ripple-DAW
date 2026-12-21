@@ -71,6 +71,7 @@ pub fn touches(c: &Command) -> Touch {
         | C::SetMetronome(_)
         | C::SetCountIn(_)
         | C::SetRecording(_)
+        | C::Ack(_)
         | C::SetPunch { .. }
         | C::SetCue { .. }
         | C::SetCueOutput(_)
