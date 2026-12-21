@@ -2222,6 +2222,7 @@ dependencies = [
 name = "ripple-native"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cpal",
  "libloading 0.8.9",
  "midir",

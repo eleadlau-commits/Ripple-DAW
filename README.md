@@ -412,7 +412,7 @@ check page is `app/web/engine-check.html`.
 | Delete | Send the clip to the bin |
 | = / - / 0 | Zoom in / out / to fit |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
-| Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
+| Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+I | Open, save (the desktop app: into the song's project folder), save as, add audio |
 | Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192); the render matrix |
 | Ctrl+Alt+Shift+M | Export the song as a MIDI file |
 | Shift+Tab | Show or hide the devices (the bottom panel) |

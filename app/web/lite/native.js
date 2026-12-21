@@ -181,6 +181,40 @@ export class NativeLink extends EngineLink {
   // Every loaded patch's console (ripple-native Msg::Pdconsole).
   pdConsole() { return this.ask({ type: 'pdconsole' }).then((m) => m?.list || []); }
 
+  // ---- Save, Save As and Open: the app's own file windows and project folders ----
+  // (ripple-native project.rs: a song is a folder with its song file and its Media.)
+
+  // Where a save goes: the open project (`asNew` false and the song saved before), else the
+  // Save window asks. { path, name, media: [ids the folder has] } or { cancelled } / { error }.
+  saveTarget(asNew, title) { return this.ask({ type: 'savetarget', as: !!asNew, title: title || '' }); }
+  // Writes the song's text where saveTarget said. { path, name } or { missing: [ids] } (the
+  // folder lacks audio the text left out: save again with it); throws when the disk refused.
+  async writeSong(text) {
+    const r = await fetch('/save', { method: 'POST', body: text });
+    if (r.status === 409) return r.json();
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  }
+  // The Open window: { path, name, project, missing, text } (the song with its media), or
+  // { cancelled } / { error }.
+  async openSong() {
+    const m = await this.ask({ type: 'opensong' });
+    if (m.cancelled || m.error) return m;
+    const r = await fetch('/song');
+    if (!r.ok) return { error: await r.text() };
+    return { ...m, text: await r.text() };
+  }
+  // The title bar (the song's name, marked while unsaved) and which saved song is open; sent
+  // when it changes. Closing the window with unsaved changes asks first.
+  docState(name, dirty, file) {
+    const key = JSON.stringify([name, !!dirty, file]);
+    if (key === this.docKey) return;
+    this.docKey = key;
+    this.send({ type: 'doc', name, dirty: !!dirty, file: file || null });
+  }
+  // Closes the app (after saving on the way out).
+  closeApp() { this.send({ type: 'close' }); }
+
   // Sends a message and waits for the answer of type `type`.
   ask(m, type = m.type) {
     return new Promise((resolve) => {
@@ -246,6 +280,7 @@ export class NativeLink extends EngineLink {
     if (m.type === 'error') { console.error(m.message); return; }
     // A sandboxed plug-in's window didn't open in its sandbox ({ track, slot, message }).
     if (m.type === 'editorfailed') { this.onEditorFailed?.(m); return; }
+    if (m.type === 'saveandclose') { this.onSaveAndClose?.(); return; }
     if (m.type === 'renderprogress') { this.onRenderProgress?.(m.p); return; }
     // A note from a MIDI keyboard the app opened itself: already playing; told for recording.
     if (m.type === 'midiin') { this.onMidiIn?.(m); return; }

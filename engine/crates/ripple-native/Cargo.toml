@@ -11,6 +11,8 @@ ripple-vst3 = { path = "../ripple-vst3" }
 ripple-pd = { path = "../ripple-pd" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# A project folder's song file and its media (project.rs).
+base64 = "0.23"
 cpal = "0.18"
 rtrb = "0.3"
 socket2 = { version = "0.6", features = ["all"] }

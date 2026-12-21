@@ -131,6 +131,17 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
   // A problem report, saved by the app in its Problem reports folder (Report a problem).
+  // Save and Open (ripple-native project.rs): the song's text written where the app's Save
+  // window said; the Open window's song read back once.
+  const saves = [];
+  await page.route('**/save', async (route) => {
+    const text = route.request().postDataBuffer().toString('utf8');
+    saves.push(JSON.parse(text));
+    const t = await page.evaluate(() => window.__target);
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ path: t.path, name: t.name, dir: t.path.replace(/\\[^\\]*$/, ''), written: 1, kept: 0, copied: 0 }) });
+  });
+  let opened = null;
+  await page.route('**/song', (route) => route.fulfill({ contentType: 'application/json', body: opened }));
   const reports = [];
   await page.route('**/report?*', async (route) => {
     const name = new URL(route.request().url()).searchParams.get('name');
@@ -181,6 +192,9 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           render: m.realtime && !window.__rtAuto ? null : { type: 'render', frames: m.frames },
           // Edit in Pd: the app opens the patch from the song's Patches folder.
           pdopen: m.type === 'pdopen' ? { type: 'pdopen', path: `C:\\Users\\me\\Documents\\Ripple Workspace\\${m.song}\\Patches\\${m.name}` } : null,
+          // Save: the open project, or the Save window's choice (null: cancelled).
+          savetarget: m.type === 'savetarget' ? (window.__target = window.__chosen?.(m) ?? { type: 'savetarget', cancelled: true }) : null,
+          opensong: { type: 'opensong', path: 'C:\\Songs\\Old\\Old.ripple', name: 'Old', project: true, missing: ['gone'] },
           // The browser's Places: one folder added by the picker, with a sub-folder and a file.
           places: { type: 'places', list: window.__places || [] },
           addplace: m.type === 'addplace' ? { type: 'addplace', list: (window.__places = ['C:\\Samples']), path: 'C:\\Samples' } : null,
@@ -1232,6 +1246,53 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     // Report a problem: the page asks the app for its part, zips it with its own and the song,
     // and the app saves it (nothing is sent anywhere). Its contents are checked file by file.
     await page.evaluate(() => ripple.testEdit('Add plug-in', (w, r) => ripple.L.setPlugin(w, r, 0, 2, { name: 'Verb', path: 'C:/x/Verb.vst3', cid: '00'.repeat(16) })));
+    // Save (Ctrl+S): the app's Save window picks the project folder; the song goes there with
+    // its media. Cancelled: nothing is written.
+    {
+      const docs = () => page.evaluate(() => window.__sent.filter((m) => m.type === 'doc'));
+      await page.evaluate(() => { ripple.engine.docKey = null; ripple.song.dirty = true; ripple.song.emit(); });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'doc' && m.dirty), null, { timeout: 5000 });
+      assert.equal((await docs()).at(-1).file, null, 'not saved anywhere yet');
+      await page.keyboard.press('Control+S');
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'savetarget'));
+      await page.waitForTimeout(200);
+      assert.equal(saves.length, 0, 'cancelled: nothing written');
+      assert.ok(await page.evaluate(() => ripple.song.dirty), 'still unsaved');
+      const media = await page.evaluate(() => [...ripple.song.usedMedia()].filter((id) => ripple.song.files[id]));
+      assert.ok(media.length >= 3, 'the demo has recordings');
+      // The first save: every recording goes with its audio.
+      await page.evaluate(() => { window.__chosen = (m) => ({ type: 'savetarget', path: 'C:\\Songs\\Demo\\Demo.ripple', name: 'Demo', media: [], as: m.as }); });
+      await page.keyboard.press('Control+S');
+      await page.waitForFunction(() => window.ripple.lastSave);
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].format, 'ripple/2');
+      assert.ok(media.every((id) => typeof saves[0].files[id].data === 'string'), 'audio inline on the first save');
+      assert.equal(await page.evaluate(() => ripple.song.dirty), false);
+      await page.waitForFunction(() => { const d = window.__sent.filter((m) => m.type === 'doc').at(-1); return d.file === 'C:\\Songs\\Demo\\Demo.ripple' && !d.dirty && d.name === 'Demo'; });
+      // Saved again in place: the folder has the media, so only the song's text goes.
+      await page.evaluate(() => { window.__chosen = (m) => ({ type: 'savetarget', path: 'C:\\Songs\\Demo\\Demo.ripple', name: 'Demo', media: [...ripple.song.usedMedia()], as: m.as }); ripple.lastSave = null; ripple.song.dirty = true; ripple.song.emit(); });
+      await page.keyboard.press('Control+S');
+      await page.waitForFunction(() => window.ripple.lastSave);
+      assert.equal(saves.length, 2);
+      assert.ok(media.every((id) => saves[1].files[id] && saves[1].files[id].data === undefined && saves[1].files[id].mime), 'no audio sent again');
+      // Save As (Ctrl+Shift+S) asks the app for a new place.
+      await page.evaluate(() => { window.__chosen = () => ({ type: 'savetarget', path: 'C:\\Songs\\Demo 2\\Demo 2.ripple', name: 'Demo 2', media: [...ripple.song.usedMedia()] }); ripple.lastSave = null; });
+      await page.keyboard.press('Control+Shift+S');
+      await page.waitForFunction(() => window.ripple.lastSave);
+      assert.equal(await page.evaluate(() => window.__sent.filter((m) => m.type === 'savetarget').at(-1).as), true);
+      assert.equal(await page.evaluate(() => ripple.song.file.name), 'Demo 2');
+      // Closing with unsaved changes, answered Save: saved, then the app is closed.
+      await page.evaluate(() => { ripple.lastSave = null; ripple.song.dirty = true; ripple.song.emit(); window.__ripple({ type: 'saveandclose' }); });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'close'));
+      assert.equal(saves.length, 4);
+      // Open (Ctrl+O): the app's Open window; the song comes from GET /song, saved in its project.
+      opened = JSON.stringify(saves[0]);
+      const replaced = await page.evaluate(() => ripple.song.replaced);
+      await page.keyboard.press('Control+O');
+      await page.waitForFunction((n) => ripple.song.replaced > n && ripple.song.file?.name === 'Old', replaced, { timeout: 10000 });
+      await page.waitForFunction(() => window.__sent.filter((m) => m.type === 'doc').at(-1).file === 'C:\\Songs\\Old\\Old.ripple');
+    }
+
     await page.evaluate(() => { window.__sent.length = 0; console.warn('a warning for the report'); ripple.commands.run('report-problem'); });
     await page.waitForFunction(() => window.ripple.lastReport, null, { timeout: 10000 });
     assert.ok(await page.evaluate(() => window.__sent.some((m) => m.type === 'report')), 'the app was asked for its part');

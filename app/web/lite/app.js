@@ -201,6 +201,7 @@ song.onChange(() => {
   if (document.activeElement !== $('title')) $('title').value = song.room?.title || '';
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Workspace`;
+  engine.docState?.(song.file?.name || song.room?.title || 'Untitled song', song.dirty, song.file?.path); // the desktop app's title bar
   renderHeads();
   returnRows.render();
   mixer.render();
@@ -2333,24 +2334,74 @@ async function openText(text, name = '') {
     view.fit(L.endOf(song.clips()));
     view.scrollY = 0;
     toast(`Opened ${song.room.title}${name ? ` (${name})` : ''}`);
+    return true;
   } catch (e) {
     toast(e.message);
+    return false;
   }
 }
 
-async function saveFile() {
+// Open (Ctrl+O). In the desktop app the app's Open window: a song saved as a project folder
+// opens with its media from the folder (and saves back there); a .ripple from anywhere opens as
+// it is (its first save asks where its project folder goes). In the browser, a file picker.
+async function openSong() {
+  if (!engine.native) return $('open-file').click();
+  if (song.dirty && !confirm('Open another song? Unsaved changes to this one will be lost.')) return;
+  const m = await engine.openSong();
+  if (m.cancelled) return;
+  if (m.error) return toast(`Couldn't open the song: ${m.error}`);
+  if (!(await openText(m.text, m.name))) return;
+  if (m.project) song.file = { path: m.path, name: m.name };
+  autosave.saved();
+  song.emit();
+  if (m.missing?.length) toast(`${m.missing.length} media file${m.missing.length > 1 ? 's are' : ' is'} missing from the project's Media folder`);
+}
+
+// Save (Ctrl+S) and Save As (Ctrl+Shift+S). The desktop app keeps each song in a project
+// folder (the standard setup: one folder per project): the first save asks for its name and
+// place (the app's Save window), makes the folder and writes the song and its media there
+// (ripple-native project.rs); later saves write in place, sending only audio the folder
+// lacks; Save As copies the whole project to a new folder. In the browser, a download.
+// Resolves true once saved.
+async function saveSong({ as = false } = {}) {
   await song.keepPluginStates();
   await song.keepAraArchives();
   await syncPatchFolder(song).catch((e) => console.warn('patches:', e)); // the song's Patches folder
-  const { name, text } = song.save();
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast(`Saved ${name}: it opens in Flowstate too`);
-  autosave.saved();
+  if (!engine.native) {
+    const { name, text } = song.save();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast(`Saved ${name}: it opens in Flowstate too`);
+    autosave.saved();
+    return true;
+  }
+  const target = await engine.saveTarget(as, song.room?.title);
+  if (target.cancelled) return false;
+  if (target.error) { toast(`Couldn't save: ${target.error}`); return false; }
+  const wasDirty = song.dirty;
+  try {
+    let done = await engine.writeSong(song.save({ kept: new Set(target.media || []) }).text);
+    // The folder lacked audio the song left out: once more with all of it.
+    if (done.missing) done = await engine.writeSong(song.save().text);
+    if (done.missing) throw new Error(`${done.missing.length} media files are missing`);
+    song.file = { path: done.path, name: done.name };
+    song.emit();
+    autosave.saved();
+    window.ripple.lastSave = done;
+    toast(`Saved ${done.name}`);
+    return true;
+  } catch (e) {
+    song.dirty = wasDirty;
+    song.emit();
+    toast(`Couldn't save: ${e.message}`);
+    return false;
+  }
 }
+// Closing the desktop app with unsaved changes, answered Save: closes once saved.
+engine.onSaveAndClose = async () => { if (await saveSong()) engine.closeApp(); };
 
 $('open-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await openText(await f.text(), f.name); e.target.value = ''; };
 $('add-file').onchange = async (e) => { await addFiles([...e.target.files], ui.lane, engine.position() / RATE); e.target.value = ''; };
@@ -2465,8 +2516,9 @@ const add = (c) => commands.add(c);
 add({ id: 'play', name: 'Play or stop', keys: ['Space'], run: () => playOrScene() });
 add({ id: 'home', name: 'Back to the start', keys: ['Home', 'Enter'], run: () => { seek(0); view.scrollX = 0; } });
 add({ id: 'end', name: 'Go to the end of the song', keys: ['End'], run: () => seek(L.endOf(ui.clips)) });
-add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: () => $('open-file').click() });
-add({ id: 'save', name: 'Save the song', keys: ['Ctrl+S'], run: saveFile });
+add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: openSong });
+add({ id: 'save', name: 'Save the song', keys: ['Ctrl+S'], run: () => saveSong() });
+add({ id: 'save-as', name: 'Save the song as… (a copy of its project folder)', keys: ['Ctrl+Shift+S'], run: () => saveSong({ as: true }) });
 add({ id: 'add-audio', name: 'Add audio files at the playhead…', keys: ['Ctrl+I'], run: () => $('add-file').click() });
 add({ id: 'new', name: 'New song', keys: ['Ctrl+N', 'Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { autosave.saved(); song.newSong(); view.fit(0); } } });
 add({ id: 'undo', name: 'Undo', keys: ['Ctrl+Z'], when: () => song.undos.length > 0, run: async () => toast(`Undid ${await song.undo()}`) });
