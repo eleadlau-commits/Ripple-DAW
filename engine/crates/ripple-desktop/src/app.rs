@@ -206,6 +206,8 @@ enum UserEvent {
     OfflineStep,
     /// The page's Report a problem asked for the app's part (report.rs).
     Report,
+    /// The UI benchmark finished (`RIPPLE_BENCH_UI`): close the app.
+    Quit,
 }
 
 /// A plug-in's window: the host window and the plug-in's view inside it.
@@ -572,7 +574,7 @@ pub fn run() -> Result<(), String> {
     let log_proto = log.clone();
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
-            "window.__RIPPLE_NATIVE__ = {};",
+            "window.__RIPPLE_NATIVE__ = {};{}",
             json!({
                 "buffer": buffer,
                 "buffers": BUFFERS,
@@ -583,7 +585,9 @@ pub fn run() -> Result<(), String> {
                 // line says so when another is in use.
                 "wanted": saved_device,
                 "openErrors": open_errors,
-            })
+            }),
+            // The UI benchmark (app/web/lite/bench-ui.js), when started with RIPPLE_BENCH_UI.
+            if std::env::var_os("RIPPLE_BENCH_UI").is_some() { "window.__RIPPLE_BENCH__ = true;" } else { "" }
         ))
         .with_custom_protocol("ripple".into(), move |_id, req: Request<Vec<u8>>| {
             let path = req.uri().path().to_string();
@@ -740,6 +744,14 @@ pub fn run() -> Result<(), String> {
         .with_ipc_handler(move |req: Request<String>| {
             // Plug-in windows are made on the event loop, which owns the windows.
             if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
+                // The UI benchmark's report: written where RIPPLE_BENCH_UI says, then the app closes.
+                if v["type"] == "benchui" {
+                    if let Some(path) = std::env::var_os("RIPPLE_BENCH_UI") {
+                        let _ = std::fs::write(path, v["report"].to_string());
+                    }
+                    let _ = reply.send_event(UserEvent::Quit);
+                    return;
+                }
                 if sync_ipc.lock().is_ok_and(|mut s| s.handle(&v)) {
                     return;
                 }
@@ -1217,6 +1229,7 @@ pub fn run() -> Result<(), String> {
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
+            Event::UserEvent(UserEvent::Quit) => *flow = ControlFlow::Exit,
             Event::UserEvent(UserEvent::Report) => {
                 // The app's part of a problem report: its log, the interface as it runs, MIDI,
                 // the plug-ins with their sandboxes and late blocks, and its settings.

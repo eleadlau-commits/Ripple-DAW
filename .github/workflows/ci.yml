@@ -136,6 +136,10 @@ jobs:
           sleep 1
           node scripts/check-lite.cjs http://localhost:8765/app/web/ lite.png
           node scripts/check-native.cjs http://localhost:8765/app/web/
+      - name: UI benchmark, today's page (the native UI prototype's twin; numbers only, no gate)
+        run: |
+          echo '### UI benchmark (page, headless Chromium, software GPU)' >> "$GITHUB_STEP_SUMMARY"
+          node tools/ui-proto/bench-page.cjs http://localhost:8765/app/web/ | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: lite-screenshot
@@ -419,6 +423,49 @@ jobs:
         with:
           name: ripple-plugins-windows
           path: dist/plugins/
+
+  ui-proto:
+    # The native UI prototype (engine/proto/native-ui): built for Windows and packed with
+    # today's desktop app and measure.ps1, so one download measures all three on a real GPU.
+    name: Native UI prototype (Windows package)
+    needs: [web, windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine/proto/native-ui
+      - name: Clippy and tests
+        working-directory: engine/proto/native-ui
+        run: |
+          cargo clippy --release --all-targets -- -D warnings
+          cargo test --release --lib
+      - name: Build
+        working-directory: engine/proto/native-ui
+        run: cargo build --release
+      - uses: actions/download-artifact@v4
+        with:
+          name: ripple-host-windows
+          path: dl/host
+      - uses: actions/download-artifact@v4
+        with:
+          name: ripple-workspace-web
+          path: dl/web
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p ui-bench/workspace/web
+          cp engine/proto/native-ui/target/release/proto_egui.exe engine/proto/native-ui/target/release/proto_iced.exe ui-bench/
+          cp tools/ui-proto/measure.ps1 engine/proto/native-ui/README.md ui-bench/
+          cp dl/host/ripple-workspace.exe ui-bench/workspace/
+          cp -r dl/web/. ui-bench/workspace/web/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-bench-windows
+          path: ui-bench/
 
   release:
     # Every merge to main publishes the newest build, so it is always at
