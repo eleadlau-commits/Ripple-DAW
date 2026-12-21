@@ -147,6 +147,12 @@ export class NativeLink extends EngineLink {
 
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
+  // Stop all sound: as the browser's, and the app makes every audio effect afresh (ripple-native
+  // Backend::stop_all_sound): { renewed }.
+  stopAllSound() { super.stopAllSound(); return this.ask({ type: 'panic' }); }
+  // Restart audio: the app closes the audio device and opens it again, the song kept:
+  // { name, route, error }.
+  restartAudio() { return this.ask({ type: 'restartaudio' }); }
 
   send(m) {
     window.ipc.postMessage(JSON.stringify(m));

@@ -355,6 +355,21 @@ impl EngineBridge for NativeBridge {
             late: sh.late.load(Ordering::Relaxed),
         })
     }
+    fn audio_route(&self) -> Option<String> {
+        match &self.output {
+            Output::Device(a) => Some(a.route()),
+            _ => None,
+        }
+    }
+    fn restart_audio(&mut self) -> Result<(), String> {
+        match &mut self.output {
+            Output::Device(a) => a.restart(),
+            _ => Err("no audio interface is open (a manual or simulated engine)".into()),
+        }
+    }
+    fn stop_all_sound(&mut self) {
+        self.backend.stop_all_sound();
+    }
     fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String> {
         let Output::Device(a) = &mut self.output else {
             return Err("no audio interface is open (a manual or simulated engine)".into());

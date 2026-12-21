@@ -116,14 +116,18 @@ export function pluginTable(rows) {
 export function audioInUse({ native, info = {}, audio = null, ctx = null, output = '' }) {
   if (native) {
     const driver = audio?.device || info.device;
-    if (!driver) return 'No ASIO driver is open. Install your interface’s driver, or ASIO4ALL, then restart.';
+    if (!driver) return 'No audio device is open. Plug one in and Refresh, or install your interface’s ASIO driver.';
+    if (audio && audio.running === false) return `${driver} is closed: no sound plays. Restart audio (Ctrl+Alt+Shift+R), or pick another device.`;
+    // Windows audio (WASAPI, shared) runs at Windows' own period whatever is asked.
+    const wasapi = audio?.driver === 'wasapi' || String(driver).startsWith('WASAPI: ');
     const asked = audio?.buffer ?? info.buffer;
     const runs = audio?.frames || asked;
     const ms = (f) => `${(f / 48).toFixed(1)} ms`;
     let line = `In use: ${driver}, ${runs} frames (${ms(runs)}) at 48 kHz`;
     if (audio?.outMs > 0) line += `, ${audio.outMs.toFixed(1)} ms out`;
     line += '.';
-    if (asked && runs && Math.abs(runs - asked) > Math.max(2, asked * 0.05)) line += ` The driver runs ${runs} frames, not the ${asked} asked for: set the buffer in its control panel.`;
+    if (wasapi) line += ' Windows sets the buffer.';
+    else if (asked && runs && Math.abs(runs - asked) > Math.max(2, asked * 0.05)) line += ` The driver runs ${runs} frames, not the ${asked} asked for: set the buffer in its control panel.`;
     if (info.wanted && info.wanted !== driver) line = `${info.wanted} didn’t open. ${line}`;
     return line;
   }
