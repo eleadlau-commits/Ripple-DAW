@@ -279,3 +279,19 @@ test('Track Delay survives an edit of its track, save and open, and undo', async
   assert.equal(song.tracks()[1].trackDelay, 0);
   assert.equal(JSON.stringify(song.room.tracks).includes('trackDelay'), false, 'not stored at 0');
 });
+
+// The desktop app's Save into a project folder (ripple-native project.rs): media the folder has
+// already go without their audio; everything else as a .ripple file always had it.
+test('a save can leave out the audio its project folder has', async () => {
+  const { text } = futureSong();
+  const withFiles = JSON.stringify({ ...JSON.parse(text), files: { m1: { mime: 'audio/wav', data: 'AAEC' } } });
+  const song = new Song(quiet());
+  await song.open(withFiles);
+  assert.equal(song.file, null, 'an opened song is saved nowhere until the app says');
+  assert.deepEqual(JSON.parse(song.save().text).files.m1, { mime: 'audio/wav', data: 'AAEC' });
+  assert.deepEqual(JSON.parse(song.save({ kept: new Set(['m1']) }).text).files.m1, { mime: 'audio/wav' });
+  assert.equal(song.files.m1.data, 'AAEC', 'the page keeps the audio');
+  song.file = { path: 'C:\\Songs\\A\\A.ripple', name: 'A' };
+  song.newSong();
+  assert.equal(song.file, null, 'a new song is saved nowhere');
+});

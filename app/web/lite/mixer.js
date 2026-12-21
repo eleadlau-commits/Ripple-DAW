@@ -11,6 +11,7 @@ import { fillChoices } from './lazyselect.js';
 import { faderPos, faderDb, meterPos } from './fader.js';
 import * as L from '../../../core/lite.js';
 import { monitorSwitch, canMonitor } from './monitor.js';
+import { interfaceInputs, inputChoices, inputKey, parseInputKey, interfaceInputName } from './inputs.js';
 import { laneParams } from './retlanes.js';
 import { impactMeter } from './cpumeter.js';
 import { deviceSlots } from './mixslots.js';
@@ -427,7 +428,12 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const groups = allGroups.filter((g) => g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
     // Only the menus this strip shows (an instrument track's MIDI From and To, another's Audio From).
     const pick = (list, kind) => list.filter(([lane]) => lane !== t.lane && reach.fits(t.lane, kind, lane));
-    const audioFroms = t.group || t.instrument ? null : [[null, 'Audio in'], ...pick(named, 'input'), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling'], ...(engine.native || t.input.from === 'link' ? [['link', 'Link Audio']] : [])];
+    // The interface's inputs by name (Focusrite In 1, In 1+2...; gaps-found 7), then the rest.
+    const ins = interfaceInputs(engine);
+    const inChoices = inputChoices(ins);
+    const own = t.input.from == null ? inputKey(L.interfaceInput(t.input)) : null;
+    if (own && !inChoices.some(([k]) => k === own)) inChoices.unshift([own, interfaceInputName(t.input, ins)]);
+    const audioFroms = t.group || t.instrument ? null : [...inChoices, ...pick(named, 'input'), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling'], ...(engine.native || t.input.from === 'link' ? [['link', 'Link Audio']] : [])];
     const midiFroms = t.instrument ? [[null, 'All ins'], ...pick(instruments, 'midiFrom')] : null;
     const midiTos = t.instrument ? [[null, 'Own instrument'], ...pick(instruments, 'midiTo')] : null;
     const set = (label, c) => song.setTrack(label, t.lane, c);
@@ -435,8 +441,12 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       name: t.name, color: t.color, lane: t.lane, number: t.lane + 1, owner: t,
       input: 'Its tracks',
       inputs: t.group ? null : t.instrument ? midiFroms : audioFroms,
-      inputValue: t.instrument ? t.midiFrom : t.input.from,
-      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => Promise.resolve(set('Audio From', { input: { from: v, out: null } })).then(() => actions.inputChanged?.(t.lane)),
+      inputValue: t.instrument ? t.midiFrom : t.input.from == null ? own : t.input.from,
+      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => {
+        const i = parseInputKey(v);
+        const input = i ? { from: null, out: null, channel: i.channel, stereo: i.stereo } : { from: v, out: null };
+        return Promise.resolve(set('Audio From', { input })).then(() => actions.inputChanged?.(t.lane));
+      },
       // Where on that track it listens, or (W1) one of its instrument plug-in's other outputs.
       taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' && t.input.from !== 'link' ? [...L.TAPS, ...plugOuts(t.input)] : null,
       tap: t.input.out != null ? `out:${t.input.out}` : t.input.tap,
@@ -446,7 +456,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       // Track Delay through Rust (null: only the unit changed, so just draw again).
       delay: t.trackDelay, setDelay: (ms) => (ms == null ? render() : song.setTrackDelay(t.lane, ms)),
       monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,
-      inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, the master (Resampling), or Link Audio (the channel chosen in Sync); heard when armed',
+      inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: an input of the audio interface (or a pair, stereo), another track (at a tap), a return, the master (Resampling), or Link Audio (the channel chosen in Sync); heard when armed',
       outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name]), ...extChoices()], output: t.extOut && t.output == null ? `ext:${t.extOut}` : t.output,
       outputTitle: 'Where its sound goes: the master, a group, or another output of the audio interface (Ext. Out)',
       setOutput: (v) => song.setTrack('Audio to', t.lane, extOf(v) ? { output: null, extOut: extOf(v) } : { output: v, extOut: 0 }),

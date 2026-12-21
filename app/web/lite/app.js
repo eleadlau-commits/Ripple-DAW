@@ -59,6 +59,10 @@ import { createLayout } from './layout.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 import * as SB from './sandbox-mode.js';
+import * as INS from './inputs.js';
+
+// The interface's inputs as the headers last showed them (JSON of status.audio.inputs).
+let inputsKey = null;
 
 const $ = (id) => document.getElementById(id);
 captureConsole(window); // errors and warnings into the log a problem report keeps
@@ -201,6 +205,7 @@ song.onChange(() => {
   if (document.activeElement !== $('title')) $('title').value = song.room?.title || '';
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Workspace`;
+  engine.docState?.(song.file?.name || song.room?.title || 'Untitled song', song.dirty, song.file?.path); // the desktop app's title bar
   renderHeads();
   returnRows.render();
   mixer.render();
@@ -447,6 +452,11 @@ if (engine.native) {
   // Isolated patches: opt-in, kept on this computer.
   if (patchesIsolated()) engine.pdIsolate?.(true);
   engine.onStatus(() => midi.syncTargets());
+  // The interface's inputs by name (status.audio.inputs): the track headers show them.
+  engine.onStatus((st) => {
+    const k = JSON.stringify(st.audio?.inputs || null);
+    if (k !== inputsKey) { inputsKey = k; renderHeads(); }
+  });
 }
 
 // Plug-in sandboxes on (the default) or off: every plug-in is loaded again, keeping its settings.
@@ -838,7 +848,8 @@ function headKey(t) {
   const depth = L.groupsOf(ui.tracks, t.lane).length;
   const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
   return [keptId(t), t.lane, t.output, depth, depth ? ui.tracks[t.output].color : '', view.hidden(t.lane), view.takesOf(t.lane), g ? g.takes.map((x) => x.name).join('/') : '',
-    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.color, t.mute, t.solo, t.monitor, !!t.frozen, L.isActive(t), resting(t.lane)].join('|');
+    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.color, t.mute, t.solo, t.monitor, !!t.frozen, L.isActive(t), resting(t.lane),
+    t.instrument || t.group ? '' : `${JSON.stringify(t.input)}${inputsKey}`].join('|');
 }
 // The lanes the engine skips (switched off, or inside a group switched off or frozen), worked
 // out once per set of tracks.
@@ -921,6 +932,33 @@ function renderHeads() {
   }
   fillHeads();
 }
+// What an audio track records, on its header (gaps-found 7): the interface's input by name
+// (Focusrite In 1, In 1+2), to pick another there; or its Audio From (set in the mixer).
+function inputMenu(t) {
+  const sel = document.createElement('select');
+  sel.className = 'rec-in';
+  const ins = INS.interfaceInputs(engine);
+  const choices = INS.inputChoices(ins);
+  const own = t.input?.from == null ? INS.inputKey(L.interfaceInput(t.input)) : 'other';
+  if (own === 'other') choices.unshift(['other', INS.recordSourceName(t, ui.tracks, engine, song.returns?.() || [])]);
+  else if (!choices.some(([k]) => k === own)) choices.unshift([own, INS.interfaceInputName(t.input, ins)]);
+  for (const [k, name] of choices) sel.append(new Option(name, k));
+  sel.value = own;
+  const missing = own !== 'other' && engine.status?.audio?.inputs && !INS.inputPresent(t.input, ins);
+  sel.classList.toggle('missing', !!missing);
+  sel.title = own === 'other'
+    ? `Records ${choices[0][1]} (Audio From, in the mixer's In/Out). Pick an input to record the audio interface`
+    : missing ? 'This input isn’t open on the audio interface: pick another, or the driver again in Audio settings' : 'The audio interface’s input this track records and monitors';
+  sel.onpointerdown = (e) => e.stopPropagation();
+  sel.onkeydown = (e) => e.stopPropagation();
+  sel.onchange = () => {
+    const i = INS.parseInputKey(sel.value);
+    sel.blur();
+    if (i) setInterfaceInput(t.lane, i);
+  };
+  return sel;
+}
+
 function fillHead(row, t) {
   {
     row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="arm" title="Arm for recording (A)">●</button><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="knobs"><span class="knob vol" title="Volume: drag up or down (Shift: finer), double-click for 0 dB"></span><span class="knob pan" title="Pan: drag left or right, double-click to centre"></span></div><div class="meter"><i></i></div>';
@@ -944,6 +982,7 @@ function fillHead(row, t) {
     }
     heads[t.lane] = { vol, pan, t };
     if (canMonitor(t)) row.querySelector('.knobs').append(monitorSwitch(t.monitor, (m) => setMonitor(t.lane, m)));
+    if (!t.instrument && !t.group) row.querySelector('.knobs').append(inputMenu(t));
     vol.dataset.map = `track:${t.lane}:gain`; // MIDI mapping (midimap.js)
     pan.dataset.map = `track:${t.lane}:pan`;
     if (ui.auto) {
@@ -2094,11 +2133,21 @@ async function playStop() {
 
 // ---- Recording ----
 
-// The input a track records and monitors: input 1, mono (a mic or instrument), or Link
-// Audio's two channels, stereo, past the interface's (sync.js).
+// The input a track records and monitors: the interface's input it names (input 1 mono unless
+// it names another, or a pair: core/lite.js interfaceInput), or Link Audio's two channels,
+// stereo, past the interface's (sync.js).
 function listenToInput(lane) {
-  if (ui.tracks[lane]?.input?.from === 'link') engine.trackInput(lane, sync.audioChannel(), true);
-  else engine.trackInput(lane, 0, false);
+  const t = ui.tracks[lane];
+  if (t?.input?.from === 'link') return engine.trackInput(lane, sync.audioChannel(), true);
+  const i = L.interfaceInput(t?.input);
+  engine.trackInput(lane, i.channel, i.stereo);
+}
+
+// A track's interface input chosen on its header (or the mixer's Audio From): one undo step;
+// heard at once if it is armed or monitoring.
+async function setInterfaceInput(lane, i) {
+  await song.setTrack('Audio From', lane, { input: { from: null, out: null, channel: i.channel, stereo: i.stereo } });
+  if (ui.armed.has(lane) || ui.tracks[lane]?.monitor === 'in') listenToInput(lane);
 }
 
 // Arms or disarms a track. The first arm asks the browser for the audio input.
@@ -2149,6 +2198,11 @@ async function toggleArm(lane) {
     listenToInput(lane);
     engine.arm(lane, true);
     ui.armed.add(lane);
+    const t = ui.tracks[lane];
+    const ins = INS.interfaceInputs(engine);
+    if (engine.native && t?.input?.from == null && engine.status.audio?.inputs && !INS.inputPresent(t.input, ins)) {
+      toast(ins.channels ? `${INS.interfaceInputName(t.input, ins)}: pick another input on the track to record` : 'The audio interface is open without its inputs: pick it again in Audio settings to record');
+    }
   }
   renderHeads();
 }
@@ -2188,8 +2242,11 @@ async function endRecording() {
   midi.stopRecording(from, to);
   await recordMidi(from, to, loop, punch);
   $('rec').classList.remove('on');
-  const { takes, dropped } = await engine.takes();
-  if (dropped) toast(`${dropped} blocks of the recording were lost`);
+  // `end`: the desktop app ends recording with the hand-out, so a take is never cut by the
+  // record message arriving after it; and says why one came back empty (gaps-found 5).
+  const { takes, dropped, note } = await engine.takes({ end: true });
+  if (note) toast(note);
+  else if (dropped) toast(`${dropped} blocks of the recording were lost`);
   const items = await song.addRecordings(takes, loop);
   if (items?.length) {
     ui.sel = new Set(items.map((i) => i.id));
@@ -2333,24 +2390,79 @@ async function openText(text, name = '') {
     view.fit(L.endOf(song.clips()));
     view.scrollY = 0;
     toast(`Opened ${song.room.title}${name ? ` (${name})` : ''}`);
+    return true;
   } catch (e) {
     toast(e.message);
+    return false;
   }
 }
 
-async function saveFile() {
+// Open (Ctrl+O). In the desktop app the app's Open window: a song saved as a project folder
+// opens with its media from the folder (and saves back there); a .ripple from anywhere opens as
+// it is (its first save asks where its project folder goes). In the browser, a file picker.
+async function openSong() {
+  if (!engine.native) return $('open-file').click();
+  if (song.dirty && !confirm('Open another song? Unsaved changes to this one will be lost.')) return;
+  await openedSong(await engine.openSong());
+}
+
+// A song the desktop app read (its Open window, or a .ripple opened from Explorer): opened, and
+// kept as the saved song when it is in a project folder, so Save writes back there.
+async function openedSong(m) {
+  if (m.cancelled) return;
+  if (m.error) return toast(`Couldn't open the song${m.name ? ` ${m.name}` : ''}: ${m.error}`);
+  if (!(await openText(m.text, m.name))) return;
+  if (m.project) song.file = { path: m.path, name: m.name };
+  autosave.saved();
+  song.emit();
+  if (m.missing?.length) toast(`${m.missing.length} media file${m.missing.length > 1 ? 's are' : ' is'} missing from the project's Media folder`);
+}
+
+// Save (Ctrl+S) and Save As (Ctrl+Shift+S). The desktop app keeps each song in a project
+// folder (the standard setup: one folder per project): the first save asks for its name and
+// place (the app's Save window), makes the folder and writes the song and its media there
+// (ripple-native project.rs); later saves write in place, sending only audio the folder
+// lacks; Save As copies the whole project to a new folder. In the browser, a download.
+// Resolves true once saved.
+async function saveSong({ as = false } = {}) {
   await song.keepPluginStates();
   await song.keepAraArchives();
   await syncPatchFolder(song).catch((e) => console.warn('patches:', e)); // the song's Patches folder
-  const { name, text } = song.save();
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast(`Saved ${name}: it opens in Flowstate too`);
-  autosave.saved();
+  if (!engine.native) {
+    const { name, text } = song.save();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast(`Saved ${name}: it opens in Flowstate too`);
+    autosave.saved();
+    return true;
+  }
+  const target = await engine.saveTarget(as, song.room?.title);
+  if (target.cancelled) return false;
+  if (target.error) { toast(`Couldn't save: ${target.error}`); return false; }
+  const wasDirty = song.dirty;
+  try {
+    let done = await engine.writeSong(song.save({ kept: new Set(target.media || []) }).text);
+    // The folder lacked audio the song left out: once more with all of it.
+    if (done.missing) done = await engine.writeSong(song.save().text);
+    if (done.missing) throw new Error(`${done.missing.length} media files are missing`);
+    song.file = { path: done.path, name: done.name };
+    song.emit();
+    autosave.saved();
+    window.ripple.lastSave = done;
+    toast(`Saved ${done.name}`);
+    return true;
+  } catch (e) {
+    song.dirty = wasDirty;
+    song.emit();
+    toast(`Couldn't save: ${e.message}`);
+    return false;
+  }
 }
+// Closing the desktop app with unsaved changes, answered Save: closes once saved.
+engine.onSaveAndClose = async () => { if (await saveSong()) engine.closeApp(); };
 
 $('open-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await openText(await f.text(), f.name); e.target.value = ''; };
 $('add-file').onchange = async (e) => { await addFiles([...e.target.files], ui.lane, engine.position() / RATE); e.target.value = ''; };
@@ -2465,8 +2577,9 @@ const add = (c) => commands.add(c);
 add({ id: 'play', name: 'Play or stop', keys: ['Space'], run: () => playOrScene() });
 add({ id: 'home', name: 'Back to the start', keys: ['Home', 'Enter'], run: () => { seek(0); view.scrollX = 0; } });
 add({ id: 'end', name: 'Go to the end of the song', keys: ['End'], run: () => seek(L.endOf(ui.clips)) });
-add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: () => $('open-file').click() });
-add({ id: 'save', name: 'Save the song', keys: ['Ctrl+S'], run: saveFile });
+add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: openSong });
+add({ id: 'save', name: 'Save the song', keys: ['Ctrl+S'], run: () => saveSong() });
+add({ id: 'save-as', name: 'Save the song as… (a copy of its project folder)', keys: ['Ctrl+Shift+S'], run: () => saveSong({ as: true }) });
 add({ id: 'add-audio', name: 'Add audio files at the playhead…', keys: ['Ctrl+I'], run: () => $('add-file').click() });
 add({ id: 'new', name: 'New song', keys: ['Ctrl+N', 'Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { autosave.saved(); song.newSong(); view.fit(0); } } });
 add({ id: 'undo', name: 'Undo', keys: ['Ctrl+Z'], when: () => song.undos.length > 0, run: async () => toast(`Undid ${await song.undo()}`) });
@@ -3135,6 +3248,23 @@ engine.start = async (...a) => { await startEngine(...a); await firstRun.applyOu
 add({ id: 'tour', name: 'Take the tour', run: () => firstRun.tour() });
 add({ id: 'whats-new', name: 'What’s new', run: () => firstRun.news() });
 add({ id: 'audio-setup', name: engine.native ? 'Audio and MIDI setup…' : 'Audio output and MIDI…', run: () => firstRun.open({ only: 'audio' }) });
+// Stop all sound (panic) and Restart audio: the ways back when the sound sticks, without
+// closing the app. The engine does the work (ripple-native: notes released, effects' tails
+// cleared; the device closed and opened again, the song carrying on).
+async function stopAllSound() {
+  if (ui.playing) await playStop(); // a recording ends as with Stop
+  const r = await engine.stopAllSound();
+  toast(engine.native ? `Stopped all sound${r?.renewed ? `: ${r.renewed} effect${r.renewed === 1 ? '' : 's'} cleared` : ''}` : 'Stopped all sound');
+}
+add({ id: 'stop-all-sound', name: 'Stop all sound (panic): stop, release every note, clear the effects’ tails', keys: ['Ctrl+.'], run: stopAllSound });
+add({
+  id: 'restart-audio', name: 'Restart audio: close the audio device and open it again (the song stays)', keys: ['Ctrl+Alt+Shift+R'], when: () => !!engine.native,
+  run: async () => {
+    toast('Restarting audio…');
+    const r = await engine.restartAudio();
+    toast(r?.error ? `Audio didn’t restart: ${r.error}` : `Audio restarted: ${r?.name || 'the device'} is open`);
+  },
+});
 // Report a problem (report.js): a zip of the logs, settings, plug-ins and song, saved here.
 const reporter = createReporter({ song, engine, midi, toast: (t) => toast(t) });
 add({ id: 'report-problem', name: 'Report a problem: save a zip of the logs, settings, plug-ins and song', run: () => reporter.run() });
@@ -3159,7 +3289,7 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
 // A .ripple file opened from Explorer (the desktop app's command line): opened at once.
-engine.launchSong?.().then((m) => m && (m.error ? toast(`Couldn't open ${m.name}: ${m.error}`) : openText(m.text, m.name)));
+engine.launchSong?.().then((m) => m && openedSong(m));
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
 window.ripple = { testEdit: (label, fn) => jsEdit(song, label, fn), song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test

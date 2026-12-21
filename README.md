@@ -26,7 +26,9 @@ WebView2 if Windows lacks it, and is removed from Settings > Apps. It isn't sign
 SmartScreen says "Windows protected your PC": **More info**, then **Run anyway**. Or download
 `ripple-workspace-windows.zip`, unzip it anywhere and run `ripple-workspace.exe`
 (`installer/ripple-workspace.nsi`, `scripts/build-installer.sh`). It is the same app as the browser's, playing through your
-audio interface (ASIO, 128-frame buffer) with its inputs for recording, and it can host VST3
+audio interface (ASIO, 128-frame buffer) with its inputs for recording, or through Windows audio
+(WASAPI: any device, the PC's speakers too, playback only) where there is no ASIO driver; Audio
+and MIDI setup says where the sound goes. It can host VST3
 plug-ins. Keep the `web` folder next to the exe. Plug-ins go on the selected track from the **Plug-ins** device in the
 bottom panel (+ on a slot: up to four effects, and an instrument on an instrument track); click a
 plug-in's name for its parameters, or **Edit** to open its own window. They are saved in the song with their settings; the browser app
@@ -417,7 +419,7 @@ check page is `app/web/engine-check.html`.
 | Delete | Send the clip to the bin |
 | = / - / 0 | Zoom in / out / to fit |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
-| Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
+| Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+I | Open, save (the desktop app: into the song's project folder), save as, add audio |
 | Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192); the render matrix |
 | Ctrl+Alt+Shift+M | Export the song as a MIDI file |
 | Shift+Tab | Show or hide the devices (the bottom panel) |

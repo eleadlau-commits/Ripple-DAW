@@ -204,6 +204,15 @@ impl EngineBridge for NullBridge {
     fn set_audio(&mut self, _: &AudioRequest) -> Result<(), String> {
         Err("the null engine plays nothing".into())
     }
+    fn audio_route(&self) -> Option<String> {
+        Some("No sound goes anywhere: there is no audio engine.".into())
+    }
+    fn restart_audio(&mut self) -> Result<(), String> {
+        Err("the null engine plays nothing".into())
+    }
+    fn stop_all_sound(&mut self) {
+        self.transport.playing = false;
+    }
     fn arm(&mut self, lane: usize, input: Option<TrackInput>) {
         match input {
             Some(i) => {

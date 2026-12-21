@@ -1,6 +1,7 @@
 //! A song given on the command line: Explorer runs `ripple-workspace.exe "<file>.ripple"` when a
 //! .ripple file is opened (the installer's file association), and the page opens it at start
-//! (`openPath` in `window.__RIPPLE_NATIVE__`, the text from `GET /launch`).
+//! (`openPath` in `window.__RIPPLE_NATIVE__`; `GET /launch` opens it as the Open window does,
+//! through `ripple_native::project::open`, and the text follows from `GET /song`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,11 +21,6 @@ pub fn is_song(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("ripple") || e.eq_ignore_ascii_case("briktion"))
-}
-
-/// The song's text, or why it can't be read (for the page's toast).
-pub fn read_song(p: &Path) -> Result<String, String> {
-    std::fs::read_to_string(p).map_err(|e| format!("couldn't open {}: {e}", p.display()))
 }
 
 #[cfg(test)]
@@ -53,18 +49,5 @@ mod tests {
             Some(PathBuf::from("/home/me/a.ripple"))
         );
         assert_eq!(song_arg(args(&["--x.ripple", "song"]), cwd), None);
-    }
-
-    #[test]
-    fn a_song_is_read_whole_or_says_why_not() {
-        let dir = std::env::temp_dir().join(format!("ripple-launch-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("Song.ripple");
-        std::fs::write(&f, "{\"format\":2}").unwrap();
-        assert_eq!(read_song(&f).unwrap(), "{\"format\":2}");
-        assert!(read_song(&dir.join("gone.ripple"))
-            .unwrap_err()
-            .contains("gone.ripple"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
