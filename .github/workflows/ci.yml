@@ -389,11 +389,13 @@ jobs:
           $root = $header.Directory.Parent.FullName
           Write-Host "ASIO SDK at $root"
           "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          # On a fresh runner asio-sys builds from scratch: the current SDK's host/asiodrivers.h
-          # includes "host/pc/asiolist.h" (from the SDK's root), which asio-sys 0.4 doesn't put
-          # on the include path; and the runner's LLVM is older than its MSVC STL wants.
+          # The SDK's newer headers include "host/pc/asiolist.h" from its root, which asio-sys
+          # doesn't put on the include path: add it for its C++ helpers and its bindings
+          # (bindgen splits its arguments like a shell, so forward slashes). The runner's Visual
+          # Studio STL also refuses the LLVM bindgen runs on unless told not to check its version.
+          $fwd = $root.Replace('\', '/')
           "CXXFLAGS=/I$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "BINDGEN_EXTRA_CLANG_ARGS=-I$($root -replace '\\','/') -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$fwd -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-host and the desktop app with ASIO
         run: cargo build --release -p ripple-host -p ripple-desktop --features ripple-host/asio,ripple-desktop/asio
       - name: Ripple Stems' offline pass and ONNX Runtime beside the app (Separate to Stems)

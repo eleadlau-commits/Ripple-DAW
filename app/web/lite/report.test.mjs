@@ -74,7 +74,11 @@ test('the first-run line names the driver and buffer actually in use', () => {
   assert.match(audioInUse({ native: true, info, audio: { device: 'ASIO4ALL v2', buffer: 128, frames: 512 } }), /^In use: ASIO4ALL v2, 512 frames \(10\.7 ms\) at 48 kHz\. The driver runs 512 frames, not the 128 asked for: set the buffer in its control panel\.$/);
   // The driver chosen last time didn't open, so another plays.
   assert.match(audioInUse({ native: true, info: { ...info, wanted: 'RME ASIO' } }), /^RME ASIO didn’t open\. In use: Focusrite USB ASIO/);
-  assert.match(audioInUse({ native: true, info: {} }), /No ASIO driver is open/);
+  assert.match(audioInUse({ native: true, info: {} }), /No audio device is open/);
+  // Windows audio runs at Windows' period: no complaint about the buffer asked for.
+  assert.equal(audioInUse({ native: true, info, audio: { device: 'WASAPI: Speakers', driver: 'wasapi', buffer: 128, frames: 480 } }), 'In use: WASAPI: Speakers, 480 frames (10.0 ms) at 48 kHz. Windows sets the buffer.');
+  // A device a restart couldn't open again.
+  assert.match(audioInUse({ native: true, info, audio: { device: 'Focusrite USB ASIO', running: false } }), /is closed: no sound plays\. Restart audio/);
   assert.equal(audioInUse({ native: false }), 'In use: the system output at 48 kHz, once the sound starts.');
   assert.equal(audioInUse({ native: false, output: 'Speakers', ctx: { state: 'running', sampleRate: 48000, baseLatency: 0.01, outputLatency: 0.02 } }), 'In use: Speakers, 48 kHz, about 30 ms out. The browser sets the buffer.');
 });
