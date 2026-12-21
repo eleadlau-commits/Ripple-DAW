@@ -91,9 +91,12 @@ pub trait EngineBridge {
     fn end_live(&mut self, song: &Song, target: &LiveTarget);
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool);
     // The audio interface
-    fn audio_devices(&self) -> Vec<String>;
+    fn audio_devices(&self) -> Vec<String>;          // keys: an ASIO driver's name, `WASAPI: <name>`
     fn audio_setup(&self) -> Option<AudioSetup>;
     fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String>;
+    fn audio_route(&self) -> Option<String>;          // where the sound goes, in a sentence
+    fn restart_audio(&mut self) -> Result<(), String>; // close and reopen the device, song kept
+    fn stop_all_sound(&mut self);                      // panic: stop, notes off, tails cleared
     // Recording
     fn arm(&mut self, lane: usize, input: Option<TrackInput>);
     fn record(&mut self, on: bool);

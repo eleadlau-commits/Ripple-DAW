@@ -171,6 +171,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
           // Another ASIO driver (the first-run flow): one that won't open keeps the old one.
           audiodevice: m.type === 'audiodevice' ? (m.name === 'ASIO4ALL v2' ? { type: 'audiodevice', name: (window.__device = m.name), error: null } : { type: 'audiodevice', name: 'Focusrite USB ASIO', error: 'no such driver' }) : null,
+          // Refresh: the devices listed again (Windows audio among them, the labels the app gives).
+          audiodevices: { type: 'audiodevices', devices: ['Focusrite USB ASIO', 'ASIO4ALL v2', 'WASAPI: Speakers'], deviceList: [{ key: 'Focusrite USB ASIO', label: 'Focusrite USB ASIO (ASIO)', driver: 'asio' }, { key: 'ASIO4ALL v2', label: 'ASIO4ALL v2 (ASIO)', driver: 'asio' }, { key: 'WASAPI: Speakers', label: 'Speakers (Windows audio)', driver: 'wasapi' }], device: window.__device || 'Focusrite USB ASIO' },
+          restartaudio: { type: 'restartaudio', name: window.__device || 'Focusrite USB ASIO', route: 'Sound goes to Focusrite USB ASIO through ASIO.', error: null },
+          panic: { type: 'panic', renewed: 2 },
           pdisolate: { type: 'pdisolate', on: m.on, failed: [] },
           pdrestart: { type: 'pdrestart', hash: m.hash, restarted: 1 },
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
@@ -204,7 +208,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], late: window.__late || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, frames: buffer, device: window.__device || 'Focusrite USB ASIO', inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], late: window.__late || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, frames: buffer, device: window.__device || 'Focusrite USB ASIO', route: `Sound goes to ${window.__device || 'Focusrite USB ASIO'} through ASIO, on outputs 1/2. ASIO plays only through this device: the PC's own speakers and other programs' sound stay separate.`, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -1222,8 +1226,28 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.uncheck('.fr-flow input[data-input="MIDIIN2 (Ableton Push 2)"]');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midiinputs' && m.off.join() === 'MIDIIN2 (Ableton Push 2)'));
     await page.waitForFunction(() => !document.querySelector('.fr-flow input[data-input="MIDIIN2 (Ableton Push 2)"]').checked);
+    // Where the sound goes, as the app says it (and that the PC's speakers stay silent).
+    await page.waitForSelector('.fr-flow .fr-route:has-text("PC\'s own speakers")');
+    // Refresh lists the devices again: an interface plugged in since, and Windows audio.
+    await page.click('.fr-flow .fr-refresh');
+    await page.waitForFunction(() => document.querySelectorAll('.fr-flow .fr-driver option').length === 3);
+    assert.deepEqual(await page.$$eval('.fr-flow .fr-driver option', (o) => o.map((x) => [x.value, x.textContent])), [['Focusrite USB ASIO', 'Focusrite USB ASIO (ASIO)'], ['ASIO4ALL v2', 'ASIO4ALL v2 (ASIO)'], ['WASAPI: Speakers', 'Speakers (Windows audio)']]);
+    assert.equal(await page.inputValue('.fr-flow .fr-driver'), 'ASIO4ALL v2', 'the device open now stays picked');
+    // A device that won't open says why, and the one open stays.
+    await page.selectOption('.fr-flow .fr-driver', 'WASAPI: Speakers');
+    await page.waitForSelector('.fr-flow .fr-note.bad:has-text("no such driver")');
+    assert.equal(await page.inputValue('.fr-flow .fr-driver'), 'Focusrite USB ASIO');
     await page.click('.fr-flow .fr-next');
     assert.equal(await page.locator('.fr-flow').count(), 0, 'Done closes it');
+    // Stop all sound and Restart audio: palette commands on keys, done by the app.
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.keyboard.press('Control+.');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'panic'));
+    await page.waitForSelector('#toast:has-text("Stopped all sound: 2 effects cleared")');
+    assert.ok(await page.evaluate(() => window.__sent.some((m) => m.type === 'seek')), 'notes released (a seek where it stands)');
+    await page.keyboard.press('Control+Alt+Shift+R');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'restartaudio'));
+    await page.waitForSelector('#toast:has-text("Audio restarted")');
     // The "+" menu on the desktop: nothing greyed.
     await page.click('#devices .add-device-btn');
     assert.equal(await page.locator('#devices .add-device-menu .desktop-only').count(), 0, 'the desktop app plays every device');

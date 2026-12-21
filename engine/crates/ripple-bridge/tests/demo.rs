@@ -115,3 +115,25 @@ fn the_demo_renders() {
         "the render is what plays live: {a} and {b}"
     );
 }
+
+#[test]
+fn stop_all_sound_stops_and_silences() {
+    let song = demo();
+    let mut b = manual();
+    b.open_song(&song);
+    b.play();
+    let out = b.process(48_000 * 5);
+    assert!(rms(&out.left[48_000 * 4..]) > 0.01, "it plays");
+    b.stop_all_sound();
+    let after = b.process(48_000);
+    assert!(!b.transport().playing, "the transport stopped");
+    // Notes released and the effects made afresh: past the instruments' short release,
+    // nothing rings on.
+    let tail = rms(&after.left[24_000..]);
+    assert!(tail < 1e-4, "still sounding after stop all sound: {tail}");
+    // The song plays again afterwards.
+    b.locate(0);
+    b.play();
+    let again = b.process(48_000 * 5);
+    assert!(rms(&again.left[48_000 * 4..]) > 0.01, "it plays again");
+}

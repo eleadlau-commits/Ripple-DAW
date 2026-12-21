@@ -256,6 +256,18 @@ pub trait EngineBridge {
     fn audio_setup(&self) -> Option<AudioSetup>;
     /// Opens another driver or buffer size.
     fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String>;
+    /// Where the sound goes, in a sentence (the device, its driver, the outputs; that ASIO
+    /// doesn't play through the PC's speakers). None where the UI can't say.
+    fn audio_route(&self) -> Option<String> {
+        None
+    }
+    /// Closes the audio device and opens it again, the song carrying on (Restart audio).
+    fn restart_audio(&mut self) -> Result<(), String> {
+        Err("there is no audio device to restart here".into())
+    }
+    /// Stop all sound (panic): the transport stops, every note is released and the effects'
+    /// tails are cleared.
+    fn stop_all_sound(&mut self) {}
 
     // ---- Recording ----
 

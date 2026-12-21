@@ -17,7 +17,7 @@ socket2 = { version = "0.6", features = ["all"] }
 
 [features]
 # The standard setup: ASIO (see ripple-host's Cargo.toml for what building it needs).
-asio = ["cpal/asio"]
+asio = ["cpal/asio", "dep:asio-sys"]
 # Simulated hardware for tests (src/sim.rs): a loopback audio interface and virtual MIDI ports.
 sim = []
 
@@ -30,5 +30,8 @@ libloading = "0.8"
 # MIDI keyboards straight into the engine (WinMM), not through the page.
 [target.'cfg(windows)'.dependencies]
 midir = "0.11"
+# The ASIO drivers' names from the registry, without loading one (audio.rs `list`): the same
+# crate cpal's ASIO host is built on.
+asio-sys = { version = "0.4", optional = true }
 # Push 2's display over USB (push_display.rs): WinUSB and SetupAPI (MIT or Apache-2.0).
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Usb", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_IO", "Win32_Security"] }
