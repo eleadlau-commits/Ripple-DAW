@@ -357,6 +357,10 @@ jobs:
           $root = $header.Directory.Parent.FullName
           Write-Host "ASIO SDK at $root"
           "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # The SDK's newer headers include "host/pc/asiolist.h" from its root, which asio-sys
+          # doesn't put on the include path: add it for its C++ helpers and its bindings.
+          "CXXFLAGS=/I$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-host and the desktop app with ASIO
         run: cargo build --release -p ripple-host -p ripple-desktop --features ripple-host/asio,ripple-desktop/asio
       - name: Ripple Stems' offline pass and ONNX Runtime beside the app (Separate to Stems)
