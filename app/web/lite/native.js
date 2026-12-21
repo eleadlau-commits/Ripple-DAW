@@ -22,7 +22,11 @@ export function packSample(left, right) {
 }
 
 // [count: u32] then per take [track: u32][start: f64][frames: u32][left][right].
-export function unpackTakes(buf) {
+export function unpackTakes(buf) { return readTakes(buf).takes; }
+
+// The takes, then (the desktop app's GET /takes, gaps-found 5) [length: u32] and JSON of what
+// the recording lost and why: { dropped, missed, note }. `about` is {} where there is none.
+export function readTakes(buf) {
   const v = new DataView(buf);
   const takes = [];
   let at = 4;
@@ -36,7 +40,12 @@ export function unpackTakes(buf) {
     at += 8 * n;
     takes.push({ track, start, left, right });
   }
-  return takes;
+  let about = {};
+  if (at + 4 <= buf.byteLength) {
+    const n = v.getUint32(at, true);
+    try { about = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, at + 4, Math.min(n, buf.byteLength - at - 4)))) || {}; } catch { about = {}; }
+  }
+  return { takes, about };
 }
 
 export class NativeLink extends EngineLink {
@@ -147,6 +156,12 @@ export class NativeLink extends EngineLink {
 
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
+  // Stop all sound: as the browser's, and the app makes every audio effect afresh (ripple-native
+  // Backend::stop_all_sound): { renewed }.
+  stopAllSound() { super.stopAllSound(); return this.ask({ type: 'panic' }); }
+  // Restart audio: the app closes the audio device and opens it again, the song kept:
+  // { name, route, error }.
+  restartAudio() { return this.ask({ type: 'restartaudio' }); }
 
   send(m) {
     window.ipc.postMessage(JSON.stringify(m));
@@ -320,9 +335,13 @@ export class NativeLink extends EngineLink {
     return this.input;
   }
 
-  async takes() {
-    const r = await fetch('/takes');
-    return { takes: unpackTakes(await r.arrayBuffer()), dropped: 0 };
+  // The finished takes. With `end` recording ends with the hand-out (the app turns the record
+  // switch off and waits for the engine to have), so a take is never cut by the `record`
+  // message arriving after this request. `note`: why audio was lost, in words, if it was.
+  async takes({ end = false } = {}) {
+    const r = await fetch(end ? '/takes?end=1' : '/takes');
+    const { takes, about } = readTakes(await r.arrayBuffer());
+    return { takes, dropped: about.dropped || 0, note: about.note || null };
   }
 
   // An export through this engine, plug-ins and all: `messages` describe the song from a fresh

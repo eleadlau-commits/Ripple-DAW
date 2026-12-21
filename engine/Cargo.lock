@@ -2158,6 +2158,7 @@ dependencies = [
  "js-sys",
  "ripple-bridge",
  "ripple-engine",
+ "ripple-mp3",
  "ripple-native",
  "ripple-song",
  "serde_json",
@@ -2222,6 +2223,7 @@ dependencies = [
 name = "ripple-native"
 version = "0.1.0"
 dependencies = [
+ "asio-sys",
  "base64",
  "cpal",
  "libloading 0.8.9",

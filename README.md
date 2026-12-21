@@ -21,7 +21,9 @@ Every action has a key and is in the command palette (Ctrl+K).
 
 **Ripple Workspace for Windows:** download `ripple-workspace-windows.zip` from the latest release, unzip it
 anywhere and run `ripple-workspace.exe`. It is the same app as the browser's, playing through your
-audio interface (ASIO, 128-frame buffer) with its inputs for recording, and it can host VST3
+audio interface (ASIO, 128-frame buffer) with its inputs for recording, or through Windows audio
+(WASAPI: any device, the PC's speakers too, playback only) where there is no ASIO driver; Audio
+and MIDI setup says where the sound goes. It can host VST3
 plug-ins. Keep the `web` folder next to the exe. Plug-ins go on the selected track from the **Plug-ins** device in the
 bottom panel (+ on a slot: up to four effects, and an instrument on an instrument track); click a
 plug-in's name for its parameters, or **Edit** to open its own window. They are saved in the song with their settings; the browser app

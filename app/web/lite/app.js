@@ -59,6 +59,10 @@ import { createLayout } from './layout.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 import * as SB from './sandbox-mode.js';
+import * as INS from './inputs.js';
+
+// The interface's inputs as the headers last showed them (JSON of status.audio.inputs).
+let inputsKey = null;
 
 const $ = (id) => document.getElementById(id);
 captureConsole(window); // errors and warnings into the log a problem report keeps
@@ -448,6 +452,11 @@ if (engine.native) {
   // Isolated patches: opt-in, kept on this computer.
   if (patchesIsolated()) engine.pdIsolate?.(true);
   engine.onStatus(() => midi.syncTargets());
+  // The interface's inputs by name (status.audio.inputs): the track headers show them.
+  engine.onStatus((st) => {
+    const k = JSON.stringify(st.audio?.inputs || null);
+    if (k !== inputsKey) { inputsKey = k; renderHeads(); }
+  });
 }
 
 // Plug-in sandboxes on (the default) or off: every plug-in is loaded again, keeping its settings.
@@ -839,7 +848,8 @@ function headKey(t) {
   const depth = L.groupsOf(ui.tracks, t.lane).length;
   const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
   return [keptId(t), t.lane, t.output, depth, depth ? ui.tracks[t.output].color : '', view.hidden(t.lane), view.takesOf(t.lane), g ? g.takes.map((x) => x.name).join('/') : '',
-    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.color, t.mute, t.solo, t.monitor, !!t.frozen, L.isActive(t), resting(t.lane)].join('|');
+    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.color, t.mute, t.solo, t.monitor, !!t.frozen, L.isActive(t), resting(t.lane),
+    t.instrument || t.group ? '' : `${JSON.stringify(t.input)}${inputsKey}`].join('|');
 }
 // The lanes the engine skips (switched off, or inside a group switched off or frozen), worked
 // out once per set of tracks.
@@ -922,6 +932,33 @@ function renderHeads() {
   }
   fillHeads();
 }
+// What an audio track records, on its header (gaps-found 7): the interface's input by name
+// (Focusrite In 1, In 1+2), to pick another there; or its Audio From (set in the mixer).
+function inputMenu(t) {
+  const sel = document.createElement('select');
+  sel.className = 'rec-in';
+  const ins = INS.interfaceInputs(engine);
+  const choices = INS.inputChoices(ins);
+  const own = t.input?.from == null ? INS.inputKey(L.interfaceInput(t.input)) : 'other';
+  if (own === 'other') choices.unshift(['other', INS.recordSourceName(t, ui.tracks, engine, song.returns?.() || [])]);
+  else if (!choices.some(([k]) => k === own)) choices.unshift([own, INS.interfaceInputName(t.input, ins)]);
+  for (const [k, name] of choices) sel.append(new Option(name, k));
+  sel.value = own;
+  const missing = own !== 'other' && engine.status?.audio?.inputs && !INS.inputPresent(t.input, ins);
+  sel.classList.toggle('missing', !!missing);
+  sel.title = own === 'other'
+    ? `Records ${choices[0][1]} (Audio From, in the mixer's In/Out). Pick an input to record the audio interface`
+    : missing ? 'This input isn’t open on the audio interface: pick another, or the driver again in Audio settings' : 'The audio interface’s input this track records and monitors';
+  sel.onpointerdown = (e) => e.stopPropagation();
+  sel.onkeydown = (e) => e.stopPropagation();
+  sel.onchange = () => {
+    const i = INS.parseInputKey(sel.value);
+    sel.blur();
+    if (i) setInterfaceInput(t.lane, i);
+  };
+  return sel;
+}
+
 function fillHead(row, t) {
   {
     row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="arm" title="Arm for recording (A)">●</button><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="knobs"><span class="knob vol" title="Volume: drag up or down (Shift: finer), double-click for 0 dB"></span><span class="knob pan" title="Pan: drag left or right, double-click to centre"></span></div><div class="meter"><i></i></div>';
@@ -945,6 +982,7 @@ function fillHead(row, t) {
     }
     heads[t.lane] = { vol, pan, t };
     if (canMonitor(t)) row.querySelector('.knobs').append(monitorSwitch(t.monitor, (m) => setMonitor(t.lane, m)));
+    if (!t.instrument && !t.group) row.querySelector('.knobs').append(inputMenu(t));
     vol.dataset.map = `track:${t.lane}:gain`; // MIDI mapping (midimap.js)
     pan.dataset.map = `track:${t.lane}:pan`;
     if (ui.auto) {
@@ -2095,11 +2133,21 @@ async function playStop() {
 
 // ---- Recording ----
 
-// The input a track records and monitors: input 1, mono (a mic or instrument), or Link
-// Audio's two channels, stereo, past the interface's (sync.js).
+// The input a track records and monitors: the interface's input it names (input 1 mono unless
+// it names another, or a pair: core/lite.js interfaceInput), or Link Audio's two channels,
+// stereo, past the interface's (sync.js).
 function listenToInput(lane) {
-  if (ui.tracks[lane]?.input?.from === 'link') engine.trackInput(lane, sync.audioChannel(), true);
-  else engine.trackInput(lane, 0, false);
+  const t = ui.tracks[lane];
+  if (t?.input?.from === 'link') return engine.trackInput(lane, sync.audioChannel(), true);
+  const i = L.interfaceInput(t?.input);
+  engine.trackInput(lane, i.channel, i.stereo);
+}
+
+// A track's interface input chosen on its header (or the mixer's Audio From): one undo step;
+// heard at once if it is armed or monitoring.
+async function setInterfaceInput(lane, i) {
+  await song.setTrack('Audio From', lane, { input: { from: null, out: null, channel: i.channel, stereo: i.stereo } });
+  if (ui.armed.has(lane) || ui.tracks[lane]?.monitor === 'in') listenToInput(lane);
 }
 
 // Arms or disarms a track. The first arm asks the browser for the audio input.
@@ -2150,6 +2198,11 @@ async function toggleArm(lane) {
     listenToInput(lane);
     engine.arm(lane, true);
     ui.armed.add(lane);
+    const t = ui.tracks[lane];
+    const ins = INS.interfaceInputs(engine);
+    if (engine.native && t?.input?.from == null && engine.status.audio?.inputs && !INS.inputPresent(t.input, ins)) {
+      toast(ins.channels ? `${INS.interfaceInputName(t.input, ins)}: pick another input on the track to record` : 'The audio interface is open without its inputs: pick it again in Audio settings to record');
+    }
   }
   renderHeads();
 }
@@ -2189,8 +2242,11 @@ async function endRecording() {
   midi.stopRecording(from, to);
   await recordMidi(from, to, loop, punch);
   $('rec').classList.remove('on');
-  const { takes, dropped } = await engine.takes();
-  if (dropped) toast(`${dropped} blocks of the recording were lost`);
+  // `end`: the desktop app ends recording with the hand-out, so a take is never cut by the
+  // record message arriving after it; and says why one came back empty (gaps-found 5).
+  const { takes, dropped, note } = await engine.takes({ end: true });
+  if (note) toast(note);
+  else if (dropped) toast(`${dropped} blocks of the recording were lost`);
   const items = await song.addRecordings(takes, loop);
   if (items?.length) {
     ui.sel = new Set(items.map((i) => i.id));
@@ -3187,6 +3243,23 @@ engine.start = async (...a) => { await startEngine(...a); await firstRun.applyOu
 add({ id: 'tour', name: 'Take the tour', run: () => firstRun.tour() });
 add({ id: 'whats-new', name: 'What’s new', run: () => firstRun.news() });
 add({ id: 'audio-setup', name: engine.native ? 'Audio and MIDI setup…' : 'Audio output and MIDI…', run: () => firstRun.open({ only: 'audio' }) });
+// Stop all sound (panic) and Restart audio: the ways back when the sound sticks, without
+// closing the app. The engine does the work (ripple-native: notes released, effects' tails
+// cleared; the device closed and opened again, the song carrying on).
+async function stopAllSound() {
+  if (ui.playing) await playStop(); // a recording ends as with Stop
+  const r = await engine.stopAllSound();
+  toast(engine.native ? `Stopped all sound${r?.renewed ? `: ${r.renewed} effect${r.renewed === 1 ? '' : 's'} cleared` : ''}` : 'Stopped all sound');
+}
+add({ id: 'stop-all-sound', name: 'Stop all sound (panic): stop, release every note, clear the effects’ tails', keys: ['Ctrl+.'], run: stopAllSound });
+add({
+  id: 'restart-audio', name: 'Restart audio: close the audio device and open it again (the song stays)', keys: ['Ctrl+Alt+Shift+R'], when: () => !!engine.native,
+  run: async () => {
+    toast('Restarting audio…');
+    const r = await engine.restartAudio();
+    toast(r?.error ? `Audio didn’t restart: ${r.error}` : `Audio restarted: ${r?.name || 'the device'} is open`);
+  },
+});
 // Report a problem (report.js): a zip of the logs, settings, plug-ins and song, saved here.
 const reporter = createReporter({ song, engine, midi, toast: (t) => toast(t) });
 add({ id: 'report-problem', name: 'Report a problem: save a zip of the logs, settings, plug-ins and song', run: () => reporter.run() });

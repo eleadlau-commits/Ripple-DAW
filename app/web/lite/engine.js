@@ -431,6 +431,13 @@ export class EngineLink {
     this.status.playing = false;
     this.send({ type: 'stop' });
   }
+  // Stop all sound (panic): the transport stops and every held note is released (a seek to
+  // where it stands). The desktop app's engine also clears the effects' tails (NativeLink).
+  stopAllSound() {
+    this.stop();
+    this.seek(this.position());
+    return Promise.resolve({});
+  }
   seek(frame) {
     this.status.position = Math.max(0, frame);
     this.status.at = this.now();

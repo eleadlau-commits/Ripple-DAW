@@ -92,6 +92,10 @@ pub struct NativeBridge {
     sync: SongSync,
     status: Arc<ripple_engine::Status>,
     tracks: usize,
+    /// The record switch as the UI last set it.
+    recording: bool,
+    /// Recording was switched on since the takes were last ended and handed out.
+    unfinished: bool,
 }
 
 impl NativeBridge {
@@ -103,6 +107,8 @@ impl NativeBridge {
             sync: SongSync::new(),
             status,
             tracks,
+            recording: false,
+            unfinished: false,
         }
     }
 
@@ -132,9 +138,19 @@ impl NativeBridge {
     /// The engine on the simulated interface (no hardware: tests and CI).
     #[cfg(feature = "sim")]
     pub fn simulated(config: Config, options: ripple_native::sim::Options) -> Self {
+        Self::simulated_with_inputs(config, options, Vec::new())
+    }
+
+    /// [`NativeBridge::simulated`] with something played into its inputs (a channel each).
+    #[cfg(feature = "sim")]
+    pub fn simulated_with_inputs(
+        config: Config,
+        options: ripple_native::sim::Options,
+        inputs: Vec<Vec<f32>>,
+    ) -> Self {
         let tracks = config.tracks;
         let (backend, engine) = Backend::new(config);
-        let l = ripple_native::sim::Loopback::start(engine, options, Vec::new());
+        let l = ripple_native::sim::Loopback::start(engine, options, inputs);
         Self::with(backend, Output::Sim(l), tracks)
     }
 
@@ -293,7 +309,11 @@ impl EngineBridge for NativeBridge {
     fn live(&mut self, target: &LiveTarget, value: f64) -> bool {
         let m = match target {
             LiveTarget::Send { lane, send } => self.sync.live_send(*lane, *send, value as f32),
-            LiveTarget::Device { .. } => None,
+            LiveTarget::Device {
+                lane,
+                device,
+                field,
+            } => self.sync.live_device(*lane, device, field, value),
             t => live_message(t, value),
         };
         let Some(m) = m else { return false };
@@ -304,6 +324,15 @@ impl EngineBridge for NativeBridge {
     fn end_live(&mut self, song: &Song, target: &LiveTarget) {
         self.sync.forget_live(target);
         self.run(|s, h| s.sync_all(song, h));
+    }
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64) {
+        self.send(SongSync::launch_slot(lane, scene, at, None));
+    }
+    fn stop_slot(&mut self, lane: usize, at: u64) {
+        self.send(SongSync::stop_slot(lane, at));
+    }
+    fn back_to_arrangement(&mut self) {
+        self.send(SongSync::back_to_arrangement());
     }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
         self.send(if audition {
@@ -342,6 +371,21 @@ impl EngineBridge for NativeBridge {
             late: sh.late.load(Ordering::Relaxed),
         })
     }
+    fn audio_route(&self) -> Option<String> {
+        match &self.output {
+            Output::Device(a) => Some(a.route()),
+            _ => None,
+        }
+    }
+    fn restart_audio(&mut self) -> Result<(), String> {
+        match &mut self.output {
+            Output::Device(a) => a.restart(),
+            _ => Err("no audio interface is open (a manual or simulated engine)".into()),
+        }
+    }
+    fn stop_all_sound(&mut self) {
+        self.backend.stop_all_sound();
+    }
     fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String> {
         let Output::Device(a) = &mut self.output else {
             return Err("no audio interface is open (a manual or simulated engine)".into());
@@ -367,11 +411,28 @@ impl EngineBridge for NativeBridge {
         });
     }
     fn record(&mut self, on: bool) {
+        self.recording = on;
+        self.unfinished |= on;
         self.send(EngineMsg::Record { on });
     }
     fn take_recordings(&mut self) -> Vec<Take> {
-        self.backend
-            .take_takes()
+        // While recording plays, the takes are still being written: handing them out now
+        // would cut them into pieces.
+        if self.recording && self.status.playing() {
+            return Vec::new();
+        }
+        let takes = if self.unfinished && !self.recording {
+            // Recording ended: the engine turns the switch off first, so no take is cut while
+            // it still writes it (gaps-found 5). A manual engine takes its commands now.
+            if let Output::Manual(e) = &mut self.output {
+                e.process(&mut [], &mut []);
+            }
+            self.unfinished = false;
+            self.backend.finish_takes()
+        } else {
+            self.backend.take_takes()
+        };
+        takes
             .into_iter()
             .map(|r| Take {
                 lane: r.track,

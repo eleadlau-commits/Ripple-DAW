@@ -7,10 +7,10 @@ respect. Plan: the "Ripple Lite: build plan" doc in the project.
 ## The standard setup (don't add generality)
 
 One supported setup; anything easily converted is converted on the way in.
-Windows 11 64-bit (Mac later) · ASIO only · 48 kHz fixed · 32-bit float inside · project audio is
-WAV 48 kHz 32-bit float (imports converted, the converted file is kept) · VST3 only · USB
-class-compliant MIDI 1.0 · one folder per project, no outside references · 1080p+ and a DX12 GPU ·
-export WAV, FLAC, MP3.
+Windows 11 64-bit (Mac later) · ASIO preferred, WASAPI (shared, playback) as the no-driver
+fallback · 48 kHz fixed · 32-bit float inside · project audio is WAV 48 kHz 32-bit float
+(imports converted, the converted file is kept) · VST3 only · USB class-compliant MIDI 1.0 · one
+folder per project, no outside references · 1080p+ and a DX12 GPU · export WAV, FLAC, MP3.
 
 ## Layout
 

@@ -4,7 +4,7 @@ use ripple_native::export::{
     OfflineBuild, Rendered,
 };
 use ripple_native::project::{self, SaveError, SongFile};
-use ripple_native::{audio, config, files as places, midi, sync, Backend, Msg};
+use ripple_native::{audio, audio_devices, config, files as places, midi, sync, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -36,19 +36,25 @@ fn settings_path() -> Option<PathBuf> {
 
 fn read_settings() -> Value {
     settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .map(|p| audio_devices::file::read(&p))
         .unwrap_or_else(|| json!({}))
 }
 
 fn write_setting(key: &str, value: Value) {
     let Some(path) = settings_path() else { return };
-    let mut s = read_settings();
-    s[key] = value;
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, s.to_string());
+    let _ = audio_devices::file::update(&path, |s| s[key] = value);
+}
+
+/// The devices there are, for the page: their keys (what `audiodevice` takes) and, for the
+/// picker, each with its driver and label.
+fn devices_json(listed: &[audio_devices::Listed]) -> (Value, Value) {
+    (
+        json!(listed.iter().map(|l| l.choice.key()).collect::<Vec<_>>()),
+        json!(listed
+            .iter()
+            .map(audio_devices::listed_json)
+            .collect::<Vec<_>>()),
+    )
 }
 
 /// Where songs keep their files on this computer: Documents\Ripple Workspace, each song in a
@@ -460,8 +466,12 @@ enum UserEvent {
     Resize(WindowId, i32, i32),
     /// The page asked for another buffer size.
     Buffer(u32),
-    /// The page asked for another ASIO driver, by name.
+    /// The page asked for another device, by key (an ASIO driver's name, `WASAPI: …`).
     Device(String),
+    /// The page asked for the devices to be listed again (Refresh).
+    ListDevices,
+    /// The page asked to close the device and open it again (Restart audio).
+    RestartAudio,
     /// The page switched these MIDI inputs off (and every other on).
     MidiOff(Vec<String>),
     /// The page asked to add a folder to the browser's Places (the folder picker).
@@ -590,6 +600,16 @@ fn write_takes(takes: &[ripple_engine::Recording]) -> Vec<u8> {
     out
 }
 
+/// [`write_takes`], then `[length: u32]` and `about` as JSON: what the recording lost and why
+/// (a page that doesn't read it stops after the takes).
+fn write_takes_with(takes: &[ripple_engine::Recording], about: &Value) -> Vec<u8> {
+    let mut out = write_takes(takes);
+    let text = about.to_string().into_bytes();
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(&text);
+    out
+}
+
 /// Separate to Stems (ripple_plugin_stems::jobs): GET /stems/model says whether Demucs is here
 /// yet; POST /stems?quality=&from=&to= with a recording (as POST /sample's body) starts a
 /// separation (only frames from..to of the stems kept, when given) and answers its job; GET /stems?job= its progress; GET /stems/result?job= its four stems (once);
@@ -660,30 +680,32 @@ pub fn run() -> Result<(), String> {
         std::env::consts::ARCH
     ));
 
-    // The interface: the driver chosen last time (the first-run flow), else the default;
-    // inputs too where there are any.
-    let saved_device = read_settings()["device"].as_str().map(str::to_string);
+    // The interface: the device chosen last time (the first-run flow), else the first that
+    // opens of an interface's own ASIO driver, a generic one (ASIO4ALL), then Windows audio
+    // (WASAPI); inputs too where there are any. The devices are listed before any is open:
+    // ASIO loads one driver at a time (audio_devices.rs).
+    let saved_device = audio_devices::Saved::read(&read_settings()).device;
+    let listed = audio::list();
+    log.add(format!(
+        "audio: devices {:?}",
+        listed.iter().map(|l| l.choice.key()).collect::<Vec<_>>()
+    ));
+    let tries =
+        audio_devices::startup_tries(saved_device.as_deref(), &listed, audio::main_driver());
     let mut engine = Some(engine);
-    let mut tries = Vec::new();
-    if saved_device.is_some() {
-        tries.extend([
-            (saved_device.as_deref(), true),
-            (saved_device.as_deref(), false),
-        ]);
-    }
-    tries.extend([(None, true), (None, false)]);
-    let mut opened = Err(String::new());
+    let mut opened = Err(audio::NO_DRIVER.to_string());
     // Why a driver didn't open, for the first-run line and the report.
     let mut open_errors: Vec<String> = Vec::new();
-    for (name, record) in tries {
+    for (choice, record) in tries {
         // An engine that went into a failed attempt is gone with it: a fresh one.
         let e = engine.take().unwrap_or_else(|| {
             let (b, e) = Backend::new(config(4096));
             *backend.lock().unwrap() = b;
             e
         });
-        opened = audio::Audio::start(name, audio::Options { buffer, record }, e);
-        let which = name.unwrap_or("the default driver");
+        let key = choice.key();
+        opened = audio::Audio::start(Some(&key), audio::Options { buffer, record }, e);
+        let which = choice.label();
         let how = if record {
             "with inputs"
         } else {
@@ -698,8 +720,10 @@ pub fn run() -> Result<(), String> {
                 break;
             }
             Err(e) => {
-                log.add(format!("audio: {which} ({how}) didn't open: {e}"));
-                open_errors.push(format!("{which} ({how}): {e}"));
+                log.add(format!("audio: {which} ({how}): {e}"));
+                if !open_errors.contains(e) {
+                    open_errors.push(e.clone());
+                }
             }
         }
     }
@@ -845,6 +869,11 @@ pub fn run() -> Result<(), String> {
     // Separate to Stems: Demucs through ONNX Runtime on this machine, a job per recording.
     let stem_jobs = Arc::new(ripple_plugin_stems::jobs::Jobs::default());
     let log_proto = log.clone();
+    let open_now = {
+        let a = audio.lock().unwrap();
+        (a.device_name(), a.route())
+    };
+    let audio_proto = audio.clone();
     let song_files: Arc<Mutex<SongFiles>> = Default::default();
     let files_proto = song_files.clone();
     let files_ipc = song_files.clone();
@@ -854,9 +883,12 @@ pub fn run() -> Result<(), String> {
             json!({
                 "buffer": buffer,
                 "buffers": BUFFERS,
-                // The ASIO drivers there are and the one open (the first-run flow picks).
-                "devices": audio::device_names().unwrap_or_default(),
-                "device": audio.lock().unwrap().device_name(),
+                // The devices there are (keys) and the one open (the first-run flow picks);
+                // the list with each one's driver, and where the sound goes.
+                "devices": devices_json(&listed).0,
+                "deviceList": devices_json(&listed).1,
+                "device": open_now.0,
+                "route": open_now.1,
                 // The driver asked for (last time's), and why any didn't open: the first-run
                 // line says so when another is in use.
                 "wanted": saved_device,
@@ -1037,11 +1069,38 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 ("GET", "/takes") => {
-                    let takes = b_proto.lock().unwrap().take_takes();
+                    // `end=1`: recording ends here and now, and the takes come back whole
+                    // whatever order the page's messages arrive in (gaps-found 5); with what
+                    // the recording lost and why, in words.
+                    let end = req
+                        .uri()
+                        .query()
+                        .and_then(|q| places::query_param(q, "end"))
+                        .is_some_and(|v| v == "1");
+                    let (device, inputs) = {
+                        let a = audio_proto.lock().unwrap();
+                        let open = if a.options.record { a.shared.in_channels.load(Ordering::Relaxed) as usize } else { 0 };
+                        (a.device_name(), open)
+                    };
+                    let mut b = b_proto.lock().unwrap();
+                    let takes = if end { b.finish_takes() } else { b.take_takes() };
+                    let report = b.take_report();
+                    let note = ripple_native::recording::take_note(
+                        report,
+                        &device,
+                        inputs,
+                        &b.armed_inputs(),
+                        &[],
+                    );
+                    drop(b);
+                    if let Some(n) = &note {
+                        log_proto.add(format!("recording: {n}"));
+                    }
+                    let about = json!({ "dropped": report.dropped, "missed": report.missed, "note": note });
                     respond(
                         StatusCode::OK,
                         "application/octet-stream",
-                        write_takes(&takes),
+                        write_takes_with(&takes, &about),
                     )
                 }
                 (_, p) => {
@@ -1069,6 +1128,15 @@ pub fn run() -> Result<(), String> {
                 if v["type"] == "audiodevice" {
                     let name = v["name"].as_str().unwrap_or("").to_string();
                     let _ = reply.send_event(UserEvent::Device(name));
+                    return;
+                }
+                if v["type"] == "audiodevices" {
+                    // Refresh: the devices listed again (an interface plugged in since).
+                    let _ = reply.send_event(UserEvent::ListDevices);
+                    return;
+                }
+                if v["type"] == "restartaudio" {
+                    let _ = reply.send_event(UserEvent::RestartAudio);
                     return;
                 }
                 if v["type"] == "midiinputs" {
@@ -1366,16 +1434,49 @@ pub fn run() -> Result<(), String> {
             }
             Event::UserEvent(UserEvent::Device(name)) => {
                 let result = audio.lock().unwrap().set_device(&name);
-                let now = audio.lock().unwrap().device_name();
+                let (now, route) = {
+                    let a = audio.lock().unwrap();
+                    (a.device_name(), a.route())
+                };
                 if result.is_ok() {
-                    write_setting("device", json!(now));
+                    // Remembered: the next start opens it first.
+                    if let Some(path) = settings_path() {
+                        let saved = audio_devices::Saved { device: Some(now.clone()), buffer: None };
+                        let _ = audio_devices::file::update(&path, |s| saved.write(s));
+                    }
                 }
                 meter.restart();
                 log.add(match &result {
                     Ok(()) => format!("audio: switched to {now}"),
-                    Err(e) => format!("audio: {name} didn't open ({e}); {now} stays"),
+                    Err(e) => format!("audio: {e}; {now} stays"),
                 });
-                let answer = json!({ "type": "audiodevice", "name": now, "error": result.err() });
+                let answer = json!({ "type": "audiodevice", "name": now, "route": route, "error": result.err() });
+                let _ = webview
+                    .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
+            }
+            Event::UserEvent(UserEvent::ListDevices) => {
+                let listed = audio::list();
+                let (keys, list) = devices_json(&listed);
+                log.add(format!("audio: devices listed again {keys}"));
+                let answer = json!({
+                    "type": "audiodevices", "devices": keys, "deviceList": list,
+                    "device": audio.lock().unwrap().device_name(),
+                });
+                let _ = webview
+                    .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
+            }
+            Event::UserEvent(UserEvent::RestartAudio) => {
+                let result = audio.lock().unwrap().restart();
+                let (now, route) = {
+                    let a = audio.lock().unwrap();
+                    (a.device_name(), a.route())
+                };
+                meter.restart();
+                log.add(match &result {
+                    Ok(()) => format!("audio: restarted {now}"),
+                    Err(e) => format!("audio: restart failed: {e}"),
+                });
+                let answer = json!({ "type": "restartaudio", "name": now, "route": route, "error": result.err() });
                 let _ = webview
                     .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
             }
@@ -1462,10 +1563,20 @@ pub fn run() -> Result<(), String> {
                         // Frames per callback as measured (the driver's own buffer).
                         "frames": frames,
                         "device": a.device_name(),
+                        "driver": a.choice.driver.id(),
+                        "running": a.running(),
+                        "route": a.route(),
                         "inMs": ms(sh.in_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
                         "outMs": ms(sh.out_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
                         "late": sh.late.load(std::sync::atomic::Ordering::Relaxed),
                         "outputs": sh.out_channels.load(std::sync::atomic::Ordering::Relaxed),
+                        // The interface's inputs by name, for the tracks' input menus and
+                        // headers (gaps-found 7): none when it was opened without them.
+                        "inputs": ripple_native::recording::inputs_json(
+                            &a.device_name(),
+                            &[],
+                            if a.options.record { sh.in_channels.load(Ordering::Relaxed) as usize } else { 0 },
+                        ),
                     });
                     backend
                         .lock()
@@ -1598,6 +1709,8 @@ pub fn run() -> Result<(), String> {
                     json!({
                         "driver": a.device_name(),
                         "drivers": audio::device_names().unwrap_or_default(),
+                        "route": a.route(),
+                        "running": a.running(),
                         "rate": 48_000,
                         "buffer": a.options.buffer,
                         "measuredFrames": meter.frames,

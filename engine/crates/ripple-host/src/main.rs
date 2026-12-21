@@ -10,19 +10,20 @@
 //!   --fx NAME (play and record, any number of times): that VST3 effect on every track, found
 //!       by part of its name in the standard VST3 folder
 //!
-//! The standard setup is ASIO at 48 kHz (build with `--features asio`). Without the feature it
+//! The standard setup is ASIO at 48 kHz (build with `--features asio`); WASAPI (Windows' own
+//! audio) is the fallback that needs no driver (`--device "WASAPI: Speakers"`). Off Windows it
 //! uses the system's default driver, which is for development only.
 //!
 //! While it plays it prints, once a second, how much of each audio callback the engine used and
 //! how many callbacks the driver reported as late (dropouts) and how often it asked for a reset.
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::DeviceTrait;
 use ripple_engine::{new, Clip, Command, Config, Controller, Sample, TrackInput, SAMPLE_RATE};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ripple_native::audio::{host, Audio, NO_DRIVER};
+use ripple_native::audio::{Audio, NO_DRIVER};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -95,29 +96,30 @@ fn find_fx(name: &str) -> Res<(Arc<ripple_vst3::Module>, ripple_vst3::ClassInfo)
 }
 
 fn devices() -> Res<()> {
-    let host = host();
-    println!("host: {:?}", host.id());
-    let mut found = false;
-    for d in host.output_devices().map_err(|e| e.to_string())? {
-        found = true;
-        let name = d
-            .description()
-            .map(|x| x.name().to_string())
-            .unwrap_or_else(|_| "?".into());
-        let id = d.id().map(|x| x.to_string()).unwrap_or_default();
-        match d.default_output_config() {
-            Ok(c) => println!(
-                "  {name} [{id}]: {} ch, {} Hz, {:?}, buffer {:?}",
-                c.channels(),
-                c.sample_rate(),
-                c.sample_format(),
-                c.buffer_size()
-            ),
-            Err(e) => println!("  {name} [{id}]: {e}"),
-        }
-    }
-    if !found {
+    // Every device, in the order the app tries them (ASIO listed without loading a driver);
+    // `--device` takes the key shown first (or part of an ASIO driver's name).
+    let listed = ripple_native::audio::list();
+    if listed.is_empty() {
         return Err(NO_DRIVER.into());
+    }
+    for l in listed {
+        let detail = ripple_native::audio::find(&l.choice)
+            .and_then(|(d, _)| d.default_output_config().map_err(|e| e.to_string()))
+            .map(|c| {
+                format!(
+                    "{} ch, {} Hz, {:?}, buffer {:?}",
+                    c.channels(),
+                    c.sample_rate(),
+                    c.sample_format(),
+                    c.buffer_size()
+                )
+            })
+            .unwrap_or_else(|e| e);
+        println!(
+            "  {}{}: {detail}",
+            l.choice.label(),
+            if l.default { " (Windows default)" } else { "" }
+        );
     }
     Ok(())
 }

@@ -1,9 +1,10 @@
 //! The frame-time bench: a 500-track song (24 MIDI clips of 32 notes on each track, groups,
-//! some folded) opened in the Workspace and a fixed 20 s script played one step per frame, as
-//! PR #135's prototype did (`engine/proto/native-ui` on its branch): 0-8 s scroll down through
-//! every track and back; 8-14 s zoom the tracks' height in and out (the arrangement's
-//! horizontal zoom comes with its timeline, N1); 14-20 s play, the transport moving, scrolled
-//! to the middle.
+//! some folded) opened in the Workspace and a fixed 24 s script played one step per frame on
+//! the whole arrangement (heads, ruler, grid, clips), as PR #135's prototype did
+//! (`engine/proto/native-ui` on its branch): 0-8 s scroll down through every track and back;
+//! 8-14 s zoom the tracks' height in and out; 14-18 s zoom the timeline in to 16 times and out
+//! to a sixteenth (the whole song and more on screen), scrolled to the middle; 18-24 s play,
+//! the transport moving and the view following it.
 //!
 //! Headless ([`run_headless`]: CI's gate, on Linux's software Vulkan) it times each frame's
 //! work (egui's pass over the Workspace, then tessellation) and, with a GPU or a software
@@ -17,17 +18,20 @@ use ripple_song::json::{parse, Value};
 use ripple_song::{Obj, Song};
 
 use crate::app::Workspace;
+use crate::arrange::layout::{DEFAULT_PPS, MAX_PPS, MIN_PPS};
 use crate::bridge::NullBridge;
 use crate::tokens;
 
 pub const TRACKS: usize = 500;
 pub const CLIPS_PER_TRACK: usize = 24;
 pub const NOTES_PER_CLIP: usize = 32;
+/// Where the song's clips end (s): 24 clips 40 s apart, 32 s long, up to 7 s late.
+pub const SONG_SECONDS: f64 = (CLIPS_PER_TRACK as f64 - 1.0) * 40.0 + 32.0 + 7.0;
 /// A group every 20 tracks holding the next 9; every third group folded.
 pub const GROUP_EVERY: usize = 20;
 pub const GROUP_SIZE: usize = 9;
-/// 20 s of script at 60 steps a second.
-pub const FRAMES: usize = 1200;
+/// 24 s of script at 60 steps a second.
+pub const FRAMES: usize = 1440;
 pub const STEPS_PER_SECOND: f32 = 60.0;
 /// Frames drawn before measuring (the font atlas, first layouts).
 pub const WARMUP: usize = 30;
@@ -126,6 +130,10 @@ pub fn song() -> Song {
 pub struct ViewAt {
     pub scroll_y: f32,
     pub track_h: f32,
+    /// The timeline's zoom (points a second) and the second at its left edge; None: left as
+    /// it is (following the playhead).
+    pub pps: Option<f64>,
+    pub scroll_x: Option<f64>,
     pub playing: bool,
     pub seconds: f64,
 }
@@ -136,10 +144,13 @@ pub fn view_at(step: usize, rows: usize, height: f32) -> ViewAt {
     let pi = std::f32::consts::PI;
     let max_y = |h: f32| (rows as f32 * h - height).max(0.0);
     let h0 = tokens::TRACK_H;
+    let pps0 = DEFAULT_PPS;
     if t < 8.0 {
         ViewAt {
             scroll_y: (1.0 - (pi * t / 4.0).cos()) / 2.0 * max_y(h0),
             track_h: h0,
+            pps: Some(pps0),
+            scroll_x: Some(0.0),
             playing: false,
             seconds: 0.0,
         }
@@ -149,6 +160,21 @@ pub fn view_at(step: usize, rows: usize, height: f32) -> ViewAt {
         ViewAt {
             scroll_y: max_y(h) / 2.0,
             track_h: h,
+            pps: Some(pps0),
+            scroll_x: Some(0.0),
+            playing: false,
+            seconds: 0.0,
+        }
+    } else if t < 18.0 {
+        // The timeline in to 16 times and out to a sixteenth, round the song's middle.
+        let pps =
+            pps0 * 2f64.powf(4.0 * (2.0 * std::f64::consts::PI * (t as f64 - 14.0) / 4.0).sin());
+        let mid = SONG_SECONDS / 2.0;
+        ViewAt {
+            scroll_y: max_y(h0) / 2.0,
+            track_h: h0,
+            pps: Some(pps),
+            scroll_x: Some((mid - (WIDTH - tokens::HEAD_W) as f64 / 2.0 / pps).max(0.0)),
             playing: false,
             seconds: 0.0,
         }
@@ -156,8 +182,10 @@ pub fn view_at(step: usize, rows: usize, height: f32) -> ViewAt {
         ViewAt {
             scroll_y: max_y(h0) / 2.0,
             track_h: h0,
+            pps: None,
+            scroll_x: None,
             playing: true,
-            seconds: (t - 14.0) as f64,
+            seconds: (t - 18.0) as f64,
         }
     }
 }
@@ -166,6 +194,12 @@ pub fn view_at(step: usize, rows: usize, height: f32) -> ViewAt {
 fn set_view(ws: &mut Workspace, v: &ViewAt) {
     ws.view.scroll_to = Some(v.scroll_y);
     ws.view.track_h = v.track_h;
+    if let Some(pps) = v.pps {
+        ws.view.arrange.time.pps = pps.clamp(MIN_PPS, MAX_PPS);
+    }
+    if let Some(x) = v.scroll_x {
+        ws.view.arrange.time.scroll_x = x;
+    }
     let tr = ws.bridge().transport();
     if v.playing != tr.playing {
         ws.run("play");
@@ -611,8 +645,14 @@ mod tests {
         assert!((view_at(4 * 60, rows, h).scroll_y - max_y).abs() < 1.0);
         assert!(view_at(9 * 60 + 30, rows, h).track_h > 2.5 * tokens::TRACK_H);
         assert!(view_at(12 * 60 + 30, rows, h).track_h < tokens::TRACK_H / 2.5);
+        // The timeline zoomed in and out round the song's middle.
+        let zin = view_at(15 * 60, rows, h);
+        let zout = view_at(17 * 60, rows, h);
+        assert!((zin.pps.unwrap() - DEFAULT_PPS * 16.0).abs() < 1e-6);
+        assert!((zout.pps.unwrap() - DEFAULT_PPS / 16.0).abs() < 1e-6);
+        assert!(zin.scroll_x.unwrap() > 400.0 && zout.scroll_x.unwrap() < 300.0);
         let end = view_at(FRAMES - 1, rows, h);
-        assert!(end.playing && end.seconds > 5.9);
+        assert!(end.playing && end.seconds > 5.9 && end.pps.is_none());
     }
 
     #[test]

@@ -8,6 +8,8 @@
 
 The take becomes a clip on the track. **C** turns the metronome on, and **Shift+C** sets a count-in of one or two bars.
 
+Each audio track's header shows what it records: an input of your audio interface by name (**Focusrite In 1**, **Focusrite In 2**, or **Focusrite In 1+2** for the pair in stereo). Pick another there, or in the mixer's In/Out. An input the interface hasn't got (or an interface opened without its inputs) shows in red, and a recording that comes back empty says why.
+
 A track can also record another track, a return or the master: set its **Audio From** in the [mixer](mixer.md). Monitor (In, Auto, Off) on each track says when you hear its input: always, only while armed, or never.
 
 ## MIDI

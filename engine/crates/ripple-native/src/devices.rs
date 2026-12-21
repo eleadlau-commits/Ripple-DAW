@@ -186,9 +186,97 @@ impl Devices {
     }
 }
 
+impl Devices {
+    /// Stop all sound: every audio effect made afresh with its settings, so what its delay
+    /// lines, reverbs and filters held (a feedback delay running away) is gone. The same
+    /// commands as adding them; the old ones come back through the engine's garbage. Racks,
+    /// instruments and MIDI effects stay (the engine releases their notes); so do plug-ins.
+    /// Returns how many were renewed.
+    pub fn renew_effects(&self, ctl: &Controller, mut send: impl FnMut(Command)) -> usize {
+        let mut n = 0;
+        let mut owners: Vec<_> = self.owners.iter().collect();
+        owners.sort_by_key(|(t, _)| **t);
+        for (&track, st) in owners {
+            let mut units: Vec<_> = st.units.iter().collect();
+            units.sort_by_key(|(s, _)| **s);
+            for (&slot, (code, on, floats)) in units {
+                let audio = ripple_engine::chain::kind(*code)
+                    .is_some_and(|k| k.role == ripple_engine::chain::Role::Audio);
+                if !audio {
+                    continue;
+                }
+                if let Some(device) = ctl.device(*code, *on, floats) {
+                    send(Command::SetDevice {
+                        track,
+                        slot,
+                        device: Some(device),
+                    });
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_all_sound_renews_audio_effects_only() {
+        let (_e, ctl) = ripple_engine::new(ripple_engine::Config {
+            tracks: 2,
+            ..Default::default()
+        });
+        let audio = ripple_engine::chain::kinds()
+            .find(|k| k.role == ripple_engine::chain::Role::Audio)
+            .expect("an audio effect")
+            .code;
+        let other = ripple_engine::chain::kinds()
+            .find(|k| k.role != ripple_engine::chain::Role::Audio)
+            .expect("another kind")
+            .code;
+        let mut d = Devices::default();
+        let unit = |slot, code| UnitJson {
+            slot,
+            code,
+            on: true,
+            floats: vec![],
+        };
+        d.apply(
+            &ctl,
+            1,
+            vec![unit(0, other), unit(1, audio)],
+            vec![0.0, 1.0],
+            vec![],
+            vec![],
+            |_| {},
+        );
+        let mut sent = Vec::new();
+        let n = d.renew_effects(&ctl, |c| sent.push(c));
+        assert_eq!(n, 1);
+        assert!(matches!(
+            sent[..],
+            [Command::SetDevice {
+                track: 1,
+                slot: 1,
+                device: Some(_)
+            }]
+        ));
+        // Nothing the page sends next differs, so nothing more is sent for it.
+        let mut again = 0;
+        d.apply(
+            &ctl,
+            1,
+            vec![unit(0, other), unit(1, audio)],
+            vec![0.0, 1.0],
+            vec![],
+            vec![],
+            |_| again += 1,
+        );
+        assert_eq!(again, 0);
+    }
 
     #[test]
     fn only_what_changed_is_sent() {

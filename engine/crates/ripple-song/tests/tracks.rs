@@ -228,3 +228,57 @@ fn a_renumbering_logs_the_fields_that_change_not_the_tracks() {
         assert!(ripple_song::song::ops_json(&back).len() < back.len() * 80 + n * 400);
     }
 }
+
+/// gaps-found 7: an audio track records input 1 mono unless it names another input or a pair;
+/// that is saved only then, and goes when the track takes Audio From another track.
+#[test]
+fn a_track_names_the_interface_input_it_records() {
+    let mut s = Song::new_song("T", NOW, 1);
+    cmd(
+        &mut s,
+        r#"{"cmd":"setTrack","lane":0,"changes":{"input":{"from":null,"channel":1}}}"#,
+    );
+    assert_eq!(
+        tracks(&s),
+        r#"[{"lane":0,"input":{"from":null,"tap":"mixer","channel":1}}]"#
+    );
+    cmd(
+        &mut s,
+        r#"{"cmd":"setTrack","lane":0,"changes":{"input":{"channel":0,"stereo":true}}}"#,
+    );
+    assert_eq!(
+        tracks(&s),
+        r#"[{"lane":0,"input":{"from":null,"tap":"mixer","channel":0,"stereo":true}}]"#
+    );
+    // Another track's sound: the interface's input isn't kept.
+    cmd(
+        &mut s,
+        r#"{"cmd":"setTrack","lane":0,"changes":{"input":{"from":2,"out":null}}}"#,
+    );
+    assert_eq!(
+        tracks(&s),
+        r#"[{"lane":0,"input":{"from":2,"tap":"mixer"}}]"#
+    );
+    // Input 1 mono again: nothing saved. Nonsense is input 1.
+    cmd(
+        &mut s,
+        r#"{"cmd":"setTrack","lane":0,"changes":{"input":{"from":null,"channel":-3,"stereo":false}}}"#,
+    );
+    assert_eq!(tracks(&s), "[]");
+    s.undo();
+    assert_eq!(
+        tracks(&s),
+        r#"[{"lane":0,"input":{"from":2,"tap":"mixer"}}]"#
+    );
+    // What a native UI arms the track with.
+    use ripple_song::json::parse;
+    use ripple_song::tracks::interface_input;
+    let i = |t: &str| interface_input(Some(&parse(t).unwrap()));
+    assert_eq!(interface_input(None), Some((0, false)));
+    assert_eq!(
+        i(r#"{"from":null,"channel":2,"stereo":true}"#),
+        Some((2, true))
+    );
+    assert_eq!(i(r#"{"from":3}"#), None);
+    assert_eq!(i(r#"{"from":"link"}"#), None);
+}

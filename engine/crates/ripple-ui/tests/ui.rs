@@ -46,6 +46,10 @@ fn opens_the_demo_song_and_lists_its_tracks() {
         "Undo",
         "Redo",
         "Commands",
+        "Metronome",
+        "Master level",
+        "Playhead",
+        "Audio setup",
     ] {
         h.get_by_label(name);
     }
@@ -60,7 +64,7 @@ fn space_toggles_play_on_the_null_bridge() {
     h.run_steps(3);
     let tr = h.state().bridge().transport();
     assert!(tr.playing);
-    assert!(tr.seconds > 0.0, "the playhead moves while playing");
+    assert!(tr.position > 0.0, "the playhead moves while playing");
     assert_eq!(
         h.get_by_label("Play").accesskit_node().toggled(),
         Some(Toggled::True)
@@ -77,7 +81,7 @@ fn space_toggles_play_on_the_null_bridge() {
     assert!(!h.state().bridge().transport().playing);
     h.get_by_label("Back to the start").click();
     h.run_steps(2);
-    assert_eq!(h.state().bridge().transport().seconds, 0.0);
+    assert_eq!(h.state().bridge().transport().position, 0.0);
 }
 
 #[test]
@@ -206,9 +210,10 @@ fn the_palette_lists_commands_this_build_cant_run_disabled() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::K);
     h.run_steps(2);
     // Typing never runs the keys' commands (Space plays, 0 zooms to fit).
-    search(&h, "zoom to fit 0 ");
+    search(&h, "switch the selected tracks 0 ");
     h.run_steps(2);
     assert!(!h.state().bridge().transport().playing);
-    let hit = h.get_by_label("Zoom to fit the song");
+    assert_eq!(h.state().view.arrange.time.pps, 60.0);
+    let hit = h.get_by_label_contains("Switch the selected tracks off or on");
     assert!(hit.accesskit_node().is_disabled());
 }

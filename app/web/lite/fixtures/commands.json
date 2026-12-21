@@ -264,6 +264,8 @@
   {"id":"tour","name":"Take the tour","keys":[]},
   {"id":"whats-new","name":"What’s new","keys":[]},
   {"id":"audio-setup","name":"Audio output and MIDI…","keys":[]},
+  {"id":"stop-all-sound","name":"Stop all sound (panic): stop, release every note, clear the effects’ tails","keys":["Ctrl+."]},
+  {"id":"restart-audio","name":"Restart audio: close the audio device and open it again (the song stays)","keys":["Ctrl+Alt+Shift+R"]},
   {"id":"report-problem","name":"Report a problem: save a zip of the logs, settings, plug-ins and song","keys":[]},
   {"id":"new-from-template","name":"New song from a template…","keys":[]},
   {"id":"template-beat","name":"New song: Beat","keys":[]},
