@@ -138,6 +138,8 @@ pub struct NullBridge {
     pub opened: usize,
     pub ops_seen: usize,
     pub metronome: bool,
+    /// The armed tracks and the input each listens to.
+    pub armed: std::collections::BTreeMap<usize, TrackInput>,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
 }
@@ -202,7 +204,16 @@ impl EngineBridge for NullBridge {
     fn set_audio(&mut self, _: &AudioRequest) -> Result<(), String> {
         Err("the null engine plays nothing".into())
     }
-    fn arm(&mut self, _: usize, _: Option<TrackInput>) {}
+    fn arm(&mut self, lane: usize, input: Option<TrackInput>) {
+        match input {
+            Some(i) => {
+                self.armed.insert(lane, i);
+            }
+            None => {
+                self.armed.remove(&lane);
+            }
+        }
+    }
     fn record(&mut self, on: bool) {
         self.transport.recording = on;
     }

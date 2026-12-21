@@ -6,12 +6,14 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui};
 use egui::{Role, Vec2, WidgetInfo};
+use ripple_bridge::TrackInput;
 use ripple_song::json::{parse, Value};
 use ripple_song::{Error, Song};
 
-use crate::arrange::{self, Action, ClipPainter, PlainClips};
+use crate::arrange::{self, Action, ClipPainter};
 use crate::audio_setup::AudioPanel;
 use crate::bridge::{self, Bridge, NullBridge, SongChange, RATE};
+use crate::clips;
 use crate::commands::{Commands, Place};
 use crate::meter::{self, Stereo};
 use crate::mirror::{Mirror, TrackRow};
@@ -106,7 +108,8 @@ pub struct Workspace {
     /// In the browser: the output's latency in ms once the sound runs (`Some(None)` before);
     /// `None` on the desktop. The browser shell sets it.
     pub web_audio: Option<Option<f64>>,
-    /// Draws the arrangement's clips (plain blocks until a richer painter is set).
+    /// Draws the arrangement's clips: ui-clips' painters (waveforms from the recordings'
+    /// overviews, MIDI notes), made anew for each song opened.
     clip_painter: Box<dyn ClipPainter>,
     pub commands: Commands,
     pub view: View,
@@ -124,6 +127,7 @@ pub struct Workspace {
 impl Workspace {
     /// The Workspace on `song`, playing through `bridge`.
     pub fn new(song: Song, bridge: Box<dyn Bridge>) -> Workspace {
+        let clip_painter = Box::new(clips::ClipPainter::for_song(&song, None));
         let mut w = Workspace {
             mirror: Mirror::of(&song),
             song,
@@ -132,7 +136,7 @@ impl Workspace {
             master: Stereo::default(),
             audio: AudioPanel::default(),
             web_audio: None,
-            clip_painter: Box::new(PlainClips),
+            clip_painter,
             commands: Commands::standard(),
             view: View::default(),
             palette: Palette::default(),
@@ -158,7 +162,8 @@ impl Workspace {
         Workspace::new(song, bridge)
     }
 
-    /// Draws the arrangement's clips with `painter` from now on.
+    /// Draws the arrangement's clips with `painter` from now on (until another song opens:
+    /// each gets its own painter, reading its own recordings).
     pub fn set_clip_painter(&mut self, painter: Box<dyn ClipPainter>) {
         self.clip_painter = painter;
     }
@@ -187,6 +192,7 @@ impl Workspace {
         self.bridge.open_song(&self.song);
         self.master = Stereo::default();
         self.view = View::default();
+        self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.status = format!("Opened {}", self.mirror.title());
         self.note_skipped();
     }
@@ -196,6 +202,9 @@ impl Workspace {
     pub fn open_path(&mut self, path: &std::path::Path) -> Result<(), String> {
         let (song, save) = open::open_path(path)?;
         self.load(song);
+        // Its recordings' waveforms, from its folder.
+        let painter = clips::ClipPainter::for_song(&self.song, save.parent());
+        self.set_clip_painter(Box::new(painter));
         self.path = Some(save);
         Ok(())
     }
@@ -281,7 +290,10 @@ impl Workspace {
         self.bridge.song_changed(&self.song, &change);
         self.view.arrange.song_changed(&change.ops);
         if self.mirror.replay(change.ops).is_err() {
+            // A new mirror, its version still moving on (views keyed on it read it again).
+            let version = self.mirror.version + 1;
             self.mirror = Mirror::of(&self.song);
+            self.mirror.version = version;
             self.view.arrange.invalidate();
         }
     }
@@ -472,11 +484,25 @@ impl Workspace {
                     }
                 }
                 Action::Status(s) => self.status = s,
-                // The provisional bridge has no inputs to arm; ripple-bridge's arm(lane, input)
-                // takes this when the Workspace moves onto it.
-                Action::Arm(..) => {}
+                Action::Arm(lane, on) => self.arm(lane, on),
             }
         }
+    }
+
+    /// Arms a track for recording or not: the engine listens to the interface's input 1, mono,
+    /// as the page's listenToInput (a frozen track records nothing, so it isn't armed: Live's).
+    fn arm(&mut self, lane: usize, on: bool) {
+        let frozen = self.mirror.tracks().get(lane).is_some_and(|r| r.frozen);
+        if on && frozen {
+            self.view.arrange.armed.remove(&lane);
+            self.status = "A frozen track records nothing: unfreeze it to arm it".into();
+            return;
+        }
+        let input = on.then_some(TrackInput {
+            channel: 0,
+            stereo: false,
+        });
+        self.bridge.arm(lane, input);
     }
 
     /// Moves the selection to the next shown track up or down.
@@ -663,7 +689,6 @@ impl Workspace {
             .frame(egui::Frame::new().fill(t::BG))
             .show(ui, |ui| {
                 let tr = self.bridge.transport();
-                let area = ui.max_rect();
                 let enabled = !self.palette.open && !self.prompt_open();
                 let acts = arrange::show(
                     ui,
@@ -674,7 +699,9 @@ impl Workspace {
                     enabled,
                 );
                 self.act(acts);
-                playhead(ui, area, self.playhead());
+                let seconds = self.playhead();
+                let lanes = self.view.arrange.lanes;
+                playhead(ui, lanes, self.view.arrange.screen_x(seconds), seconds);
             });
         self.palette_ui(&ctx);
         self.audio.ui(&ctx, self.bridge.as_mut(), self.web_audio);
@@ -1123,18 +1150,17 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
     }
 }
 
-/// How far the playhead goes a second across the lanes, until the arrangement's timeline (with
-/// its own zoom) draws it.
-pub const PX_PER_SECOND: f32 = 40.0;
-
-/// The playhead across the track list's lanes (right of the headers), at `seconds`; AccessKit
-/// reads it as a status named "Playhead", its value in seconds.
-fn playhead(ui: &mut Ui, area: Rect, seconds: f64) {
-    let x0 = area.min.x + t::HEAD_W.min(area.width());
-    let x = x0 + seconds as f32 * PX_PER_SECOND;
+/// The playhead's node for AccessKit: a status named "Playhead", its value in seconds, where
+/// the arrangement draws it (`x`, at the arrangement's zoom and scroll; at the lanes' edge when
+/// it is off to one side).
+fn playhead(ui: &mut Ui, lanes: Rect, x: f32, seconds: f64) {
+    if !lanes.is_positive() {
+        return;
+    }
+    let x = x.clamp(lanes.min.x, lanes.max.x);
     let rect = Rect::from_min_max(
-        egui::pos2(x - 1.0, area.min.y),
-        egui::pos2(x + 1.0, area.max.y),
+        egui::pos2(x - 1.0, lanes.min.y),
+        egui::pos2(x + 1.0, lanes.max.y),
     );
     let resp = ui.interact(rect, Id::unique("playhead"), Sense::hover());
     resp.widget_info(|| {
@@ -1143,11 +1169,6 @@ fn playhead(ui: &mut Ui, area: Rect, seconds: f64) {
         info.current_text_value = Some(clock(seconds));
         info
     });
-    if x >= x0 && x <= area.max.x {
-        ui.painter()
-            .with_clip_rect(area)
-            .vline(x, area.y_range(), Stroke::new(1.5, t::ACCENT));
-    }
 }
 
 /// A labelled readout (position, tempo): its name for AccessKit, its value in monospace.

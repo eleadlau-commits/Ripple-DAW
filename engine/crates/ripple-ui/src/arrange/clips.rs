@@ -15,7 +15,8 @@
 //! - `x = frame.rect.left() + (t - clip.at) * frame.pps` for any time `t` (s) on the timeline;
 //! - `clip.source` is the clip as the song saves it, read only (an item for audio, an entry of
 //!   `room.midi` for MIDI), and `frame.song` is the mirror (tempo map, files), read only;
-//! - the canvas draws the selection and the playhead over it afterwards.
+//! - the canvas draws the selection and the playhead over it afterwards;
+//! - [`ClipPainter::begin`] comes once a frame before the first clip.
 
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Stroke};
 use ripple_song::cmd::clips::clip_of;
@@ -50,6 +51,8 @@ pub struct ClipView<'a> {
     pub color: Color32,
     /// Its track is muted (drawn dim).
     pub muted: bool,
+    /// Its track is frozen (drawn hatched).
+    pub frozen: bool,
     /// Shown on a folded group's row (a summary of the group's tracks).
     pub folded: bool,
     /// The clip as the song saves it (read only).
@@ -71,6 +74,9 @@ pub struct ClipFrame<'a> {
 
 /// Draws clips.
 pub trait ClipPainter {
+    /// Once a frame, before any clip: the mirror's song and its version (which moves with every
+    /// change replayed on it), for a painter that keeps what it read of the clips.
+    fn begin(&mut self, _ctx: &egui::Context, _song: &Song, _version: u64) {}
     fn paint(&mut self, painter: &Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>);
 }
 

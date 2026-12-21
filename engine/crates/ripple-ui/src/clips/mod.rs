@@ -35,6 +35,9 @@
 //!   [`paint_selection`], [`paint_name`], [`ClipPainter::paint_take`].
 //! - [`SongClips`] (from [`ClipPainter::clips`]) answers what is where: [`SongClips::visible`],
 //!   [`SongClips::at`] (hit testing), the lists themselves (audio, midi, crossfades, takes).
+//! - On the arrangement: [`ClipPainter`] is the canvas's [`crate::arrange::ClipPainter`]
+//!   (`hook.rs`; the Workspace sets one for each song it opens, its recordings read from the
+//!   song's folder on the desktop).
 //! - Layout arithmetic is in [`geom`] ([`clip_rects`], [`TimeX`]); colours in [`style`]
 //!   (today's `timeline.js`), on the design tokens.
 //!
@@ -57,6 +60,7 @@
 
 pub mod demo;
 pub mod geom;
+pub mod hook;
 pub mod model;
 pub mod paint;
 pub mod peaks;

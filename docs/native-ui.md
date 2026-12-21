@@ -18,7 +18,8 @@ native client uses") and to the engine through ripple-bridge's **`EngineBridge`*
 
 Every edit goes to the bridge as the op log with its command's renumberings
 (`SongChange::note_answer`); undo and redo as their ops. The bridge is polled every frame;
-the master meter (dB scale, peak hold) and the playhead across the lanes follow it. The
+the master meter (dB scale, peak hold) and the playhead follow it (the arrangement draws the
+playhead at its own zoom and scroll; AccessKit reads it as the status "Playhead"). The
 audio setup panel (the palette's "Audio output and MIDI…", or the engine's name in the status
 line) chooses the driver and buffer and shows the first-run flow's "In use" line.
 
@@ -76,25 +77,31 @@ selection go, A arms. Group and Delete track act on every selected track.
 Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
 `renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
 `groupTracks`, `deleteTracks`. Zoom, scroll, the selection, track heights, Follow and arming
-are the view's, not saved. Arming goes to the engine as `Action::Arm` once the Workspace is on
-ripple-bridge (`arm(lane, input)`); the provisional bridge has no inputs.
+are the view's, not saved. Arming goes to the engine as `Action::Arm`: ripple-bridge's
+`arm(lane, input)` with the interface's input 1, mono (the page's `listenToInput`); a frozen
+track isn't armed.
 
 ### Drawing clips: `ClipPainter`
 
 ```rust
 pub trait ClipPainter {
+    fn begin(&mut self, _ctx: &egui::Context, _song: &Song, _version: u64) {} // once a frame
     fn paint(&mut self, painter: &egui::Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>);
 }
 ```
 
-`Workspace::set_clip_painter(Box<dyn ClipPainter>)` swaps the plain painter (`PlainClips`: a
-block in the track's colour, a header band with the name; `paint_block` for others to draw on)
-for one that draws waveforms and MIDI previews. The canvas calls it only for clips that overlap
+The Workspace draws with ui-clips' `clips::ClipPainter` (`src/clips/hook.rs`): waveforms from
+the recordings' overviews, MIDI notes, fades, crossfades, frozen, a folded group's clips
+see-through. It makes one for each song it opens (`ClipPainter::for_song`): recordings come from
+the song's own files (the demo, a dropped song) and, on the desktop, its folder (overviews kept
+in its `Peaks`). `Workspace::set_clip_painter(Box<dyn ClipPainter>)` swaps in another until the
+next song opens (`PlainClips`: a block in the track's colour, a header band with the name;
+`paint_block` for others to draw on). The canvas calls it only for clips that overlap
 the lanes on screen, once a frame, after the lanes and grid and before the selection and
 playhead. `frame.rect` is the whole clip (it may reach past the canvas), the painter's clip
 rect is `frame.clip`, and `x = frame.rect.left() + (t - clip.at) * frame.pps`. `ClipView` has
 the id, kind (audio or MIDI), lane, `at`, `len`, `offset` (audio: seconds into the rendered
-recording, ripple-song `clip_of`; MIDI: beats into its notes), name, track colour, muted, and
+recording, ripple-song `clip_of`; MIDI: beats into its notes), name, track colour, muted, frozen, and
 `folded` (drawn on a folded group's row); `source` is the clip as saved (the item, or the
 `room.midi` entry) and `frame.song` the mirror, both read only.
 

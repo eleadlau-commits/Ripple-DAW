@@ -339,22 +339,36 @@ impl ClipPainter {
         for ix in ixs {
             let mut cl = ClipLook::of(look);
             cl.selected = selected(self.clips.id(ix));
-            match ix {
-                ClipIx::Audio(i) => {
-                    let c = std::mem::take(&mut self.clips.audio[i]);
-                    self.paint_audio(painter, row, tx, &c, cl);
-                    self.clips.audio[i] = c;
-                }
-                ClipIx::Midi(i) => {
-                    let drum = self.clips.is_drum_lane(lane);
-                    paint_midi(painter, row, tx, &self.clips.midi[i], cl, drum);
-                }
-            }
-            self.stats.clips += 1;
+            self.paint_clip(painter, row, tx, ix, cl);
         }
         for x in self.clips.crossfades_of(lane) {
             paint_crossfade(painter, row, tx, x);
         }
+    }
+
+    /// One clip of the song's (`ix`, from [`SongClips::visible`] or [`SongClips::find`]) in
+    /// its lane's `row`.
+    pub fn paint_clip(
+        &mut self,
+        painter: &Painter,
+        row: Rect,
+        tx: TimeX,
+        ix: ClipIx,
+        look: ClipLook,
+    ) {
+        match ix {
+            ClipIx::Audio(i) => {
+                let c = std::mem::take(&mut self.clips.audio[i]);
+                self.paint_audio(painter, row, tx, &c, look);
+                self.clips.audio[i] = c;
+            }
+            ClipIx::Midi(i) => {
+                let c = &self.clips.midi[i];
+                let drum = self.clips.is_drum_lane(c.lane);
+                paint_midi(painter, row, tx, c, look, drum);
+            }
+        }
+        self.stats.clips += 1;
     }
 
     /// Draws a lane's take lanes: take `k` of each loop recording in `rows[k]`.

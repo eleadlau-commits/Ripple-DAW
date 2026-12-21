@@ -75,6 +75,7 @@ pub fn show(
     let mut out = Vec::new();
     let a = &mut view.arrange;
     a.refresh(mirror);
+    let version = mirror.version;
     let (tracks, song) = mirror.view();
     let n = tracks.len();
 
@@ -123,6 +124,7 @@ pub fn show(
     let corner = Rect::from_min_max(full.min, pos2(head_r, ruler.max.y));
     a.width = lanes.width();
     a.height = lanes.height();
+    a.lanes = lanes;
     let w = lanes.width() as f64;
 
     // ---- Vertical scroll: a scroll asked for, the focused track revealed ----
@@ -357,6 +359,7 @@ pub fn show(
     }
     // The clips: each row's, and on a folded group's row its hidden tracks' too.
     let index = a.index.as_ref().expect("refreshed");
+    painter.begin(ui.ctx(), song, version);
     for r in vis.clone() {
         let lane = a.rows.lanes[r];
         let rr = row_rect(a, r);
@@ -384,6 +387,7 @@ pub fn show(
                     name: &e.name,
                     color: tr_.color,
                     muted: tr_.mute,
+                    frozen: tr_.frozen,
                     folded,
                     source: clips::source(song, e.src),
                 };
