@@ -189,15 +189,10 @@ jobs:
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture
       - name: Screenshots
-<<<<<<< HEAD
-        run: cargo run --example screenshot -- shots
-      - name: Browser build (wasm32, wasm-bindgen) and the engine it plays through (ripple_wasm.wasm)
-=======
         run: |
           cargo run --example screenshot -- shots
           cargo run --example clip_shots -- shots
-      - name: Browser build (wasm32, wasm-bindgen)
->>>>>>> origin/claude/ui-clips
+      - name: Browser build (wasm32, wasm-bindgen) and the engine it plays through (ripple_wasm.wasm)
         working-directory: .
         run: |
           scripts/build-native-web.sh
