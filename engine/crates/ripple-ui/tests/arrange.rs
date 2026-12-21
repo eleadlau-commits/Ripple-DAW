@@ -173,7 +173,7 @@ fn a_drag_over_the_lanes_selects_time_and_z_zooms_to_it() {
     h.drop_at(p);
     h.run_steps(2);
     assert_eq!(h.state().view.selected, 5);
-    assert!((h.state().bridge().transport().seconds - 4.0).abs() < 1e-9);
+    assert!((h.state().playhead() - 4.0).abs() < 1e-9);
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn sections_are_added_named_moved_and_undone() {
     h.run_steps(1);
     h.drop_at(egui::pos2(p.x, ruler.center().y));
     h.run_steps(2);
-    assert!((h.state().bridge().transport().seconds - 10.0).abs() < 1e-9);
+    assert!((h.state().playhead() - 10.0).abs() < 1e-9);
     assert!(h.state_mut().run("add-section"));
     h.run_steps(3);
     let field = h.get_by_role(Role::TextInput);
@@ -389,7 +389,7 @@ fn sections_are_added_named_moved_and_undone() {
 fn the_ruler_and_the_arrows_move_the_playhead_and_follow_pages_along() {
     let mut h = demo();
     let ruler = h.get_by_label("Ruler").rect();
-    let secs = |h: &Harness<'static, Workspace>| h.state().bridge().transport().seconds;
+    let secs = |h: &Harness<'static, Workspace>| h.state().playhead();
     h.key_press(Key::ArrowRight);
     h.run_steps(2);
     assert_eq!(secs(&h), 0.5, "a beat at 120 bpm");

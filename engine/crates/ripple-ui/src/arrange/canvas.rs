@@ -19,7 +19,7 @@ use super::layout::TimeView;
 use super::select::{Pick, TimeSel};
 use super::{num, obj, sections_of, Action, Arrange, Drag, Editing, LoopDrag};
 use crate::app::View;
-use crate::bridge::Transport;
+use crate::bridge::{Transport, RATE};
 use crate::mirror::{Mirror, TrackRow};
 use crate::tokens as t;
 
@@ -148,7 +148,7 @@ pub fn show(
     }
     a.was_playing = tr.playing;
     if tr.playing && a.follow && !a.follow_paused && a.drag.is_none() {
-        a.time.follow(tr.seconds, w);
+        a.time.follow(tr.position / RATE, w);
     }
 
     // ---- Wheel, trackpad, pinch ----
@@ -438,7 +438,7 @@ pub fn show(
     a.lines = lines;
 
     // ---- The playhead, over lanes and ruler ----
-    let px = xs(tr.seconds);
+    let px = xs(tr.position / RATE);
     if (lanes.min.x..=lanes.max.x).contains(&px) {
         let pp = ui.painter_at(Rect::from_min_max(ruler.min, lanes.max));
         pp.vline(

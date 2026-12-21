@@ -31,7 +31,7 @@ use ripple_song::time::loop_of;
 use ripple_song::Obj;
 
 use crate::app::View;
-use crate::bridge::Transport;
+use crate::bridge::{Transport, RATE};
 use crate::commands::{Chord, Command, Place};
 use crate::mirror::Mirror;
 pub use canvas::show;
@@ -355,7 +355,7 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
     let mut out = Vec::new();
     match id {
         "zoom-in" | "zoom-out" => {
-            let x = a.time.x(tr.seconds);
+            let x = a.time.x(tr.position / RATE);
             let x = if (0.0..=w).contains(&x) { x } else { w / 2.0 };
             a.time
                 .zoom(if id == "zoom-in" { 1.5 } else { 1.0 / 1.5 }, x);
@@ -383,7 +383,7 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
         "left" | "right" => {
             let dir = if id == "left" { -1.0 } else { 1.0 };
             let bar = a.mods.shift;
-            let t = a.meter(mirror).step(tr.seconds, dir, bar);
+            let t = a.meter(mirror).step(tr.position / RATE, dir, bar);
             out.push(Action::Seek(t));
             if !tr.playing {
                 a.time.follow(t, w);
@@ -415,7 +415,7 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
                     Some(s) => (s.start, s.end),
                     None => {
                         let m = a.meter(mirror);
-                        let bar = m.bar_at(m.map.beat_at(tr.seconds.max(0.0)) + 1e-9);
+                        let bar = m.bar_at(m.map.beat_at((tr.position / RATE).max(0.0)) + 1e-9);
                         (
                             m.map.time_at(bar.b0),
                             m.map.time_at(m.bar_beat(bar.bar + 4.0)),
@@ -437,7 +437,7 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
             }
         }
         "add-section" => {
-            let t = a.snap(tr.seconds, false);
+            let t = a.snap(tr.position / RATE, false);
             a.name_next_section = true;
             out.push(Action::Apply(obj(&[
                 ("cmd", "addSection".into()),
