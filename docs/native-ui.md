@@ -29,11 +29,67 @@ line) chooses the driver and buffer and shows the first-run flow's "In use" line
   names, keys), its keys as chords, the keymap (a key runs the first command of an active place)
   and the palette's search (Ctrl+K).
 - `src/tokens.rs` the design tokens (from `app/web/lite/lite.css`); widgets use nothing else.
-- `src/bench.rs` the 500-track frame-time bench (scroll and zoom script, as PR #135's).
+- `src/bench.rs` the 500-track frame-time bench (scroll, track-height zoom, timeline zoom and
+  play with Follow over the whole arrangement, as PR #135's script).
 
 Runs: play/stop, back to the start, the metronome (C), audio setup, undo, redo, the palette, track above/below, insert,
 delete, group, ungroup, fold, mute, solo, new, open, save (desktop). The palette lists every
 other command dimmed. Insert MIDI track waits for a native device registry (N2).
+
+## The arrangement (N1, `src/arrange/`)
+
+The central view: track heads beside their lanes under a ruler, as the page draws them
+(`app/web/lite/timeline.js`, `view.js`; its colours are tokens).
+
+- `layout.rs` time to points (`TimeView`: zoom 4 to 2000 points a second round a point, fit,
+  show a range, follow) and the rows (`Rows`: each track its own height, a folded group's
+  tracks none; binary search, so only the rows on screen are drawn: 500 tracks cost a screenful).
+- `grid.rs` bars and beats from ripple-song's `TempoMap` (tempo changes, ramps, time
+  signatures with their note value: a 7/8 bar's eighths), the grid at a zoom (view.js
+  gridUnit/gridLines), snapping, the position readout (`3.2.1`), the arrows' beat and bar steps.
+- `select.rs` the track selection (click, Shift: a run, Ctrl: one more or fewer; Shift+Up/Down)
+  and the time selection (a drag over the lanes); both follow ripple-song's `relanes` answers.
+- `clips.rs` the clip index (rebuilt only when an op touched `room.midi`, `room.tempo` or the
+  items; per lane in time order) and the `ClipPainter` hook (below).
+- `canvas.rs` drawing and the pointer: the ruler (loop strip: drag a brace, its body, an end;
+  click it on or off · bar numbers: click to move the playhead, drag down to zoom, sideways to
+  scroll · sections: click to go there, drag to move, double-click to name, double-click the
+  strip to add, right-click to rename or delete), the lanes (click: playhead and track; drag:
+  time selection; Shift-click extends it), the heads (colour strip: the colour menu; name:
+  double-click to rename; group arrow; Mute, Solo, Arm; the foot drags the height,
+  double-click resets it), Follow, the scroll bars.
+
+Zoom and scroll: Ctrl+wheel or a pinch zooms round the pointer, the wheel scrolls down,
+Shift+wheel or a trackpad sideways; `=` and `-` zoom round the playhead, `0` fits the song, Z
+zooms to the time selection and X goes back (Live's keys; the page has no Z, so they are this
+build's own commands). Arrows move the playhead a beat (Shift: a bar), End to the song's end,
+Ctrl+L loop on or off, Ctrl+Shift+L loop the selection (or four bars), Escape lets the time
+selection go, A arms. Group and Delete track act on every selected track.
+
+Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
+`renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
+`groupTracks`, `deleteTracks`. Zoom, scroll, the selection, track heights, Follow and arming
+are the view's, not saved. Arming goes to the engine as `Action::Arm` once the Workspace is on
+ripple-bridge (`arm(lane, input)`); the provisional bridge has no inputs.
+
+### Drawing clips: `ClipPainter`
+
+```rust
+pub trait ClipPainter {
+    fn paint(&mut self, painter: &egui::Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>);
+}
+```
+
+`Workspace::set_clip_painter(Box<dyn ClipPainter>)` swaps the plain painter (`PlainClips`: a
+block in the track's colour, a header band with the name; `paint_block` for others to draw on)
+for one that draws waveforms and MIDI previews. The canvas calls it only for clips that overlap
+the lanes on screen, once a frame, after the lanes and grid and before the selection and
+playhead. `frame.rect` is the whole clip (it may reach past the canvas), the painter's clip
+rect is `frame.clip`, and `x = frame.rect.left() + (t - clip.at) * frame.pps`. `ClipView` has
+the id, kind (audio or MIDI), lane, `at`, `len`, `offset` (audio: seconds into the rendered
+recording, ripple-song `clip_of`; MIDI: beats into its notes), name, track colour, muted, and
+`folded` (drawn on a folded group's row); `source` is the clip as saved (the item, or the
+`room.midi` entry) and `frame.song` the mirror, both read only.
 
 ## Run, test, bench
 
