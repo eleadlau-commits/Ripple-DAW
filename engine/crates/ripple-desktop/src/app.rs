@@ -1,8 +1,9 @@
 use crate::report::{self, FrameMeter, Log};
 use ripple_native::export::{
-    list_project, project_path, render_export_stems, render_realtime, write_export, write_project,
+    folder_path, list_folder, render_export_stems, render_realtime, write_export, write_project,
     OfflineBuild, Rendered,
 };
+use ripple_native::project::{self, SaveError, SongFile};
 use ripple_native::{audio, audio_devices, config, files as places, midi, sync, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -168,6 +169,272 @@ fn pick_folder(owner: isize) -> Option<PathBuf> {
     }
 }
 
+/// The song open in the window and where it is saved: shared by the page's messages, its
+/// requests (POST /save, GET /song, the song's own folders) and the event loop (the file
+/// windows, the title bar, closing).
+#[derive(Default)]
+struct SongFiles {
+    /// The project the open song is saved in: Save writes there, and its Exports, Versions...
+    /// go there. None for a song not saved yet (or opened from a loose .ripple file).
+    current: Option<SongFile>,
+    /// The project last saved or opened here: the page names it when that song is open.
+    last: Option<SongFile>,
+    /// Where the next POST /save writes (chosen by Save or the Save window), and the folder
+    /// whose media and folders it copies first (Save As, or the song's folder before its
+    /// first save).
+    pending: Option<(SongFile, Option<PathBuf>)>,
+    /// A song read by the Open window, waiting for GET /song.
+    opened: Option<String>,
+    /// The title bar's name and whether the song has unsaved changes (the page says).
+    name: String,
+    dirty: bool,
+}
+
+impl SongFiles {
+    /// The song's own folder for its Exports, Versions, Patches...: its project once saved.
+    fn song_dir(&self, title: &str) -> PathBuf {
+        project::song_dir(self.current.as_ref(), &projects_dir(), title)
+    }
+}
+
+/// Where the Save and Open windows start: where a project was saved last, else Documents\Ripple
+/// Workspace.
+fn projects_at() -> PathBuf {
+    read_settings()["projectsAt"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| {
+            let d = projects_dir();
+            let _ = std::fs::create_dir_all(&d);
+            d
+        })
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Windows' Save or Open window (comdlg32), modal over `owner`: the file chosen, if any. `save`
+/// suggests `name`; Open takes .ripple and .briktion files.
+fn file_dialog(owner: isize, save: bool, start: &Path, name: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[repr(C)]
+    struct OpenFileName {
+        size: u32,
+        owner: isize,
+        instance: isize,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_custom_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        default_ext: *const u16,
+        custom_data: isize,
+        hook: *const std::ffi::c_void,
+        template_name: *const u16,
+        reserved_ptr: *const std::ffi::c_void,
+        reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(ofn: *mut OpenFileName) -> i32;
+        fn GetOpenFileNameW(ofn: *mut OpenFileName) -> i32;
+    }
+    // Pairs of (shown, pattern), each NUL-ended, then one more NUL.
+    let filter: Vec<u16> = if save {
+        "Ripple Workspace song (*.ripple)\0*.ripple\0\0"
+    } else {
+        "Songs (*.ripple, *.briktion)\0*.ripple;*.briktion\0All files\0*.*\0\0"
+    }
+    .encode_utf16()
+    .collect();
+    let title = wide(if save {
+        "Save the song: its project folder is made here"
+    } else {
+        "Open a song"
+    });
+    let dir: Vec<u16> = start
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ext = wide(project::EXT);
+    let mut file = [0u16; 32768];
+    for (i, c) in name.encode_utf16().take(file.len() - 1).enumerate() {
+        file[i] = c;
+    }
+    // Explorer style, no change of the working folder, the folder must exist (and Open: the
+    // file too). Replacing is asked by the app (the song goes into a folder of its own).
+    const EXPLORER: u32 = 0x0008_0000;
+    const NOCHANGEDIR: u32 = 0x8;
+    const PATHMUSTEXIST: u32 = 0x800;
+    const FILEMUSTEXIST: u32 = 0x1000;
+    let mut ofn = OpenFileName {
+        size: std::mem::size_of::<OpenFileName>() as u32,
+        owner,
+        instance: 0,
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_custom_filter: 0,
+        filter_index: 1,
+        file: file.as_mut_ptr(),
+        max_file: file.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: dir.as_ptr(),
+        title: title.as_ptr(),
+        flags: EXPLORER | NOCHANGEDIR | PATHMUSTEXIST | if save { 0 } else { FILEMUSTEXIST },
+        file_offset: 0,
+        file_extension: 0,
+        default_ext: ext.as_ptr(),
+        custom_data: 0,
+        hook: std::ptr::null(),
+        template_name: std::ptr::null(),
+        reserved_ptr: std::ptr::null(),
+        reserved: 0,
+        flags_ex: 0,
+    };
+    // SAFETY: `ofn` and every buffer it points to live across the call; `file` is as long as
+    // `max_file` says.
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&file[..n])))
+}
+
+/// A question in a message box over `owner`; the button pressed (IDYES 6, IDNO 7, IDCANCEL 2).
+fn ask_box(owner: isize, text: &str, kind: u32) -> i32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            kind: u32,
+        ) -> i32;
+    }
+    let (text, title) = (wide(text), wide("Ripple Workspace"));
+    // SAFETY: both strings are NUL-terminated UTF-16; `owner` is the app's window (or 0).
+    unsafe { MessageBoxW(owner as *mut _, text.as_ptr(), title.as_ptr(), kind) }
+}
+const MB_YESNO: u32 = 0x4;
+const MB_YESNOCANCEL: u32 = 0x3;
+const MB_ICONWARNING: u32 = 0x30;
+const IDYES: i32 = 6;
+const IDNO: i32 = 7;
+
+/// The page's Save: where it goes (the open project, or the Save window's choice) and the
+/// media that folder (or the one it copies) has, so the page leaves their audio out. Run on
+/// the event loop; the lock isn't held while a window is up (the page's requests go on).
+fn save_target(files: &Mutex<SongFiles>, owner: isize, save_as: bool, title: &str) -> Value {
+    let (current, name) = {
+        let f = files.lock().unwrap();
+        (f.current.clone(), f.name.clone())
+    };
+    let answer = |song: &SongFile, from: Option<&Path>| {
+        let mut media = project::media_ids(&song.dir);
+        if let Some(from) = from {
+            media.extend(project::media_ids(from));
+        }
+        media.sort();
+        media.dedup();
+        json!({ "type": "savetarget", "path": song.file.to_string_lossy(), "name": song.name(), "media": media })
+    };
+    if let (false, Some(cur)) = (save_as, current.as_ref()) {
+        files.lock().unwrap().pending = Some((cur.clone(), None));
+        return answer(cur, None);
+    }
+    // Save As copies the open project; a first save the song's folder (its exports, versions,
+    // patches made before it was saved).
+    let from = match &current {
+        Some(c) => Some(c.dir.clone()),
+        None => Some(project::song_dir(None, &projects_dir(), title)).filter(|d| d.is_dir()),
+    };
+    let suggested = if save_as && !name.is_empty() {
+        format!("{} copy", project::suggested_name(&name))
+    } else {
+        project::suggested_name(title)
+    };
+    let start = current
+        .as_ref()
+        .and_then(|c| c.dir.parent().map(Path::to_path_buf))
+        .unwrap_or_else(projects_at);
+    let Some(chosen) = file_dialog(owner, true, &start, &suggested) else {
+        return json!({ "type": "savetarget", "cancelled": true });
+    };
+    let Some(target) = project::plan(&chosen) else {
+        return json!({ "type": "savetarget", "error": "the song needs a name" });
+    };
+    if target.replaces && current.as_ref() != Some(&target.song) {
+        let q = format!(
+            "\u{201c}{}\u{201d} is already saved there. Replace it with this song?",
+            target.song.file.display()
+        );
+        if ask_box(owner, &q, MB_YESNO | MB_ICONWARNING) != IDYES {
+            return json!({ "type": "savetarget", "cancelled": true });
+        }
+    }
+    let a = answer(&target.song, from.as_deref());
+    files.lock().unwrap().pending = Some((target.song, from));
+    a
+}
+
+/// The page's Open: the Open window, then the song read (its media from its project folder)
+/// and kept for GET /song.
+fn open_song(files: &Mutex<SongFiles>, owner: isize, log: &Log) -> Value {
+    let start = {
+        let f = files.lock().unwrap();
+        f.current
+            .as_ref()
+            .and_then(|c| c.dir.parent().map(Path::to_path_buf))
+    }
+    .unwrap_or_else(projects_at);
+    let Some(chosen) = file_dialog(owner, false, &start, "") else {
+        return json!({ "type": "opensong", "cancelled": true });
+    };
+    match project::open(&chosen) {
+        Ok(o) => {
+            log.add(format!(
+                "song: opened {}{}",
+                chosen.display(),
+                if o.missing.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} media missing)", o.missing.len())
+                }
+            ));
+            let name = chosen
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut f = files.lock().unwrap();
+            f.opened = Some(o.text);
+            // The page names it once the song is open (its doc message): then it is current.
+            f.last = o.project.clone();
+            json!({ "type": "opensong", "path": chosen.to_string_lossy(), "name": name, "project": o.project.is_some(), "missing": o.missing })
+        }
+        Err(e) => json!({ "type": "opensong", "error": e }),
+    }
+}
+
 /// A JSON list of names (MIDI inputs), skipping anything else.
 fn names_of(v: &Value) -> Vec<String> {
     v.as_array()
@@ -216,6 +483,14 @@ enum UserEvent {
     OfflineStep,
     /// The page's Report a problem asked for the app's part (report.rs).
     Report,
+    /// The page's Save (Save As: true) with the song's title: where it goes.
+    SaveTarget(bool, String),
+    /// The page's Open: the Open window.
+    OpenSong,
+    /// The title bar changed (the song's name, unsaved changes).
+    Doc,
+    /// The page saved on the way out: close.
+    Close,
 }
 
 /// A plug-in's window: the host window and the plug-in's view inside it.
@@ -599,6 +874,9 @@ pub fn run() -> Result<(), String> {
         (a.device_name(), a.route())
     };
     let audio_proto = audio.clone();
+    let song_files: Arc<Mutex<SongFiles>> = Default::default();
+    let files_proto = song_files.clone();
+    let files_ipc = song_files.clone();
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
@@ -668,7 +946,8 @@ pub fn run() -> Result<(), String> {
                     let song = places::query_param(q, "song").unwrap_or_default();
                     let name = places::query_param(q, "name").unwrap_or_default();
                     let folder = places::query_param(q, "folder").unwrap_or_else(|| "Exports".into());
-                    let written = project_path(&projects_dir(), &song, &folder, &name)
+                    let dir = files_proto.lock().unwrap().song_dir(&song);
+                    let written = folder_path(&dir, &folder, &name)
                         .ok_or_else(|| "a file name is needed".to_string())
                         .and_then(|p| write_export(&p, req.body()).map_err(|e| e.to_string()));
                     match written {
@@ -688,10 +967,10 @@ pub fn run() -> Result<(), String> {
                     let song = places::query_param(q, "song").unwrap_or_default();
                     let folder = places::query_param(q, "folder").unwrap_or_default();
                     let name = places::query_param(q, "name");
-                    let base = projects_dir();
-                    let path = name.as_deref().and_then(|n| project_path(&base, &song, &folder, n));
+                    let dir = files_proto.lock().unwrap().song_dir(&song);
+                    let path = name.as_deref().and_then(|n| folder_path(&dir, &folder, n));
                     let done = match (method, path) {
-                        ("GET", None) if name.is_none() => Ok(json!(list_project(&base, &song, &folder))
+                        ("GET", None) if name.is_none() => Ok(json!(list_folder(&dir, &folder))
                             .to_string()
                             .into_bytes()),
                         ("GET", Some(p)) => std::fs::read(p).map_err(|e| e.to_string()),
@@ -704,6 +983,50 @@ pub fn run() -> Result<(), String> {
                         Err(e) => respond(StatusCode::NOT_FOUND, "text/plain", e.into_bytes()),
                     }
                 }
+                ("POST", "/save") => {
+                    // The song's text, written where the page's Save said (savetarget): its
+                    // project folder with its media (ripple_native::project).
+                    let mut f = files_proto.lock().unwrap();
+                    let Some((song, from)) = f.pending.clone() else {
+                        return respond(StatusCode::BAD_REQUEST, "text/plain", b"no save was asked for".to_vec());
+                    };
+                    let text = String::from_utf8_lossy(req.body());
+                    match project::save(&song, &text, from.as_deref()) {
+                        Ok(s) => {
+                            log_proto.add(format!(
+                                "song: saved {} ({} media written, {} kept, {} files copied)",
+                                song.file.display(), s.written, s.kept, s.copied
+                            ));
+                            if let Some(at) = song.dir.parent() {
+                                write_setting("projectsAt", json!(at.to_string_lossy()));
+                            }
+                            f.pending = None;
+                            f.current = Some(song.clone());
+                            f.last = Some(song.clone());
+                            respond(
+                                StatusCode::OK,
+                                "application/json",
+                                json!({ "path": song.file.to_string_lossy(), "name": song.name(), "dir": song.dir.to_string_lossy(), "written": s.written, "kept": s.kept, "copied": s.copied })
+                                    .to_string()
+                                    .into_bytes(),
+                            )
+                        }
+                        Err(SaveError::Missing(ids)) => respond(
+                            StatusCode::CONFLICT,
+                            "application/json",
+                            json!({ "missing": ids }).to_string().into_bytes(),
+                        ),
+                        Err(e) => {
+                            log_proto.add(format!("song: saving {} failed: {e}", song.file.display()));
+                            respond(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", e.to_string().into_bytes())
+                        }
+                    }
+                }
+                ("GET", "/song") => match files_proto.lock().unwrap().opened.take() {
+                    // A song the Open window read, with its media inline (once).
+                    Some(text) => respond(StatusCode::OK, "application/json", text.into_bytes()),
+                    None => respond(StatusCode::NOT_FOUND, "text/plain", b"no song was opened".to_vec()),
+                },
                 ("GET", "/file") => {
                     // A file from one of the browser's Places, for importing (copied into the
                     // song) or previewing.
@@ -850,7 +1173,8 @@ pub fn run() -> Result<(), String> {
                         // from the song's Patches folder, for editing; the page reads it back.
                         let song = v["song"].as_str().unwrap_or("");
                         let name = v["name"].as_str().unwrap_or("");
-                        let answer = match project_path(&projects_dir(), song, "Patches", name) {
+                        let dir = files_ipc.lock().unwrap().song_dir(song);
+                        let answer = match folder_path(&dir, "Patches", name) {
                             Some(p) if p.is_file() => match open_with_system(&p) {
                                 Ok(()) => json!({ "type": "pdopen", "path": p.to_string_lossy() }),
                                 Err(e) => json!({ "type": "pdopen", "error": e.to_string() }),
@@ -862,6 +1186,35 @@ pub fn run() -> Result<(), String> {
                     }
                     Some("addplace") => {
                         let _ = reply.send_event(UserEvent::AddPlace);
+                        return;
+                    }
+                    // Save, Save As and Open: the file windows sit over the main window, on
+                    // the event loop.
+                    Some("savetarget") => {
+                        let title = v["title"].as_str().unwrap_or("").to_string();
+                        let _ = reply.send_event(UserEvent::SaveTarget(v["as"].as_bool().unwrap_or(false), title));
+                        return;
+                    }
+                    Some("opensong") => {
+                        let _ = reply.send_event(UserEvent::OpenSong);
+                        return;
+                    }
+                    Some("doc") => {
+                        // The title bar, and which saved song the page has open: none (a new
+                        // song, or one from anywhere else) saves nowhere until asked where.
+                        let mut f = files_ipc.lock().unwrap();
+                        f.name = v["name"].as_str().unwrap_or("").to_string();
+                        f.dirty = v["dirty"].as_bool().unwrap_or(false);
+                        let file = v["file"].as_str().map(PathBuf::from);
+                        f.current = match file {
+                            Some(p) => f.last.clone().filter(|l| l.file == p),
+                            None => None,
+                        };
+                        let _ = reply.send_event(UserEvent::Doc);
+                        return;
+                    }
+                    Some("close") => {
+                        let _ = reply.send_event(UserEvent::Close);
                         return;
                     }
                     Some("listdir") => {
@@ -1316,6 +1669,24 @@ pub fn run() -> Result<(), String> {
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
+            Event::UserEvent(UserEvent::SaveTarget(save_as, title)) => {
+                let v = save_target(&song_files, main_hwnd, save_as, &title);
+                let _ =
+                    webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
+            }
+            Event::UserEvent(UserEvent::OpenSong) => {
+                let v = open_song(&song_files, main_hwnd, &log);
+                let _ =
+                    webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
+            }
+            Event::UserEvent(UserEvent::Doc) => {
+                let title = {
+                    let f = song_files.lock().unwrap();
+                    project::window_title(&f.name, f.dirty)
+                };
+                window.set_title(&title);
+            }
+            Event::UserEvent(UserEvent::Close) => *flow = ControlFlow::Exit,
             Event::UserEvent(UserEvent::Rendered(done)) => {
                 offline.borrow_mut().take(); // the export's plug-ins, now their audio is gone
                 let v = match done {
@@ -1379,7 +1750,27 @@ pub fn run() -> Result<(), String> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *flow = ControlFlow::Exit,
+            } => {
+                // Unsaved changes: asked first (Save saves, then the page closes the app).
+                let (dirty, name) = {
+                    let f = song_files.lock().unwrap();
+                    (f.dirty, f.name.clone())
+                };
+                if !dirty {
+                    *flow = ControlFlow::Exit;
+                    return;
+                }
+                let q = format!("Save the changes to \u{201c}{name}\u{201d} before closing?");
+                match ask_box(main_hwnd, &q, MB_YESNOCANCEL | MB_ICONWARNING) {
+                    IDYES => {
+                        let _ = webview.evaluate_script(
+                            "window.__ripple && window.__ripple({ type: 'saveandclose' })",
+                        );
+                    }
+                    IDNO => *flow = ControlFlow::Exit,
+                    _ => {}
+                }
+            }
             _ => {}
         }
     });

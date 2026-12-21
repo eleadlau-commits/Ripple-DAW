@@ -4,6 +4,7 @@
   {"id":"end","name":"Go to the end of the song","keys":["End"]},
   {"id":"open","name":"Open a song…","keys":["Ctrl+O"]},
   {"id":"save","name":"Save the song","keys":["Ctrl+S"]},
+  {"id":"save-as","name":"Save the song as… (a copy of its project folder)","keys":["Ctrl+Shift+S"]},
   {"id":"add-audio","name":"Add audio files at the playhead…","keys":["Ctrl+I"]},
   {"id":"new","name":"New song","keys":["Ctrl+N","Alt+N"]},
   {"id":"undo","name":"Undo","keys":["Ctrl+Z"]},

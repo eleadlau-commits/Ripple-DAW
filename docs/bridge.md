@@ -67,7 +67,9 @@ Rules for a UI:
 - A loop brace or tempo dragged: `preview_loop` / `preview_tempo`, then `end_preview` (or the
   command).
 - Recordings: `arm`, `record`, then `take_recordings` each frame; the UI puts takes into the
-  song with ripple-song's recording commands. The input a track records is
+  song with ripple-song's recording commands. The NativeBridge hands none out while recording
+  plays, and ends them with `Backend::finish_takes` once `record(false)`, so a take comes back
+  whole. The input a track records is
   `ripple_song::tracks::interface_input(track.input)`; the interface's inputs by name are
   `ripple_native::recording::input_choices`. Ending a recording on `ripple_native::Backend`,
   `finish_takes` turns the record switch off and waits for the engine before handing takes
@@ -217,3 +219,19 @@ renders through the page's export worker.
 - `web_protocol.rs`: the WebBridge's messages read by `ripple_native::Msg` (the protocol the
   worklet takes), samples answered late as the worklet answers; after random edits its engine
   plays as a fresh NativeBridge's does.
+
+## Saving and opening a song (project folders)
+
+A song on disk is a project folder (`ripple_native::project`, shared with the desktop app's
+page): `My Song/My Song.ripple` with each file entry `{ mime, path: "Media/<id>.<ext>" }` in place
+of inline `data`, the audio in `Media/`, and the song's `Exports`, `Frozen`, `Versions`, `Stems`,
+`ARA`, `Patches` beside it. A native UI uses the same calls:
+
+- `project::plan(chosen)` turns the Save window's choice into a `Target` (a new folder `D\N`, or
+  the project `D` the person chose inside); ask before replacing when `replaces`.
+- `project::save(&song_file, &text, copy_from)` writes the song (`Song::save`'s text, files
+  inline or left out when `media_ids` says the folder has them) and its media; `copy_from` is the
+  old project for Save As (or the song's folder before its first save).
+- `project::open(path)` reads a project's song with its media inline (a loose `.ripple` from
+  anywhere comes back as it is) for `Song::open`; `project` says where later saves go.
+- `project::song_dir` is the folder for exports and versions; `window_title` the title bar.

@@ -20,6 +20,7 @@ pub mod midi;
 pub mod mpe;
 pub mod pd_host;
 pub mod plugin;
+pub mod project;
 pub mod push_display;
 pub mod recording;
 pub mod report;
