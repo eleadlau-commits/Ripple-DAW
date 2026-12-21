@@ -181,6 +181,17 @@ export class NativeLink extends EngineLink {
   // Every loaded patch's console (ripple-native Msg::Pdconsole).
   pdConsole() { return this.ask({ type: 'pdconsole' }).then((m) => m?.list || []); }
 
+  // A .ripple file opened from Explorer (the app's command line): its path, and once its text
+  // with its file name ({ text, name }, or { error }); null when the app started without one.
+  get launchPath() { return window.__RIPPLE_NATIVE__?.openPath || null; }
+  async launchSong() {
+    const path = this.launchPath;
+    if (!path) return null;
+    const name = path.split(/[\\/]/).pop();
+    const r = await fetch('/launch');
+    return r.ok ? { text: await r.text(), name, path } : { error: await r.text(), name, path };
+  }
+
   // Sends a message and waits for the answer of type `type`.
   ask(m, type = m.type) {
     return new Promise((resolve) => {

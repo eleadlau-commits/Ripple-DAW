@@ -528,7 +528,7 @@ pub fn run() -> Result<(), String> {
     };
     let sync_ipc = sync.clone();
     let mut ticks: u64 = 0;
-    let window = WindowBuilder::new()
+    let window = crate::icon::with_icon(WindowBuilder::new())
         .with_title("Ripple Workspace")
         .with_inner_size(tao::dpi::LogicalSize::new(1600.0, 960.0))
         .with_maximized(true)
@@ -570,6 +570,14 @@ pub fn run() -> Result<(), String> {
     // Separate to Stems: Demucs through ONNX Runtime on this machine, a job per recording.
     let stem_jobs = Arc::new(ripple_plugin_stems::jobs::Jobs::default());
     let log_proto = log.clone();
+    // A .ripple file opened from Explorer: the page asks for it at start (GET /launch, once).
+    let launch_path = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::launch::song_arg(std::env::args_os().skip(1), &cwd));
+    if let Some(p) = &launch_path {
+        log.add(format!("song: opening {} (given at start)", p.display()));
+    }
+    let launch_proto = Mutex::new(launch_path.clone());
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
@@ -583,11 +591,21 @@ pub fn run() -> Result<(), String> {
                 // line says so when another is in use.
                 "wanted": saved_device,
                 "openErrors": open_errors,
+                // The song given on the command line (a .ripple file opened from Explorer).
+                "openPath": launch_path.as_ref().map(|p| p.to_string_lossy()),
             })
         ))
         .with_custom_protocol("ripple".into(), move |_id, req: Request<Vec<u8>>| {
             let path = req.uri().path().to_string();
             match (req.method().as_str(), path.as_str()) {
+                ("GET", "/launch") => match launch_proto.lock().unwrap().take() {
+                    // The song given on the command line, read once.
+                    Some(p) => match crate::launch::read_song(&p) {
+                        Ok(text) => respond(StatusCode::OK, "application/json", text.into_bytes()),
+                        Err(e) => respond(StatusCode::NOT_FOUND, "text/plain", e.into_bytes()),
+                    },
+                    None => respond(StatusCode::NOT_FOUND, "text/plain", b"no song was given".to_vec()),
+                },
                 ("POST", "/sample") => match read_sample(req.body()) {
                     Some((l, r)) => {
                         let id = b_proto.lock().unwrap().add_sample(l, r);
@@ -966,7 +984,7 @@ pub fn run() -> Result<(), String> {
                     e.window.set_focus();
                     return;
                 }
-                let made = WindowBuilder::new()
+                let made = crate::icon::with_icon(WindowBuilder::new())
                     .with_title("Plug-in")
                     .with_resizable(false)
                     .with_owner_window(main_hwnd)

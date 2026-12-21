@@ -626,3 +626,16 @@ the page's to the last bit. Licence:
 > Permission to use, copy, modify, and distribute this
 > software is freely granted, provided that this notice
 > is preserved.
+
+## The Windows installer (`installer/ripple-workspace.nsi`) and the app's icon
+
+- **NSIS** (Nullsoft Scriptable Install System, https://nsis.sourceforge.io) builds
+  `RippleWorkspaceSetup.exe`. Its installer stub and plug-ins are under the zlib/libpng licence;
+  the installer is compressed with bzip2 (bzip2 licence). The LZMA compressor (CPL) is not used,
+  so nothing GPL, LGPL or CPL is in the installer.
+- **Microsoft Edge WebView2 Runtime bootstrapper** (`MicrosoftEdgeWebview2Setup.exe`, Microsoft),
+  carried in the installer and run only when WebView2 is missing, as Microsoft's WebView2
+  distribution terms allow (https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution).
+- **resvg** (`@resvg/resvg-js`, MPL-2.0) draws the icon's sizes in `scripts/make-icon.mjs`, a
+  tool run by hand; only its output, `app/web/brand/ripple-workspace.ico`, is in the repo.
+- **winresource** (MIT) embeds the icon in `ripple-workspace.exe` and `ripple-workspace-native.exe`.

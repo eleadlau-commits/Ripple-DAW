@@ -1264,6 +1264,29 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       assert.ok(songFile && JSON.parse(Buffer.from(songFile.bytes).toString('utf8')), 'the song, as Save writes it');
     }
 
+    // A .ripple file opened from Explorer: the app starts with it on its command line
+    // (`openPath`) and the page opens it at once from GET /launch (ripple-desktop launch.rs).
+    {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const demo = fs.readFileSync(path.join(__dirname, '../core/samples/demo.briktion'), 'utf8');
+      const launched = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+      launched.on('pageerror', (e) => errors.push(`launch: ${e.message}`));
+      let asked = 0;
+      await launched.route('**/launch', (route) => { asked += 1; return route.fulfill({ contentType: 'application/json', body: demo }); });
+      await launched.route('**/sample', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ id: 1 }) }));
+      await launched.addInitScript(() => {
+        window.__RIPPLE_NATIVE__ = { buffer: 128, buffers: [128], devices: ['Focusrite USB ASIO'], device: 'Focusrite USB ASIO', openPath: 'C:\\Users\\me\\Songs\\demo.briktion' };
+        window.ipc = { postMessage() {} };
+      });
+      await launched.goto(`${url}?nofirstrun`);
+      await launched.waitForFunction(() => window.ripple?.song?.clips().length > 0, null, { timeout: 20000 });
+      assert.equal(asked, 1, 'the song is asked for once');
+      const title = JSON.parse(demo).room?.title;
+      if (title) assert.equal(await launched.evaluate(() => ripple.song.room.title), title);
+      await launched.close();
+    }
+
     assert.deepEqual(errors, []);
     console.log('native: ok');
   } finally {

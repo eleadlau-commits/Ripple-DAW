@@ -1,6 +1,13 @@
-//! Embeds the Windows version resource and application manifest into ripple-workspace.exe.
+//! Embeds the Windows version resource, the application manifest and the app's icon
+//! (app/web/brand/ripple-workspace.ico, made by scripts/make-icon.mjs) into ripple-workspace.exe.
+//! The icon is resource 1: Explorer, the Start menu and the installer's shortcuts show it, and
+//! app.rs gives it to the windows (title bar and taskbar).
+
+const ICON: &str = "../../../app/web/brand/ripple-workspace.ico";
 
 fn main() {
+    println!("cargo:rerun-if-changed={ICON}");
+    println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -11,6 +18,7 @@ fn main() {
         .set("LegalCopyright", "Ripple")
         .set("OriginalFilename", "ripple-workspace.exe")
         .set("InternalName", "ripple-workspace")
+        .set_icon(ICON)
         .set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity type="win32" name="Ripple.Workspace" version="0.1.0.0"/>

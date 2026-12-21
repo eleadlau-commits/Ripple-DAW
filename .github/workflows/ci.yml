@@ -420,12 +420,89 @@ jobs:
           name: ripple-plugins-windows
           path: dist/plugins/
 
+  installer:
+    # The desktop app's installer, RippleWorkspaceSetup.exe (installer/ripple-workspace.nsi, NSIS):
+    # the zip's files (the app, Separate to Stems' offline pass, ONNX Runtime, web/) for this user
+    # in %LOCALAPPDATA%\Programs, a Start menu shortcut, .ripple files, an uninstaller in Apps.
+    name: Windows installer (NSIS)
+    needs: [web, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ripple-workspace-web
+          path: dist/ripple-workspace-web
+      - uses: actions/download-artifact@v4
+        with:
+          name: ripple-host-windows
+          path: dist/ripple-host-windows
+      - name: NSIS
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
+      - name: Build RippleWorkspaceSetup.exe
+        run: |
+          mkdir -p dist/app/web
+          cp dist/ripple-host-windows/ripple-workspace.exe dist/ripple-host-windows/ripple-stems.exe dist/ripple-host-windows/onnxruntime* dist/app/
+          cp -r dist/ripple-workspace-web/. dist/app/web/
+          scripts/build-installer.sh dist/app "${{ github.run_number }}" dist/setup/RippleWorkspaceSetup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripple-workspace-setup
+          path: dist/setup/RippleWorkspaceSetup.exe
+
+  installer-test:
+    # The installer on a clean Windows: installed silently for this user (no administrator),
+    # checked (files, shortcut, Apps entry, .ripple, the exe's icon), then uninstalled and
+    # checked gone. (The app itself needs an ASIO driver, which the runner lacks.)
+    name: Windows installer, installed and removed
+    needs: installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ripple-workspace-setup
+          path: setup
+      - name: Install, check, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Ripple Workspace'
+          $p = Start-Process -FilePath setup\RippleWorkspaceSetup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup exited with $($p.ExitCode)" }
+          foreach ($f in 'ripple-workspace.exe', 'ripple-stems.exe', 'onnxruntime.dll', 'uninstall.exe', 'web\app\web\index.html', 'web\core') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "missing after install: $f" }
+          }
+          $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Ripple Workspace.lnk'
+          if (-not (Test-Path $lnk)) { throw 'no Start menu shortcut' }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RippleWorkspace'
+          $app = Get-ItemProperty $key
+          Write-Host "Apps entry: $($app.DisplayName) $($app.DisplayVersion), $($app.UninstallString)"
+          if ((Get-ItemProperty 'HKCU:\Software\Classes\.ripple').'(default)' -ne 'RippleWorkspace.Song') { throw '.ripple is not associated' }
+          $open = (Get-ItemProperty 'HKCU:\Software\Classes\RippleWorkspace.Song\shell\open\command').'(default)'
+          Write-Host ".ripple opens with: $open"
+          if ($open -notlike '*ripple-workspace.exe" "%1"') { throw "unexpected open command: $open" }
+          # The exe carries the icon (build.rs): Windows reads one from it.
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractIcon((Join-Path $dir 'ripple-workspace.exe'), 0, 256)
+          if (-not $icon -or $icon.Width -ne 256) { throw 'no 256 px icon in ripple-workspace.exe' }
+          Write-Host "icon: $($icon.Width)x$($icon.Height)"
+          # In place (_?=), so the wait covers the uninstall itself.
+          $u = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstall exited with $($u.ExitCode)" }
+          foreach ($f in 'ripple-workspace.exe', 'web') {
+            if (Test-Path (Join-Path $dir $f)) { throw "left after uninstall: $f" }
+          }
+          if (Test-Path $lnk) { throw 'the shortcut is left' }
+          if (Test-Path $key) { throw 'the Apps entry is left' }
+          if (Test-Path 'HKCU:\Software\Classes\RippleWorkspace.Song') { throw 'the .ripple file type is left' }
+          Write-Host 'installed and removed cleanly'
+
   release:
     # Every merge to main publishes the newest build, so it is always at
     # https://github.com/eleadlau-commits/Ripple-DAW/releases/latest
     name: Publish the latest build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [engine, web, windows]
+    needs: [engine, web, windows, installer, installer-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -455,10 +532,10 @@ jobs:
           tag="build-${{ github.run_number }}"
           hash=$(sha256sum dist/ripple-host.exe | cut -d' ' -f1)
           sha="${{ github.sha }}"
-          gh release create "$tag" dist/ripple-workspace-windows.zip dist/ripple-host.exe dist/ripple-workspace-web.zip dist/ripple-plugins-windows.zip \
+          gh release create "$tag" dist/ripple-workspace-setup/RippleWorkspaceSetup.exe dist/ripple-workspace-windows.zip dist/ripple-host.exe dist/ripple-workspace-web.zip dist/ripple-plugins-windows.zip \
             --repo "${{ github.repository }}" --target "$sha" --latest \
             --title "Ripple Workspace build ${{ github.run_number }}" \
-            --notes "Built from ${sha:0:7}. ripple-workspace-windows.zip: Ripple Workspace for Windows (unzip, run ripple-workspace.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-workspace-web.zip: the browser app; serve the folder and open app/web/. ripple-plugins-windows.zip: Ripple Spectral as VST3 and CLAP. SHA-256 of ripple-host.exe: $hash"
+            --notes "Built from ${sha:0:7}. RippleWorkspaceSetup.exe: installs Ripple Workspace for Windows for you (no administrator; Start menu, .ripple files, uninstall in Settings > Apps; unsigned, so SmartScreen asks: More info, Run anyway). ripple-workspace-windows.zip: the same app to unzip and run (ripple-workspace.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-workspace-web.zip: the browser app; serve the folder and open app/web/. ripple-plugins-windows.zip: Ripple Spectral as VST3 and CLAP. SHA-256 of ripple-host.exe: $hash"
 
   pages:
     # The browser app, live at https://eleadlau-commits.github.io/Ripple-DAW/ on every merge to

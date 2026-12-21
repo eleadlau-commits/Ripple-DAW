@@ -2982,7 +2982,7 @@ async function offerRecovery() {
   recoveryAsked = true;
   const plan = recoveryPlan({
     pending: r ? [r] : [],
-    opening: startQuery.has('demo') || startQuery.get('from') === 'flowstate',
+    opening: startQuery.has('demo') || startQuery.get('from') === 'flowstate' || !!engine.launchPath,
     untouched: first && !song.dirty && !song.undos.length && !song.clips().length,
   });
   if (plan === 'none') { box.hidden = true; return; }
@@ -3158,6 +3158,8 @@ if (new URLSearchParams(location.search).has('demo')) {
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
+// A .ripple file opened from Explorer (the desktop app's command line): opened at once.
+engine.launchSong?.().then((m) => m && (m.error ? toast(`Couldn't open ${m.name}: ${m.error}`) : openText(m.text, m.name)));
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
 window.ripple = { testEdit: (label, fn) => jsEdit(song, label, fn), song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
