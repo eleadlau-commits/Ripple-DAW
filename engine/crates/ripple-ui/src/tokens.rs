@@ -34,6 +34,44 @@ pub const SOLO: Color32 = Color32::from_rgb(0x46, 0xb3, 0xff);
 /// A selected row: the accent, faint.
 pub const SELECTED: Color32 = Color32::from_rgba_premultiplied(0x0b, 0x22, 0x25, 0xff);
 
+// ---- The arrangement (timeline.js's colours: `C`) ----
+
+/// A lane, every other lane, a group's lane, the selected track's lane, the line between.
+pub const LANE: Color32 = Color32::from_rgb(0x10, 0x12, 0x18);
+pub const LANE_ALT: Color32 = Color32::from_rgb(0x0d, 0x0f, 0x14);
+pub const LANE_GROUP: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
+pub const LANE_SEL: Color32 = Color32::from_rgb(0x16, 0x1a, 0x22);
+pub const LANE_SEP: Color32 = Color32::from_rgb(0x1d, 0x21, 0x2b);
+/// The grid: a beat's line, a bar's.
+pub const GRID_BEAT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 10);
+pub const GRID_BAR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
+/// The ruler and its lines.
+pub const RULER: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x10);
+pub const RULER_LINE: Color32 = Color32::from_rgb(0x26, 0x2a, 0x33);
+/// The loop brace (on, off) and the loop's span over the lanes.
+pub const LOOP: Color32 = Color32::from_rgba_unmultiplied_const(0x46, 0xd1, 0xe0, 140);
+pub const LOOP_OFF: Color32 = Color32::from_rgba_unmultiplied_const(0x8a, 0x90, 0xa0, 89);
+pub const LOOP_LANE: Color32 = Color32::from_rgba_unmultiplied_const(0x46, 0xd1, 0xe0, 9);
+/// Sections: a band each (every other one fainter), its mark.
+pub const SECTION: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 13);
+pub const SECTION_ALT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 6);
+pub const SECTION_MARK: Color32 = Color32::from_rgba_unmultiplied_const(0xf5, 0xe6, 0x63, 230);
+/// Section names (timeline.js `#d8dbe4`).
+pub const SECTION_TEXT: Color32 = Color32::from_rgb(0xd8, 0xdb, 0xe4);
+/// The time selection over the lanes, and in the ruler.
+pub const RANGE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 23);
+pub const RANGE_RULER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 71);
+/// A clip's name on its header band.
+pub const CLIP_NAME: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 217);
+/// An armed track's lane.
+pub const ARMED_LANE: Color32 = Color32::from_rgba_unmultiplied_const(0xff, 0x4d, 0x5e, 13);
+/// The ruler's height, its loop strip and where its sections strip starts (view.js).
+pub const RULER_H: f32 = 50.0;
+pub const LOOP_H: f32 = 12.0;
+pub const SECTION_Y: f32 = 32.0;
+/// The scroll bars' thickness.
+pub const SCROLLBAR: f32 = 10.0;
+
 /// `--bar-h`: the top bar.
 pub const BAR_H: f32 = 52.0;
 /// `--head-w`: the track heads' width.
