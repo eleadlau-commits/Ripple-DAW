@@ -45,10 +45,13 @@ fn the_demos_clips_draw_with_their_waveforms() {
     let mut h = harness(ws);
     // The overviews are made off the UI thread from the song's own files.
     let end = Instant::now() + Duration::from_secs(20);
-    while cp.borrow().stats.waves_built == 0 && Instant::now() < end {
+    // Every overview made (the demo's three on the timeline), then drawn.
+    while cp.borrow().stats.waves_built < 3 && Instant::now() < end {
         cp.borrow_mut().peaks.wait(Duration::from_millis(200));
         h.run();
     }
+    cp.borrow_mut().peaks.wait(Duration::from_secs(5));
+    h.run();
     let s = cp.borrow().stats;
     assert!(s.clips >= 3, "the demo's clips were drawn: {s:?}");
     assert!(s.waves_built >= 3, "with their waveforms: {s:?}");
