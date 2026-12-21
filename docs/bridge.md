@@ -67,7 +67,9 @@ Rules for a UI:
 - A loop brace or tempo dragged: `preview_loop` / `preview_tempo`, then `end_preview` (or the
   command).
 - Recordings: `arm`, `record`, then `take_recordings` each frame; the UI puts takes into the
-  song with ripple-song's recording commands. The input a track records is
+  song with ripple-song's recording commands. The NativeBridge hands none out while recording
+  plays, and ends them with `Backend::finish_takes` once `record(false)`, so a take comes back
+  whole. The input a track records is
   `ripple_song::tracks::interface_input(track.input)`; the interface's inputs by name are
   `ripple_native::recording::input_choices`. Ending a recording on `ripple_native::Backend`,
   `finish_takes` turns the record switch off and waits for the engine before handing takes
