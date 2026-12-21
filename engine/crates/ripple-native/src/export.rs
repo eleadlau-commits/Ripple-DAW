@@ -436,12 +436,20 @@ pub fn project_path(base: &Path, song: &str, folder: &str, name: &str) -> Option
         return None;
     }
     let song = safe_name(song).unwrap_or_else(|| "Untitled".into());
-    let name = safe_name(name)?;
-    Some(base.join(song).join(folder).join(name))
+    folder_path(&base.join(song), folder, name)
+}
+
+/// [`project_path`] in a song folder already known (`dir`: a saved project's folder, see
+/// [`crate::project`]): `folder` one of [`PROJECT_FOLDERS`], the name made safe for Windows.
+pub fn folder_path(dir: &Path, folder: &str, name: &str) -> Option<PathBuf> {
+    if !PROJECT_FOLDERS.contains(&folder) {
+        return None;
+    }
+    Some(dir.join(folder).join(safe_name(name)?))
 }
 
 /// A file or folder name with what Windows refuses taken out (and no way up or across).
-fn safe_name(s: &str) -> Option<String> {
+pub fn safe_name(s: &str) -> Option<String> {
     let clean: String = s
         .chars()
         .map(|c| match c {
@@ -482,8 +490,13 @@ pub fn write_export(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
 /// The files in one of a song's folders ([`PROJECT_FOLDERS`]), by name, sorted; none when the
 /// folder isn't there yet (or isn't one of them).
 pub fn list_project(base: &Path, song: &str, folder: &str) -> Vec<String> {
-    let Some(dir) =
-        project_path(base, song, folder, "x").and_then(|p| p.parent().map(Path::to_path_buf))
+    let song = safe_name(song).unwrap_or_else(|| "Untitled".into());
+    list_folder(&base.join(song), folder)
+}
+
+/// [`list_project`] in a song folder already known (a saved project's folder).
+pub fn list_folder(dir: &Path, folder: &str) -> Vec<String> {
+    let Some(dir) = folder_path(dir, folder, "x").and_then(|p| p.parent().map(Path::to_path_buf))
     else {
         return Vec::new();
     };
