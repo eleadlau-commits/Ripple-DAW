@@ -1,5 +1,5 @@
 // E's list of 21 Dec (testing/gaps-found.md rows 10-19), checked in the page: the logo opens
-// Settings; Tab switches to the Session View (the grid in the arrangement's place) and X opens
+// Settings; Tab switches to the Session View (the grid in the arrangement's place) and Q opens
 // the mixer; Punch-In/Out are toggles in the loop settings; the loop brace is gone (and its strip
 // is the ruler's) while the loop is off; Play lights white; no web-view menu on a right-click,
 // Ripple's own on the loop bar (Start loop at the playhead...) and the sections strip; the
@@ -111,15 +111,15 @@ module.exports = async function checkUiFixes(browser, url, errors) {
   await page.keyboard.press('Control+z');
   await page.waitForFunction(() => ripple.song.clips().some((c) => c.name === 'Kick'), null, { timeout: 3000 });
 
-  // 11: Tab switches to the Session View (the grid in the arrangement's place) and back; X the mixer.
+  // 11: Tab switches to the Session View (the grid in the arrangement's place) and back; Q the mixer.
   await page.keyboard.press('Tab');
   await page.waitForSelector('#session:not([hidden])');
   assert.ok(await page.evaluate(() => document.body.classList.contains('session-full') && getComputedStyle(document.querySelector('main')).display === 'none'), 'the grid alone');
   await page.keyboard.press('Tab');
   assert.ok(await page.evaluate(() => document.getElementById('session').hidden && getComputedStyle(document.querySelector('main')).display !== 'none'), 'back to the arrangement');
-  await page.keyboard.press('x');
-  assert.ok(await page.evaluate(() => !document.getElementById('mixer').hidden), 'X opens the mixer');
-  await page.keyboard.press('x');
+  await page.keyboard.press('q');
+  assert.ok(await page.evaluate(() => !document.getElementById('mixer').hidden), 'Q opens the mixer');
+  await page.keyboard.press('q');
   assert.ok(await page.evaluate(() => document.getElementById('mixer').hidden), 'and closes it');
 
   // 10: the browser's right edge resizes it; double-click resets; kept.
@@ -148,13 +148,13 @@ module.exports = async function checkUiFixes(browser, url, errors) {
     await page.waitForFunction(() => ripple.song.room.apps?.workspace?.returnsHidden === true, null, { timeout: 3000 });
     assert.equal(await page.locator('#returns .ret-row:not(.master-row)').count(), 0, 'no return rows');
     assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Hide return tracks');
-    await page.keyboard.press('x');
+    await page.keyboard.press('q');
     assert.equal(await page.locator('#mixer .strip.ret').count(), 0, 'none in the mixer');
     assert.ok(await page.isVisible('#mixer .ret-show'));
     await page.click('#mixer .ret-show');
     await page.waitForFunction(() => !ripple.song.room.apps?.workspace?.returnsHidden, null, { timeout: 3000 });
     assert.equal(await page.locator('#mixer .strip.ret').count(), rets, 'back in the mixer');
-    await page.keyboard.press('x');
+    await page.keyboard.press('q');
     await page.evaluate(() => ripple.song.undo());
     await page.waitForFunction(() => ripple.song.room.apps?.workspace?.returnsHidden === true);
     await page.evaluate(() => ripple.song.undo());

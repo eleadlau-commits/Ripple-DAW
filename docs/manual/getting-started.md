@@ -40,7 +40,7 @@ After an update, a note at the bottom says so, with a **What's new** button. It 
 - **The device panel** at the bottom shows the selected track's devices. **Shift+Tab** shows or hides it. See [Devices](devices.md).
 - **The return tracks** sit under the arrangement. See [The mixer](mixer.md).
 
-**Tab** switches to the [Session View](session.md) and back. **X** (or **Ctrl+Alt+M**) opens the [mixer](mixer.md), and **Ctrl+Alt+B** the browser. Click the Ripple logo for **Settings**.
+**Tab** switches to the [Session View](session.md) and back. **Q** (or **Ctrl+Alt+M**) opens the [mixer](mixer.md), and **Ctrl+Alt+B** the browser. Click the Ripple logo for **Settings**.
 
 When a view is empty it says what to do, with buttons for the usual first steps.
 

@@ -2601,7 +2601,7 @@ add({ id: 'midi-overdub', name: 'MIDI Arrangement Overdub on or off (record into
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
-add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['X', 'Ctrl+Alt+M', 'Alt+M'], run: () => detach.focus('mixer') || toggleMixer() });
+add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Q', 'Ctrl+Alt+M', 'Alt+M'], run: () => detach.focus('mixer') || toggleMixer() });
 add({ id: 'unsolo-all', name: 'Unsolo all: every track\'s and return\'s solo off (the master strip\'s Unsolo)', when: () => !!song.room, run: () => { if (!unsoloCommand(song, change)) toast('Nothing is soloed'); } });
 add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s sections (Device Slots, Performance Impact, In/Out, Sends, Returns, Crossfader)', run: () => openMixMenu({ preventDefault() {}, stopPropagation() {}, clientX: innerWidth / 2 - 100, clientY: 120 }) });
 add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });

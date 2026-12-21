@@ -5127,7 +5127,7 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // Returns, the master, Freeze and Flatten as ripple-song commands (M30 songreturns).
     await require('./check-lite-returns.cjs')(browser, url, errors);
 
-    // E's list of 21 Dec: Settings from the logo, Tab and X, the loop settings and menus, no
+    // E's list of 21 Dec: Settings from the logo, Tab and Q, the loop settings and menus, no
     // web-view menu, the selection letting go, the browser's width, return tracks hidden.
     await require('./check-lite-uifixes.cjs')(browser, url, errors);
 

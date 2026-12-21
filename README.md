@@ -429,7 +429,7 @@ check page is `app/web/engine-check.html`.
 | Ctrl+Alt+K | MIDI map mode (or the MIDI button in the top bar): click a control, move a knob or press a key |
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
 | Ctrl+Alt+W | Warp on or off on the selected audio clips |
-| X, Ctrl+Alt+M, Alt+M | Mixer (X: one key, as Tab for the Session View) |
+| Q, Ctrl+Alt+M, Alt+M | Mixer (Q, beside Tab: one key, as Tab for the Session View) |
 | Ctrl+Alt+Shift+R | Hide or show the return tracks (arrangement, mixer, Session View; saved with the song) |
 | Right-click the ruler | The loop bar: Start or End loop here or at the playhead, Loop the selection, Loop on/off, Punch-In/Out. The sections strip: Add a section here or at the playhead, Rename, Delete, Loop this section |
 | Ctrl+Alt+T | Insert a return track |
