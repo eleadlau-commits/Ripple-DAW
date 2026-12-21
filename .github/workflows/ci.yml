@@ -122,6 +122,12 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
           node --test app/web/lite/*.test.mjs
+      - name: ripple-bridge against the page (its device registry up to date; the demo, templates and oracle songs bit for bit)
+        run: |
+          sudo apt-get install -y -qq libasound2-dev >/dev/null
+          node scripts/bridge-registry.mjs --check
+          node scripts/bridge-oracle.mjs "$RUNNER_TEMP/bridge-oracle"
+          cd engine && BRIDGE_ORACLE="$RUNNER_TEMP/bridge-oracle" cargo test --release -p ripple-bridge --test oracle -- --nocapture
       - name: Browser check (headless Chromium)
         run: |
           npm install --no-save --no-package-lock playwright@1

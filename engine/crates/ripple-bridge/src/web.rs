@@ -71,13 +71,10 @@ struct Link<P: Port> {
 
 impl<P: Port> Link<P> {
     fn ready(&self, m: &EngineMsg) -> bool {
-        m.sample().is_none_or(|s| self.ids.contains_key(&s))
+        m.samples().iter().all(|s| self.ids.contains_key(s))
     }
     fn post_now(&mut self, m: EngineMsg) {
-        let mut v = m.to_json();
-        if let Some(s) = m.sample() {
-            v["sample"] = json!(self.ids[&s]);
-        }
+        let v = m.with_samples(&|s| self.ids[&s]);
         self.outbox.push(v);
     }
     fn flush(&mut self) {
@@ -195,10 +192,7 @@ impl<P: Port> WebBridge<P> {
         struct Rec<'a, P: Port>(&'a mut Link<P>, Vec<Value>);
         impl<P: Port> Sink for Rec<'_, P> {
             fn send(&mut self, m: EngineMsg) {
-                let mut v = m.to_json();
-                if let Some(s) = m.sample() {
-                    v["sample"] = json!(self.0.ids.get(&s).copied().unwrap_or(0));
-                }
+                let v = m.with_samples(&|s| self.0.ids.get(&s).copied().unwrap_or(0));
                 self.1.push(v);
             }
             fn add_sample(&mut self, audio: Audio) -> SampleId {
@@ -303,7 +297,12 @@ impl<P: Port> EngineBridge for WebBridge<P> {
     fn live(&mut self, target: &LiveTarget, value: f64) -> bool {
         let m = match target {
             LiveTarget::Send { lane, send } => self.sync.live_send(*lane, *send, value as f32),
-            LiveTarget::Plugin { .. } | LiveTarget::Device { .. } => None,
+            LiveTarget::Device {
+                lane,
+                device,
+                field,
+            } => self.sync.live_device(*lane, device, field, value),
+            LiveTarget::Plugin { .. } => None,
             t => live_message(t, value),
         };
         let Some(m) = m else { return false };
@@ -315,6 +314,18 @@ impl<P: Port> EngineBridge for WebBridge<P> {
     fn end_live(&mut self, song: &Song, target: &LiveTarget) {
         self.sync.forget_live(target);
         self.sync.sync_all(song, &mut self.link);
+        self.link.flush();
+    }
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64) {
+        self.send(SongSync::launch_slot(lane, scene, at, None));
+        self.link.flush();
+    }
+    fn stop_slot(&mut self, lane: usize, at: u64) {
+        self.send(SongSync::stop_slot(lane, at));
+        self.link.flush();
+    }
+    fn back_to_arrangement(&mut self) {
+        self.send(SongSync::back_to_arrangement());
         self.link.flush();
     }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
