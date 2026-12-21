@@ -7,6 +7,7 @@
 // Where each window was is kept on this computer, so it opens there again.
 
 import { addDoc, dropDoc } from './docs.js';
+import { suppressNativeMenus } from './barmenus.js';
 
 export const PLACE_STORE = 'ripple-lite:panel-windows';
 
@@ -81,6 +82,7 @@ export function createDetach({ panels, onKey, onKeyUp, onFrame, toast = () => {}
     addDoc(doc);
     doc.addEventListener('keydown', (e) => onKey?.(e));
     doc.addEventListener('keyup', (e) => onKeyUp?.(e));
+    suppressNativeMenus(doc); // no web-view menu (Save image...) in a panel's window either
     // Its window closed (or reloaded): the panel comes home.
     win.addEventListener('pagehide', () => attach(name));
     win.addEventListener('resize', () => p.resized?.());

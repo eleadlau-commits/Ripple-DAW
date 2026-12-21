@@ -364,7 +364,8 @@ export class Timeline {
     // Ruler (the loop brace sits in its top strip) and playhead
     this.rect(0, 0, W, RULER_H, C.ruler);
     this.rect(0, RULER_H - 1, W, RULER_H, C.rulerLine);
-    if (lp && lp.end > lp.start) this.rect(v.x(lp.start), 2, v.x(lp.end), LOOP_H - 2, lp.on ? C.loop : C.loopOff);
+    // Off and unused (no punch locator on), the brace is gone: the strip is the ruler's.
+    if (lp && lp.end > lp.start && (lp.on || lp.punchIn || lp.punchOut)) this.rect(v.x(lp.start), 2, v.x(lp.end), LOOP_H - 2, lp.on ? C.loop : C.loopOff);
     for (const g of bars) { const x = Math.round(v.x(g.t)); this.rect(x, BARS_H - 10, x + 1, BARS_H, C.rulerLine); }
     if (s.range) this.rect(v.x(s.range.start), LOOP_H, v.x(s.range.end), BARS_H, C.rangeRuler);
     if (s.tempoLane) this.drawTempoBand(s, bars);

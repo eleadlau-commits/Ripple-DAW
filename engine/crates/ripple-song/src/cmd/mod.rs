@@ -12,3 +12,4 @@ pub mod room;
 pub mod steps;
 pub mod time;
 pub mod trackdelay;
+pub mod view;

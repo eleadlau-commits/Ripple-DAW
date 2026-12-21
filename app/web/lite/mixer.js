@@ -570,7 +570,14 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       lazy.observe(blank);
     }
     const rets = h('div', 'mix-returns');
-    if (sectionShown(view, 'returns')) {
+    if (sectionShown(view, 'returns') && song.room && L.returnsHidden(song.room) && returns.length) {
+      // Hidden with the song (the arrangement's Hide returns): a slim button shows them again.
+      rets.classList.add('hidden-returns');
+      const show = h('button', 'ghost small ret-show', `Returns (${returns.length})`);
+      show.title = 'The return tracks are hidden (they still play): click to show them (Ctrl+Alt+Shift+R)';
+      show.onclick = () => actions.toggleReturns?.();
+      rets.append(show);
+    } else if (sectionShown(view, 'returns')) {
       for (const r of returns) rets.append(returnStrip(r, returns));
       if (returns.length < L.MAX_RETURNS) {
         const add = h('button', 'mix-add', '+');
@@ -674,7 +681,9 @@ export function createReturnRows({ root, song, engine, change, ui, actions, lane
     selKey = '';
     lanes?.detach();
     const list = song.room ? L.returnsOf(song.room) : [];
-    const rows = list.map((r) => {
+    // Hidden (saved with the song): no rows, the foot says so and shows them again.
+    const hidden = !!song.room && L.returnsHidden(song.room) && list.length > 0;
+    const rows = (hidden ? [] : list).map((r) => {
       const row = h('div', 'ret-row');
       row.style.setProperty('--c', r.color);
       row.dataset.ret = r.index;
@@ -733,13 +742,19 @@ export function createReturnRows({ root, song, engine, change, ui, actions, lane
       return row;
     });
     const foot = h('div', 'ret-foot');
-    if (list.length < L.MAX_RETURNS) {
+    if (!hidden && list.length < L.MAX_RETURNS) {
       const add = h('button', 'ghost small ret-add', '+ Return track');
       add.title = 'Add a return track (Ctrl+Alt+T)';
       add.onclick = () => actions.addReturn();
       foot.append(add);
     }
-    foot.append(h('span', 'hint', list.length ? 'Return tracks: send to them from a track’s Sends, or in the mixer (Ctrl+Alt+M)' : 'No return tracks'));
+    foot.append(h('span', 'hint', hidden ? `${list.length} return track${list.length === 1 ? '' : 's'} hidden (still playing)` : list.length ? 'Return tracks: send to them from a track’s Sends, or in the mixer (Ctrl+Alt+M)' : 'No return tracks'));
+    if (list.length && actions.toggleReturns) {
+      const t = h('button', 'ghost small ret-toggle', hidden ? 'Show returns' : 'Hide returns');
+      t.title = `${hidden ? 'Show' : 'Hide'} the return tracks in the arrangement and the mixer, kept with the song (Ctrl+Alt+Shift+R)`;
+      t.onclick = () => actions.toggleReturns();
+      foot.append(t);
+    }
     root.replaceChildren(...rows, foot, masterRowOf());
   }
 

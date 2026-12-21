@@ -398,7 +398,7 @@ const MODE_NAMES = { trigger: 'Trigger', gate: 'Gate', toggle: 'Toggle', repeat:
 
 // ---- The grid ----
 
-export function createSession({ root, song, engine, ui, toast, play, openRoll, openEnv = () => {}, quantEl = null, midiRec = null, mixer = null }) {
+export function createSession({ root, song, engine, ui, toast, play, openRoll, openEnv = () => {}, quantEl = null, midiRec = null, mixer = null, onLane = null }) {
   // A ripple-song command (session.rs, docs/song.md) as one undo step.
   const command = (label, cmd) => song.command(label, cmd);
   const st = emptyState();
@@ -488,7 +488,8 @@ export function createSession({ root, song, engine, ui, toast, play, openRoll, o
   // hold envelope clips, which move the return's devices and mixer while they play.
   const returnCols = () => (song.room ? L.returnsOf(song.room) : []);
   const ownerOf = (lane) => (L.isReturnLane(lane) ? returnCols()[lane - L.RETURN_LANE] : ui.tracks[lane]);
-  const columns = () => [...ui.tracks.filter((t) => !L.hiddenLanes(ui.tracks).has(t.lane)), ...returnCols()];
+  // Return tracks hidden with the song (setReturnsHidden): no columns for them here either.
+  const columns = () => [...ui.tracks.filter((t) => !L.hiddenLanes(ui.tracks).has(t.lane)), ...(L.returnsHidden(song.room) ? [] : returnCols())];
   const sceneId = (i) => session().scenes[i]?.id;
   const children = (lane) => ui.tracks.filter((t) => !t.group && L.groupsOf(ui.tracks, t.lane).includes(lane)).map((t) => t.lane);
 
@@ -1276,6 +1277,9 @@ export function createSession({ root, song, engine, ui, toast, play, openRoll, o
     sel.lane = lane;
     sel.scene = Math.max(0, scene);
     sel.col = col;
+    // The track picked in the grid is the one the devices show (as in Live's Session View, which
+    // now has the window to itself).
+    if (col === 'track' && lane != null) onLane?.(lane);
     paintSelection();
     renderProps();
     const cell = col === 'scene' ? sceneButtons.get(sceneId(sel.scene))?.parentElement : cells.get(`${lane}:${sceneId(sel.scene)}`)?.el;

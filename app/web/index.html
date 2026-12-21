@@ -12,14 +12,12 @@
 </head>
 <body>
 <header class="bar">
-  <img class="logo" src="brand/ripple-workspace-wordmark-light.svg" alt="Ripple Workspace" width="100" height="44">
+  <img id="logo" class="logo" src="brand/ripple-workspace-wordmark-light.svg" alt="Ripple Workspace: Settings" title="Settings: audio, MIDI, keyboard shortcuts and sync" role="button" tabindex="0" width="100" height="44">
   <div class="transport">
     <button id="home" data-map="transport:stop" class="icon" title="Back to the start (Home)">⏮</button>
     <button id="play" data-map="transport:play" class="icon play" title="Play or stop (Space)">▶</button>
     <button id="rec" data-map="transport:record" class="icon rec" title="Record (R)">●</button>
-    <button id="loop" data-map="transport:loop" class="icon" title="Loop (Ctrl+L); drag in the ruler's top strip to set it">⟳</button>
-    <button id="punch-in" data-map="transport:punchin" class="icon small-icon punch" title="Punch-In: arrangement recording starts at the loop's start">⇤</button>
-    <button id="punch-out" data-map="transport:punchout" class="icon small-icon punch" title="Punch-Out: arrangement recording stops at the loop's end">⇥</button>
+    <span class="loop-group"><button id="loop" data-map="transport:loop" class="icon" title="Loop (Ctrl+L); drag in the ruler's top strip to set it">⟳</button><button id="loop-more" class="icon loop-more" title="Loop settings: Punch-In and Punch-Out (right-click the loop bar for more)" aria-haspopup="true" aria-expanded="false">▾</button></span>
     <button id="metro" data-map="transport:metronome" class="icon" title="Metronome (C)">♩</button>
     <button id="link-btn" class="ghost small link-btn" title="Ableton Link: share tempo and start/stop with apps on this network" hidden>Link</button>
     <button id="countin" class="ghost small" title="Count-in before recording (Shift+C)">Count-in</button>
@@ -142,8 +140,17 @@
   <div class="progress" hidden><i></i></div>
   <div class="row"><button id="export-cancel" class="ghost">Cancel</button><button id="export-go" class="on">Export</button></div>
 </div>
+<div id="loop-pop" class="loop-pop" role="dialog" aria-label="Loop settings" hidden>
+  <h3>Loop</h3>
+  <label class="toggle"><input id="loop-on" type="checkbox" role="switch"> Loop <small>Ctrl+L</small></label>
+  <p id="loop-range" class="hint"></p>
+  <label class="toggle" title="Arrangement recording starts at the loop's start"><input id="punch-in" type="checkbox" role="switch" data-map="transport:punchin"> Punch-In <small>from the loop start</small></label>
+  <label class="toggle" title="Arrangement recording stops at the loop's end"><input id="punch-out" type="checkbox" role="switch" data-map="transport:punchout"> Punch-Out <small>to the loop end</small></label>
+</div>
 <div id="audio-box" class="dialog" hidden>
-  <h2>Audio</h2>
+  <h2>Settings</h2>
+  <div class="row settings-links"><button id="settings-audio-setup" class="ghost small">Audio and MIDI setup…</button><button id="settings-keys" class="ghost small">Keyboard shortcuts…</button></div>
+  <h3>Audio</h3>
   <label id="audio-buffer-row">Buffer size
     <select id="audio-buffer"></select>
   </label>

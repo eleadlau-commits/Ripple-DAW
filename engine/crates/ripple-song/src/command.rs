@@ -72,6 +72,7 @@ pub fn label_of(cmd: &str) -> &str {
             .or_else(|| crate::cmd::steps::label(c))
             .or_else(|| crate::cmd::mapping::label(c))
             .or_else(|| crate::cmd::room::label(c))
+            .or_else(|| crate::cmd::view::label(c))
             .unwrap_or(c),
     }
 }
@@ -219,7 +220,7 @@ fn replace(tx: &mut Tx, c: &Obj) -> Result<(), Error> {
 }
 
 /// `apps.<app>.<key>` on the room or an item: an app's own data, which every other app keeps.
-fn set_app(tx: &mut Tx, c: &Obj, value: Option<Value>) -> Result<(), Error> {
+pub(crate) fn set_app(tx: &mut Tx, c: &Obj, value: Option<Value>) -> Result<(), Error> {
     let app = c.get("app").and_then(Value::as_str).unwrap_or("");
     if !APPS.contains(&app) {
         return err(format!("unknown app {app:?} (one of {APPS:?})"));
@@ -350,6 +351,8 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         // the draft, render matrix, ARA archives, Restore version, Custom Layouts (cmd/room.rs).
         n if crate::cmd::mapping::NAMES.contains(&n) => crate::cmd::mapping::exec(tx, n, c, now)?,
         n if crate::cmd::room::NAMES.contains(&n) => crate::cmd::room::exec(tx, n, c, now)?,
+        // 21 Dec: the song's own view (cmd/view.rs): return tracks hidden.
+        n if crate::cmd::view::NAMES.contains(&n) => crate::cmd::view::exec(tx, n, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;

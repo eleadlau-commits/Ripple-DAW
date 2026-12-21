@@ -367,8 +367,10 @@ Session slots recording) tempo edits wait, with a toast saying why: an audio tak
 it was played to. Recording only MIDI (and automation), the tempo changes as in Live: what was
 played so far keeps its beats. A scene's own **follow action** (in its properties: after
 bars.beats.sixteenths, A and B with their chances: Next, Previous, First, Last, Any, Other,
-Again or Stop) launches the scene it picks on its frame (the page asks a moment ahead, so it lands there). **Full-screen Session View:**
-Ctrl+Shift+F.
+Again or Stop) launches the scene it picks on its frame (the page asks a moment ahead, so it lands there). **Tab** switches
+between the arrangement and the Session View, as Live's (the grid takes the arrangement's place);
+Ctrl+Shift+F splits them instead (the grid above the arrangement, to drag clips between them), and
+back; the choice is remembered.
 On an armed track an empty slot's ● records into it (audio, or MIDI on an instrument track)
 from the next quantisation line; press it again and it ends on a line a whole number of lines
 later, then loops. **Session Record** does it for every armed track in the selected scene.
@@ -416,7 +418,8 @@ check page is `app/web/engine-check.html`.
 | Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192); the render matrix |
 | Ctrl+Alt+Shift+M | Export the song as a MIDI file |
 | Shift+Tab | Show or hide the devices (the bottom panel) |
-| Tab | Session View (the clip-launch grid) or back to the arrangement |
+| Tab | Session View (the clip-launch grid, in the arrangement's place) or back to the arrangement |
+| Ctrl+Shift+F | Session View alone, or split above the arrangement (remembered) |
 | Ctrl+Shift+M | New MIDI clip (one bar) at the playhead; the track becomes an instrument track |
 | Ctrl+Alt+I | Instrument track or audio track |
 | Ctrl+Alt+U | Show or hide the selected track's take lanes |
@@ -426,9 +429,12 @@ check page is `app/web/engine-check.html`.
 | Ctrl+Alt+K | MIDI map mode (or the MIDI button in the top bar): click a control, move a knob or press a key |
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
 | Ctrl+Alt+W | Warp on or off on the selected audio clips |
-| Ctrl+Alt+M, Alt+M | Mixer |
+| X, Ctrl+Alt+M, Alt+M | Mixer (X: one key, as Tab for the Session View) |
+| Ctrl+Alt+Shift+R | Hide or show the return tracks (arrangement, mixer, Session View; saved with the song) |
+| Right-click the ruler | The loop bar: Start or End loop here or at the playhead, Loop the selection, Loop on/off, Punch-In/Out. The sections strip: Add a section here or at the playhead, Rename, Delete, Loop this section |
 | Ctrl+Alt+T | Insert a return track |
 | Ctrl+K, Ctrl+Shift+P | All commands: fuzzy search, the ones you ran last first, each with its keys |
+| Click the logo | Settings: audio, Audio and MIDI setup, keyboard shortcuts, sync |
 | Ctrl+, | Keyboard shortcuts: change any command's keys (a key in use says where; Reset; Export and Import as JSON; kept on this computer) |
 | Ctrl+T, Ctrl+Shift+T | Insert an audio or MIDI track after the selected one; drag a track's head to move it, Ctrl+Alt+↑ ↓; Ctrl+Delete deletes |
 | Ctrl+Alt+Shift+M, D, B | The mixer, the devices or the browser in a window of their own (again, or closing it: back) |
@@ -500,8 +506,10 @@ To can play another track's instrument. Every compressor and gate in a track's c
 too) has its own sidechain (`sidechain: { from, pre }` on the device), hearing up to three tracks
 summed; the engine keys up to four of them per track (`routing::SIDECHAINS`), and each device
 names the one it hears in its last number (`chain::KEY_FLOAT`). Each track and return can sit on the A or B side of the master's crossfader (mappable).
-Loops are refused. **Punch-In/Punch-Out** (the buttons beside the loop) hold recording to the
-loop brace's ends. **Sync:** follow MIDI clock from any input (tempo, Start/Stop/Continue, song
+Loops are refused. **Punch-In/Punch-Out** (toggles in the loop settings, the ▾ beside the loop button, and in the
+loop bar's right-click menu) hold recording to the loop brace's ends. With the loop off and no
+punch on, the brace is hidden: a click in its strip moves the playhead (as the ruler), a drag
+still sets a new loop. **Sync:** follow MIDI clock from any input (tempo, Start/Stop/Continue, song
 position), phase-locked: the tempo from a line fitted through 8 beats of ticks, and the beat kept
 on the clock's by small nudges of the transport (`Command::NudgePhase`: slewed a frame every 64
 frames, each step declicked, so audio never clicks; the page leaves alone any error within the

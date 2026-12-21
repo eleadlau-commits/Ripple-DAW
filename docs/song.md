@@ -63,6 +63,13 @@ into another's. Fields that already exist (Workspace's `room.tracks`, `room.temp
 { "cmd": "unsetApp", "app": "flowstate", "target": { "item": "i-1" }, "key": "mood" }
 ```
 
+Workspace's own (`apps.workspace`):
+
+- `returnsHidden: true`: the return tracks hidden from the arrangement, the mixer and the Session
+  View (they still play). Set by `setReturnsHidden {hidden}` (`src/cmd/view.rs`, one undo step,
+  answers the new state; shown again, the key goes); read by `cmd::view::returns_hidden(room)` and
+  `core/lite.js returnsHidden(room)`.
+
 ## Commands
 
 `Song::apply(&Value)` (or `apply_json`, or `song.apply({...})` in JS) runs one command as one undo

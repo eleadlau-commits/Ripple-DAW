@@ -1,6 +1,6 @@
 # The mixer
 
-**Ctrl+Alt+M** (or **Alt+M**) shows the mixer: every track, group, return and the master as a channel strip. The Session View has the same mixer under its clips.
+**X** (or **Ctrl+Alt+M**, **Alt+M**) shows the mixer: every track, group, return and the master as a channel strip. The Session View has the same mixer under its clips.
 
 ## A strip
 

@@ -33,14 +33,14 @@ After an update, a note at the bottom says so, with a **What's new** button. It 
 ## The screen
 
 - **The top bar** holds the transport (start, play, record, loop, metronome), the position, the tempo and the song's title. After them come the buttons for the browser, the Session View and the mixer; Open, Save, Export (icons: rest the mouse on one for its name) and Help; and the CPU meter and the master volume.
-- **The ⋯ menu.** The top bar always keeps one line. When the window is too narrow, the least used controls move into the **⋯** button at the bar's end: the automation and punch buttons, Link, the computer keyboard, MIDI map, count-in, the CPU meter and so on. They come back as the window grows. They work the same from the menu. Play, record, loop, the metronome, the tempo, the views, Help, Open, Save, Export and the palette always stay in the bar.
+- **The ⋯ menu.** The top bar always keeps one line. When the window is too narrow, the least used controls move into the **⋯** button at the bar's end: the automation buttons, Link, the computer keyboard, MIDI map, count-in, the CPU meter and so on. They come back as the window grows. They work the same from the menu. Play, record, loop, the metronome, the tempo, the views, Help, Open, Save, Export and the palette always stay in the bar.
 - **The Bin** beside the timeline holds recordings you deleted. It shows only when it has something in it, or the song came from Flowstate. **Show or hide the Bin** (palette) shows or hides it yourself.
 - **The track heads** on the left show each track's name, arm, mute and solo buttons, volume and pan.
 - **The timeline** in the middle is the Arrangement: each track's clips laid out in time. See [The Arrangement](arrangement.md).
 - **The device panel** at the bottom shows the selected track's devices. **Shift+Tab** shows or hides it. See [Devices](devices.md).
 - **The return tracks** sit under the arrangement. See [The mixer](mixer.md).
 
-**Tab** switches to the [Session View](session.md). **Ctrl+Alt+M** opens the [mixer](mixer.md), and **Ctrl+Alt+B** the browser.
+**Tab** switches to the [Session View](session.md) and back. **X** (or **Ctrl+Alt+M**) opens the [mixer](mixer.md), and **Ctrl+Alt+B** the browser. Click the Ripple logo for **Settings**.
 
 When a view is empty it says what to do, with buttons for the usual first steps.
 

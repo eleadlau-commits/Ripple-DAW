@@ -1,6 +1,7 @@
 // The splitter on the bottom panel's top edge: drag it to give the device panel (or the piano
 // roll, the step sequencer and the clip envelopes, which share the place) more or less of the
-// window, as Live's Detail View. Each keeps its own height, remembered between visits.
+// window, as Live's Detail View. Each keeps its own height, remembered between visits, and
+// for each layout: the Session View (the grid alone) keeps its own ('devices:session').
 // Double-click goes back to the default; with the splitter focused, the arrow keys move it.
 //
 // lite.css reads the heights: --dev-panel-h and --roll-panel-h on the root, and clamps them so
@@ -24,12 +25,18 @@ export function clampHeight(h, viewport, bar = 52) {
   return Math.round(Math.min(max, Math.max(MIN, Number(h) || 0)));
 }
 
-// The saved heights ({ devices, roll }), each a number or missing; anything unreadable is left out.
+// The layouts a height is kept for: the arrangement ('') and the Session View (':session').
+export const LAYOUTS = ['', ':session'];
+// The key a panel's height is kept under in a layout: 'devices', 'devices:session'...
+export const heightKey = (panel, layout = '') => `${panel}${layout}`;
+
+// The saved heights ({ devices, roll, 'devices:session', 'roll:session' }), each a number or
+// missing; anything unreadable is left out.
 export function readHeights(text) {
   let o = null;
   try { o = JSON.parse(text || 'null'); } catch { return {}; }
   const out = {};
-  for (const k of Object.keys(DEFAULTS)) {
+  for (const k of Object.keys(DEFAULTS).flatMap((p) => LAYOUTS.map((l) => heightKey(p, l)))) {
     const v = Number(o?.[k]);
     if (Number.isFinite(v) && v >= MIN && v <= 4000) out[k] = Math.round(v);
   }
@@ -38,6 +45,8 @@ export function readHeights(text) {
 
 // Which panel the bottom place shows now: the piano roll's family or the devices.
 const which = (doc) => (doc.body.classList.contains('roll-open') ? 'roll' : 'devices');
+// The layout shown now: the Session View alone, or the arrangement.
+const layoutOf = (doc) => (doc.body.classList.contains('session-open') && doc.body.classList.contains('session-full') ? ':session' : '');
 
 export function installSplitter(doc = document) {
   const win = doc.defaultView;
@@ -45,8 +54,9 @@ export function installSplitter(doc = document) {
   let heights = {};
   try { heights = readHeights(win.localStorage.getItem(STORE)); } catch { /* private mode */ }
   let fitted = null; // the devices' height fitted to the tallest device, while not dragged
+  // A panel's height in the layout shown now: its own there, else the arrangement's.
   const apply = (k) => {
-    const h = heights[k] || (k === 'devices' ? fitted : null);
+    const h = heights[heightKey(k, layoutOf(doc))] || heights[k] || (k === 'devices' ? fitted : null);
     if (h) root.style.setProperty(VARS[k], `${h}px`);
     else root.style.removeProperty(VARS[k]);
   };
@@ -58,7 +68,7 @@ export function installSplitter(doc = document) {
     const el = doc.getElementById(k === 'roll' ? (doc.getElementById('roll')?.hidden ? 'clipenv' : 'roll') : 'devices');
     return el?.getBoundingClientRect().height || heights[k] || DEFAULTS[k];
   };
-  const set = (k, h) => { heights[k] = clampHeight(h, win.innerHeight, barH()); apply(k); };
+  const set = (k, h) => { heights[heightKey(k, layoutOf(doc))] = clampHeight(h, win.innerHeight, barH()); apply(k); };
 
   const bar = doc.createElement('div');
   bar.className = 'panel-split';
@@ -92,7 +102,7 @@ export function installSplitter(doc = document) {
   bar.addEventListener('dblclick', (e) => {
     e.preventDefault();
     const k = which(doc);
-    delete heights[k];
+    delete heights[heightKey(k, layoutOf(doc))];
     apply(k);
     save();
     if (k === 'devices') refit(true);
@@ -133,7 +143,7 @@ export function installSplitter(doc = document) {
     return { tallest, chrome };
   }
   function refit(force = false) {
-    if (heights.devices || !shown()) { stale = true; return; }
+    if (heights[heightKey('devices', layoutOf(doc))] || heights.devices || !shown()) { stale = true; return; }
     if (!force && !stale) return;
     stale = false;
     const { tallest, chrome } = measure();
@@ -171,7 +181,12 @@ export function installSplitter(doc = document) {
     new win.MutationObserver((list) => {
       if (list.some((m) => [...m.addedNodes].some(cardIn) || [...m.removedNodes].some(cardIn))) queue();
     }).observe(panel, { childList: true, subtree: true });
-    new win.MutationObserver(queue).observe(doc.body, { attributes: true, attributeFilter: ['class'] });
+    // A layout changed (the Session View opened or closed): its own heights.
+    let layout = layoutOf(doc);
+    new win.MutationObserver(() => {
+      if (layoutOf(doc) !== layout) { layout = layoutOf(doc); for (const k of Object.keys(DEFAULTS)) apply(k); }
+      queue();
+    }).observe(doc.body, { attributes: true, attributeFilter: ['class'] });
     win.addEventListener('resize', () => { stale = true; queue(); });
     // A card clicked that the panel cuts off is brought into view, once it has its new size (a
     // tab that shows a wider view).

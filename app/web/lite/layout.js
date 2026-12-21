@@ -6,7 +6,7 @@
 
 // The bar's controls, the first to give way first. Anything not named here always stays.
 export const GIVE_WAY = [
-  'logo', 'capture-auto', 'reenable', 'overdub', 'auto-mode-box', 'punch-out', 'punch-in',
+  'logo', 'capture-auto', 'reenable', 'overdub', 'auto-mode-box',
   'link-btn', 'midi-status', 'midimap-btn', 'audio', 'rec-quant-box', 'countin', 'auto-arm',
   'capture', 'cpu', 'quant-box', 'add',
 ];
@@ -14,7 +14,7 @@ export const GIVE_WAY = [
 // What each reads as in the menu.
 export const LABELS = {
   'capture-auto': 'Capture automation', reenable: 'Re-enable automation', overdub: 'MIDI overdub',
-  'auto-mode-box': 'Automation mode', 'punch-out': 'Punch-out', 'punch-in': 'Punch-in',
+  'auto-mode-box': 'Automation mode',
   'link-btn': 'Ableton Link', 'midi-status': 'Computer keyboard', 'midimap-btn': 'MIDI map',
   audio: 'Audio', 'rec-quant-box': 'Record quantise', countin: 'Count-in', 'auto-arm': 'Automation arm',
   capture: 'Capture MIDI', cpu: 'CPU', 'quant-box': 'Launch quantise', add: 'Add audio',
