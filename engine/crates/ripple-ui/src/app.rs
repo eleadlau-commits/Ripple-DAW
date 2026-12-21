@@ -6,11 +6,16 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui};
 use egui::{Role, Vec2, WidgetInfo};
+use ripple_bridge::TrackInput;
 use ripple_song::json::{parse, Value};
 use ripple_song::{Error, Song};
 
-use crate::bridge::{EngineBridge, NullBridge};
+use crate::arrange::{self, Action, ClipPainter};
+use crate::audio_setup::AudioPanel;
+use crate::bridge::{self, Bridge, NullBridge, SongChange, RATE};
+use crate::clips;
 use crate::commands::{Commands, Place};
+use crate::meter::{self, Stereo};
 use crate::mirror::{Mirror, TrackRow};
 use crate::open;
 use crate::tokens::{self as t};
@@ -19,8 +24,10 @@ use crate::tokens::{self as t};
 ///
 /// Not yet: Insert MIDI track (ripple-song asks the device registry for a MIDI track's
 /// instrument, and the native registry from the devices' manifests comes with N2).
-pub const USABLE: [&str; 17] = [
+pub const USABLE: [&str; 19] = [
     "play",
+    "metronome",
+    "audio-setup",
     "home",
     "undo",
     "redo",
@@ -39,16 +46,20 @@ pub const USABLE: [&str; 17] = [
     "save",
 ];
 
-/// What the views show that isn't the song: the selected track, the track height, the scroll.
+/// What the views show that isn't the song: the selected track, the track height, the scroll,
+/// the arrangement's zoom and selection.
 #[derive(Clone, Debug)]
 pub struct View {
+    /// The focused track (always among the arrangement's selected ones).
     pub selected: usize,
+    /// The tracks' height (a track dragged to its own keeps it: `arrange.heights`).
     pub track_h: f32,
     /// Where the track list is scrolled to (read back each frame).
     pub scroll_y: f32,
     /// A scroll to make on the next frame (the bench's script, a moved selection).
     pub scroll_to: Option<f32>,
-    reveal_selected: bool,
+    pub(crate) reveal_selected: bool,
+    pub arrange: arrange::Arrange,
 }
 
 impl Default for View {
@@ -59,6 +70,7 @@ impl Default for View {
             scroll_y: 0.0,
             scroll_to: None,
             reveal_selected: false,
+            arrange: arrange::Arrange::default(),
         }
     }
 }
@@ -87,7 +99,18 @@ type Dropped = std::rc::Rc<std::cell::RefCell<Vec<Result<Vec<u8>, String>>>>;
 pub struct Workspace {
     song: Song,
     mirror: Mirror,
-    bridge: Box<dyn EngineBridge>,
+    bridge: Box<dyn Bridge>,
+    /// The metronome (this computer's, not the song's: as the page's `ui.metronome`).
+    metronome: bool,
+    /// The master meter, fed from the engine every frame.
+    master: Stereo,
+    audio: AudioPanel,
+    /// In the browser: the output's latency in ms once the sound runs (`Some(None)` before);
+    /// `None` on the desktop. The browser shell sets it.
+    pub web_audio: Option<Option<f64>>,
+    /// Draws the arrangement's clips: ui-clips' painters (waveforms from the recordings'
+    /// overviews, MIDI notes), made anew for each song opened.
+    clip_painter: Box<dyn ClipPainter>,
     pub commands: Commands,
     pub view: View,
     palette: Palette,
@@ -103,11 +126,17 @@ pub struct Workspace {
 
 impl Workspace {
     /// The Workspace on `song`, playing through `bridge`.
-    pub fn new(song: Song, bridge: Box<dyn EngineBridge>) -> Workspace {
+    pub fn new(song: Song, bridge: Box<dyn Bridge>) -> Workspace {
+        let clip_painter = Box::new(clips::ClipPainter::for_song(&song, None));
         let mut w = Workspace {
             mirror: Mirror::of(&song),
             song,
             bridge,
+            metronome: false,
+            master: Stereo::default(),
+            audio: AudioPanel::default(),
+            web_audio: None,
+            clip_painter,
             commands: Commands::standard(),
             view: View::default(),
             palette: Palette::default(),
@@ -119,15 +148,37 @@ impl Workspace {
             #[cfg(target_arch = "wasm32")]
             dropped: Default::default(),
         };
+        w.commands.list.extend(arrange::extra_commands());
         w.song.set_logging(true);
-        w.bridge.load(&w.song);
+        let _ = w.song.take_log();
+        w.bridge.open_song(&w.song);
+        w.note_skipped();
         w
+    }
+
+    /// The demo song on `bridge`.
+    pub fn demo_on(bridge: Box<dyn Bridge>) -> Workspace {
+        let song = open::open_text(open::DEMO).expect("the demo song opens");
+        Workspace::new(song, bridge)
+    }
+
+    /// Draws the arrangement's clips with `painter` from now on (until another song opens:
+    /// each gets its own painter, reading its own recordings).
+    pub fn set_clip_painter(&mut self, painter: Box<dyn ClipPainter>) {
+        self.clip_painter = painter;
     }
 
     /// The demo song on the null engine (tests, the browser's first song).
     pub fn demo() -> Workspace {
-        let song = open::open_text(open::DEMO).expect("the demo song opens");
-        Workspace::new(song, Box::new(NullBridge::default()))
+        Workspace::demo_on(Box::new(NullBridge::default()))
+    }
+
+    /// Says in the status line what the engine doesn't play of this song yet.
+    fn note_skipped(&mut self) {
+        let skipped = self.bridge.skipped();
+        if !skipped.is_empty() {
+            self.status = format!("Not played yet: {}", skipped.join(", "));
+        }
     }
 
     /// Opens another song in place of this one.
@@ -136,9 +187,14 @@ impl Workspace {
         let _ = song.take_log();
         self.song = song;
         self.mirror = Mirror::of(&self.song);
-        self.bridge.load(&self.song);
+        self.bridge.stop();
+        self.bridge.locate(0);
+        self.bridge.open_song(&self.song);
+        self.master = Stereo::default();
         self.view = View::default();
+        self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.status = format!("Opened {}", self.mirror.title());
+        self.note_skipped();
     }
 
     /// Opens a song file or folder (desktop).
@@ -146,6 +202,9 @@ impl Workspace {
     pub fn open_path(&mut self, path: &std::path::Path) -> Result<(), String> {
         let (song, save) = open::open_path(path)?;
         self.load(song);
+        // Its recordings' waveforms, from its folder.
+        let painter = clips::ClipPainter::for_song(&self.song, save.parent());
+        self.set_clip_painter(Box::new(painter));
         self.path = Some(save);
         Ok(())
     }
@@ -160,8 +219,28 @@ impl Workspace {
     pub fn tracks(&mut self) -> &[TrackRow] {
         self.mirror.tracks()
     }
-    pub fn bridge(&self) -> &dyn EngineBridge {
+    pub fn bridge(&self) -> &dyn Bridge {
         self.bridge.as_ref()
+    }
+    pub fn bridge_mut(&mut self) -> &mut dyn Bridge {
+        self.bridge.as_mut()
+    }
+    /// The master meter as shown.
+    pub fn master_meter(&self) -> &Stereo {
+        &self.master
+    }
+    pub fn metronome(&self) -> bool {
+        self.metronome
+    }
+    pub fn audio_setup_open(&self) -> bool {
+        self.audio.open
+    }
+    /// The playhead, seconds.
+    pub fn playhead(&self) -> f64 {
+        self.bridge.transport().position / RATE
+    }
+    pub fn set_status(&mut self, text: String) {
+        self.status = text;
     }
     pub fn status(&self) -> &str {
         &self.status
@@ -177,7 +256,7 @@ impl Workspace {
             // file handling (N5).
             return false;
         }
-        USABLE.contains(&id)
+        USABLE.contains(&id) || arrange::USABLE.contains(&id)
     }
 
     /// The places whose keys work now (only the arrangement's, until the editors come).
@@ -188,20 +267,34 @@ impl Workspace {
     /// Runs a ripple-song command as one undo step, then lets the engine and the mirror follow.
     pub fn apply(&mut self, cmd: Value) -> Result<Value, Error> {
         let r = self.song.apply(&cmd);
-        self.follow();
+        let mut change = SongChange::ops(self.song.take_log());
+        if let Ok(answer) = &r {
+            change.note_answer(answer);
+        }
+        self.follow_change(change);
         r
     }
 
     /// The song's ops since last asked: to the engine, then replayed on the mirror (made anew if
     /// it ever lost step).
     fn follow(&mut self) {
-        let ops = self.song.take_log();
-        if ops.is_empty() {
+        let change = SongChange::ops(self.song.take_log());
+        self.follow_change(change);
+    }
+
+    /// A change to the engine (with the renumberings its command answered), then the mirror.
+    fn follow_change(&mut self, change: SongChange) {
+        if change.ops.is_empty() {
             return;
         }
-        self.bridge.song_changed(&self.song, &ops);
-        if self.mirror.replay(ops).is_err() {
+        self.bridge.song_changed(&self.song, &change);
+        self.view.arrange.song_changed(&change.ops);
+        if self.mirror.replay(change.ops).is_err() {
+            // A new mirror, its version still moving on (views keyed on it read it again).
+            let version = self.mirror.version + 1;
             self.mirror = Mirror::of(&self.song);
+            self.mirror.version = version;
+            self.view.arrange.invalidate();
         }
     }
 
@@ -218,19 +311,45 @@ impl Workspace {
             }
             return false;
         }
+        let tr = self.bridge.transport();
+        if let Some(acts) = arrange::run(id, &mut self.view, &mut self.mirror, tr) {
+            self.act(acts);
+            return true;
+        }
         let sel = self.view.selected;
         let lane = Value::Num(sel as f64);
+        // The selected tracks (the focused one when only it is).
+        let lanes = Value::Arr(
+            self.view
+                .arrange
+                .sel
+                .lanes_or(sel)
+                .into_iter()
+                .map(|l| Value::Num(l as f64))
+                .collect(),
+        );
         let result: Result<(), String> = match id {
             "play" => {
                 if self.bridge.transport().playing {
                     self.bridge.stop();
                 } else {
+                    self.master.reset_heard();
                     self.bridge.play();
                 }
                 Ok(())
             }
             "home" => {
-                self.bridge.seek(0.0);
+                self.bridge.locate(0);
+                Ok(())
+            }
+            "metronome" => {
+                self.metronome = !self.metronome;
+                self.bridge.set_metronome(self.metronome);
+                self.status = format!("Metronome {}", if self.metronome { "on" } else { "off" });
+                Ok(())
+            }
+            "audio-setup" => {
+                self.audio.show(self.bridge.as_ref());
                 Ok(())
             }
             "undo" => {
@@ -272,7 +391,7 @@ impl Workspace {
             "delete-track" => self
                 .command(obj(&[
                     ("cmd", "deleteTracks".into()),
-                    ("lanes", Value::Arr(vec![lane])),
+                    ("lanes", lanes),
                     ("label", "Delete track".into()),
                 ]))
                 .map(|_| {
@@ -281,7 +400,7 @@ impl Workspace {
                 }),
             "group" => self.command(obj(&[
                 ("cmd", "groupTracks".into()),
-                ("lanes", Value::Arr(vec![lane])),
+                ("lanes", lanes),
                 ("label", "Group".into()),
             ])),
             "ungroup" | "fold" => match self.selected_row() {
@@ -349,7 +468,41 @@ impl Workspace {
     }
 
     fn command(&mut self, cmd: Value) -> Result<(), String> {
-        self.apply(cmd).map(|_| ()).map_err(|e| e.to_string())
+        let v = self.apply(cmd).map_err(|e| e.to_string())?;
+        self.view.arrange.answered(&v);
+        Ok(())
+    }
+
+    /// Does what the arrangement asked.
+    fn act(&mut self, acts: Vec<Action>) {
+        for a in acts {
+            match a {
+                Action::Seek(t) => self.bridge.locate((t.max(0.0) * RATE).round() as u64),
+                Action::Apply(cmd) => {
+                    if let Err(e) = self.command(cmd) {
+                        self.status = e;
+                    }
+                }
+                Action::Status(s) => self.status = s,
+                Action::Arm(lane, on) => self.arm(lane, on),
+            }
+        }
+    }
+
+    /// Arms a track for recording or not: the engine listens to the interface's input 1, mono,
+    /// as the page's listenToInput (a frozen track records nothing, so it isn't armed: Live's).
+    fn arm(&mut self, lane: usize, on: bool) {
+        let frozen = self.mirror.tracks().get(lane).is_some_and(|r| r.frozen);
+        if on && frozen {
+            self.view.arrange.armed.remove(&lane);
+            self.status = "A frozen track records nothing: unfreeze it to arm it".into();
+            return;
+        }
+        let input = on.then_some(TrackInput {
+            channel: 0,
+            stereo: false,
+        });
+        self.bridge.arm(lane, input);
     }
 
     /// Moves the selection to the next shown track up or down.
@@ -362,6 +515,18 @@ impl Workspace {
         if let Some(l) = shown.get(next) {
             self.view.selected = *l;
             self.view.reveal_selected = true;
+        }
+    }
+
+    /// Whether the path prompt is up (desktop without a system dialog).
+    fn prompt_open(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.prompt.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
         }
     }
 
@@ -435,7 +600,7 @@ impl Workspace {
     /// (so a focused button doesn't also take Space).
     fn keys(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
-        let palette_open = self.palette.open;
+        let palette_open = self.palette.open || self.audio.open;
         let mut run = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
@@ -455,13 +620,15 @@ impl Workspace {
                 if (typing || palette_open) && c.id != "palette" {
                     return true;
                 }
-                run.push(c.id.clone());
+                run.push((c.id.clone(), *modifiers));
                 false
             });
         });
-        for id in run {
+        for (id, m) in run {
+            self.view.arrange.mods = m;
             self.run(&id);
         }
+        self.view.arrange.mods = Modifiers::NONE;
     }
 
     // ---- Drawing ----
@@ -469,7 +636,9 @@ impl Workspace {
     /// The whole window.
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.bridge.poll(ctx.input(|i| i.stable_dt) as f64);
+        self.bridge.poll();
+        let m = self.bridge.meters();
+        self.master.feed(m.master, ctx.input(|i| i.stable_dt));
         self.dropped(&ctx);
         self.keys(&ctx);
         egui::Panel::top("transport")
@@ -496,21 +665,49 @@ impl Workspace {
                             .color(t::MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(self.bridge.describe())
-                                .font(t::small())
-                                .color(t::QUIET),
-                        );
+                        let name = bridge::describe(self.bridge.as_ref());
+                        let b = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(&name).font(t::small()).color(t::QUIET),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Audio setup: the driver and buffer");
+                        b.widget_info(|| {
+                            let mut i = WidgetInfo::labeled(Role::Button, true, "Audio setup");
+                            i.current_text_value = Some(name.clone());
+                            i
+                        });
+                        if b.clicked() {
+                            self.run("audio-setup");
+                        }
                     });
                 });
             });
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(t::BG))
-            .show(ui, |ui| self.track_list(ui));
+            .show(ui, |ui| {
+                let tr = self.bridge.transport();
+                let enabled = !self.palette.open && !self.prompt_open();
+                let acts = arrange::show(
+                    ui,
+                    &mut self.view,
+                    &mut self.mirror,
+                    self.clip_painter.as_mut(),
+                    tr,
+                    enabled,
+                );
+                self.act(acts);
+                let seconds = self.playhead();
+                let lanes = self.view.arrange.lanes;
+                playhead(ui, lanes, self.view.arrange.screen_x(seconds), seconds);
+            });
         self.palette_ui(&ctx);
+        self.audio.ui(&ctx, self.bridge.as_mut(), self.web_audio);
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
-        if self.bridge.transport().playing {
+        if self.bridge.transport().playing || self.master.moving() {
             ctx.request_repaint();
         }
     }
@@ -576,8 +773,13 @@ impl Workspace {
                 }
             }
             ui.add_space(t::GAP);
-            readout(ui, "Position", &clock(tr.seconds), 110.0);
+            readout(ui, "Position", &clock(tr.position / RATE), 110.0);
             readout(ui, "Tempo", &format!("{:.2}", self.mirror.bpm()), 70.0);
+            if icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true).clicked() {
+                self.run("metronome");
+            }
+            ui.add_space(t::GAP);
+            meter::stereo_meter(ui, "Master level", &self.master, Vec2::new(72.0, 8.0));
             ui.add_space(t::GAP);
             let can_undo = self.song.can_undo();
             let can_redo = self.song.can_redo();
@@ -610,50 +812,6 @@ impl Workspace {
                 }
             });
         });
-    }
-
-    /// The tracks: one row each (a folded group's hidden), names and colours, groups indented.
-    fn track_list(&mut self, ui: &mut Ui) {
-        let h = self.view.track_h.max(t::TRACK_H_MIN);
-        let rows: Vec<TrackRow> = self
-            .mirror
-            .tracks()
-            .iter()
-            .filter(|r| !r.hidden)
-            .cloned()
-            .collect();
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt("tracks")
-            .auto_shrink([false, false]);
-        if self.view.reveal_selected {
-            self.view.reveal_selected = false;
-            if let Some(i) = rows.iter().position(|r| r.lane == self.view.selected) {
-                let top = i as f32 * h;
-                let seen = ui.available_height() - h;
-                if top < self.view.scroll_y {
-                    self.view.scroll_to = Some(top);
-                } else if top > self.view.scroll_y + seen {
-                    self.view.scroll_to = Some(top - seen);
-                }
-            }
-        }
-        if let Some(y) = self.view.scroll_to.take() {
-            area = area.vertical_scroll_offset(y.max(0.0));
-        }
-        let mut clicked = None;
-        let out = area.show_rows(ui, h, rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            for i in range {
-                let r = &rows[i];
-                if track_row(ui, r, h, r.lane == self.view.selected, i).clicked() {
-                    clicked = Some(r.lane);
-                }
-            }
-        });
-        self.view.scroll_y = out.state.clamped_offset().y;
-        if let Some(l) = clicked {
-            self.view.selected = l;
-        }
     }
 
     fn palette_ui(&mut self, ctx: &egui::Context) {
@@ -854,6 +1012,7 @@ pub fn clock(seconds: f64) -> String {
 /// The icons the transport draws (shapes, not glyphs: the same on every platform).
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Metronome,
     Home,
     Play,
     Stop,
@@ -916,6 +1075,19 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
     use egui::{pos2, Shape};
     let s = Stroke::new(1.6, fg);
     match icon {
+        Icon::Metronome => {
+            // A pyramid's outline and its pendulum.
+            p.add(Shape::closed_line(
+                vec![
+                    pos2(c.x - 2.5, c.y - 7.0),
+                    pos2(c.x + 2.5, c.y - 7.0),
+                    pos2(c.x + 6.0, c.y + 7.0),
+                    pos2(c.x - 6.0, c.y + 7.0),
+                ],
+                s,
+            ));
+            p.line_segment([pos2(c.x, c.y + 4.0), pos2(c.x + 5.0, c.y - 6.0)], s);
+        }
         Icon::Play => {
             p.add(Shape::convex_polygon(
                 vec![
@@ -978,6 +1150,27 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
     }
 }
 
+/// The playhead's node for AccessKit: a status named "Playhead", its value in seconds, where
+/// the arrangement draws it (`x`, at the arrangement's zoom and scroll; at the lanes' edge when
+/// it is off to one side).
+fn playhead(ui: &mut Ui, lanes: Rect, x: f32, seconds: f64) {
+    if !lanes.is_positive() {
+        return;
+    }
+    let x = x.clamp(lanes.min.x, lanes.max.x);
+    let rect = Rect::from_min_max(
+        egui::pos2(x - 1.0, lanes.min.y),
+        egui::pos2(x + 1.0, lanes.max.y),
+    );
+    let resp = ui.interact(rect, Id::unique("playhead"), Sense::hover());
+    resp.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::Status, true, "Playhead");
+        info.value = Some(seconds);
+        info.current_text_value = Some(clock(seconds));
+        info
+    });
+}
+
 /// A labelled readout (position, tempo): its name for AccessKit, its value in monospace.
 fn readout(ui: &mut Ui, name: &str, value: &str, width: f32) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
@@ -997,120 +1190,6 @@ fn readout(ui: &mut Ui, name: &str, value: &str, width: f32) {
             t::TEXT,
         );
     }
-}
-
-/// One track's row: its colour strip, its name (indented by its groups), a group's fold
-/// arrow, mute and solo when on; selected in the accent.
-fn track_row(ui: &mut Ui, r: &TrackRow, h: f32, selected: bool, i: usize) -> Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let mut label = r.name.clone();
-    if r.group {
-        label.push_str(if r.folded {
-            ", group, folded"
-        } else {
-            ", group"
-        });
-    }
-    if r.mute {
-        label.push_str(", muted");
-    }
-    if r.solo {
-        label.push_str(", soloed");
-    }
-    resp.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &label));
-    mark_selected(&resp, selected);
-    if !ui.is_rect_visible(rect) {
-        return resp;
-    }
-    let p = ui.painter();
-    let head = Rect::from_min_size(rect.min, Vec2::new(t::HEAD_W.min(w), h));
-    let lane = Rect::from_min_max(egui::pos2(head.max.x, rect.min.y), rect.max);
-    p.rect_filled(
-        lane,
-        CornerRadius::ZERO,
-        if i.is_multiple_of(2) {
-            t::BG
-        } else {
-            t::SUNKEN
-        },
-    );
-    p.rect_filled(
-        head,
-        CornerRadius::ZERO,
-        if selected { t::SELECTED } else { t::PANEL },
-    );
-    p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, t::LINE));
-    let indent = r.depth as f32 * t::INDENT;
-    p.rect_filled(
-        Rect::from_min_size(
-            egui::pos2(head.min.x + indent, head.min.y),
-            Vec2::new(t::STRIP_W, h - 1.0),
-        ),
-        CornerRadius::ZERO,
-        r.color,
-    );
-    if selected {
-        p.vline(
-            head.max.x - 1.0,
-            head.y_range(),
-            Stroke::new(2.0, t::ACCENT),
-        );
-    }
-    let top = head.min.y + 14.0f32.min(h / 2.0);
-    let mut x = head.min.x + indent + t::STRIP_W + 8.0;
-    if r.group {
-        let c = egui::pos2(x + 5.0, top);
-        let pts = if r.folded {
-            vec![
-                egui::pos2(c.x - 3.0, c.y - 5.0),
-                egui::pos2(c.x + 3.0, c.y),
-                egui::pos2(c.x - 3.0, c.y + 5.0),
-            ]
-        } else {
-            vec![
-                egui::pos2(c.x - 5.0, c.y - 3.0),
-                egui::pos2(c.x + 5.0, c.y - 3.0),
-                egui::pos2(c.x, c.y + 3.0),
-            ]
-        };
-        p.add(egui::Shape::convex_polygon(pts, t::MUTED, Stroke::NONE));
-        x += 14.0;
-    }
-    let name_rect = Rect::from_min_max(
-        egui::pos2(x, head.min.y),
-        egui::pos2(head.max.x - 48.0, head.max.y),
-    );
-    p.with_clip_rect(name_rect).text(
-        egui::pos2(x, top),
-        Align2::LEFT_CENTER,
-        &r.name,
-        t::body(),
-        if r.group {
-            t::TEXT
-        } else {
-            t::TEXT.gamma_multiply(0.92)
-        },
-    );
-    let mut chip_x = head.max.x - 8.0;
-    for (on, text, col) in [(r.solo, "S", t::SOLO), (r.mute, "M", t::MUTE)] {
-        if on {
-            let chip = Rect::from_min_max(
-                egui::pos2(chip_x - 18.0, top - 8.0),
-                egui::pos2(chip_x, top + 8.0),
-            );
-            p.rect_filled(chip, CornerRadius::same(t::RADIUS_CHIP), col);
-            p.text(
-                chip.center(),
-                Align2::CENTER_CENTER,
-                text,
-                t::small(),
-                t::ON_ACCENT,
-            );
-            chip_x -= 22.0;
-        }
-    }
-    resp
 }
 
 /// The desktop window: 1600 x 900 to start, DX12 on Windows (the standard setup; wgpu's
@@ -1208,7 +1287,7 @@ mod tests {
         assert!(!w.song().can_undo());
         w.run("redo");
         assert_eq!(w.tracks().len(), n + 1);
-        assert!(!w.run("zoom-in"));
+        assert!(!w.run("record"));
         assert!(w.status().contains("isn't in this build yet"));
     }
 }

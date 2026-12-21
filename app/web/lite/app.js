@@ -3191,6 +3191,23 @@ engine.start = async (...a) => { await startEngine(...a); await firstRun.applyOu
 add({ id: 'tour', name: 'Take the tour', run: () => firstRun.tour() });
 add({ id: 'whats-new', name: 'What’s new', run: () => firstRun.news() });
 add({ id: 'audio-setup', name: engine.native ? 'Audio and MIDI setup…' : 'Audio output and MIDI…', run: () => firstRun.open({ only: 'audio' }) });
+// Stop all sound (panic) and Restart audio: the ways back when the sound sticks, without
+// closing the app. The engine does the work (ripple-native: notes released, effects' tails
+// cleared; the device closed and opened again, the song carrying on).
+async function stopAllSound() {
+  if (ui.playing) await playStop(); // a recording ends as with Stop
+  const r = await engine.stopAllSound();
+  toast(engine.native ? `Stopped all sound${r?.renewed ? `: ${r.renewed} effect${r.renewed === 1 ? '' : 's'} cleared` : ''}` : 'Stopped all sound');
+}
+add({ id: 'stop-all-sound', name: 'Stop all sound (panic): stop, release every note, clear the effects’ tails', keys: ['Ctrl+.'], run: stopAllSound });
+add({
+  id: 'restart-audio', name: 'Restart audio: close the audio device and open it again (the song stays)', keys: ['Ctrl+Alt+Shift+R'], when: () => !!engine.native,
+  run: async () => {
+    toast('Restarting audio…');
+    const r = await engine.restartAudio();
+    toast(r?.error ? `Audio didn’t restart: ${r.error}` : `Audio restarted: ${r?.name || 'the device'} is open`);
+  },
+});
 // Report a problem (report.js): a zip of the logs, settings, plug-ins and song, saved here.
 const reporter = createReporter({ song, engine, midi, toast: (t) => toast(t) });
 add({ id: 'report-problem', name: 'Report a problem: save a zip of the logs, settings, plug-ins and song', run: () => reporter.run() });

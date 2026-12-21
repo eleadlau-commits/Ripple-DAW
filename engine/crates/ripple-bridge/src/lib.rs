@@ -30,8 +30,12 @@
 //! bridge.song_changed(&song, &change);
 //! ```
 
+pub mod devices;
+pub mod encode;
+pub mod instruments;
 pub mod media;
 pub mod msg;
+pub mod registry;
 pub mod status;
 pub mod sync;
 pub mod web;
@@ -46,7 +50,7 @@ pub use msg::EngineMsg;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::NativeBridge;
 pub use ripple_song::Song;
-pub use sync::{SongChange, SongSync};
+pub use sync::{SongChange, SongSync, StepKind};
 pub use web::{Port, WebBridge};
 
 /// Ripple's one sample rate.
@@ -97,8 +101,9 @@ pub enum LiveTarget {
     Crossfader,
     /// A VST3 plug-in's parameter (normalised 0..1), on the desktop.
     Plugin { lane: usize, slot: i32, id: u32 },
-    /// A device's parameter by its id and field (as automation keys name it). Not yet: device
-    /// chains aren't synced by the bridge (`live` answers false).
+    /// A device's parameter by its id and field (as automation keys name it): its owner's
+    /// chain sent with the parameter moved (a track's lane, a return's `RETURN_LANE + r`, the
+    /// master's `MASTER_TRACK`).
     Device {
         lane: usize,
         device: String,
@@ -171,6 +176,12 @@ pub struct Rendered {
 }
 
 impl Rendered {
+    /// As a file in an export format (WAV, FLAC, MP3: [`encode::Format`]), dithered where it
+    /// becomes integers.
+    pub fn encode(&self, format: encode::Format) -> Result<Vec<u8>, String> {
+        encode::encode(&self.audio, format, true)
+    }
+
     /// As a WAV file: 48 kHz, 32-bit float, stereo (the project's own format).
     pub fn wav(&self) -> Vec<u8> {
         let n = self.audio.frames();
@@ -247,6 +258,14 @@ pub trait EngineBridge {
     /// A note played now on a track's instrument (velocity 0..1; 0 lets it go): `audition`
     /// plays it armed or not.
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool);
+    /// Session view: plays row `scene` (the song's scenes top to bottom,
+    /// [`SongSync::scene_rows`]) of the track on `lane` from frame `at` (a quantised launch is
+    /// the caller's frame; the engine then runs its follow actions and Repeat itself).
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64);
+    /// Session view: the track on `lane` stops at frame `at`.
+    fn stop_slot(&mut self, lane: usize, at: u64);
+    /// Session view: every track back to the arrangement.
+    fn back_to_arrangement(&mut self);
 
     // ---- The audio interface ----
 
@@ -256,6 +275,18 @@ pub trait EngineBridge {
     fn audio_setup(&self) -> Option<AudioSetup>;
     /// Opens another driver or buffer size.
     fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String>;
+    /// Where the sound goes, in a sentence (the device, its driver, the outputs; that ASIO
+    /// doesn't play through the PC's speakers). None where the UI can't say.
+    fn audio_route(&self) -> Option<String> {
+        None
+    }
+    /// Closes the audio device and opens it again, the song carrying on (Restart audio).
+    fn restart_audio(&mut self) -> Result<(), String> {
+        Err("there is no audio device to restart here".into())
+    }
+    /// Stop all sound (panic): the transport stops, every note is released and the effects'
+    /// tails are cleared.
+    fn stop_all_sound(&mut self) {}
 
     // ---- Recording ----
 

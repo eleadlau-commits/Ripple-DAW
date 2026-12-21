@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firstRunWanted, quietStart, parseChangelog, unseen, TOUR, KEYS } from './firstrun.js';
+import { firstRunWanted, quietStart, parseChangelog, unseen, TOUR, KEYS, deviceOptions } from './firstrun.js';
 import { TEMPLATES, buildTemplate, templateOf } from './templates/index.js';
 import { fill, chord } from './templates/notes.js';
 import { emptyViews, WORDS } from './empty.js';
@@ -126,4 +126,16 @@ test('desktop-only devices: greyed in the browser with a reason, never on the de
   for (const k of Object.keys(DESKTOP_ONLY)) assert.ok(L.DEVICE_KINDS[k], `${k} is a device`);
   // Every instrument that says it plays only on the desktop gets a reason.
   for (const [k, i] of Object.entries(L.INSTRUMENTS)) if (i.desktop) assert.ok(desktopReason(k, false), k);
+});
+
+test('the desktop app\'s audio devices for the picker', () => {
+  // The app's list, with labels and drivers (ripple-native audio_devices.rs listed_json).
+  const list = [{ key: 'Focusrite USB ASIO', label: 'Focusrite USB ASIO (ASIO)', driver: 'asio' }, { key: 'WASAPI: Speakers', label: 'Speakers (Windows audio)', driver: 'wasapi' }];
+  assert.deepEqual(deviceOptions({ devices: list.map((d) => d.key), deviceList: list }), list);
+  // An older app: keys only; WASAPI's named by their prefix.
+  assert.deepEqual(deviceOptions({ devices: ['ASIO4ALL v2', 'WASAPI: Speakers'] }), [
+    { key: 'ASIO4ALL v2', label: 'ASIO4ALL v2', driver: 'asio' },
+    { key: 'WASAPI: Speakers', label: 'Speakers (Windows audio)', driver: 'wasapi' },
+  ]);
+  assert.deepEqual(deviceOptions({}), []);
 });

@@ -17,8 +17,14 @@ crate-type = ["cdylib", "rlib"]
 name = "ripple-workspace-native"
 path = "src/main.rs"
 
+[features]
+# The standard setup on Windows: the audio interface through ASIO (ripple-native's `asio`; needs
+# the ASIO SDK, CPAL_ASIO_DIR, as ripple-desktop's build). Without it: the system's default host.
+asio = ["ripple-native/asio"]
+
 [dependencies]
 ripple-song = { path = "../ripple-song" }
+ripple-bridge = { path = "../ripple-bridge" }
 egui = "0.38"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "clipboard", "x11", "wayland", "web_screen_reader"] }
 
@@ -28,13 +34,21 @@ windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
+ripple-native = { path = "../ripple-native" }
+
+# Off Windows there may be no audio interface (CI, a headless box): the simulated one plays then.
+[target.'cfg(all(not(windows), not(target_arch = "wasm32")))'.dependencies]
+ripple-bridge = { path = "../ripple-bridge", features = ["sim"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement"] }
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement", "EventTarget", "Event", "AudioContext", "AudioContextOptions", "AudioContextState", "BaseAudioContext", "AudioDestinationNode", "AudioNode", "AudioWorklet", "Worklet", "AudioWorkletNode", "AudioWorkletNodeOptions", "MessagePort", "Response", "console"] }
 
 [dev-dependencies]
+ripple-bridge = { path = "../ripple-bridge", features = ["sim"] }
+ripple-engine = { path = "../ripple-engine" }
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
 
 [profile.release]

@@ -115,3 +115,173 @@ fn the_demo_renders() {
         "the render is what plays live: {a} and {b}"
     );
 }
+
+#[test]
+fn a_device_moved_live_is_heard_and_let_go_of() {
+    use ripple_bridge::LiveTarget;
+    let mut song = demo();
+    ripple_bridge::registry::install();
+    // A gain stage on the master: Utility.
+    let cmd = ripple_song::json::parse(r#"{"cmd":"insertDevice","lane":65535,"kind":"utility"}"#);
+    song.apply(&cmd.unwrap()).unwrap();
+    let on = r#"{"cmd":"setDevice","lane":65535,"id":"utility","changes":{"on":true}}"#;
+    song.apply(&ripple_song::json::parse(on).unwrap()).unwrap();
+    let mut b = manual();
+    b.open_song(&song);
+    let quiet = LiveTarget::Device {
+        lane: ripple_bridge::sync::MASTER_TRACK,
+        device: "utility".into(),
+        field: "gain".into(),
+    };
+    let a = play_from_start(&mut b, 48_000 * 3);
+    assert!(
+        b.live(&quiet, -60.0),
+        "the device's chain went with it moved"
+    );
+    let muted = play_from_start(&mut b, 48_000 * 3);
+    assert!(
+        rms(&muted.left) < rms(&a.left),
+        "the song is heard no more: {} {}",
+        rms(&muted.left),
+        rms(&a.left)
+    );
+    assert!(!b.live(
+        &LiveTarget::Device {
+            lane: 2,
+            device: "nothing".into(),
+            field: "gain".into()
+        },
+        1.0
+    ));
+    // Let go of: the song's own setting again, as a fresh open has it.
+    b.end_live(&song, &quiet);
+    let mut fresh = manual();
+    fresh.open_song(&song);
+    assert_eq!(b.sync_state().memory(), fresh.sync_state().memory());
+    let again = play_from_start(&mut b, 48_000 * 3);
+    assert_eq!(
+        first_difference(&again, &play_from_start(&mut fresh, 48_000 * 3)),
+        None
+    );
+}
+
+/// The FLAC port writes what the page's encoder (flac.js) writes for the same samples: the
+/// demo rendered, rounded without dither to 16 and 24 bits (node runs flac.js; skipped
+/// without node).
+#[test]
+fn flac_is_the_pages() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("no node: skipped");
+        return;
+    }
+    let song = demo();
+    let mut b = manual();
+    b.open_song(&song);
+    let r = b
+        .render(
+            &song,
+            &RenderRequest {
+                start: 0,
+                frames: 48_000 * 3 + 1234,
+            },
+        )
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("ripple-flac-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for bits in [16, 24] {
+        let mut d = ripple_bridge::encode::Dither::new(false);
+        let l = ripple_bridge::encode::quantise(&r.audio.left, bits, &mut d);
+        let rr = ripple_bridge::encode::quantise(&r.audio.right, bits, &mut d);
+        let mut raw = (l.len() as u32).to_le_bytes().to_vec();
+        for x in l.iter().chain(&rr) {
+            raw.extend_from_slice(&x.to_le_bytes());
+        }
+        let (inp, out) = (dir.join("in.bin"), dir.join("out.flac"));
+        std::fs::write(&inp, raw).unwrap();
+        let ok = std::process::Command::new("node")
+            .arg(format!("{root}/scripts/flac-of.mjs"))
+            .args([&inp, &out])
+            .arg(bits.to_string())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let page = std::fs::read(&out).unwrap();
+        let ours = ripple_bridge::encode::flac(&l, &rr, bits);
+        assert_eq!(ours.len(), page.len(), "{bits} bit");
+        assert!(ours == page, "{bits} bit: the same bytes");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Session view: a MIDI slot synced into the engine's table, launched on the first beat,
+/// plays its notes as the same notes in an arrangement clip do.
+#[test]
+fn a_launched_slot_plays_as_its_notes_in_the_arrangement() {
+    use ripple_song::json::parse;
+    let notes =
+        r#"[{"p":60,"t":0,"d":1,"v":100},{"p":64,"t":1,"d":1,"v":90},{"p":67,"t":2,"d":2,"v":80}]"#;
+    // A MIDI track of its own (lane 0, moved down), in the session and in the arrangement.
+    let base = || {
+        let mut s = demo();
+        let cmd = parse(r#"{"cmd":"insertTrack","lane":0,"midi":true}"#).unwrap();
+        s.apply(&cmd).unwrap();
+        for id in ["i-m-kick", "i-m-bass", "i-m-pad", "i-m-idea"] {
+            let _ = s.apply(&parse(&format!(r#"{{"cmd":"removeClip","id":"{id}"}}"#)).unwrap());
+        }
+        s
+    };
+    let mut slot = base();
+    let cmd = format!(
+        r#"{{"cmd":"setSlot","lane":0,"scene":"scene-1","slot":{{"kind":"midi","notes":{notes},"loop":4}}}}"#
+    );
+    slot.apply(&parse(&cmd).unwrap()).unwrap();
+    assert_eq!(ripple_bridge::SongSync::scene_rows(&slot)[0], "scene-1");
+    let mut b = manual();
+    b.open_song(&slot);
+    assert!(b.skipped().is_empty(), "{:?}", b.skipped());
+    b.process(256);
+    b.locate(0);
+    b.launch_slot(0, 0, 0);
+    b.play();
+    let launched = b.process(48_000 * 2);
+    assert!(rms(&launched.left) > 1e-3, "the slot is heard");
+
+    let mut arr = base();
+    let cmd = format!(r#"{{"cmd":"addMidiClip","lane":0,"at":0,"len":2,"notes":{notes}}}"#);
+    arr.apply(&parse(&cmd).unwrap()).unwrap();
+    let mut a = manual();
+    a.open_song(&arr);
+    a.process(256);
+    a.locate(0);
+    a.play();
+    let played = a.process(48_000 * 2);
+    assert!(rms(&played.left) > 1e-3);
+    assert_eq!(first_difference(&launched, &played), None);
+}
+
+#[test]
+fn stop_all_sound_stops_and_silences() {
+    let song = demo();
+    let mut b = manual();
+    b.open_song(&song);
+    b.play();
+    let out = b.process(48_000 * 5);
+    assert!(rms(&out.left[48_000 * 4..]) > 0.01, "it plays");
+    b.stop_all_sound();
+    let after = b.process(48_000);
+    assert!(!b.transport().playing, "the transport stopped");
+    // Notes released and the effects made afresh: past the instruments' short release,
+    // nothing rings on.
+    let tail = rms(&after.left[24_000..]);
+    assert!(tail < 1e-4, "still sounding after stop all sound: {tail}");
+    // The song plays again afterwards.
+    b.locate(0);
+    b.play();
+    let again = b.process(48_000 * 5);
+    assert!(rms(&again.left[48_000 * 4..]) > 0.01, "it plays again");
+}

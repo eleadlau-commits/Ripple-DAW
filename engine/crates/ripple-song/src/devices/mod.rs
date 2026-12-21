@@ -26,6 +26,7 @@ pub mod simple;
 
 pub use cmd::{exec, is_command};
 pub use inst::{query, set_instrument};
+pub use owner::{song_owners, Owner, SongOwners, Who};
 pub use schema::{registry, set_registry, Registry, Schema};
 
 /// The engine's numbers (core/lite.js; ripple_engine::chain and racks).

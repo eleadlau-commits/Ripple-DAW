@@ -122,6 +122,12 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
           node --test app/web/lite/*.test.mjs
+      - name: ripple-bridge against the page (its device registry up to date; the demo, templates and oracle songs bit for bit)
+        run: |
+          sudo apt-get install -y -qq libasound2-dev >/dev/null
+          node scripts/bridge-registry.mjs --check
+          node scripts/bridge-oracle.mjs "$RUNNER_TEMP/bridge-oracle"
+          cd engine && BRIDGE_ORACLE="$RUNNER_TEMP/bridge-oracle" cargo test --release -p ripple-bridge --test oracle -- --nocapture
       - name: Browser check (headless Chromium)
         run: |
           npm install --no-save --no-package-lock playwright@1
@@ -156,8 +162,8 @@ jobs:
         working-directory: engine/crates/ripple-ui
     steps:
       - uses: actions/checkout@v4
-      - name: Software Vulkan (llvmpipe) for the frame-time bench and screenshots
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Software Vulkan (llvmpipe) for the frame-time bench and screenshots; ALSA headers (the engine bridge's audio host)
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -171,7 +177,7 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --target wasm32-unknown-unknown --lib --bins -- -D warnings
-      - name: Tests (egui_kittest on the AccessKit tree, the mirror, the commands)
+      - name: Tests (egui_kittest on the AccessKit tree, the mirror, the commands; the demo played on the simulated interface)
         run: cargo test
       - name: Frame-time gate (500 tracks, release, llvmpipe)
         run: |
@@ -180,11 +186,18 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-linux.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Clip painting gate (500 tracks x 24 clips, release)
+        run: cargo test --release --test clips -- --nocapture
       - name: Screenshots
-        run: cargo run --example screenshot -- shots
-      - name: Browser build (wasm32, wasm-bindgen)
+        run: |
+          cargo run --example screenshot -- shots
+          cargo run --example clip_shots -- shots
+      - name: Browser build (wasm32, wasm-bindgen) and the engine it plays through (ripple_wasm.wasm)
         working-directory: .
-        run: scripts/build-native-web.sh
+        run: |
+          scripts/build-native-web.sh
+          (cd engine && cargo build --release -p ripple-wasm --target wasm32-unknown-unknown)
+          cp engine/target/wasm32-unknown-unknown/release/ripple_wasm.wasm app/web/ripple_wasm.wasm
       - name: Browser check (headless Chromium)
         working-directory: .
         run: |
@@ -199,17 +212,20 @@ jobs:
           path: |
             engine/crates/ripple-ui/bench-linux.json
             engine/crates/ripple-ui/shots/
+            engine/crates/ripple-ui/tests/snapshots/
       - uses: actions/upload-artifact@v4
         with:
           name: ripple-workspace-native-web
           path: app/web/native/
 
   native-ui-windows:
-    name: Native UI (Windows, DX12)
+    name: Native UI (Windows, DX12, ASIO)
     runs-on: windows-latest
     defaults:
       run:
         working-directory: engine/crates/ripple-ui
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -218,8 +234,24 @@ jobs:
           workspaces: engine/crates/ripple-ui -> ../../target
       - name: Tests
         run: cargo test
-      - name: Build ripple-workspace-native.exe (release)
-        run: cargo build --release --bin ripple-workspace-native
+      - name: Fetch the ASIO SDK (as the Windows host job)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'asiosdk'
+          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $header = Get-ChildItem -Path $dir -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $header) { Get-ChildItem -Path $dir -Recurse | Select-Object -First 50 FullName; throw 'common/asio.h not found in the ASIO SDK' }
+          $root = $header.Directory.Parent.FullName
+          "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # The current SDK's host/asiodrivers.h includes "host/pc/asiolist.h" (from the SDK's
+          # root), which asio-sys 0.4 doesn't put on the include path.
+          "CXXFLAGS=/I$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # The same for its bindings (shell-split: forward slashes); and the runner's LLVM is older than its MSVC STL expects.
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$($root -replace '\\','/') -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build ripple-workspace-native.exe (release, ASIO)
+        run: cargo build --release --bin ripple-workspace-native --features asio
       - name: Frame-time bench, offscreen on DX12 (WARP on the runner; a report, not a gate)
         shell: bash
         run: |
@@ -357,6 +389,13 @@ jobs:
           $root = $header.Directory.Parent.FullName
           Write-Host "ASIO SDK at $root"
           "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # The SDK's newer headers include "host/pc/asiolist.h" from its root, which asio-sys
+          # doesn't put on the include path: add it for its C++ helpers and its bindings
+          # (bindgen splits its arguments like a shell, so forward slashes). The runner's Visual
+          # Studio STL also refuses the LLVM bindgen runs on unless told not to check its version.
+          $fwd = $root.Replace('\', '/')
+          "CXXFLAGS=/I$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$fwd -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-host and the desktop app with ASIO
         run: cargo build --release -p ripple-host -p ripple-desktop --features ripple-host/asio,ripple-desktop/asio
       - name: Ripple Stems' offline pass and ONNX Runtime beside the app (Separate to Stems)

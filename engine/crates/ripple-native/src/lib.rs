@@ -9,6 +9,7 @@
 
 pub mod ara;
 pub mod audio;
+pub mod audio_devices;
 pub mod clock;
 pub mod devices;
 pub mod export;
@@ -772,6 +773,9 @@ pub enum Msg {
     Clear,
     Play,
     Stop,
+    /// Stop all sound: the transport stops, every note is released, and every audio
+    /// effect starts afresh, so delays and reverbs ring no more ([`Backend::stop_all_sound`]).
+    Panic,
     Seek {
         frame: f64,
         #[serde(default)]
@@ -1501,6 +1505,22 @@ impl Backend {
         let _ = self.ctl.send(c);
     }
 
+    /// Stop all sound (the page's and the native UI's panic): stops the transport, releases
+    /// every held note (a seek to where it stands: instruments, MIDI effects and plug-ins let
+    /// go, the sustain pedal comes up) and makes every audio effect afresh, so delays, reverbs
+    /// and filters hold nothing. Returns how many effects were renewed.
+    pub fn stop_all_sound(&mut self) -> usize {
+        self.send(Command::Stop);
+        let at = self.ctl.status().position();
+        self.send(Command::Seek(at));
+        let mut out = Vec::new();
+        let n = self.devices.renew_effects(&self.ctl, |c| out.push(c));
+        for c in out {
+            self.send(c);
+        }
+        n
+    }
+
     /// Audio for clips; returns the id clips use.
     pub fn add_sample(&mut self, left: Vec<f32>, right: Vec<f32>) -> u32 {
         let id = self.next_sample;
@@ -1668,6 +1688,10 @@ impl Backend {
             Msg::Clear => self.send(Command::RemoveAllClips),
             Msg::Play => self.send(Command::Play),
             Msg::Stop => self.send(Command::Stop),
+            Msg::Panic => {
+                let renewed = self.stop_all_sound();
+                return Some(json!({ "type": "panic", "renewed": renewed }));
+            }
             Msg::Seek { frame, seq } => {
                 self.send(Command::Seek(frames(frame)));
                 // The status says this seq only once the engine has moved (gaps-found 6).

@@ -293,7 +293,11 @@ impl EngineBridge for NativeBridge {
     fn live(&mut self, target: &LiveTarget, value: f64) -> bool {
         let m = match target {
             LiveTarget::Send { lane, send } => self.sync.live_send(*lane, *send, value as f32),
-            LiveTarget::Device { .. } => None,
+            LiveTarget::Device {
+                lane,
+                device,
+                field,
+            } => self.sync.live_device(*lane, device, field, value),
             t => live_message(t, value),
         };
         let Some(m) = m else { return false };
@@ -304,6 +308,15 @@ impl EngineBridge for NativeBridge {
     fn end_live(&mut self, song: &Song, target: &LiveTarget) {
         self.sync.forget_live(target);
         self.run(|s, h| s.sync_all(song, h));
+    }
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64) {
+        self.send(SongSync::launch_slot(lane, scene, at, None));
+    }
+    fn stop_slot(&mut self, lane: usize, at: u64) {
+        self.send(SongSync::stop_slot(lane, at));
+    }
+    fn back_to_arrangement(&mut self) {
+        self.send(SongSync::back_to_arrangement());
     }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
         self.send(if audition {
@@ -341,6 +354,21 @@ impl EngineBridge for NativeBridge {
             outputs: sh.out_channels.load(Ordering::Relaxed),
             late: sh.late.load(Ordering::Relaxed),
         })
+    }
+    fn audio_route(&self) -> Option<String> {
+        match &self.output {
+            Output::Device(a) => Some(a.route()),
+            _ => None,
+        }
+    }
+    fn restart_audio(&mut self) -> Result<(), String> {
+        match &mut self.output {
+            Output::Device(a) => a.restart(),
+            _ => Err("no audio interface is open (a manual or simulated engine)".into()),
+        }
+    }
+    fn stop_all_sound(&mut self) {
+        self.backend.stop_all_sound();
     }
     fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String> {
         let Output::Device(a) = &mut self.output else {
