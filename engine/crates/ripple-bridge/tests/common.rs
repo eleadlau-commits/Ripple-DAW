@@ -92,12 +92,12 @@ pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
     let pick = |rng: &mut Rng, l: &[String]| l.get(rng.below(l.len() as u64) as usize).cloned();
     let media = ["m-kick", "m-bass", "m-pad", "m-idea"][rng.below(4) as usize];
     let r = rng.unit();
-    let k = rng.below(48);
-    if k >= 44 {
-        return session_edit(song, rng, k - 44, lane, r);
+    let k = rng.below(50);
+    if k >= 46 {
+        return session_edit(song, rng, k - 46, lane, r);
     }
-    if k >= 30 {
-        return device_edit(song, rng, k - 30, lane, r);
+    if k >= 32 {
+        return device_edit(song, rng, k - 32, lane, r);
     }
     let cmd = match k {
         0 => format!(
@@ -232,6 +232,27 @@ pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
             }
             return SongChange::ops(song.take_log());
         }
+        // A recording warped (Seg. BPM, transposed) or not, and a warp marker. Only the modes
+        // whose sound doesn't depend on the clip's number: Complex, Complex Pro and Texture move
+        // their hop grid by it (stretch.rs stagger), and an edited song numbers its clips by
+        // its history, a fresh one in order (the oracle plays those modes against the page).
+        30 => match pick(rng, &audio) {
+            Some(id) => format!(
+                r#"{{"cmd":"setWarp","id":"{id}","changes":{{"on":{},"mode":"{}","bpm":{},"transpose":{}}}}}"#,
+                r < 0.8,
+                ["beats", "tones", "repitch"][rng.below(3) as usize],
+                90 + rng.below(60),
+                rng.below(7) as i64 - 3
+            ),
+            None => return SongChange::default(),
+        },
+        31 => match pick(rng, &audio) {
+            Some(id) => format!(
+                r#"{{"cmd":"addWarpMarker","id":"{id}","s":{:.3}}}"#,
+                0.2 + r
+            ),
+            None => return SongChange::default(),
+        },
         _ => format!(
             r#"{{"cmd":"setTrackDelay","lane":{lane},"ms":{:.1}}}"#,
             r * 20.0 - 10.0

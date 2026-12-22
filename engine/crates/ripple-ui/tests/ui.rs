@@ -11,6 +11,9 @@ use ripple_ui::{tokens, Workspace};
 fn harness(ws: Workspace) -> Harness<'static, Workspace> {
     let mut h = Harness::builder()
         .with_size(egui::vec2(1400.0, 1090.0))
+        // The clips' overviews are made on worker threads, each asking for a repaint when it
+        // is done: on a slow runner the last can land after the first few frames.
+        .with_max_steps(32)
         .with_context_setup(tokens::apply)
         .build_ui_state(|ui, ws: &mut Workspace| ws.ui(ui), ws);
     h.run();

@@ -180,8 +180,15 @@ Ported from the page (`sync.rs`, `devices.rs`, `instruments.rs` name each functi
   from a WAV), Drift, FM, and every registered instrument (Analog, Electric, Mallet, Tension,
   Collision, Bass, Poli, Meld, Granulator, Looplet...) on its lane, an Instrument Rack's and a
   Drum Rack's chains on their chain lanes.
-- Audio clips (unwarped): place, trims, gain, fades, crossfades with equal-power fades
-  (`crossfaded`), clip gain and pan envelopes; changed clips sent, moved ones moved, others left.
+- Audio clips: place, trims, gain, fades, crossfades with equal-power fades (`crossfaded`),
+  clip gain and pan envelopes (through the clip's warp, `clipEnvelopeFrames`); changed clips
+  sent, moved ones moved, others left.
+- Warped clips (`warpOf`, `placeClips`' live path): every mode (Beats, Tones, Complex, Re-Pitch,
+  Complex Pro, Texture) warped by the engine as it plays, from the recording, placed by beats:
+  Seg. BPM, warp markers, transposition, Beats' envelope, Complex Pro's formants, Texture's
+  grain and flux; the recording's hits (`warpMarks`: the engine's own transient detector, found
+  once per recording) and a groove's moved transients (`playedPoints`, ripple-song's groove
+  arithmetic). Sent again only when its warp changes (`sameWarp`), not for a tempo change.
 - MIDI clips: notes (chance and velocity range packed in the pitch, `notePitchCode`), steady or
   mapped tempo (`midiView`), controller lanes (`controlSteps`), grooves (`playedNotes`, through
   ripple-song's groove arithmetic).
@@ -200,8 +207,9 @@ Ported from the page (`sync.rs`, `devices.rs`, `instruments.rs` name each functi
   only those clips (and their track's, where crossfades join them or joined them: `syncClips`);
   anything else compares everything, which costs only what changed to send.
 
-Not yet (listed by `skipped()` when a song has them, so a UI can say so): warped clips (realtime
-warp modes) and frozen tracks; clip envelopes of MIDI clips on mixer and device parameters and
+Not yet (listed by `skipped()` when a song has them, so a UI can say so): frozen tracks (they
+need lite.js frozenLanesOf, frozenTrack, frozenAway and frozenClipOf in ripple-song first);
+clip envelopes of MIDI clips on mixer and device parameters and
 unlinked clip envelopes; per-note expression (MPE); ARA; Pd patches (Pd devices and the Pd
 instrument); a plug-in as a rack chain's instrument; the CV devices, External Audio Effect and
 Instrument, MIDI Monitor; Hybrid Reverb impulse responses; slots with clip envelopes, an audio
@@ -229,11 +237,17 @@ renders through the page's export worker.
   noise, MIDI Random), Gate (a new one opens from where one that heard silence holds shut),
   tempo-synced delays (their time glides to a new tempo as they play) and Dry/Wet changes (the
   ramp runs when sound first reaches the device) sound different in an engine that ran longer,
-  as two page engines do.
+  as two page engines do. Clips are warped at random in Beats, Tones and Re-Pitch (with warp
+  markers): Complex, Complex Pro and Texture move their hop grid by the clip's number
+  (`stretch.rs` `stagger`), which an edited song gives by its history and a fresh one in order,
+  so those are compared by the oracle (and `warped_clips_play_warped_and_follow_the_tempo_in_beats`
+  checks every mode's message, that a tempo change sends nothing and a warp marker sends it again).
 - `oracle.rs`: the page itself as the oracle. `scripts/bridge-oracle.mjs` runs today's page
   (`song.js` on the desktop's message list) in node for the demo, the templates and the songs
   `scripts/bridge-songs.mjs` makes (every instrument, effects on tracks, returns and the master,
-  racks with chains, macros and LFOs, MIDI effects, grooves), and records what it sends a fresh
+  racks with chains, macros and LFOs, MIDI effects, grooves, and the demo's recordings warped
+  in every mode with Seg. BPM, transposition, warp markers, clip envelopes, a groove and a
+  tempo change), and records what it sends a fresh
   engine; the test plays those messages on one native engine and the bridge's sync on another,
   bit for bit the same (`BRIDGE_ORACLE=<dir>`; without it the test runs the script itself
   when the wasm is built, else skips).

@@ -231,3 +231,92 @@ fn media_no_longer_played_is_let_go_of() {
     assert_eq!(rec.samples, added + 1);
     assert!(rec.sent.iter().any(|m| matches!(m, Clip { .. })));
 }
+
+/// A warped clip (every mode, Seg. BPM, transposition, warp markers) goes to the engine with
+/// its warp (song.js warpOf), warped there as it plays: sent again when its warp or place
+/// changes, not when only the tempo does (it is placed by beats).
+#[test]
+fn warped_clips_play_warped_and_follow_the_tempo_in_beats() {
+    use ripple_bridge::EngineMsg::*;
+    let apply = |song: &mut ripple_song::Song, cmd: &str| {
+        let answer = song.apply(&ripple_song::json::parse(cmd).unwrap()).unwrap();
+        let mut change = ripple_bridge::SongChange::ops(song.take_log());
+        change.note_answer(&answer);
+        change
+    };
+    let warps = |rec: &Recorder| -> Vec<ripple_bridge::msg::ClipWarp> {
+        rec.sent
+            .iter()
+            .filter_map(|m| match m {
+                Clip { warp: Some(w), .. } => Some(w.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    for (mode, code) in [
+        ("beats", 0),
+        ("tones", 1),
+        ("complex", 2),
+        ("repitch", 3),
+        ("complexpro", 6),
+        ("texture", 7),
+    ] {
+        let mut song = demo();
+        let mut sync = ripple_bridge::SongSync::new();
+        let mut rec = Recorder::default();
+        sync.open(&song, &mut rec);
+        rec.sent.clear();
+        let ch = apply(
+            &mut song,
+            &format!(
+                r#"{{"cmd":"setWarp","id":"i-m-kick","changes":{{"on":true,"mode":"{mode}","bpm":100,"transpose":3}}}}"#
+            ),
+        );
+        sync.sync(&song, &ch, &mut rec);
+        assert!(sync.skipped.is_empty(), "{mode}: {:?}", sync.skipped);
+        let w = warps(&rec);
+        assert_eq!(w.len(), 1, "{mode}: the clip sent warped");
+        assert_eq!(w[0].mode, code);
+        assert!(w[0].points.len() >= 2 && w[0].to > w[0].from);
+        let spectral = !matches!(mode, "tones" | "repitch");
+        assert_eq!(w[0].sound.is_some(), spectral, "{mode}");
+        if let Some(s) = &w[0].sound {
+            assert_eq!(s.transpose, 3.0, "{mode}: transposed");
+            if mode != "texture" {
+                assert!(!s.marks.is_empty(), "{mode}: cut at the recording's hits");
+            }
+        }
+        // A tempo change moves nothing in beats: nothing sent again.
+        rec.sent.clear();
+        let ch = apply(&mut song, r#"{"cmd":"setTempo","changes":{"bpm":97}}"#);
+        sync.sync(&song, &ch, &mut rec);
+        assert!(warps(&rec).is_empty(), "{mode}: {:?}", rec.sent);
+        // A warp marker changes how it plays: sent again, with the marker.
+        let ch = apply(
+            &mut song,
+            r#"{"cmd":"addWarpMarker","id":"i-m-kick","s":0.25,"b":0.6}"#,
+        );
+        sync.sync(&song, &ch, &mut rec);
+        let w2 = warps(&rec);
+        assert_eq!(w2.len(), 1, "{mode}: sent again");
+        assert!(
+            w2[0].points.len() > w[0].points.len(),
+            "{mode}: {:?}",
+            w2[0].points
+        );
+        let mut fresh = ripple_bridge::SongSync::new();
+        fresh.open(&song, &mut Recorder::default());
+        assert_eq!(sync.memory(), fresh.memory());
+        // Warp off: plain again.
+        rec.sent.clear();
+        let ch = apply(
+            &mut song,
+            r#"{"cmd":"setWarp","id":"i-m-kick","changes":{"on":false}}"#,
+        );
+        sync.sync(&song, &ch, &mut rec);
+        assert!(rec
+            .sent
+            .iter()
+            .any(|m| matches!(m, Clip { warp: None, .. })));
+    }
+}
