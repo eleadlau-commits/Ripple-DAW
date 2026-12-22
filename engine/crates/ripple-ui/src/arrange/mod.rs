@@ -72,6 +72,8 @@ pub enum Action {
     Listen(usize),
     /// Run a command of the list by id (a menu's item, the loop popover's toggles).
     Run(String),
+    /// Open a clip's editor (a double-click on the clip: its id).
+    OpenClip(String),
 }
 
 /// The commands the arrangement runs (the Workspace's list adds them to its usable ones).

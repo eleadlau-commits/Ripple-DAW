@@ -16,6 +16,7 @@ use crate::bridge::{self, Bridge, NullBridge, SongChange, RATE};
 use crate::clips;
 use crate::commands::{Commands, Place};
 use crate::devices::{self, Panel};
+use crate::editors::midi::{self as roll, Roll};
 use crate::meter::{self, Stereo};
 use crate::mirror::{Mirror, TrackRow};
 use crate::open;
@@ -132,6 +133,8 @@ pub struct Workspace {
     /// What this computer remembers (the panel's height...): in memory until
     /// [`Workspace::use_saved_prefs`].
     pub prefs: Prefs,
+    /// The MIDI clip editor (the piano roll): in the bottom panel while a clip is open.
+    pub roll: Roll,
 }
 
 impl Workspace {
@@ -160,6 +163,7 @@ impl Workspace {
             inputs_seen: None,
             devices: Panel::default(),
             prefs: Prefs::memory(),
+            roll: Roll::default(),
         };
         // ripple-song asks the device registry when it reads returns and devices.
         ripple_bridge::registry::install();
@@ -215,6 +219,7 @@ impl Workspace {
         self.master = Stereo::default();
         self.view = View::default();
         self.devices.forget();
+        self.roll.close();
         self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.status = format!("Opened {}", self.mirror.title());
         self.note_skipped();
@@ -279,7 +284,10 @@ impl Workspace {
             // file handling (N5).
             return false;
         }
-        USABLE.contains(&id) || arrange::USABLE.contains(&id) || devices::USABLE.contains(&id)
+        USABLE.contains(&id)
+            || arrange::USABLE.contains(&id)
+            || devices::USABLE.contains(&id)
+            || roll::USABLE.contains(&id)
     }
 
     /// The places whose keys work now (only the arrangement's, until the editors come).
@@ -333,6 +341,10 @@ impl Workspace {
                 self.status = format!("{} isn't in this build yet", c.name);
             }
             return false;
+        }
+        if let Some(acts) = roll::run(id, &mut self.roll, &mut self.view, &mut self.mirror) {
+            self.act(acts);
+            return true;
         }
         if let Some(acts) = devices::run(id, &mut self.devices) {
             self.act(acts);
@@ -524,7 +536,15 @@ impl Workspace {
                 Action::Run(id) => {
                     self.run(&id);
                 }
+                Action::OpenClip(id) => self.open_clip(&id),
             }
+        }
+    }
+
+    /// Opens a clip's editor in the bottom panel (a MIDI clip: the piano roll).
+    pub fn open_clip(&mut self, id: &str) {
+        if self.roll.open(id, &mut self.mirror) {
+            self.view.arrange.sel.clips = [id.to_string()].into();
         }
     }
 
@@ -801,6 +821,11 @@ impl Workspace {
         let typing = (ctx.egui_wants_keyboard_input() && !knob_keys) || self.devices.typing();
         let palette_open = self.palette.open || self.audio.open;
         let picked = self.devices.picked.is_some();
+        let roll_keys = self.roll.has_keys();
+        // Shift+Tab also moves egui's focus (to whatever is focusable): only a text field
+        // focused keeps it from switching the panel.
+        let text_field = ctx.text_edit_focused();
+
         let mut run = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
@@ -827,19 +852,37 @@ impl Workspace {
                             .for_key(*key, *modifiers, |p| p == Place::Device)
                     })
                     .flatten();
+                // The piano roll's keys stay in the roll while it has the keyboard.
+                let device = roll_keys
+                    .then(|| {
+                        self.commands
+                            .for_key(*key, *modifiers, |p| p == Place::PianoRoll)
+                    })
+                    .flatten()
+                    .or(device);
                 let Some(c) =
                     device.or_else(|| self.commands.for_key(*key, *modifiers, Workspace::active))
                 else {
                     return true;
                 };
                 // While typing (the palette's field, a path) only the palette's own keys work.
-                if (typing || palette_open) && c.id != "palette" {
+                let tab = c.id == "devices" && !text_field && !palette_open;
+                if (typing || palette_open) && c.id != "palette" && !tab {
                     return true;
                 }
                 run.push((c.id.clone(), *modifiers));
                 false
             });
         });
+        // Shift+Tab is a command (the devices or the clip's editor), not egui's focus move:
+        // whatever that focused lets go, or the keys after it would be taken for typing.
+        if run.iter().any(|(id, _)| id == "devices") {
+            ctx.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+        }
         for (id, m) in run {
             self.view.arrange.mods = m;
             self.run(&id);
@@ -901,7 +944,20 @@ impl Workspace {
                     });
                 });
             });
-        {
+        if self.roll.showing() {
+            let tr = self.bridge.transport();
+            let enabled = !self.palette.open && !self.prompt_open();
+            let acts = roll::show(
+                ui,
+                &mut self.roll,
+                &mut self.view,
+                &mut self.mirror,
+                self.bridge.as_mut(),
+                tr,
+                enabled,
+            );
+            self.act(acts);
+        } else {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             let acts = devices::show(

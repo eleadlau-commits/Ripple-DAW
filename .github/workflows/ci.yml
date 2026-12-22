@@ -200,6 +200,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-devices.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Piano roll frame-time gate (500 tracks, a 5,000-note clip open, release, llvmpipe)
+        run: |
+          RIPPLE_UI_ROLL_BENCH_OUT=bench-roll.json cargo test --release --test pianoroll_bench -- --nocapture
+          echo '## Native UI frame time with a 5,000-note clip in the piano roll (500 tracks, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-roll.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture
       - name: Clip editing gate (500 clips dragged at once, release)
