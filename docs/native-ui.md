@@ -42,7 +42,7 @@ line) chooses the driver and buffer and shows the first-run flow's "In use" line
 
 Runs: play/stop, back to the start, the metronome (C), audio setup, undo, redo, the palette, track above/below, insert,
 delete, group, ungroup, fold, mute, solo, new, open, save (desktop). The palette lists every
-other command dimmed. Insert MIDI track waits for a native device registry (N2).
+other command dimmed. Insert MIDI track, the MIDI clips and the tempo came with N7a (below).
 
 ## The arrangement (N1, `src/arrange/`)
 
@@ -656,6 +656,49 @@ simulated interface (two takes in a row, a seek after recording, a MIDI take, a 
 Not yet: take lanes drawn under the track and comping (the takes land as a take group with
 `takeLanes` on; the arrangement shows the active take), MPE expression recording, tempo lock
 while recording audio.
+
+## The transport bar, tempo and making MIDI parts (N7a)
+
+The daily-driver blockers the N6 referee ranked first (`src/transport.rs`, `src/arrange/tempo.rs`,
+`src/make.rs`, `src/audio_prefs.rs`; `tests/transport.rs`):
+
+- **The transport bar** as the page's top bar: the logo opens Settings; the position as
+  bars.beats.sixteenths (`3.2.1`, the meter's beats: eighths in 7/8) with the time beside it;
+  the **tempo field** (drag up or down, a bpm every two points, Shift a hundredth; click to
+  type, Enter keeps it, Escape lets it go, Up and Down step it by 1, Shift 0.1); **Tap**
+  (tap tempo: the average of the last taps, a two-second pause starts again); the **time
+  signature** in force at the playhead (click to type `7/8`; it changes from the bar where that
+  signature starts; emptied after bar 1 it goes); Browser, Session and Mixer (lit while they
+  show); Open, Save, Export and Help as the page's icons; the **CPU meter** (cpumeter.js: the
+  share of each block's time the engine takes, amber past half, red past 85%); Ctrl+K. The
+  song's title is cut short where the bar has no room. Each edit is `setTempo` or `setTimeSig`,
+  one undo step (a drag at its let-go).
+- **The tempo lane** (Alt+T, or the Tempo button in the heads' corner) under the ruler, as
+  app.js and timeline.js drawTempo: the tempo curve (steps, ramps as slopes, straight in beats),
+  each change's bpm, the time signatures on its foot row. A press on a change selects it and a
+  drag moves it (its tempo up and down, Shift finer; along the grid, between its neighbours); a
+  click elsewhere moves the playhead; a double-click on a change ramps it to the next (or steps
+  again), on the foot row types a time signature for that bar, elsewhere adds a change there.
+  With a change selected: Up/Down its tempo (Shift 0.1), Left/Right a beat, Delete, Alt+R ramp;
+  Alt+Shift+T adds a change at the playhead and "Time signature from the playhead's bar…" types
+  one. Commands: `addTempoPoint`, `moveTempoPoint`, `removeTempoPoint`, `setTempoRamp`,
+  `setTimeSig`, `removeTimeSig`.
+- **MIDI parts by hand** (app.js newMidiClip, tracks-ui.js insert): Ctrl+Shift+M a one-bar MIDI
+  clip at the playhead on the selected track (made an instrument track with the synth if it
+  wasn't), selected and opened in the piano roll; a double-click on an empty spot of an
+  instrument lane makes one there; Insert audio track (Ctrl+T) and MIDI track (Ctrl+Shift+T,
+  the synth) after the selected track and a group's tracks (a folded group takes nothing in);
+  the instrument/audio toggle (Ctrl+Alt+I); Sampler and Drum Rack on the selected track.
+- **Remembered between launches** in `native-ui.json` under the WebView2 app's keys: the audio
+  device and buffer (`device`, `buffer`), the MIDI inputs switched off (`midiOff`: Audio and
+  MIDI setup now has a switch per input), and where projects were saved last (`projectsAt`:
+  Open and Save start there); the browser's places were already kept. At start the device
+  comes from `--device`, else native-ui.json, else the WebView2 app's `settings.json` (the
+  driver chosen there), else the default; a remembered device that doesn't open gives way to
+  the default driver, and the status line says so.
+- Drum Rack pads are as tall as the panel lets four rows be (never clipped) and wide enough for
+  a name on two lines ("Tom High"); the Plug-ins card's slots take a second column when the
+  panel is short.
 
 ## Keeping work safe and arranging (N7a, `src/safety/`, `src/arrange/arranging.rs`, `src/import.rs`)
 

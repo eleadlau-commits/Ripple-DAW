@@ -100,7 +100,7 @@ fn ctrl_z_undoes_a_command_and_ctrl_shift_z_redoes_it() {
     h.run_steps(2);
     assert_eq!(h.state_mut().tracks().len(), n);
     assert_eq!(h.get_all_by_role(Role::ListItem).count(), n);
-    assert_eq!(h.state().status(), "Undid Insert track");
+    assert_eq!(h.state().status(), "Undid Insert audio track");
     h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
     h.run_steps(2);
     assert_eq!(h.state_mut().tracks().len(), n + 1);

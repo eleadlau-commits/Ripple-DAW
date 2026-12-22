@@ -18,6 +18,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// Where the engine runs.
+// One per bridge, never moved about: the device's size (Windows' ASIO and WASAPI state) costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Output {
     /// Held here, run by [`NativeBridge::process`].
     Manual(Box<Engine>),

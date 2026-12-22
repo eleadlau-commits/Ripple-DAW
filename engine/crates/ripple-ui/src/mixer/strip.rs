@@ -167,7 +167,9 @@ pub(crate) fn chip_paint(
         p.circle_filled(rect.center(), 4.0, if on { fg } else { t::RECORD });
         return;
     }
-    let g = crate::widgets::elided(ui, text, rect.width() - 6.0, fg);
+    // A narrow chip (the monitor switch's) keeps its text whole where it can.
+    let pad = if rect.width() < 32.0 { 2.0 } else { 6.0 };
+    let g = crate::widgets::elided(ui, text, rect.width() - pad, fg);
     p.galley(
         pos2(
             rect.center().x - g.size().x / 2.0,
@@ -818,15 +820,17 @@ fn io(
     // Live's monitor switch.
     if s.can_monitor() {
         let r = next();
-        let w = (r.width() - 22.0) / 3.0;
-        for (i, (mode, text)) in [("in", "In"), ("auto", "Auto"), ("off", "Off")]
-            .into_iter()
-            .enumerate()
-        {
-            let br = Rect::from_min_size(
-                pos2(r.min.x + 22.0 + i as f32 * w, r.min.y),
-                vec2(w - 1.0, r.height()),
-            );
+        // The whole row (it has no label): In, Auto and Off whole, not cut short.
+        // Shares of the row by how long each word is.
+        let mut x = r.min.x;
+        for (mode, text, share) in [
+            ("in", "In", 0.28),
+            ("auto", "Auto", 0.4),
+            ("off", "Off", 0.32),
+        ] {
+            let w = r.width() * share;
+            let br = Rect::from_min_size(pos2(x, r.min.y), vec2(w - 1.0, r.height()));
+            x += w;
             let on = s.monitor == mode;
             let name = format!("Monitor {text}");
             let b = button(
@@ -856,7 +860,8 @@ fn io(
         row_label(ui, r, "To");
         let text = match s.midi_to.and_then(|l| m.tracks.get(l)) {
             Some(x) => format!("{} {}", x.lane + 1, x.name),
-            None => "Own instrument".into(),
+            // "Own instrument" (the menu says it whole); the chip has room for "Own".
+            None => "Own".into(),
         };
         route_chip(
             ui,

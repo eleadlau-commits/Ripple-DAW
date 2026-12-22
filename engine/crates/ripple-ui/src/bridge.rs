@@ -166,6 +166,9 @@ pub struct NullBridge {
     pub count_in: u64,
     pub takes: Vec<Take>,
     pub midi_in: Vec<ripple_bridge::MidiIn>,
+    /// Simulated MIDI inputs and the ones switched off (N7a: remembered between launches).
+    pub midi_inputs: Vec<String>,
+    pub midi_off: Vec<String>,
     reads: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
@@ -236,6 +239,20 @@ impl NullBridge {
 }
 
 impl EngineBridge for NullBridge {
+    fn midi_ports(&mut self) -> ripple_bridge::MidiPorts {
+        ripple_bridge::MidiPorts {
+            inputs: self.midi_inputs.clone(),
+            off: self.midi_off.clone(),
+            outputs: Vec::new(),
+            error: self
+                .midi_inputs
+                .is_empty()
+                .then(|| "no MIDI here".to_string()),
+        }
+    }
+    fn set_midi_off(&mut self, off: Vec<String>) {
+        self.midi_off = off;
+    }
     fn open_song(&mut self, song: &Song) {
         if let Some(p) = &mut self.plugins {
             p.follow(song);

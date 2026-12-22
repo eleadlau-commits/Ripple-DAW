@@ -396,6 +396,8 @@ fn the_plus_adds_a_device_found_by_typing() {
     h.event(egui::Event::Text("reverb".into()));
     h.run_steps(2);
     // The popover's own "Reverb" (a return track has that name too).
+    // The list settles its size a frame after the typing (where the popover sits follows it).
+    h.run_steps(1);
     let field = h.get_by_label("Find a device").rect();
     let entry = h
         .get_all_by_role(Role::Button)

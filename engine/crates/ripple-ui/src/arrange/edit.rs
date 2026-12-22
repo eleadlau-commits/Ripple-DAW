@@ -394,6 +394,11 @@ pub(super) fn pointer(
                 if let Some(e) = entry(a, lane, i) {
                     out.push(Action::OpenClip(e.id.clone()));
                 }
+            } else if let Some(r) = a.rows.at(p.y - g.lanes.min.y + g.scroll_y) {
+                // On empty space: a new MIDI clip there (an instrument track's: app.js dblclick).
+                let lane = a.rows.lanes[r];
+                let t = a.time.time((p.x - g.lanes.min.x) as f64);
+                out.push(Action::NewMidiClip(lane, t));
             }
         }
     }

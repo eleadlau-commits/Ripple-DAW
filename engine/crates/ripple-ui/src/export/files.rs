@@ -213,7 +213,7 @@ impl Workspace {
     fn start_dir(&self) -> Option<PathBuf> {
         let dir = match &self.shell.files.project {
             Some(p) => p.dir.parent().map(Path::to_path_buf),
-            None => Some(projects_dir()),
+            None => Some(self.projects_at().unwrap_or_else(projects_dir)),
         }?;
         let _ = std::fs::create_dir_all(&dir);
         Some(dir)
@@ -299,6 +299,7 @@ impl Workspace {
             Ok(saved) => {
                 self.shell.files.project = Some(song.clone());
                 self.path = Some(song.file.clone());
+                self.keep_projects_at(&song.dir);
                 self.mark_saved();
                 self.status = format!(
                     "Saved {}{}",

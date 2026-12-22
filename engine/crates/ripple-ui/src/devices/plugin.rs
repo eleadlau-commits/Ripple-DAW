@@ -111,11 +111,18 @@ pub fn plugins_card(ui: &mut Ui, cx: &mut Cx<'_>) {
             );
             }
             ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    for slot in slots {
-                        slot_row(ui, cx, slot);
+                // Two columns of slots: the panel's default height holds them unclipped.
+                let rows = slots.len().div_ceil(2).max(1);
+                for (k, column) in slots.chunks(rows).enumerate() {
+                    if k > 0 {
+                        ui.add_space(t::GAP);
                     }
-                });
+                    ui.vertical(|ui| {
+                        for slot in column {
+                            slot_row(ui, cx, *slot);
+                        }
+                    });
+                }
                 if let Some((lane, slot)) = cx.state.open_params {
                     if lane == cx.lane && plugin_in(cx.plugins, slot).is_some() {
                         widgets::vrule(ui);
