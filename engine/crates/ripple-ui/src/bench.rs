@@ -457,6 +457,47 @@ pub fn automation_workspace() -> Workspace {
     ws
 }
 
+/// The kinds of the device panel's gate: a 12-device chain on the first track.
+pub const CHAIN: [&str; 12] = [
+    "eq",
+    "comp",
+    "chorus",
+    "delay",
+    "reverb",
+    "autoFilter",
+    "saturator",
+    "phaser",
+    "echo",
+    "drumBuss",
+    "glue",
+    "consoleEq",
+];
+
+/// The bench song with [`CHAIN`] on its first track (selected: the device panel shows it
+/// through the whole script).
+pub fn devices_workspace() -> Workspace {
+    ripple_bridge::registry::install();
+    let mut song = song();
+    let cmds: Vec<Value> = CHAIN
+        .iter()
+        .map(|k| {
+            let mut c = Obj::new();
+            c.insert("cmd", "insertDevice");
+            c.insert("lane", Value::Num(0.0));
+            c.insert("kind", *k);
+            Value::Obj(c)
+        })
+        .collect();
+    let mut batch = Obj::new();
+    batch.insert("cmd", "batch");
+    batch.insert("cmds", Value::Arr(cmds));
+    song.apply(&Value::Obj(batch)).expect("the chain");
+    song.clear_history();
+    let mut ws = Workspace::new(song, Box::new(NullBridge::default()));
+    ws.view.selected = 0;
+    ws
+}
+
 /// [`run_headless_frames`] on a Workspace made since `t0` (its making is the report's build).
 pub fn run_headless_on(
     mut ws: Workspace,

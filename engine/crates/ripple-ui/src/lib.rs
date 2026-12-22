@@ -15,14 +15,17 @@ pub mod bench;
 pub mod bridge;
 pub mod clips;
 pub mod commands;
+pub mod devices;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;
 pub mod knob;
 pub mod meter;
 pub mod mirror;
 pub mod open;
+pub mod prefs;
 pub mod tokens;
 #[cfg(target_arch = "wasm32")]
 mod web;
+pub mod widgets;
 
 pub use app::{App, Workspace};

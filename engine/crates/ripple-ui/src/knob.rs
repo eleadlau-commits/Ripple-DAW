@@ -1,5 +1,6 @@
 //! A small knob (the page's knob.js): drag up or down to turn it (sideways for a pan knob),
-//! Shift for finer steps, double-click to reset; its value in the tooltip and for AccessKit (a
+//! Shift for finer steps, double-click to reset; clicked, it has the keys: the arrows turn it a
+//! hundredth of its range (Shift: a thousandth). Its value in the tooltip and for AccessKit (a
 //! slider). Drawn with the tokens only, so it is restyled in one place.
 
 use egui::{pos2, Id, Rect, Response, Role, Sense, Shape, Stroke, Ui, WidgetInfo};
@@ -49,12 +50,23 @@ pub fn knob(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Re
         i.current_text_value = Some(k.text.clone());
         i
     });
-    let resp = resp.on_hover_text(format!("{}: {}", k.name, k.text));
+    let resp = resp.on_hover_ui(|ui| {
+        ui.label(format!("{}: {}", k.name, k.text));
+    });
     let mut turn = Turn::None;
     let start_id = id.with("start");
     if enabled {
         if resp.drag_started() {
             ui.data_mut(|d| d.insert_temp(start_id, k.value));
+        }
+        if resp.drag_started() || resp.clicked() {
+            resp.request_focus();
+        }
+        if let Some(v) = arrow_keys(ui, &resp, k.value, (k.max - k.min) / 100.0, k.sideways) {
+            let v = v.clamp(k.min, k.max);
+            if v != k.value {
+                turn = Turn::Done(v);
+            }
         }
         if resp.dragged() {
             let start: f64 = ui.data(|d| d.get_temp(start_id)).unwrap_or(k.value);
@@ -108,7 +120,7 @@ pub fn knob(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Re
         let u = ((k.value - k.min) / (k.max - k.min)).clamp(0.0, 1.0) as f32;
         let from: f32 = if k.centred { 0.5 } else { 0.0 };
         let (a0, a1) = (start + sweep * from.min(u), start + sweep * from.max(u));
-        let n = (((a1 - a0) / 0.2).ceil() as usize).max(1);
+        let n = (((a1 - a0) / 0.35).ceil() as usize).max(1);
         let arc: Vec<egui::Pos2> = (0..=n)
             .map(|i| {
                 let a = a0 + (a1 - a0) * i as f32 / n as f32;
@@ -126,6 +138,67 @@ pub fn knob(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Re
         );
     }
     (resp, turn)
+}
+
+/// Where the context remembers which widget's arrows these are (a focused knob or slider).
+fn keys_id() -> Id {
+    Id::unique("ripple-knob-keys")
+}
+
+/// A focused control's arrow keys: `value` moved by `step` (Shift: a tenth of it) for each,
+/// the presses taken out of the input (the Workspace's arrows, egui's focus moves). Up and
+/// Right turn it up (`sideways`: only Left and Right).
+pub fn arrow_keys(
+    ui: &mut Ui,
+    resp: &Response,
+    value: f64,
+    step: f64,
+    sideways: bool,
+) -> Option<f64> {
+    if !resp.has_focus() {
+        return None;
+    }
+    let id = resp.id;
+    ui.data_mut(|d| d.insert_temp(keys_id(), id));
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    let mut v = value;
+    let mut moved = false;
+    ui.input_mut(|i| {
+        let fine = i.modifiers.shift;
+        let s = if fine { step / 10.0 } else { step };
+        for (key, by) in [
+            (egui::Key::ArrowUp, 1.0),
+            (egui::Key::ArrowRight, 1.0),
+            (egui::Key::ArrowDown, -1.0),
+            (egui::Key::ArrowLeft, -1.0),
+        ] {
+            if sideways && matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown) {
+                continue;
+            }
+            for m in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+                while i.consume_key(m, key) {
+                    v += by * s;
+                    moved = true;
+                }
+            }
+        }
+    });
+    moved.then_some(v)
+}
+
+/// Whether a knob or slider has the keys (the Workspace leaves the arrows to it).
+pub fn has_keys(ctx: &egui::Context) -> bool {
+    let id: Option<Id> = ctx.data(|d| d.get_temp(keys_id()));
+    id.is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
 }
 
 /// lite.js toDb: linear gain to dB (-70 for silence).

@@ -145,8 +145,53 @@ Automation (Alt+Shift+A). With the Automation Arm on (Alt+A) and the song record
 moves are written as automation (Live's touch mode, thinned as lite.js writeAutomation).
 `tests/automation.rs` drives each action; `tests/automation_bench.rs` is the frame gate with
 all 500 tracks' lanes open. Not yet: Latch mode, Draw Mode (B), Insert Shape, the keyboard's
-breakpoint editing (the page's autokeys.js), Simplify and Capture Automation, device knobs
-(no device view yet), a lane's height of its own.
+breakpoint editing (the page's autokeys.js), Simplify and Capture Automation, a lane's height of its own.
+
+## The device panel (N2, `src/devices/`)
+
+The bottom panel, as the page's (`app/web/lite/devices.js`): the selected track's chain, its
+MIDI effects, its instrument, then its audio effects, each device a card.
+
+- `devices/spec.rs` what a card shows, kind by kind: the device's Rust manifest
+  (ripple-device-sdk `Manifest`/`Field` through `ripple_engine::manifests`, the data
+  `core/devices/generated` is made from): each saved field a knob (linear, log), a slider
+  (whole numbers), a switch or a menu, with its name, range, default and unit; the kinds with no
+  manifest yet (Synth, Sampler, Wavetable, Drift, FM, Drum Sampler) from the page registry's
+  layout and defaults with automation's ranges (`automation/params.rs`). Readouts as the page's
+  cards write them (`1.20 kHz`, `+3.0 dB`, `1.50 s`, `50%`); factory presets.
+  The browser build has no engine linked in (its Pure Data kinds import libpd from the
+  page's worklet), so there every card comes from the registry and has no factory presets.
+- `devices/add.rs` the "+" popover's rules (addmenu.js): what fits (audio effects and the
+  Audio Effect Rack; on an instrument track the MIDI effects and the MIDI Effect Rack), Live's
+  categories, the recent ones first, typing filters, arrows, Enter, Escape.
+- `devices/mod.rs` the panel: the cards (on/off, the title dragged along the chain:
+  `placeDevice`; right-click: Duplicate, Fold, Delete; Presets ▾; a page chip when a device has
+  more controls than eight columns hold; fold ‹ ›, the view's; × `deleteDevice`, not the
+  track's own instrument), a rack's macros (`setMacro`) and a plug-in's name, the "+"
+  (`insertDevice`).
+- `src/widgets.rs` the reusable widget set (knob cell, slider, switch, menu chip, head
+  buttons), tokens only. `src/knob.rs` knobs take the arrows once clicked (a hundredth of their
+  travel, Shift a thousandth); the Workspace leaves the arrows to a focused knob.
+- `src/prefs.rs` what this computer remembers: the panel's height (drag its top edge,
+  double-click resets to 190, the arrows once clicked; the window above keeps 140), whether it
+  shows (Shift+Tab, `devices`), the devices added lately. A JSON file in the settings folder
+  (`%APPDATA%\Ripple Workspace\native-ui.json`), localStorage in the browser.
+
+Every edit is a ripple-song command, one undo step (`setDevice` with the top-level key the
+field is in, whole; `insertDevice`, `deleteDevice`, `duplicateDevice`, `placeDevice`,
+`setMacro`). A knob is heard while it turns (ripple-bridge `live`, `LiveTarget::Device`, dotted
+fields too) and is one step when let go. Right-click a knob: Show automation (the track's lane
+shows that parameter, in automation mode). Automated knobs follow their envelope, are
+overridden by hand and written with the Automation Arm on while recording, as the heads'. The
+device last clicked is picked: Ctrl+D duplicates it, Delete removes it (`device-duplicate`,
+`device-delete`); a press elsewhere lets it go. `tests/devices.rs` drives each;
+`tests/devices_bench.rs` is the frame gate with a 12-device chain open on the 500-track song.
+
+Not yet: racks' chains inside their cards (a rack shows its macros and how many chains it has),
+the instrument picker on the track's box, a plug-in's parameters (its window: desktop), saving
+a preset (the page keeps them in the browser's own store, which ripple-song doesn't reach),
+the devices' own drawings (EQ curves, meters, the Drum Rack's pads), returns' and the master's
+chains (the arrangement selects tracks only), Contextual Browsing on a title click.
 
 ### Drawing clips: `ClipPainter`
 

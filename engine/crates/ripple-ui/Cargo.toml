@@ -34,6 +34,10 @@ windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
+# The devices' manifests (their cards: ripple_engine::manifests) and the field types. Not in the
+# browser build: the engine's Pure Data kinds import libpd from the page's worklet ("env").
+ripple-engine = { path = "../ripple-engine" }
+ripple-device-sdk = { path = "../ripple-device-sdk" }
 ripple-native = { path = "../ripple-native" }
 
 # Off Windows there may be no audio interface (CI, a headless box): the simulated one plays then.
@@ -44,14 +48,13 @@ ripple-bridge = { path = "../ripple-bridge", features = ["sim"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement", "EventTarget", "Event", "AudioContext", "AudioContextOptions", "AudioContextState", "BaseAudioContext", "AudioDestinationNode", "AudioNode", "AudioWorklet", "Worklet", "AudioWorkletNode", "AudioWorkletNodeOptions", "MessagePort", "Response", "console"] }
+web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement", "EventTarget", "Event", "AudioContext", "AudioContextOptions", "AudioContextState", "BaseAudioContext", "AudioDestinationNode", "AudioNode", "AudioWorklet", "Worklet", "AudioWorkletNode", "AudioWorkletNodeOptions", "MessagePort", "Response", "Storage", "console"] }
 
 [build-dependencies]
 winresource = "0.1"
 
 [dev-dependencies]
 ripple-bridge = { path = "../ripple-bridge", features = ["sim"] }
-ripple-engine = { path = "../ripple-engine" }
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
 
 [profile.release]

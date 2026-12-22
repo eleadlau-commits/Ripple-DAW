@@ -2627,12 +2627,46 @@ impl SongSync {
         field: &str,
         value: f64,
     ) -> Option<EngineMsg> {
+        // A dotted field (an instrument's `amp.attack`, `osc.0.detune`) is set where it is.
+        fn set_path(o: &mut ripple_song::json::Obj, field: &str, value: f64) -> bool {
+            let Some((head, rest)) = field.split_once('.') else {
+                o.insert(field, Value::Num(value));
+                return true;
+            };
+            let mut v = match o.get_mut(head) {
+                Some(v) => v,
+                None => return false,
+            };
+            let parts: Vec<&str> = rest.split('.').collect();
+            for (i, part) in parts.iter().enumerate() {
+                let last = i + 1 == parts.len();
+                v = match v {
+                    Value::Arr(a) => match part.parse::<usize>().ok().and_then(|k| a.get_mut(k)) {
+                        Some(x) => x,
+                        None => return false,
+                    },
+                    Value::Obj(inner) if last => {
+                        inner.insert(*part, Value::Num(value));
+                        return true;
+                    }
+                    Value::Obj(inner) => match inner.get_mut(part) {
+                        Some(x) => x,
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+                if last {
+                    *v = Value::Num(value);
+                    return true;
+                }
+            }
+            false
+        }
         fn set(list: &mut [Value], id: &str, field: &str, value: f64) -> bool {
             for d in list.iter_mut() {
                 let Some(o) = d.as_obj_mut() else { continue };
                 if o.get("id").and_then(Value::as_str) == Some(id) {
-                    o.insert(field, Value::Num(value));
-                    return true;
+                    return set_path(o, field, value);
                 }
                 if let Some(chains) = o.get_mut("chains").and_then(Value::as_arr_mut) {
                     for c in chains.iter_mut() {
