@@ -141,6 +141,8 @@ pub struct Workspace {
     files_seen: usize,
     /// The MIDI clip editor (the piano roll): in the bottom panel while a clip is open.
     pub roll: Roll,
+    /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
+    pub mixer: crate::mixer::Mixer,
 }
 
 impl Workspace {
@@ -172,6 +174,7 @@ impl Workspace {
             clip_view: Default::default(),
             files_seen: 0,
             roll: Roll::default(),
+            mixer: crate::mixer::Mixer::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -189,6 +192,7 @@ impl Workspace {
     pub fn use_saved_prefs(&mut self) {
         self.prefs = Prefs::load();
         self.devices = Panel::from_prefs(&self.prefs);
+        self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
     }
 
     /// The demo song on `bridge`.
@@ -229,6 +233,7 @@ impl Workspace {
         self.view = View::default();
         self.devices.forget();
         self.roll.close();
+        self.mixer.forget();
         self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.clip_view = Default::default();
         self.files_seen = self.files_count();
@@ -300,6 +305,7 @@ impl Workspace {
             || devices::USABLE.contains(&id)
             || editors::audio::USABLE.contains(&id)
             || roll::USABLE.contains(&id)
+            || crate::mixer::USABLE.contains(&id)
     }
 
     /// How many files the song keeps.
@@ -410,6 +416,10 @@ impl Workspace {
             self.bridge.transport(),
             folder,
         ) {
+            self.act(acts);
+            return true;
+        }
+        if let Some(acts) = crate::mixer::run(id, &mut self.mixer, &self.mirror) {
             self.act(acts);
             return true;
         }
@@ -878,7 +888,9 @@ impl Workspace {
         // A clicked knob or slider (or the panel's edge) has the arrows, and only them; a
         // picked device takes its own keys first (Ctrl+D, Delete: `device-*`).
         let knob_keys = crate::knob::has_keys(ctx);
-        let typing = (ctx.egui_wants_keyboard_input() && !knob_keys) || self.devices.typing();
+        let typing = (ctx.egui_wants_keyboard_input() && !knob_keys)
+            || self.devices.typing()
+            || self.mixer.typing();
         let palette_open = self.palette.open || self.audio.open;
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
@@ -954,8 +966,17 @@ impl Workspace {
                     })
                     .flatten()
                     .or(device);
-                let Some(c) =
-                    device.or_else(|| self.commands.for_key(*key, *modifiers, Workspace::active))
+                let Some(c) = device
+                    .or_else(|| {
+                        // Two commands on one key (the list has Ctrl+Alt+Shift+M twice):
+                        // the one this build runs.
+                        self.commands.list.iter().find(|c| {
+                            Workspace::active(c.place)
+                                && self.usable(&c.id)
+                                && c.chords.iter().any(|ch| ch.matches(*key, *modifiers))
+                        })
+                    })
+                    .or_else(|| self.commands.for_key(*key, *modifiers, Workspace::active))
                 else {
                     return true;
                 };
@@ -978,6 +999,10 @@ impl Workspace {
             });
         }
         for (id, m) in run {
+            // Escape closes the mixer's open menu first.
+            if id == "deselect" && self.mixer.escape() {
+                continue;
+            }
             self.view.arrange.mods = m;
             match id.as_str() {
                 "clip-view-close" => {
@@ -1014,6 +1039,15 @@ impl Workspace {
         self.bridge.poll();
         let m = self.bridge.meters();
         self.master.feed(m.master, ctx.input(|i| i.stable_dt));
+        if self.mixer.open {
+            self.mixer.feed(&m, ctx.input(|i| i.stable_dt));
+            // Performance Impact, while its section shows.
+            self.mixer.loads = if self.mixer.view.shows("impact") {
+                self.bridge.cpu()
+            } else {
+                None
+            };
+        }
         self.dropped(&ctx);
         self.keys(&ctx);
         egui::Panel::top("transport")
@@ -1114,6 +1148,10 @@ impl Workspace {
                 self.refresh_inputs();
                 let tr = self.bridge.transport();
                 let enabled = !self.palette.open && !self.prompt_open();
+                if self.mixer.inline() {
+                    self.mixer_ui(ui, enabled);
+                    return;
+                }
                 let acts = arrange::show(
                     ui,
                     &mut self.view,
@@ -1127,12 +1165,78 @@ impl Workspace {
                 let lanes = self.view.arrange.lanes;
                 playhead(ui, lanes, self.view.arrange.screen_x(seconds), seconds);
             });
+        if self.mixer.open && self.mixer.detached {
+            self.mixer_window(&ctx);
+        }
+        self.mixer.keep(&mut self.prefs);
         self.palette_ui(&ctx);
         self.audio.ui(&ctx, self.bridge.as_mut(), self.web_audio);
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
-        if self.bridge.transport().playing || self.master.moving() {
+        if self.bridge.transport().playing || self.master.moving() || self.mixer.moving() {
             ctx.request_repaint();
+        }
+    }
+
+    /// The mixer in `ui` (the arrangement's place, or its own window), and what it asked.
+    fn mixer_ui(&mut self, ui: &mut Ui, enabled: bool) {
+        let tr = self.bridge.transport();
+        let acts = crate::mixer::show(
+            ui,
+            &mut self.mixer,
+            &mut self.view,
+            &self.mirror,
+            self.bridge.as_ref(),
+            tr,
+            enabled,
+        );
+        self.act(acts);
+    }
+
+    /// The mixer in a window of its own (a second native window on the desktop; a window
+    /// inside this one where there is only one, as in the browser).
+    fn mixer_window(&mut self, ctx: &egui::Context) {
+        let enabled = !self.palette.open && !self.prompt_open();
+        let id = egui::ViewportId::from_hash_of("ripple-mixer");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Mixer")
+            .with_inner_size([1280.0, 640.0]);
+        let closed = ctx.show_viewport_immediate(id, builder, |ui, class| {
+            let closed = ui.input(|i| i.viewport().close_requested());
+            egui::CentralPanel::no_frame()
+                .frame(egui::Frame::new().fill(t::BG))
+                .show(ui, |ui| {
+                    // Its keys work in its own window too (Q, Ctrl+Alt+Shift+M, undo...); an
+                    // embedded one shares the main window's.
+                    if class != egui::ViewportClass::EmbeddedWindow {
+                        self.keys(&ui.ctx().clone());
+                    }
+                    ui.horizontal(|ui| {
+                        if crate::widgets::button(
+                            ui,
+                            "Back into the main window",
+                            "Back into the main window",
+                            enabled,
+                        )
+                        .clicked()
+                        {
+                            self.run("window-mixer");
+                        }
+                    });
+                    // The strips under the button row (their area takes clicks of its own).
+                    let rest = egui::Rect::from_min_max(
+                        egui::pos2(ui.max_rect().min.x, ui.cursor().min.y + 4.0),
+                        ui.max_rect().max,
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                        self.mixer_ui(ui, enabled)
+                    });
+                });
+            closed
+        });
+        if closed {
+            self.mixer.open = false;
+            self.mixer.detached = false;
         }
     }
 

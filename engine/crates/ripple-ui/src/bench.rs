@@ -506,6 +506,20 @@ pub fn run_headless_on(
     frames: usize,
 ) -> Result<Report, String> {
     let rows = shown_rows(&mut ws);
+    run_headless_with(ws, t0, render, frames, &mut |ws, step| {
+        set_view(ws, &view_at(step, rows, list_height()))
+    })
+}
+
+/// [`run_headless_on`] with another script: `script(ws, step)` sets each step's view (the
+/// mixer's gate scrolls its strips).
+pub fn run_headless_with(
+    mut ws: Workspace,
+    t0: Instant,
+    render: bool,
+    frames: usize,
+    script: &mut dyn FnMut(&mut Workspace, usize),
+) -> Result<Report, String> {
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     let mut gpu = if render { Some(Gpu::new()?) } else { None };
     let ctx = egui::Context::default();
@@ -516,8 +530,7 @@ pub fn run_headless_on(
     let mut vertices = 0usize;
     for i in 0..WARMUP + frames {
         let step = i.saturating_sub(WARMUP);
-        let v = view_at(step, rows, list_height());
-        set_view(&mut ws, &v);
+        script(&mut ws, step);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

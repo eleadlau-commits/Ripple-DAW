@@ -231,6 +231,32 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
+// ---- The mixer (N4, `src/mixer/`; lite.css .mixer, .strip, .fader) ----
+
+/// A strip's face, a group's, the master's, a selected one's.
+pub const STRIP: Color32 = Color32::from_rgb(0x12, 0x14, 0x1a);
+pub const STRIP_GROUP: Color32 = Color32::from_rgb(0x12, 0x15, 0x1d);
+pub const STRIP_MASTER: Color32 = Color32::from_rgb(0x10, 0x13, 0x1a);
+pub const STRIP_SEL: Color32 = Color32::from_rgb(0x15, 0x19, 0x22);
+/// The fader's thumb, and while held or hovered.
+pub const FADER_THUMB: Color32 = Color32::from_rgb(0xae, 0xb3, 0xbe);
+pub const FADER_THUMB_HOT: Color32 = Color32::from_rgb(0xe0, 0xe3, 0xea);
+/// The track activator (lit while the track plays: Live's numbered button), the crossfader's
+/// sides and the send's Pre.
+pub const ACTIVATOR: Color32 = Color32::from_rgb(0xff, 0xb5, 0x47);
+pub const XFADE: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
+/// A strip's corner radius, the gap between strips.
+pub const RADIUS_STRIP: u8 = 9;
+pub const STRIP_GAP: f32 = 4.0;
+
+/// The fader's scale and the value boxes (9 and 10 px).
+pub fn tiny() -> FontId {
+    FontId::new(9.0, FontFamily::Monospace)
+}
+pub fn tiny_mono() -> FontId {
+    FontId::new(10.0, FontFamily::Monospace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

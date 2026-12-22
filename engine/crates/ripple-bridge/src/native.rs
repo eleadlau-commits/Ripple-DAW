@@ -118,6 +118,8 @@ pub struct NativeBridge {
     unfinished: bool,
     /// Why plug-ins didn't load, by (lane, slot).
     plugin_errors: HashMap<(usize, i32), String>,
+    /// The CPU meters, made at the first read (they allocate once).
+    cpu: Option<ripple_engine::cpu::Meters>,
 }
 
 impl NativeBridge {
@@ -132,6 +134,7 @@ impl NativeBridge {
             recording: false,
             unfinished: false,
             plugin_errors: HashMap::new(),
+            cpu: None,
         }
     }
 
@@ -328,6 +331,23 @@ impl EngineBridge for NativeBridge {
             master_reductions: s.take_master_reduction(),
             loudness: s.loudness(),
         }
+    }
+
+    fn cpu(&mut self) -> Option<crate::CpuLoads> {
+        let st = self.status.clone();
+        let m = self
+            .cpu
+            .get_or_insert_with(|| ripple_engine::cpu::Meters::new(&st));
+        m.update(&st);
+        let n = self.sync.lanes().min(self.tracks);
+        Some(crate::CpuLoads {
+            load: m.load(),
+            tracks: (0..n).map(|t| m.lane(t, &st)).collect(),
+            returns: (0..RETURNS)
+                .map(|r| m.lane(ripple_engine::RETURN_LANE + r, &st))
+                .collect(),
+            master: m.lane(ripple_engine::MASTER_TRACK, &st),
+        })
     }
 
     fn live(&mut self, target: &LiveTarget, value: f64) -> bool {

@@ -294,6 +294,59 @@ range and velocity fields, drawing a note's own expression (Alt+X), every CC in 
 (the common lanes and those the clip uses are listed), triplet grids, the roll's height kept
 between visits.
 
+## The mixer (N4, `src/mixer/`)
+
+Every track, group, return and the master as a channel strip, as the page's mixer (mixer.js,
+mixview.js, fader.js). Q, Alt+M or Ctrl+Alt+M (`mixer`) puts it in the arrangement's place
+(between the transport and the bottom panel, which still shows the devices); again, back.
+Ctrl+Alt+Shift+M (`window-mixer`) puts it in a window of its own (egui's immediate viewport: a
+second native window on the desktop, whose keys work there too; a floating window inside the page
+in the browser and in the tests) with "Back into the main window"; closing it closes the mixer.
+
+- `model.rs` the strips, read from the mirror through ripple-song (track_field: normTrackFields;
+  `lite::Lanes`: groups, what a folded group hides; `devices::song_returns`; the master), once per
+  mirror version; the route menus' choices with the changes each makes, filtered by
+  `Lanes::fits` (routeReach: no menu offers a loop).
+- `fader.rs` the fader's law (fader.js: 0 dB about 84% up, the bottom silence) and the fader
+  with its meter; the meters' ballistics (the peak rises at once and falls 24 dB/s, its tick holds
+  1.5 s; under it the average power over 300 ms, drawn as Live draws RMS); the value boxes (the
+  page's text knobs); Performance Impact's five bars (cpumeter.js).
+- `view.rs` this computer's look (Prefs: Configure Mixer's hidden sections, sends as dials or
+  sliders, the strips' width, Track Delay in ms or samples), Track Delay typed in (parseDelay),
+  Unsolo all (one `batch`).
+- `strip.rs` a strip, top to bottom: its name (click: its devices show below: a track is
+  focused, a return's or the master's chain shows; the colour of the group it plays into along
+  its top), Performance Impact (ripple-bridge `cpu`: the engine's per-lane loads), In/Out (Audio
+  From: the interface's inputs by name, the tracks that fit, the returns, Resampling, Link Audio
+  on the desktop; its tap, Pre FX, Post FX, Post Mixer; MIDI From and MIDI To on an instrument
+  track; Audio To: the master, the groups that fit, the interface's other pairs; Live's monitor
+  switch; Track Delay: typed, Enter or leaving sets it, Escape puts it back, Up/Down step it),
+  the sends (a row per return so they line up; dials, or sliders across their width; P: before
+  the fader), pan, the fader and its meter (the master's stereo), the volume, the track
+  activator (its number, lit while it plays), Solo and Arm (the master's Unsolo, lit while
+  anything is soloed), the crossfader's A and B (the master's crossfader).
+- `mod.rs` the strips side by side (only those on screen are drawn: 500 tracks cost a
+  screenful), the returns after a rule (hidden with the song, `setReturnsHidden`: a button that
+  shows them again; "+" adds one, `addReturn`), the master pinned at the right; the wheel or a
+  trackpad and the scroll bar scroll them; the edge right of the first strip drags every strip's
+  width (double-click: 88); a right-click opens Configure Mixer (Hide Section on a section, the
+  sends' look on a send; Show All), as does the palette's `configure-mixer`;
+  `mixer-sends-sliders` and `unsolo-all` run from the palette.
+
+Every edit is a ripple-song command, one undo step: `setTrack` (gain, pan, mute, solo, sends,
+sendsPre, output and extOut, input with its tap, midiFrom, midiTo, monitor, xfade), `setReturn`,
+`setMaster` (gain, crossfader), `setTrackDelay`, `addReturn`, `batch` (Unsolo all). A fader, the
+volume, pan, a send and the crossfader are heard while they move (ripple-bridge `live`: `Gain`,
+`Pan`, `Send`, `MasterGain`, `Crossfader`) and are one step when let go; automated ones follow
+their envelope as the song plays, moving one overrides it, and with the Automation Arm on while
+recording it is written (the heads' rules). A route or monitor change has the track listen to
+its input again. `tests/mixer.rs` drives each action; `tests/mixer_bench.rs` is the frame gate:
+200 strips, every meter moving each frame, scrolled end to end while playing.
+
+Not yet: Device Slots (Live 13's chain list on each strip; not offered in Configure Mixer), Cue Out on the master (a per-computer engine setting the bridge doesn't take
+yet), a plug-in's other outputs in the tap menu, a true RMS meter (the engines report block
+peaks; the body is their average power), resizing the strips' height, renaming from a strip.
+
 ### Drawing clips: `ClipPainter`
 
 ```rust
