@@ -195,6 +195,8 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture
+      - name: Clip editing gate (500 clips dragged at once, release)
+        run: cargo test --release --test clipedit five_hundred -- --nocapture
       - name: Screenshots
         run: |
           cargo run --example screenshot -- shots

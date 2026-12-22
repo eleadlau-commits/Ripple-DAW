@@ -499,6 +499,9 @@ impl Workspace {
                         .override_automation(&self.song, lane, key.as_deref(), on)
                 }
                 Action::Listen(lane) => self.listen(lane),
+                Action::Run(id) => {
+                    self.run(&id);
+                }
             }
         }
     }
@@ -845,6 +848,26 @@ impl Workspace {
             if icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true).clicked() {
                 self.run("metronome");
             }
+            // Loop and its settings (Punch-In, Punch-Out).
+            let acts = arrange::menus::loop_bar(ui, &mut self.view.arrange, &self.mirror);
+            self.act(acts);
+            // Automation Arm and Re-enable Automation (the page's #auto-arm, #reenable).
+            let auto = &self.view.arrange.auto;
+            let (armed, overridden) = (auto.armed, !auto.overrides.is_empty());
+            if icon_button(ui, Icon::AutoArm, "Automation Arm", armed, true).clicked() {
+                self.run("automation-arm");
+            }
+            if icon_button(
+                ui,
+                Icon::Reenable,
+                "Re-enable Automation",
+                false,
+                overridden,
+            )
+            .clicked()
+            {
+                self.run("reenable-automation");
+            }
             ui.add_space(t::GAP);
             meter::stereo_meter(ui, "Master level", &self.master, Vec2::new(72.0, 8.0));
             ui.add_space(t::GAP);
@@ -1085,10 +1108,15 @@ pub enum Icon {
     Stop,
     Undo,
     Redo,
+    /// The Automation Arm: an "A", red while on.
+    AutoArm,
+    /// Re-enable Automation: an arrow round.
+    Reenable,
 }
 
 /// A square transport button: its icon painted in the tokens' colours, its name for AccessKit
-/// and the tooltip; `on` lit in the accent (Play while playing).
+/// and the tooltip; `on` lit: Play in white (with a glow), the Automation Arm in red, the rest in
+/// the accent.
 pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), Sense::click());
     let resp = if enabled {
@@ -1105,7 +1133,11 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool)
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let (fill, stroke, fg) = if on {
-            (t::ACCENT, t::ACCENT, t::ON_ACCENT)
+            match icon {
+                Icon::Play => (t::PLAY_ON, t::PLAY_ON, t::ON_PLAY),
+                Icon::AutoArm => (t::RECORD, t::RECORD, t::ON_RECORD),
+                _ => (t::ACCENT, t::ACCENT, t::ON_ACCENT),
+            }
         } else if !enabled {
             (t::PANEL_2, t::LINE, t::QUIET)
         } else if resp.hovered() {
@@ -1118,6 +1150,17 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool)
         } else {
             rect
         };
+        if on && matches!(icon, Icon::Play) {
+            p.add(
+                egui::epaint::Shadow {
+                    offset: [0, 0],
+                    blur: 12,
+                    spread: 0,
+                    color: t::PLAY_GLOW,
+                }
+                .as_shape(rect, CornerRadius::same(t::RADIUS)),
+            );
+        }
         p.rect(
             rect,
             CornerRadius::same(t::RADIUS),
@@ -1184,6 +1227,35 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
                     pos2(c.x + 5.0, c.y - 6.0),
                     pos2(c.x + 5.0, c.y + 6.0),
                     pos2(c.x - 3.0, c.y),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        Icon::AutoArm => {
+            p.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "A",
+                egui::FontId::proportional(15.0),
+                fg,
+            );
+        }
+        Icon::Reenable => {
+            // Most of a circle, its arrowhead at the open end.
+            let pts: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let a = -0.6 + 1.6 * std::f32::consts::PI * (i as f32 / 16.0);
+                    pos2(c.x + 6.0 * a.cos(), c.y + 6.0 * a.sin())
+                })
+                .collect();
+            let tip = pts[0];
+            p.add(Shape::line(pts, s));
+            p.add(Shape::convex_polygon(
+                vec![
+                    pos2(tip.x - 3.5, tip.y),
+                    pos2(tip.x + 3.5, tip.y),
+                    pos2(tip.x, tip.y + 4.0),
                 ],
                 fg,
                 Stroke::NONE,

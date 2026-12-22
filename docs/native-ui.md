@@ -74,6 +74,36 @@ build's own commands). Arrows move the playhead a beat (Shift: a bar), End to th
 Ctrl+L loop on or off, Ctrl+Shift+L loop the selection (or four bars), Escape lets the time
 selection go, A arms. Group and Delete track act on every selected track.
 
+### Editing clips (`edit.rs`, `menus.rs`)
+
+As the page (app.js startDrag, view.js grab and boxed): a press on a clip grabs its fade handles
+(the squares at its top corners), its edges (trim) or its body; Shift (or Ctrl) a click adds it
+or takes it out; a drag over empty space is a box that selects the clips it touches and makes the
+time selection across its tracks; a click on empty space, a head, Escape or Delete let the
+selection go. A body dragged moves the selected clips along the grid (Alt: off it) and across
+tracks; Alt+Shift (or Ctrl) drags copies; an edge trims (`resizeClip`); a fade handle fades
+(`fadeClip`), or where two audio clips meet drags their crossfade (`setCrossfade`). While a
+drag is under way the song doesn't change: the canvas draws the clips where they'd land
+(`ClipView` carries the shown `at`, `len`, `offset`, fades and `selected`). Keys (today's
+commands): Delete/Backspace, Ctrl+A, Ctrl+E split at the playhead, Ctrl+D duplicate, Ctrl+X/C/V
+(paste at the playhead on the focused track), the arrows nudge selected clips a beat (Shift: a
+bar) and move them a track up or down, Ctrl+J consolidates MIDI clips (`consolidateMidi`),
+Ctrl+1/Ctrl+2 narrow and widen the grid, Ctrl+4 snap. Several clips are one `batch`: one undo
+step.
+
+Ripple's own right-click menus (`menus.rs`, the rules ported from barmenus.js and tested): the
+loop bar and bar numbers (Start/End loop here or at the playhead, Loop the selection, Loop
+on/off, Punch-In, Punch-Out), the sections strip (Add section here or at the playhead, Rename,
+Delete, Loop this section) and a clip (Rename, Cut, Copy, Paste, Duplicate, Split, Delete, Loop
+this clip, Consolidate). The loop brace is hidden and unclickable when the loop and both punch
+locators are off (a click there moves the playhead; a drag still sets a loop). The transport's
+Loop button has a ▾ whose popover holds Loop, Punch-In and Punch-Out as toggles.
+`tests/clipedit.rs` drives each, and drags 500 clips at once within the frame budget.
+
+Not yet: audio clips in Consolidate (they need rendering), clip colours (the song format has
+none: clips take their track's), moving automation with clips (core/arrange.js
+movedAutomation, not in ripple-song yet), a double-click opening the piano roll.
+
 Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
 `renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
 `groupTracks`, `deleteTracks`. Zoom, scroll, the selection, track heights, Follow and arming
@@ -103,7 +133,12 @@ over its clips (they step back), for the parameter its head's picker chose: the 
 when stale), removed devices' and plug-in parameters that are automated. A click adds a point
 (on the grid; Alt off it), a drag moves a point (Shift: only its value) or the line between two,
 Alt-drag bends the line into a curve, a double-click deletes a point: each one `setAutomation`
-step. Returns and the master have lanes in their rows. The knobs follow their envelopes as the
+step. In automation mode the envelope has the lane: a press below a clip's header band (or on
+the envelope's points and lines inside it) edits the envelope, and a clip is moved, trimmed or
+right-clicked by its header band, as on the page. Returns and the master have lanes in their
+rows; a click on their heads, like a track's, lets the selected clips and time go. The
+transport bar has the Automation Arm (red while on) and Re-enable Automation (only usable
+with an envelope overridden); Play lights white while playing, not the accent. The knobs follow their envelopes as the
 song plays and the lane reads out the value at the playhead; turning an automated knob
 overrides its envelope (greyed; ripple-bridge `override_automation`) until Re-enable
 Automation (Alt+Shift+A). With the Automation Arm on (Alt+A) and the song recording, a knob's

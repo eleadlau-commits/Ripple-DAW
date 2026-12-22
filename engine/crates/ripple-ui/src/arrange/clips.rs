@@ -55,6 +55,12 @@ pub struct ClipView<'a> {
     pub frozen: bool,
     /// Shown on a folded group's row (a summary of the group's tracks).
     pub folded: bool,
+    /// Selected (drawn with the selection's outline and fade handles).
+    pub selected: bool,
+    /// Its fades (s; audio), as shown: while a fade handle is dragged, where it would be.
+    /// `at`, `len` and `offset` are as shown too (a trimmed edge, a moved clip).
+    pub fade_in: f64,
+    pub fade_out: f64,
     /// The clip as the song saves it (read only).
     pub source: &'a Value,
 }
@@ -86,7 +92,16 @@ pub struct PlainClips;
 
 impl ClipPainter for PlainClips {
     fn paint(&mut self, painter: &Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>) {
-        paint_block(painter, clip, frame);
+        let r = paint_block(painter, clip, frame);
+        if clip.selected {
+            let whole = Rect::from_min_max(egui::pos2(r.min.x, frame.rect.min.y + 2.0), r.max);
+            painter.rect_stroke(
+                whole,
+                CornerRadius::same(2),
+                Stroke::new(2.0, t::TEXT),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 }
 
@@ -157,6 +172,21 @@ pub struct Entry {
     pub offset: f64,
     pub name: String,
     pub src: Src,
+    /// Audio: its fades and its crossfade with the clip it meets (s), and the length of the
+    /// audio it can show (an end trimmed out no further). MIDI: none, and no end.
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub xfade: f64,
+    pub length: f64,
+}
+
+impl Entry {
+    pub fn end(&self) -> f64 {
+        self.at + self.len
+    }
+    pub fn is_midi(&self) -> bool {
+        self.kind == ClipKind::Midi
+    }
 }
 
 /// The clips lane by lane, each lane's in time order, and its longest (to find those that reach
@@ -208,6 +238,14 @@ impl Index {
                     offset: c.offset,
                     name,
                     src: Src::Item(i),
+                    fade_in: c.fade_in,
+                    fade_out: c.fade_out,
+                    xfade: item
+                        .get("xfade")
+                        .and_then(Value::as_f64)
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                        .unwrap_or(0.0),
+                    length: c.length,
                 });
             }
         }
@@ -235,6 +273,10 @@ impl Index {
                         _ => "MIDI".into(),
                     },
                     src: Src::Midi(i),
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    xfade: 0.0,
+                    length: f64::INFINITY,
                 });
             }
         }
@@ -263,6 +305,21 @@ impl Index {
             .iter()
             .take_while(move |e| e.at < t1)
             .filter(move |e| e.at + e.len > t0)
+    }
+
+    /// Clip `id` on `lane`, by a look along the lane.
+    pub fn find(&self, lane: usize, id: &str) -> Option<&Entry> {
+        self.lanes.get(lane)?.iter().find(|e| e.id == id)
+    }
+
+    /// Clip `id` anywhere.
+    pub fn by_id(&self, id: &str) -> Option<&Entry> {
+        self.lanes.iter().flatten().find(|e| e.id == id)
+    }
+
+    /// Every clip, lane by lane.
+    pub fn all(&self) -> impl Iterator<Item = &Entry> {
+        self.lanes.iter().flatten()
     }
 
     /// How many clips (tests).

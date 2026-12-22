@@ -146,8 +146,13 @@ pub fn show(
         let rr = ui.interact(
             head_rect.intersect(area),
             Id::unique(("ret-row", r.lane)),
-            Sense::hover(),
+            Sense::click(),
         );
+        // A click on a return's or the master's head lets the clips and time selected go
+        // (as a track's head does).
+        if ctx.enabled && rr.clicked() {
+            a.sel.clear();
+        }
         rr.widget_info(|| {
             WidgetInfo::labeled(
                 Role::Row,

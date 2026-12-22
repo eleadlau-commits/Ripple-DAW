@@ -508,3 +508,77 @@ fn a_knob_s_double_click_resets_it_and_returns_have_their_own() {
         Some("Return volume")
     );
 }
+
+/// An item's (`i-m-kick`...) field as the song has it.
+fn item(h: &Harness<'static, Workspace>, id: &str, k: &str) -> f64 {
+    h.state()
+        .song()
+        .items()
+        .iter()
+        .find(|i| i.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|i| i.get(k))
+        .and_then(Value::as_f64)
+        .unwrap_or(f64::NAN)
+}
+
+#[test]
+fn in_automation_mode_the_envelope_has_the_lane_and_a_clip_moves_by_its_header() {
+    // The demo: Kick 0-4 s on track 1.
+    let mut h = demo();
+    let at0 = item(&h, "i-m-kick", "at");
+    auto_mode(&mut h);
+    // A drag on the clip's body, below its header band, is the envelope's: a point added and
+    // dragged; the clip stays where it is and isn't selected.
+    let from = at(&h, 1.0, 0, 50.0);
+    drag(&mut h, from, from + egui::vec2(0.0, -10.0), Modifiers::NONE);
+    assert_eq!(envelope(&h, 0, "gain").len(), 1, "a point added");
+    assert_eq!(item(&h, "i-m-kick", "at"), at0, "the clip stays");
+    assert!(h.state().view.arrange.sel.clips.is_empty());
+    // A drag on its header band moves it.
+    let (from, to) = (at(&h, 1.0, 0, 6.0), at(&h, 2.0, 0, 6.0));
+    drag(&mut h, from, to, Modifiers::NONE);
+    assert!(
+        (item(&h, "i-m-kick", "at") - (at0 + 1.0)).abs() < 0.05,
+        "moved by its header: {}",
+        item(&h, "i-m-kick", "at")
+    );
+    assert_eq!(envelope(&h, 0, "gain").len(), 1, "the envelope untouched");
+    // Out of automation mode the body moves the clip again.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::A);
+    h.run_steps(2);
+    let now = item(&h, "i-m-kick", "at");
+    let (from, to) = (at(&h, now + 1.0, 0, 50.0), at(&h, now + 2.0, 0, 50.0));
+    drag(&mut h, from, to, Modifiers::NONE);
+    assert!((item(&h, "i-m-kick", "at") - (now + 1.0)).abs() < 0.05);
+    assert_eq!(envelope(&h, 0, "gain").len(), 1);
+}
+
+#[test]
+fn a_return_s_head_click_lets_the_clips_go_and_the_transport_has_the_arm() {
+    let mut h = demo();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    assert!(!h.state().view.arrange.sel.clips.is_empty(), "Select all");
+    let r = h.get_by_label_contains("Return A").rect();
+    h.hover_at(r.left_top() + egui::vec2(40.0, 6.0));
+    click(
+        &mut h,
+        r.left_top() + egui::vec2(40.0, 6.0),
+        Modifiers::NONE,
+    );
+    assert!(
+        h.state().view.arrange.sel.clips.is_empty(),
+        "a return's head click lets go"
+    );
+    // The Automation Arm and Re-enable Automation (only with something overridden).
+    assert!(h
+        .get_by_label("Re-enable Automation")
+        .accesskit_node()
+        .is_disabled());
+    h.get_by_label("Automation Arm").click();
+    h.run_steps(2);
+    assert!(h.state().view.arrange.auto.armed);
+    h.get_by_label("Automation Arm").click();
+    h.run_steps(2);
+    assert!(!h.state().view.arrange.auto.armed);
+}

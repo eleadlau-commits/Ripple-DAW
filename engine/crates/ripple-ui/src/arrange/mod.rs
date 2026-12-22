@@ -18,14 +18,17 @@
 
 mod canvas;
 pub mod clips;
+pub mod edit;
 mod envelope;
 pub mod grid;
 mod head;
 pub mod layout;
+pub mod menus;
 mod returns;
 pub mod select;
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use egui::Modifiers;
 use ripple_song::json::Value;
@@ -67,10 +70,12 @@ pub enum Action {
     /// A track's input chosen or its monitor switched: the engine listens to its input again
     /// if it is armed or monitoring In.
     Listen(usize),
+    /// Run a command of the list by id (a menu's item, the loop popover's toggles).
+    Run(String),
 }
 
 /// The commands the arrangement runs (the Workspace's list adds them to its usable ones).
-pub const USABLE: [&str; 18] = [
+pub const USABLE: [&str; 31] = [
     "automation",
     "automation-arm",
     "reenable-automation",
@@ -89,6 +94,19 @@ pub const USABLE: [&str; 18] = [
     "add-section",
     "deselect",
     "arm",
+    "bin",
+    "select-all",
+    "split",
+    "duplicate",
+    "copy",
+    "cut",
+    "paste",
+    "consolidate",
+    "grid-narrow",
+    "grid-wide",
+    "snap",
+    "punchin",
+    "punchout",
 ];
 
 /// Live's Z and X, which the page doesn't have: the native build's own commands.
@@ -115,8 +133,31 @@ pub fn extra_commands() -> Vec<Command> {
 /// A gesture under way.
 #[derive(Clone, Debug, PartialEq)]
 enum Drag {
-    /// A time selection from `t0` on the row `row0`.
-    Time { t0: f64, row0: usize },
+    /// A box over empty lanes from time `t0` and the rows' height `y0`: it selects the clips
+    /// it touches (with `base`, Shift's) and the time across its tracks.
+    Box {
+        t0: f64,
+        y0: f32,
+        base: Arc<BTreeSet<String>>,
+    },
+    /// The selected clips moved by `dt` (s) and `dl` (lanes).
+    Move {
+        m: Arc<edit::Moving>,
+        dt: f64,
+        dl: i64,
+    },
+    /// A clip's edge or fade dragged to `value` (s).
+    Edge {
+        e: Box<clips::Entry>,
+        part: edit::Part,
+        value: Option<f64>,
+    },
+    /// The crossfade of clip `b` with the one before it, `value` long (at most `most`).
+    Xfade {
+        b: Box<clips::Entry>,
+        most: f64,
+        value: Option<f64>,
+    },
     /// The loop brace: its new place while dragged.
     Loop { how: LoopDrag, start: f64, end: f64 },
     /// A section's mark, dragged to `t`.
@@ -140,8 +181,19 @@ enum LoopDrag {
 /// A name being typed.
 #[derive(Clone, Debug, PartialEq)]
 enum Editing {
-    Section { id: Value, text: String },
-    Track { lane: usize, text: String },
+    Section {
+        id: Value,
+        text: String,
+    },
+    Track {
+        lane: usize,
+        text: String,
+    },
+    Clip {
+        id: String,
+        midi: bool,
+        text: String,
+    },
 }
 
 /// The arrangement's view of the song: zoom and scroll, the selection, track heights, the
@@ -193,6 +245,23 @@ pub struct Arrange {
     input_at: egui::Pos2,
     /// The return tracks' and the master's rows as last read (by the mirror's version).
     ret_rows: Option<(u64, Vec<returns::RetRow>)>,
+    /// The grid's finest spacing (points: Ctrl+1 narrower, Ctrl+2 wider) and Snap (Ctrl+4).
+    pub grid_px: f64,
+    pub snap_on: bool,
+    /// Copied clips: id, seconds after the first, tracks below the top one.
+    pub clipboard: Vec<(String, f64, usize)>,
+    press: Option<edit::Press>,
+    /// Ripple's own right-click menu, when one is open.
+    pub menu: Option<menus::Menu>,
+    /// The loop settings popover (the ▾ by the loop button).
+    pub loop_pop: bool,
+    loop_pop_fresh: bool,
+    /// The next answer's clips become the selection (split, duplicate, paste...).
+    select_made: bool,
+    /// The playhead (s) as last drawn (the menus' "at the playhead").
+    pub playhead: f64,
+    /// The press under way began on an automation envelope (it, not a clip, has the gesture).
+    env_press: bool,
 }
 
 /// An input of the audio interface a track can record: each alone and each pair.
@@ -237,6 +306,16 @@ impl Default for Arrange {
             input_menu_opened: false,
             input_at: egui::Pos2::ZERO,
             ret_rows: None,
+            grid_px: GRID_PX,
+            snap_on: true,
+            clipboard: Vec::new(),
+            press: None,
+            menu: None,
+            loop_pop: false,
+            loop_pop_fresh: false,
+            select_made: false,
+            playhead: 0.0,
+            env_press: false,
         }
     }
 }
@@ -267,7 +346,14 @@ impl Arrange {
         if self.index.is_none() || self.meter.is_none() || self.seen != mirror.version {
             let song = mirror.song();
             if self.index.is_none() || self.clips_dirty {
-                self.index = Some(clips::Index::of(song));
+                let ix = clips::Index::of(song);
+                // Clips gone (deleted, undone) let go of.
+                if !self.sel.clips.is_empty() {
+                    let live: std::collections::HashSet<&str> =
+                        ix.all().map(|e| e.id.as_str()).collect();
+                    self.sel.clips.retain(|id| live.contains(id.as_str()));
+                }
+                self.index = Some(ix);
                 self.clips_dirty = false;
             }
             self.meter = Some(Meter::of_room(song.room()));
@@ -319,6 +405,12 @@ impl Arrange {
                 self.input_menu = None;
             }
         }
+        if std::mem::take(&mut self.select_made) {
+            let ids = edit::answered_ids(v.get("value").unwrap_or(v));
+            if !ids.is_empty() {
+                self.sel.clips = ids.into_iter().collect();
+            }
+        }
         if std::mem::take(&mut self.name_next_section) {
             if let (Some(id), Some(name)) = (v.get("id"), v.get("name").and_then(Value::as_str)) {
                 self.editing = Some(Editing::Section {
@@ -338,7 +430,7 @@ impl Arrange {
     /// Snaps a time to the grid at this zoom (`free`: Alt held, no snapping).
     fn snap(&self, t: f64, free: bool) -> f64 {
         match (&self.meter, free) {
-            (Some(m), false) => m.snap(t, self.time.pps, GRID_PX),
+            (Some(m), false) if self.snap_on => m.snap(t, self.time.pps, self.grid_px),
             _ => t.max(0.0),
         }
     }
@@ -408,11 +500,21 @@ pub fn sections_of(room: &Value) -> Vec<(Value, f64, String)> {
 
 /// Runs one of [`USABLE`]: None if it isn't the arrangement's.
 pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Option<Vec<Action>> {
+    view.arrange.select_made = false;
+    if id == "up" || id == "down" {
+        // With clips selected they go a track up or down; else the focus moves (the
+        // Workspace's own).
+        let n = mirror.tracks().len();
+        view.arrange.refresh(mirror);
+        let dir = if id == "up" { -1 } else { 1 };
+        return edit::shift_lane(&mut view.arrange, &mut view.selected, dir, n);
+    }
     if !USABLE.contains(&id) {
         return None;
     }
     let a = &mut view.arrange;
     a.refresh(mirror);
+    let now = tr.position / RATE;
     let w = a.width as f64;
     let mut out = Vec::new();
     match id {
@@ -445,6 +547,9 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
         "left" | "right" => {
             let dir = if id == "left" { -1.0 } else { 1.0 };
             let bar = a.mods.shift;
+            if let Some(acts) = edit::nudge(a, now, dir, bar) {
+                return Some(acts);
+            }
             let t = a.meter(mirror).step(tr.position / RATE, dir, bar);
             out.push(Action::Seek(t));
             if !tr.playing {
@@ -457,8 +562,68 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
             a.time.follow(t, w);
         }
         "deselect" => {
-            a.sel.time = None;
+            a.sel.clear();
             a.colours = None;
+            a.menu = None;
+            a.loop_pop = false;
+        }
+        "bin" => out = edit::delete(a),
+        "select-all" => {
+            a.sel.clips = a.clips(mirror).all().map(|e| e.id.clone()).collect();
+        }
+        "split" => out = edit::split(a, now, view.selected),
+        "duplicate" => out = edit::duplicate(a),
+        "copy" => out = edit::copy(a),
+        "cut" => {
+            out = edit::copy(a);
+            out.extend(edit::delete(a));
+        }
+        "paste" => {
+            let n = mirror.tracks().len();
+            let a = &mut view.arrange;
+            out = edit::paste(a, mirror.song(), now, view.selected, n);
+        }
+        "consolidate" => out = edit::consolidate(a),
+        "grid-narrow" | "grid-wide" => {
+            let f = if id == "grid-narrow" { 0.5 } else { 2.0 };
+            a.grid_px = (a.grid_px * f).clamp(3.5, 112.0);
+            out.push(Action::Status(
+                if f < 1.0 {
+                    "Grid narrower"
+                } else {
+                    "Grid wider"
+                }
+                .into(),
+            ));
+        }
+        "snap" => {
+            a.snap_on = !a.snap_on;
+            out.push(Action::Status(
+                if a.snap_on { "Snap on" } else { "Snap off" }.into(),
+            ));
+        }
+        "punchin" | "punchout" => {
+            // Live's: the loop brace's ends limit arrangement recording.
+            let l = menus::LoopState::of_room(mirror.song().room());
+            if !l.has() {
+                out.push(Action::Status(
+                    "Set the loop brace first: its ends are the punch locators".into(),
+                ));
+            } else {
+                let (key, name, on) = if id == "punchin" {
+                    ("punchIn", "Punch-In", l.punch_in)
+                } else {
+                    ("punchOut", "Punch-Out", l.punch_out)
+                };
+                out.push(Action::Apply(obj(&[
+                    ("cmd", "setLoop".into()),
+                    ("changes", obj(&[(key, Value::Bool(!on))])),
+                    (
+                        "label",
+                        format!("{name} {}", if on { "off" } else { "on" }).into(),
+                    ),
+                ])));
+            }
         }
         "loop" | "loop-sel" => {
             let room = mirror.song().room().as_obj().cloned().unwrap_or_default();
@@ -472,9 +637,10 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
                     ("label", if on { "Loop off" } else { "Loop on" }.into()),
                 ])));
             } else {
-                // The time selection, or the four bars from the playhead's.
-                let (s, e) = match a.sel.time.filter(TimeSel::is_range) {
-                    Some(s) => (s.start, s.end),
+                // The time selection, or the selected clips, or the four bars from the
+                // playhead's.
+                let (s, e) = match edit::selection_span(a) {
+                    Some(s) => s,
                     None => {
                         let m = a.meter(mirror);
                         let bar = m.bar_at(m.map.beat_at((tr.position / RATE).max(0.0)) + 1e-9);
