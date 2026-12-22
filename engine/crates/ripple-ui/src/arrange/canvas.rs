@@ -131,12 +131,20 @@ pub fn show(
         pos2(head_r, full.min.y),
         pos2(right, full.min.y + t::RULER_H),
     );
-    let lanes = Rect::from_min_max(
+    // The tempo lane, when it shows, between the ruler and the tracks.
+    let tempo_band = Rect::from_min_max(
         pos2(head_r, ruler.max.y),
-        pos2(right, (full.max.y - t::SCROLLBAR).max(ruler.max.y + 1.0)),
+        pos2(right, ruler.max.y + super::tempo::height(a)),
+    );
+    let lanes = Rect::from_min_max(
+        pos2(head_r, tempo_band.max.y),
+        pos2(
+            right,
+            (full.max.y - t::SCROLLBAR).max(tempo_band.max.y + 1.0),
+        ),
     );
     let heads = Rect::from_min_max(pos2(left, lanes.min.y), pos2(head_r, lanes.max.y));
-    let corner = Rect::from_min_max(full.min, pos2(head_r, ruler.max.y));
+    let corner = Rect::from_min_max(full.min, pos2(head_r, tempo_band.max.y));
     a.width = lanes.width();
     a.height = lanes.height();
     a.lanes = lanes;
@@ -151,6 +159,7 @@ pub fn show(
         })
     {
         a.row = None;
+        a.tempo.sel = None;
     }
     let w = lanes.width() as f64;
 
@@ -573,6 +582,9 @@ pub fn show(
         &mut out,
     );
     a.lines = lines;
+    if a.tempo.shown && tempo_band.height() > 0.0 {
+        super::tempo::show(ui, a, song, tempo_band, enabled, free, &mut out);
+    }
 
     // ---- The playhead, over lanes and ruler ----
     let px = xs(tr.position / RATE);
@@ -1404,6 +1416,37 @@ fn corner_ui(ui: &mut Ui, a: &mut Arrange, corner: Rect) {
     if r.clicked() {
         a.follow = !a.follow;
         a.follow_paused = false;
+    }
+    // The tempo lane's button (the page's heads-top "Tempo").
+    let tb = Rect::from_min_size(br.right_top() + vec2(8.0, 0.0), vec2(64.0, 24.0));
+    let on = a.tempo.shown;
+    let r = ui.interact(tb, Id::unique("arrange-tempo-lane-btn"), Sense::click());
+    r.widget_info(|| {
+        let mut i = WidgetInfo::labeled(Role::Button, true, "Tempo lane");
+        i.selected = Some(on);
+        i
+    });
+    let r = r.on_hover_text("Tempo lane: tempo changes, ramps and time signatures (Alt+T)");
+    let (fill, fg) = if on {
+        (t::ACCENT, t::ON_ACCENT)
+    } else if r.hovered() {
+        (t::PANEL_2, t::TEXT)
+    } else {
+        (t::PANEL_2, t::MUTED)
+    };
+    p.rect(
+        tb,
+        CornerRadius::same(t::RADIUS_FIELD),
+        fill,
+        Stroke::new(1.0, if on { t::ACCENT } else { t::LINE }),
+        StrokeKind::Inside,
+    );
+    p.text(tb.center(), Align2::CENTER_CENTER, "Tempo", t::small(), fg);
+    if r.clicked() {
+        a.tempo.shown = !on;
+        if on {
+            a.tempo.sel = None;
+        }
     }
 }
 

@@ -1,7 +1,8 @@
 //! ripple-workspace-native: Ripple Workspace drawn natively (egui on wgpu; DX12 on Windows).
 //!
 //! `ripple-workspace-native [song.ripple | song folder]` opens a song (the demo song without
-//! one). `--device NAME` and `--buffer FRAMES` choose the audio interface (the default
+//! one). `--device NAME` and `--buffer FRAMES` choose the audio interface (else the one
+//! remembered in native-ui.json, or the WebView2 app's; else the default
 //! driver at 128 frames; off Windows a simulated one where none opens). `--bench [--out report.json]` plays the 500-track frame-time script in a window and
 //! writes its report; `--bench-headless [--out report.json] [--no-render]` runs it offscreen.
 //! `--version` prints the build (the installer's check that the exe starts where it is installed).
@@ -61,11 +62,11 @@ fn main() -> Result<(), String> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // Else the device, buffer and MIDI inputs off remembered from last time (native-ui.json),
+    // or the WebView2 app's choice (its settings.json).
     let device = value("--device");
-    let buffer = value("--buffer")
-        .and_then(|b| b.parse().ok())
-        .unwrap_or(ripple_ui::bridge::BUFFER);
-    let (engine, note) = ripple_ui::bridge::desktop(device.as_deref(), buffer);
+    let buffer = value("--buffer").and_then(|b| b.parse().ok());
+    let (engine, note) = ripple_ui::audio_prefs::open_desktop(device, buffer);
     let mut ws = ripple_ui::Workspace::demo_on(engine);
     ws.shell.start_wanted = song.is_none();
     if let Some(p) = song {

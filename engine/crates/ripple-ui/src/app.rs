@@ -160,6 +160,9 @@ pub struct Workspace {
     /// Recording (N6, `src/record`): the count-in, overdub, what is being recorded, the MIDI
     /// played, Capture's memories.
     pub record: crate::record::Recorder,
+    /// The transport bar's tempo field, Tap, time signature and CPU meter (N7a,
+    /// `src/transport.rs`).
+    pub transport: crate::transport::TransportBar,
 }
 
 impl Workspace {
@@ -199,6 +202,7 @@ impl Workspace {
             midimap: Default::default(),
             surface: Default::default(),
             record: Default::default(),
+            transport: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -342,6 +346,8 @@ impl Workspace {
             || crate::midimap::USABLE.contains(&id)
             || crate::surfaces::USABLE.contains(&id)
             || crate::record::USABLE.contains(&id)
+            || crate::make::USABLE.contains(&id)
+            || arrange::tempo::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -440,6 +446,10 @@ impl Workspace {
                 self.status = format!("{} isn't in this build yet", c.name);
             }
             return false;
+        }
+        // N7a: making tracks and MIDI clips by hand.
+        if self.make_run(id).is_some() {
+            return true;
         }
         if self.shell_run(id).is_some() {
             return true;
@@ -680,6 +690,7 @@ impl Workspace {
                 }
                 Action::OpenClip(id) => self.open_clip(&id),
                 Action::RecordSlot(lane, row) => self.record_slot(lane, row),
+                Action::NewMidiClip(lane, t) => self.double_click_lane(lane, t),
             }
         }
     }
@@ -934,6 +945,8 @@ impl Workspace {
         let palette_open = self.palette.open || self.audio.open || self.shell_modal();
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
+        // A tempo change selected in the tempo lane takes the arrows and Delete (N7a).
+        let tempo_sel = self.view.arrange.tempo.sel.is_some();
         let point = self.clip_view.point_selected();
         let clip_view = self.clip_view.showing() && self.clip_view.menu.is_none();
         // Shift+Tab switches the clip view and the devices even when the last one moved the
@@ -1003,6 +1016,15 @@ impl Workspace {
                                 .for_key(*key, *modifiers, |p| p == Place::WarpMarker)
                         })
                         .flatten()
+                });
+                let device = device.or_else(|| {
+                    tempo_sel
+                        .then(|| {
+                            self.commands
+                                .for_key(*key, *modifiers, |p| p == Place::TempoChange)
+                        })
+                        .flatten()
+                        .filter(|c| arrange::tempo::key_works(&self.view.arrange, &c.id))
                 });
                 // The piano roll's keys stay in the roll while it has the keyboard.
                 let device = roll_keys
@@ -1285,6 +1307,8 @@ impl Workspace {
             self.mixer_window(&ctx);
         }
         self.mixer.keep(&mut self.prefs);
+        // N7a: the device, buffer and MIDI inputs off, remembered between launches.
+        self.remember_audio();
         self.palette_ui(&ctx);
         self.audio.ui(&ctx, self.bridge.as_mut(), self.web_audio);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1410,13 +1434,15 @@ impl Workspace {
 
     fn transport_bar(&mut self, ui: &mut Ui) {
         let tr = self.bridge.transport();
+        // A narrow window puts the view and file buttons in the ⋯ menu (N7a).
+        self.transport.narrow = ui.available_width() < crate::transport::FULL_BAR_W;
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             // The logo opens Settings (E's ask, #181).
             if crate::settings::logo(ui).clicked() {
                 self.run("settings");
             }
-            ui.add_space(t::GAP);
+            ui.add_space(8.0);
             if icon_button(ui, Icon::Home, "Back to the start", false, true).clicked() {
                 self.run("home");
             }
@@ -1435,9 +1461,9 @@ impl Workspace {
                 }
             }
             self.record_buttons(ui);
-            ui.add_space(t::GAP);
-            readout(ui, "Position", &clock(tr.position / RATE), 110.0);
-            readout(ui, "Tempo", &format!("{:.2}", self.mirror.bpm()), 70.0);
+            ui.add_space(8.0);
+            // N7a: bars.beats.sixteenths and the time, the tempo field, Tap, the signature.
+            self.transport_readouts(ui);
             self.link_button(ui);
             let r = icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true);
             crate::midimap::mark_resp(ui, &r, || "transport:metronome".into());
@@ -1464,9 +1490,9 @@ impl Workspace {
             {
                 self.run("reenable-automation");
             }
-            ui.add_space(t::GAP);
+            ui.add_space(8.0);
             meter::stereo_meter(ui, "Master level", &self.master, Vec2::new(72.0, 8.0));
-            ui.add_space(t::GAP);
+            ui.add_space(8.0);
             let can_undo = self.song.can_undo();
             let can_redo = self.song.can_redo();
             if icon_button(ui, Icon::Undo, "Undo", false, can_undo).clicked() {
@@ -1475,13 +1501,10 @@ impl Workspace {
             if icon_button(ui, Icon::Redo, "Redo", false, can_redo).clicked() {
                 self.run("redo");
             }
-            ui.add_space(t::GAP);
-            // The song's title, `•` before it while unsaved.
-            ui.label(
-                egui::RichText::new(self.title_text())
-                    .strong()
-                    .color(t::TEXT),
-            );
+            ui.add_space(8.0);
+            // The song's title (`•` before it while unsaved, cut short where the bar has no
+            // room), then Browser, Session and Mixer (N7a).
+            self.title_and_views(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let keys = self
                     .commands
@@ -1489,8 +1512,10 @@ impl Workspace {
                     .map(|c| c.keys_label())
                     .unwrap_or_default();
                 let b = ui
-                    .add(egui::Button::new("Commands").right_text(
-                        egui::RichText::new(keys.split(", ").next().unwrap_or("")).color(t::QUIET),
+                    .add(egui::Button::new(
+                        egui::RichText::new(keys.split(", ").next().unwrap_or("Ctrl+K"))
+                            .font(t::small())
+                            .color(t::MUTED),
                     ))
                     .on_hover_text("Show all commands (the command palette)");
                 b.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Commands"));
@@ -1499,6 +1524,11 @@ impl Workspace {
                     self.run("palette");
                 }
                 self.midimap_button(ui);
+                self.cpu_meter(ui);
+                // Right to left: Help, Export, Save, Open read left to right.
+                ui.add_space(4.0);
+                self.file_buttons(ui);
+                self.transport.right_w = ui.min_rect().width();
             });
         });
     }
@@ -1720,7 +1750,7 @@ pub enum Icon {
 /// and the tooltip; `on` lit: Play in white (with a glow), the Automation Arm in red, the rest in
 /// the accent.
 pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::click());
     let resp = if enabled {
         resp
     } else {
@@ -1922,27 +1952,6 @@ fn playhead(ui: &mut Ui, lanes: Rect, x: f32, seconds: f64) {
         info.current_text_value = Some(clock(seconds));
         info
     });
-}
-
-/// A labelled readout (position, tempo): its name for AccessKit, its value in monospace.
-fn readout(ui: &mut Ui, name: &str, value: &str, width: f32) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
-    resp.widget_info(|| {
-        let mut info = WidgetInfo::labeled(Role::Status, true, name);
-        info.current_text_value = Some(value.to_string());
-        info
-    });
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(t::RADIUS_FIELD), t::SUNKEN);
-        p.text(
-            rect.left_center() + Vec2::new(8.0, 0.0),
-            Align2::LEFT_CENTER,
-            value,
-            t::readout(),
-            t::TEXT,
-        );
-    }
 }
 
 /// The desktop window: 1600 x 900 to start, DX12 on Windows (the standard setup; wgpu's
