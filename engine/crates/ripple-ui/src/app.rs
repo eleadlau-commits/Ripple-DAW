@@ -228,6 +228,7 @@ impl Workspace {
         self.devices = Panel::from_prefs(&self.prefs);
         self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
         self.browser = crate::browser::Browser::from_prefs(&self.prefs);
+        self.roll.use_prefs(&self.prefs);
     }
 
     /// The demo song on `bridge`.
@@ -390,10 +391,20 @@ impl Workspace {
     /// audio clip: the clip view). One editor is open at a time.
     pub fn open_clip(&mut self, id: &str) {
         // The editor takes the keys from the grid (the page's openRoll: session.blur()).
-        if self.roll.open(id, &mut self.mirror) {
+        // N7b: with several MIDI clips selected, opening one opens them all (multi-clip).
+        let others: Vec<String> = self.view.arrange.sel.clips.iter().cloned().collect();
+        let multi = others.len() > 1 && others.iter().any(|c| c == id);
+        let opened = if multi {
+            self.roll.open_multi(id, &others, &mut self.mirror)
+        } else {
+            self.roll.open(id, &mut self.mirror)
+        };
+        if opened {
             self.session.focused = false;
             self.clip_view.close();
-            self.view.arrange.sel.only(id);
+            if self.roll.multi.is_none() {
+                self.view.arrange.sel.only(id);
+            }
         } else if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
             self.roll.close();
             let folder = self.song_folder();
@@ -962,7 +973,8 @@ impl Workspace {
         let knob_keys = crate::knob::has_keys(ctx);
         let typing = (ctx.egui_wants_keyboard_input() && !knob_keys)
             || self.devices.typing()
-            || self.mixer.typing();
+            || self.mixer.typing()
+            || roll::typing(ctx);
         let palette_open = self.palette.open || self.audio.open || self.shell_modal();
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
@@ -1236,6 +1248,7 @@ impl Workspace {
                 enabled,
             );
             self.act(acts);
+            self.roll.keep(&mut self.prefs);
         } else {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();

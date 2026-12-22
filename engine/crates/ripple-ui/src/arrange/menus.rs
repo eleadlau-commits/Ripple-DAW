@@ -344,6 +344,9 @@ pub fn show(ctx: &egui::Context, menu: &mut Menu) -> Answer {
         .sum::<f32>();
     let size = vec2(t::MENU_W, rows + 8.0);
     let screen = ctx.content_rect();
+    // A menu taller than the window scrolls (the piano roll's 128 CCs).
+    let shown_h = size.y.min(screen.height() - 8.0).max(t::MENU_ITEM_H + 8.0);
+    let scrolls = shown_h < size.y;
     let pos = pos2(
         menu.pos
             .x
@@ -351,7 +354,7 @@ pub fn show(ctx: &egui::Context, menu: &mut Menu) -> Answer {
             .max(screen.min.x + 4.0),
         menu.pos
             .y
-            .min(screen.max.y - size.y - 4.0)
+            .min(screen.max.y - shown_h - 4.0)
             .max(screen.min.y + 4.0),
     );
     let mut picked = None;
@@ -359,99 +362,15 @@ pub fn show(ctx: &egui::Context, menu: &mut Menu) -> Answer {
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-            resp.widget_info(|| WidgetInfo::labeled(Role::Menu, true, name));
-            let p = ui.painter();
-            p.add(
-                egui::epaint::Shadow {
-                    offset: [0, 10],
-                    blur: 30,
-                    spread: 0,
-                    color: Color32::from_black_alpha(150),
-                }
-                .as_shape(rect, CornerRadius::same(t::RADIUS_MENU)),
-            );
-            p.rect(
-                rect,
-                CornerRadius::same(t::RADIUS_MENU),
-                t::PANEL,
-                Stroke::new(1.0, t::MENU_LINE),
-                StrokeKind::Inside,
-            );
-            let mut y = rect.min.y + 4.0;
-            for item in &menu.items {
-                match item {
-                    Item::Sep => {
-                        ui.painter().hline(
-                            rect.min.x + 8.0..=rect.max.x - 8.0,
-                            y + 3.5,
-                            Stroke::new(1.0, t::LINE),
-                        );
-                        y += 7.0;
-                    }
-                    Item::Act {
-                        id,
-                        label,
-                        disabled,
-                        on,
-                    } => {
-                        let r = Rect::from_min_size(
-                            pos2(rect.min.x + 4.0, y),
-                            vec2(rect.width() - 8.0, t::MENU_ITEM_H),
-                        );
-                        y += t::MENU_ITEM_H;
-                        let sense = if *disabled {
-                            Sense::hover()
-                        } else {
-                            Sense::click()
-                        };
-                        let resp =
-                            ui.interact(r, Id::unique(("ripple-menu-item", name, *id)), sense);
-                        resp.widget_info(|| {
-                            let role = if on.is_some() {
-                                Role::MenuItemCheckBox
-                            } else {
-                                Role::MenuItem
-                            };
-                            let mut i = WidgetInfo::labeled(role, !*disabled, label);
-                            i.selected = *on;
-                            i
-                        });
-                        let p = ui.painter();
-                        if resp.hovered() && !*disabled {
-                            p.rect_filled(r, CornerRadius::same(t::RADIUS_CHIP), t::PANEL_2);
-                        }
-                        let fg = if *disabled {
-                            t::TEXT.gamma_multiply(0.4)
-                        } else if *on == Some(false) {
-                            t::MUTED
-                        } else {
-                            t::TEXT
-                        };
-                        if *on == Some(true) {
-                            let c = pos2(r.min.x + 11.0, r.center().y);
-                            p.add(Shape::line(
-                                vec![
-                                    c + vec2(-4.0, 0.0),
-                                    c + vec2(-1.0, 3.0),
-                                    c + vec2(4.0, -3.5),
-                                ],
-                                Stroke::new(1.5, t::ACCENT),
-                            ));
-                        }
-                        p.text(
-                            pos2(r.min.x + 22.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            t::body(),
-                            fg,
-                        );
-                        if resp.clicked() {
-                            picked = Some(*id);
-                        }
-                    }
-                }
+            let frame = Rect::from_min_size(ui.max_rect().min, vec2(size.x, shown_h));
+            if !scrolls {
+                items_ui(ui, size, frame, menu, name, &mut picked);
+                return;
             }
+            egui::ScrollArea::vertical()
+                .max_height(shown_h)
+                .id_salt(("ripple-menu-scroll", name))
+                .show(ui, |ui| items_ui(ui, size, frame, menu, name, &mut picked));
         });
     let fresh = std::mem::take(&mut menu.fresh);
     if let Some(id) = picked {
@@ -468,6 +387,110 @@ pub fn show(ctx: &egui::Context, menu: &mut Menu) -> Answer {
         Answer::Closed
     } else {
         Answer::Open
+    }
+}
+
+/// A menu's panel and items (in a scroll area when it is taller than the window).
+fn items_ui(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    frame: Rect,
+    menu: &Menu,
+    name: &'static str,
+    picked: &mut Option<&'static str>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Menu, true, name));
+    let back = if frame.height() < size.y { frame } else { rect };
+    let p = ui.painter();
+    p.add(
+        egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 30,
+            spread: 0,
+            color: Color32::from_black_alpha(150),
+        }
+        .as_shape(back, CornerRadius::same(t::RADIUS_MENU)),
+    );
+    p.rect(
+        rect.union(back),
+        CornerRadius::same(t::RADIUS_MENU),
+        t::PANEL,
+        Stroke::new(1.0, t::MENU_LINE),
+        StrokeKind::Inside,
+    );
+    let mut y = rect.min.y + 4.0;
+    for item in &menu.items {
+        match item {
+            Item::Sep => {
+                ui.painter().hline(
+                    rect.min.x + 8.0..=rect.max.x - 8.0,
+                    y + 3.5,
+                    Stroke::new(1.0, t::LINE),
+                );
+                y += 7.0;
+            }
+            Item::Act {
+                id,
+                label,
+                disabled,
+                on,
+            } => {
+                let r = Rect::from_min_size(
+                    pos2(rect.min.x + 4.0, y),
+                    vec2(rect.width() - 8.0, t::MENU_ITEM_H),
+                );
+                y += t::MENU_ITEM_H;
+                let sense = if *disabled {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                };
+                let resp = ui.interact(r, Id::unique(("ripple-menu-item", name, *id)), sense);
+                resp.widget_info(|| {
+                    let role = if on.is_some() {
+                        Role::MenuItemCheckBox
+                    } else {
+                        Role::MenuItem
+                    };
+                    let mut i = WidgetInfo::labeled(role, !*disabled, label);
+                    i.selected = *on;
+                    i
+                });
+                let p = ui.painter();
+                if resp.hovered() && !*disabled {
+                    p.rect_filled(r, CornerRadius::same(t::RADIUS_CHIP), t::PANEL_2);
+                }
+                let fg = if *disabled {
+                    t::TEXT.gamma_multiply(0.4)
+                } else if *on == Some(false) {
+                    t::MUTED
+                } else {
+                    t::TEXT
+                };
+                if *on == Some(true) {
+                    let c = pos2(r.min.x + 11.0, r.center().y);
+                    p.add(Shape::line(
+                        vec![
+                            c + vec2(-4.0, 0.0),
+                            c + vec2(-1.0, 3.0),
+                            c + vec2(4.0, -3.5),
+                        ],
+                        Stroke::new(1.5, t::ACCENT),
+                    ));
+                }
+                p.text(
+                    pos2(r.min.x + 22.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    t::body(),
+                    fg,
+                );
+                if resp.clicked() {
+                    *picked = Some(*id);
+                }
+            }
+        }
     }
 }
 
