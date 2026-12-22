@@ -9,7 +9,9 @@
 ; Per user, no administrator: the app goes to %LOCALAPPDATA%\Programs\Ripple Workspace, its
 ; Start menu shortcut and (if ticked) desktop shortcut to this user's, the uninstaller to this
 ; user's list in Settings > Apps, and .ripple files open in the app. WebView2 is installed with
-; Microsoft's bootstrapper when it is missing (Windows 11 has it).
+; Microsoft's bootstrapper when it is missing (Windows 11 has it). The native UI's preview
+; (ripple-workspace-native.exe, when the folder has it) gets a second Start menu shortcut; .ripple
+; files stay with the app.
 
 Unicode true
 SetCompressor /SOLID bzip2
@@ -31,6 +33,8 @@ ManifestDPIAware true
 
 !define NAME "Ripple Workspace"
 !define EXE "ripple-workspace.exe"
+!define NATIVE_EXE "ripple-workspace-native.exe"
+!define NATIVE_NAME "${NAME} (new native UI, preview)"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RippleWorkspace"
 !define PROGID "RippleWorkspace.Song"
 !define ICON "${__FILEDIR__}\..\app\web\brand\ripple-workspace.ico"
@@ -93,6 +97,13 @@ Section "${NAME}" SecApp
       Abort
     ${EndIf}
   ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${NATIVE_EXE}"
+    Delete "$INSTDIR\${NATIVE_EXE}"
+    ${If} ${Errors}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${NATIVE_NAME} is running. Close it, then press Retry." /SD IDCANCEL IDRETRY retry
+      Abort
+    ${EndIf}
+  ${EndIf}
   ; The page is replaced whole, so no file of an older build stays behind.
   RMDir /r "$INSTDIR\web"
   File /r "${APP_DIR}\*.*"
@@ -119,6 +130,10 @@ Section "${NAME}" SecApp
 
   ; The Start menu.
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+  ; The native UI's preview, beside it (its exe carries the same icon).
+  !if /FileExists "${APP_DIR}\${NATIVE_EXE}"
+    CreateShortcut "$SMPROGRAMS\${NATIVE_NAME}.lnk" "$INSTDIR\${NATIVE_EXE}" "" "$INSTDIR\${NATIVE_EXE}" 0
+  !endif
 
   ; .ripple files open in the app ("ripple-workspace.exe" "<the file>").
   WriteRegStr HKCU "Software\Classes\.ripple" "" "${PROGID}"
@@ -150,11 +165,13 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$SMPROGRAMS\${NAME}.lnk"
+  Delete "$SMPROGRAMS\${NATIVE_NAME}.lnk"
   Delete "$DESKTOP\${NAME}.lnk"
 
   ; Only what the installer put there (never a folder the user chose: the folder is fixed).
   RMDir /r "$INSTDIR\web"
   Delete "$INSTDIR\ripple-workspace.exe"
+  Delete "$INSTDIR\${NATIVE_EXE}"
   Delete "$INSTDIR\ripple-stems.exe"
   Delete "$INSTDIR\onnxruntime*.*"
   Delete "$INSTDIR\ripple-workspace.ico"

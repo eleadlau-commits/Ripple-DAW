@@ -4,11 +4,32 @@
 //! one). `--device NAME` and `--buffer FRAMES` choose the audio interface (the default
 //! driver at 128 frames; off Windows a simulated one where none opens). `--bench [--out report.json]` plays the 500-track frame-time script in a window and
 //! writes its report; `--bench-headless [--out report.json] [--no-render]` runs it offscreen.
+//! `--version` prints the build (the installer's check that the exe starts where it is installed).
+//! `--plughost` and `--pdhost` are the app run as a plug-in sandbox or an isolated Pd patch
+//! (ripple-native starts its own exe for them, as the WebView2 app's main does).
+
+// The release build opens no console window behind the app (run from the Start menu); its
+// output still reaches a parent that redirects it (the installer test, the CI bench).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), String> {
     use ripple_ui::bench;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A plug-in sandbox (crash isolation) or an isolated Pd patch: the app runs itself to host one.
+    match args.first().map(String::as_str) {
+        Some("--plughost") => ripple_native::ripple_vst3::sandbox::child_main(&args[1..]),
+        Some("--pdhost") => ripple_native::pd_host::child_main(&args[1..]),
+        Some("--version") => {
+            println!(
+                "Ripple Workspace (native UI) {} build {}",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("RIPPLE_BUILD").unwrap_or("dev")
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     let flag = |f: &str| args.iter().any(|a| a == f);
     let out = args
         .iter()
@@ -58,7 +79,17 @@ fn main() -> Result<(), String> {
         ripple_ui::app::native_options(),
         Box::new(|cc| Ok(Box::new(ripple_ui::App::new(cc, ws)))),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| {
+        let e = e.to_string();
+        // No console in the release build on Windows: say why the window didn't open.
+        #[cfg(windows)]
+        rfd::MessageDialog::new()
+            .set_title("Ripple Workspace")
+            .set_description(format!("Ripple Workspace couldn't start: {e}"))
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+        e
+    })
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -6,6 +6,8 @@ Ripple Workspace for Windows is the same app as the browser's, playing through y
 
 Download `ripple-workspace-windows.zip` from the latest release, unzip it anywhere, and run `ripple-workspace.exe`. Keep the `web` folder next to it.
 
+The download also carries a preview of the new native UI: **Ripple Workspace (new native UI, preview)** in the Start menu, or `ripple-workspace-native.exe` in the same folder. It plays the same songs on the same engine, but it is still being built: keep using Ripple Workspace for your work.
+
 Ripple runs at 48 kHz. The interface opens when the app starts.
 
 ## Buffer size and latency

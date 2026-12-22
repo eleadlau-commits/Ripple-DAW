@@ -5,6 +5,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 
 ## M30 · December 2026
 
+- A preview of the new native UI comes with every build: Start menu > Ripple Workspace (new native UI, preview). Songs still open in Ripple Workspace.
 - Ripple Workspace for Windows has an installer (RippleWorkspaceSetup.exe): no administrator needed, a Start menu shortcut, .ripple files open in the app, and its own icon.
 - A track's own instrument in Rust: switching instruments, pads, Slice to Drum Rack, MIDI effects, presets, kits and modulator maps are each one quick step.
 - Returns and the master in Rust: their faders, sends, envelopes, adding and removing returns, and Track Delay on a return.
