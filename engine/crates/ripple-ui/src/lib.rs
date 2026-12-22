@@ -29,6 +29,7 @@ pub mod mirror;
 pub mod mixer;
 pub mod open;
 pub mod prefs;
+pub mod record;
 pub mod session;
 pub mod settings;
 pub mod tokens;

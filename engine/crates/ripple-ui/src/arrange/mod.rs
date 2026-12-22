@@ -74,6 +74,9 @@ pub enum Action {
     Run(String),
     /// Open a clip in its editor (a double-click on it).
     OpenClip(String),
+    /// Record into a Session slot (track, scene row): an empty slot's button pressed on an
+    /// armed track, or again while it records (it ends).
+    RecordSlot(usize, usize),
 }
 
 /// The commands the arrangement runs (the Workspace's list adds them to its usable ones).

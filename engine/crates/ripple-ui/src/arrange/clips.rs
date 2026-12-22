@@ -84,6 +84,9 @@ pub trait ClipPainter {
     /// change replayed on it), for a painter that keeps what it read of the clips.
     fn begin(&mut self, _ctx: &egui::Context, _song: &Song, _version: u64) {}
     fn paint(&mut self, painter: &Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>);
+    /// A recording just made (48 kHz, its audio as recorded): its waveform from now on,
+    /// without reading the song's files again.
+    fn add_recording(&mut self, _media: &str, _left: &[f32], _right: &[f32]) {}
 }
 
 /// The plain painter: a block in the track's colour, a header band with the name.
