@@ -387,6 +387,34 @@ impl EngineBridge for NativeBridge {
     fn back_to_arrangement(&mut self) {
         self.send(SongSync::back_to_arrangement());
     }
+    fn launch_slot_from(&mut self, lane: usize, scene: usize, at: u64, origin: Option<u64>) {
+        self.send(SongSync::launch_slot(lane, scene, at, origin));
+    }
+    fn repeat_slot(&mut self, lane: usize, scene: Option<usize>, quant: [f64; 2]) {
+        self.send(SongSync::repeat_slot(lane, scene, quant));
+    }
+    fn slot_state(&self, lane: usize) -> Option<crate::SlotState> {
+        let v = self.status.session(lane);
+        let row = |s: Option<u16>| s.map(usize::from);
+        Some(crate::SlotState {
+            active: v.active,
+            launches: v.launches,
+            playing: v.playing.map(|p| crate::SlotPlaying {
+                scene: row(p.scene),
+                base: p.base,
+                start: p.start,
+                loop_start: p.loop_start,
+                loop_len: p.loop_len,
+            }),
+            next: v.next.map(|n| crate::SlotNext {
+                scene: row(n.scene),
+                stop: n.stop,
+                at: n.at,
+                auto: n.auto,
+                follow: n.follow,
+            }),
+        })
+    }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
         self.send(if audition {
             EngineMsg::Audition {

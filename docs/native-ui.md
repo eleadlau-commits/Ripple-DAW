@@ -412,8 +412,65 @@ clip's envelopes) and Ctrl+Alt+R work from the arrangement. `tests/clipview.rs` 
 open on the 500-track song. Not yet: Live's clip loop (the song format has no loop on an
 arrangement audio clip), a transposition envelope (the page's clips have volume and pan),
 transients shown to snap to (the page's hit ticks), the groove (the page's Groove menu and
-Commit), and hearing warped clips in the native app (ripple-bridge skips warped clips today;
-the page plays them).
+Commit). Warped clips play in the native app as on the page (ripple-bridge hands the engine
+each clip's warp, `msg.rs`).
+
+## The Session View (N4, `src/session/`)
+
+The clip grid, as the page's (session.js, sessionview.js after #181). Tab switches between the
+Arrangement and the Session View (the grid takes the arrangement's place); Ctrl+Shift+F shows
+both, the grid above (remembered on this computer, `session-split`). A column's name or a slot
+clicked selects its track and the device panel shows its devices.
+
+- `model.rs` the grid's model of the mirror (columns: tracks and returns in the list's order,
+  group columns; scenes; slots with launch mode, quantisation, legato, follow actions), made
+  again only when the mirror moved on.
+- `clock.rs` the arithmetic (quantisation lines, launch frames on the tempo map, a clip's phase,
+  Repeat's grid, scene follow actions, bar.beat.sixteenth fields), with unit tests.
+- `state.rs` what plays (each track's clip, its next launch or stop), kept from the UI's own
+  launches and reconciled with the engine's (`EngineBridge::slot_state`) once the engine has
+  taken every launch; recording the session into the arrangement (`Arranger`).
+- `grid.rs` the grid, drawn only where it shows (64 x 64 and more): the top bar (Stop all clips,
+  Back to Arrangement lit while any track is out of it, Record to Arrangement, the global
+  quantisation, + Scene), sticky track heads, the slots (a launch button, a progress ring and
+  bar while playing, blinking while queued, a stopped track's clips dimmed), the scene column
+  (launch, name), the stop buttons under each track and Stop all. Slots drag to move (Ctrl or
+  Alt: copy), an arrangement clip drags in (split view: `clipToSlot`), a double-click edits a
+  clip's name or makes a new MIDI clip and opens it in the piano roll; right-click menus are
+  Ripple's own (launch, stop, rename, edit, duplicate, copy, paste, new MIDI clip, delete; a
+  scene's launch, rename, insert, duplicate, delete).
+- `props.rs` the properties under the grid: a clip's name, launch mode (Trigger, Gate, Toggle,
+  Repeat), quantisation, Legato, velocity, loop length, gain, follow action (A/B with chances,
+  after so many loops, linked, jump targets); a scene's tempo and meter (applied when it
+  launches, on the quantisation while playing) and follow action.
+
+With the editors and the mixer: the grid and the bottom panel's editors are open together; a
+slot's MIDI clip edited (double-click, its menu's Edit clip) opens in the piano roll, closing
+the clip view (one editor at a time), and the roll takes the keys from the grid (the page's
+openRoll); Shift+Tab switches that editor and the devices; Tab opening the grid takes the keys
+from the roll. Q (the mixer) stands in the grid's place, as in the arrangement's, and the
+grid's keys rest until it closes.
+
+Keys while the grid has the keyboard: arrows move the selection, Enter launches (Shift+Enter
+the scene), 0 stops the track, Delete clears, Ctrl+D duplicates, Ctrl+I inserts a scene, F2 or
+Ctrl+R renames, Ctrl+C/V copy and paste, Escape closes a menu. Commands: `session`,
+`session-full`, `stop-all`, `back-to-arrangement`, `launch-scene`, `insert-scene`,
+`record-session` (Shift+F9: the session played is written into the arrangement as one undo
+step, `slotToArrangement` each).
+
+Every edit is one ripple-song session command (`newSlot`, `copySlot`, `moveSlot`,
+`updateSlot`, `clearSlot`, `addScene`, `renameScene`, `duplicateScene`, `deleteScene`,
+`setSceneTempo`, `setSceneFollow`, `setSessionQuant`, `clipToSlot`, `slotToArrangement`);
+what plays goes to the engine through `launch_slot`, `launch_slot_from`, `stop_slot`,
+`repeat_slot` and `back_to_arrangement`. `tests/session.rs` drives each action (and plays on
+the simulated interface); `tests/session_bench.rs` is the frame gate: 64 tracks by 64 scenes, a
+clip in three slots of four, 20 playing (`session::bench`).
+Not yet: recording into slots (audio and MIDI), Capture MIDI, takes and comping in a slot,
+clip envelopes, the groove menu, an audio slot's editor, clip colours (the format has none: a
+slot takes its track's colour), velocity-sensitive launches, a scene's tempo landing to the
+sample (the UI applies it on the frame it reaches the launch), a queued launch requantised on a
+seek, a session mixer under the grid (Live's; the page has none: its mixer, Q, covers the grid
+as it covers the arrangement, and so does this one), grid controllers and MIDI mapping.
 
 ## Run, test, bench
 
