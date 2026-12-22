@@ -43,6 +43,11 @@ impl Prefs {
             .filter(|x| x.is_finite())
     }
 
+    /// A remembered value as kept (an object, a list).
+    pub fn value(&self, key: &str) -> Option<&Value> {
+        self.values.get(key)
+    }
+
     pub fn flag(&self, key: &str) -> Option<bool> {
         match self.values.get(key) {
             Some(Value::Bool(b)) => Some(*b),

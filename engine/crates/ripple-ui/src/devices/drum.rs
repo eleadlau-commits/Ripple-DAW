@@ -219,6 +219,9 @@ fn pads(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, first: u8, sel: u8)
                     resp.interact_pointer_pos().unwrap_or(rect.center()),
                 );
             }
+            cx.state
+                .pad_zones
+                .push((rect, cx.lane, rack.to_string(), note));
             // An audio file dropped here.
             if pointer.is_some_and(|p| rect.contains(p)) {
                 for f in &dropped {

@@ -93,6 +93,8 @@ pub struct DeviceUi {
     pub slots: Vec<Slot>,
     /// The chains' rows this frame, where a dragged device can be dropped.
     pub drops: Vec<DropZone>,
+    /// The Drum Racks' pads this frame (lane, rack, note), where the browser drops a sample.
+    pub pad_zones: Vec<(Rect, usize, String, u8)>,
     /// The size each rack or plug-in card's body took when last drawn (by device id).
     pub sizes: HashMap<String, Vec2>,
     /// The plug-ins on this computer, once listed.
@@ -200,6 +202,7 @@ impl DeviceUi {
     pub fn begin(&mut self) {
         self.slots.clear();
         self.drops.clear();
+        self.pad_zones.clear();
     }
 }
 

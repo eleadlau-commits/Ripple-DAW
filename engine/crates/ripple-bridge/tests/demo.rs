@@ -329,3 +329,28 @@ fn a_take_asked_for_every_frame_comes_back_whole() {
     assert!(b.take_recordings().is_empty(), "handed out once");
     b.stop_sim();
 }
+
+#[test]
+fn a_preview_is_heard_on_the_cue_bus_and_stops() {
+    let mut b = NativeBridge::manual();
+    b.open_song(&demo());
+    // A second of a 440 Hz tone, the song stopped: only the preview sounds.
+    let tone: Vec<f32> = (0..48_000)
+        .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+        .collect();
+    b.preview(
+        Some(ripple_bridge::Audio {
+            left: tone.clone(),
+            right: tone,
+        }),
+        1.0,
+    );
+    let out = b.process(4_800);
+    let peak = out.left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.2, "the preview is heard: {peak}");
+    b.preview(None, 0.0);
+    let _fade = b.process(1_024);
+    let out = b.process(4_800);
+    let peak = out.left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak < 1e-4, "and stops: {peak}");
+}

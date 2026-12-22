@@ -13,6 +13,7 @@ pub mod automation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 pub mod bridge;
+pub mod browser;
 pub mod clips;
 pub mod commands;
 pub mod devices;

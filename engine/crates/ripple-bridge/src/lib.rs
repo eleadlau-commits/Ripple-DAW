@@ -361,6 +361,10 @@ pub trait EngineBridge {
     fn preview_tempo(&mut self, bpm: f64);
     /// The song's loop and tempo back (a preview ended without a command).
     fn end_preview(&mut self, song: &Song);
+    /// The browser's preview (Live's cue): plays `audio` once from its start straight to the
+    /// output, after the master and its meters, at `gain`; `None` stops it. The desktop plays it
+    /// on the engine's cue bus (`Command::SetCue`); an engine without one plays nothing.
+    fn preview(&mut self, _audio: Option<Audio>, _gain: f32) {}
     fn set_metronome(&mut self, on: bool);
     /// The count-in before recording or playing, frames (0: none).
     fn set_count_in(&mut self, frames: u64);

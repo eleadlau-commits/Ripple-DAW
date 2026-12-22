@@ -155,6 +155,8 @@ pub struct NullBridge {
     pub wobble: bool,
     /// The CPU meters it reports (none: it measures nothing).
     pub loads: Option<ripple_bridge::CpuLoads>,
+    /// The browser's previews, in order: each one's frames and gain (None: stopped).
+    pub previews: Vec<Option<(usize, f32)>>,
     reads: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
@@ -248,6 +250,9 @@ impl EngineBridge for NullBridge {
     fn preview_loop(&mut self, _: Option<(u64, u64)>) {}
     fn preview_tempo(&mut self, _: f64) {}
     fn end_preview(&mut self, _: &Song) {}
+    fn preview(&mut self, audio: Option<Audio>, gain: f32) {
+        self.previews.push(audio.map(|a| (a.frames(), gain)));
+    }
     fn set_metronome(&mut self, on: bool) {
         self.metronome = on;
     }

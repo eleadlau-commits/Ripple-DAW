@@ -228,6 +228,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-mixer.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Browser frame-time gate (20,000 items listed and searched, 500 tracks, release, llvmpipe)
+        run: |
+          RIPPLE_UI_BROWSER_BENCH_OUT=bench-browser.json cargo test --release --test browser_bench -- --nocapture
+          echo '## Native UI frame time with the browser open (20,000 items, searching, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-browser.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture
       - name: Clip editing gate (500 clips dragged at once, release)

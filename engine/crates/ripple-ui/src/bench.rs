@@ -191,7 +191,7 @@ pub fn view_at(step: usize, rows: usize, height: f32) -> ViewAt {
 }
 
 /// Puts the script's step into the Workspace (scroll, height, transport).
-fn set_view(ws: &mut Workspace, v: &ViewAt) {
+pub(crate) fn set_view(ws: &mut Workspace, v: &ViewAt) {
     ws.view.scroll_to = Some(v.scroll_y);
     ws.view.track_h = v.track_h;
     if ws.session.open {
@@ -411,12 +411,12 @@ impl Gpu {
 }
 
 /// The rows the list shows (a folded group's tracks hidden).
-fn shown_rows(ws: &mut Workspace) -> usize {
+pub(crate) fn shown_rows(ws: &mut Workspace) -> usize {
     ws.tracks().iter().filter(|r| !r.hidden).count()
 }
 
 /// The list's height in the bench's window (the window less the top bar and status line).
-fn list_height() -> f32 {
+pub(crate) fn list_height() -> f32 {
     HEIGHT - tokens::BAR_H - 24.0
 }
 
