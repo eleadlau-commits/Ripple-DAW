@@ -17,6 +17,9 @@ pub mod clips;
 pub mod commands;
 pub mod devices;
 pub mod editors;
+pub mod export;
+pub mod firstrun;
+pub mod help;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;
 pub mod knob;
@@ -25,6 +28,7 @@ pub mod mirror;
 pub mod mixer;
 pub mod open;
 pub mod prefs;
+pub mod settings;
 pub mod tokens;
 #[cfg(target_arch = "wasm32")]
 mod web;

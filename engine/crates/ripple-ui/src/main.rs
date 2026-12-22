@@ -46,6 +46,7 @@ fn main() -> Result<(), String> {
         .unwrap_or(ripple_ui::bridge::BUFFER);
     let (engine, note) = ripple_ui::bridge::desktop(device.as_deref(), buffer);
     let mut ws = ripple_ui::Workspace::demo_on(engine);
+    ws.shell.start_wanted = song.is_none();
     if let Some(p) = song {
         ws.open_path(std::path::Path::new(p))?;
     }

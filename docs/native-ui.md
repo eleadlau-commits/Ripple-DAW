@@ -347,6 +347,44 @@ Not yet: Device Slots (Live 13's chain list on each strip; not offered in Config
 yet), a plug-in's other outputs in the tap menu, a true RMS meter (the engines report block
 peaks; the body is their average power), resizing the strips' height, renaming from a strip.
 
+## Settings, first run, help, files and export (N5)
+
+The parts around the song, as the page has them (settings.js, firstrun.js, manual.js, info.js,
+report.js, files.js, export.js). Each runs from the palette by the page's command id, with the
+page's keys; `src/settings/shell.rs` (`Shell`) holds them and wires them into the Workspace.
+
+- `src/settings/` Settings opens from the logo at the transport bar's left (and `settings`):
+  Audio and MIDI setup, Keyboard shortcuts (every command with its keys, searchable), the
+  buffer, the latency measured, the interface's size (90-125%, kept on this computer; the theme
+  stays the one in `tokens.rs`), and where sync lives.
+- `src/audio_setup.rs` Audio and MIDI setup: the drivers with Refresh, the buffer, the sentence
+  saying where the sound goes and why a driver failed (ripple-native `audio_devices::explain`),
+  the WASAPI fallback named as Windows audio, Restart audio (Ctrl+Alt+Shift+R) and Stop all
+  sound (Ctrl+.).
+- `src/firstrun/` the first run (choose the audio, then Empty or a template: Beat, Song, Live),
+  New from template, the six-step tour and What's new (CHANGELOG.md). The template songs are the
+  page's own, built by `node scripts/gen-ui-templates.mjs` into `src/firstrun/templates/`
+  (`app/web/lite/uitemplates.test.mjs` fails when they are stale).
+- `src/help/` F1: the manual (docs/manual, its pages, links between them and a search), opened
+  on the device picked or the view in front; the Info View (hover text of what is under the
+  mouse, from the AccessKit tree); Report a problem writes the page's zip (README, about, the
+  logs, audio and MIDI, plug-ins, settings, the song) into the song's `Problem reports` folder.
+- `src/export/` Save (Ctrl+S), Save As, Open and New on ripple-native's project folders
+  (`project.rs`), native file dialogs (rfd), the title's unsaved dot, and the close-with-unsaved
+  question (Save / Don't save / Cancel); Export audio (Ctrl+Shift+R): WAV 16/24/32f, FLAC, MP3,
+  the master or every track or one track (stems named by a pattern), the song, the loop or the
+  selection, a LUFS target (a limiter after the master, true peak at or under -1 dBTP, as the
+  page's targetSearch) or peak normalising, and "Make it the song's draft" (one undo step).
+  Rendered offline by the same engine through ripple-bridge `render`/`encode`.
+
+`tests/settings.rs` drives each action through the AccessKit tree.
+
+Not yet: MIDI inputs and outputs in the setup (the bridge has no MIDI input yet), rebinding
+keys, the lessons, the render matrix and the tempo `.mid` export, stems without the returns and
+the master (a stem is always its track soloed through them), Export, Report a problem and Save As in the
+browser build, sync itself (a note says where it lives), and a session template's first scene
+playing on Play.
+
 ### Drawing clips: `ClipPainter`
 
 ```rust

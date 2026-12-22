@@ -91,9 +91,9 @@ struct Palette {
 
 /// The path prompt (Open and Save where there is no system dialog).
 #[cfg(not(target_arch = "wasm32"))]
-struct PathPrompt {
-    save: bool,
-    text: String,
+pub(crate) struct PathPrompt {
+    pub(crate) save: bool,
+    pub(crate) text: String,
 }
 
 /// The bytes of files dropped on the page, as the browser reads them (or why it couldn't).
@@ -101,9 +101,9 @@ struct PathPrompt {
 type Dropped = std::rc::Rc<std::cell::RefCell<Vec<Result<Vec<u8>, String>>>>;
 
 pub struct Workspace {
-    song: Song,
-    mirror: Mirror,
-    bridge: Box<dyn Bridge>,
+    pub(crate) song: Song,
+    pub(crate) mirror: Mirror,
+    pub(crate) bridge: Box<dyn Bridge>,
     /// The metronome (this computer's, not the song's: as the page's `ui.metronome`).
     metronome: bool,
     /// The master meter, fed from the engine every frame.
@@ -118,11 +118,11 @@ pub struct Workspace {
     pub commands: Commands,
     pub view: View,
     palette: Palette,
-    status: String,
+    pub(crate) status: String,
     #[cfg(not(target_arch = "wasm32"))]
-    path: Option<std::path::PathBuf>,
+    pub(crate) path: Option<std::path::PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
-    prompt: Option<PathPrompt>,
+    pub(crate) prompt: Option<PathPrompt>,
     /// Files dropped on the page, as the browser read them.
     #[cfg(target_arch = "wasm32")]
     dropped: Dropped,
@@ -143,6 +143,9 @@ pub struct Workspace {
     pub roll: Roll,
     /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
     pub mixer: crate::mixer::Mixer,
+    /// Settings, the first run, Help, the Info View, Export and the song's files (N5,
+    /// `src/settings/shell.rs`).
+    pub shell: crate::settings::Shell,
 }
 
 impl Workspace {
@@ -175,6 +178,7 @@ impl Workspace {
             files_seen: 0,
             roll: Roll::default(),
             mixer: crate::mixer::Mixer::default(),
+            shell: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -239,18 +243,14 @@ impl Workspace {
         self.files_seen = self.files_count();
         self.status = format!("Opened {}", self.mirror.title());
         self.note_skipped();
+        self.mark_saved();
     }
 
     /// Opens a song file or folder (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let (song, save) = open::open_path(path)?;
-        self.load(song);
-        // Its recordings' waveforms, from its folder.
-        let painter = clips::ClipPainter::for_song(&self.song, save.parent());
-        self.set_clip_painter(Box::new(painter));
-        self.path = Some(save);
-        Ok(())
+        // A project's media from its folder (`export::files`).
+        self.open_file(path)
     }
 
     pub fn song(&self) -> &Song {
@@ -306,6 +306,9 @@ impl Workspace {
             || editors::audio::USABLE.contains(&id)
             || roll::USABLE.contains(&id)
             || crate::mixer::USABLE.contains(&id)
+            || (crate::settings::shell::USABLE.contains(&id)
+                && !(cfg!(target_arch = "wasm32")
+                    && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
     }
 
     /// How many files the song keeps.
@@ -398,6 +401,9 @@ impl Workspace {
                 self.status = format!("{} isn't in this build yet", c.name);
             }
             return false;
+        }
+        if self.shell_run(id).is_some() {
+            return true;
         }
         if let Some(acts) = roll::run(id, &mut self.roll, &mut self.view, &mut self.mirror) {
             // One editor at a time: the roll opened from the selection closes the clip view.
@@ -568,13 +574,6 @@ impl Workspace {
                 self.status = "New song".into();
                 Ok(())
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            "open" => {
-                self.ask_open();
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            "save" => self.save(),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -720,62 +719,6 @@ impl Workspace {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn ask_open(&mut self) {
-        #[cfg(windows)]
-        {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Song", &["ripple", "briktion"])
-                .pick_file()
-            {
-                if let Err(e) = self.open_path(&p) {
-                    self.status = e;
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            self.prompt = Some(PathPrompt {
-                save: false,
-                text: String::new(),
-            });
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn save(&mut self) -> Result<(), String> {
-        self.keep_plugin_states();
-        match self.path.clone() {
-            Some(p) => {
-                open::save_path(&self.song, &p)?;
-                self.status = format!("Saved {}", p.display());
-                Ok(())
-            }
-            None => {
-                #[cfg(windows)]
-                {
-                    let title = self.mirror.title();
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Song", &["ripple"])
-                        .set_file_name(format!("{title}.ripple"))
-                        .save_file()
-                    {
-                        self.path = Some(p);
-                        return self.save();
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    self.prompt = Some(PathPrompt {
-                        save: true,
-                        text: format!("{}.ripple", self.mirror.title()),
-                    });
-                }
-                Ok(())
-            }
-        }
-    }
-
     // ---- Rack and plug-in cards (`src/devices`; the device panel draws them) ----
 
     /// Draws the card of device `id` of the owner on `lane` (a track, a return at
@@ -891,7 +834,7 @@ impl Workspace {
         let typing = (ctx.egui_wants_keyboard_input() && !knob_keys)
             || self.devices.typing()
             || self.mixer.typing();
-        let palette_open = self.palette.open || self.audio.open;
+        let palette_open = self.palette.open || self.audio.open || self.shell_modal();
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
         let point = self.clip_view.point_selected();
@@ -1049,6 +992,7 @@ impl Workspace {
             };
         }
         self.dropped(&ctx);
+        self.shell_keys(&ctx);
         self.keys(&ctx);
         egui::Panel::top("transport")
             .exact_size(t::BAR_H)
@@ -1059,6 +1003,11 @@ impl Workspace {
                     .stroke(Stroke::new(1.0, t::LINE)),
             )
             .show(ui, |ui| self.transport_bar(ui));
+        let bar = ui.ctx().content_rect();
+        self.shell.first.targets.push((
+            "transport",
+            Rect::from_min_size(bar.min, Vec2::new(bar.width(), t::BAR_H)),
+        ));
         egui::Panel::bottom("status")
             .exact_size(24.0)
             .frame(
@@ -1142,7 +1091,7 @@ impl Workspace {
             self.device_acts(acts);
             self.devices.keep(&mut self.prefs);
         }
-        egui::CentralPanel::no_frame()
+        let central = egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(t::BG))
             .show(ui, |ui| {
                 self.refresh_inputs();
@@ -1165,6 +1114,17 @@ impl Workspace {
                 let lanes = self.view.arrange.lanes;
                 playhead(ui, lanes, self.view.arrange.screen_x(seconds), seconds);
             });
+        // The tour's places: the arrangement, and the bottom panel under it.
+        let c = central.response.rect;
+        self.shell.first.targets.push(("arrangement", c));
+        let screen = ctx.content_rect();
+        self.shell.first.targets.push((
+            "devices",
+            Rect::from_min_max(
+                egui::pos2(screen.min.x, c.max.y),
+                egui::pos2(screen.max.x, screen.max.y - 24.0),
+            ),
+        ));
         if self.mixer.open && self.mixer.detached {
             self.mixer_window(&ctx);
         }
@@ -1173,6 +1133,7 @@ impl Workspace {
         self.audio.ui(&ctx, self.bridge.as_mut(), self.web_audio);
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
+        self.shell_ui(&ctx);
         if self.bridge.transport().playing || self.master.moving() || self.mixer.moving() {
             ctx.request_repaint();
         }
@@ -1285,11 +1246,10 @@ impl Workspace {
         let tr = self.bridge.transport();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                egui::RichText::new("Ripple Workspace")
-                    .strong()
-                    .color(t::TEXT),
-            );
+            // The logo opens Settings (E's ask, #181).
+            if crate::settings::logo(ui).clicked() {
+                self.run("settings");
+            }
             ui.add_space(t::GAP);
             if icon_button(ui, Icon::Home, "Back to the start", false, true).clicked() {
                 self.run("home");
@@ -1342,8 +1302,9 @@ impl Workspace {
                 self.run("redo");
             }
             ui.add_space(t::GAP);
+            // The song's title, `•` before it while unsaved.
             ui.label(
-                egui::RichText::new(self.mirror.title())
+                egui::RichText::new(self.title_text())
                     .strong()
                     .color(t::TEXT),
             );
@@ -1359,6 +1320,7 @@ impl Workspace {
                     ))
                     .on_hover_text("Show all commands (the command palette)");
                 b.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Commands"));
+                self.shell.first.targets.push(("palette", b.rect));
                 if b.clicked() {
                     self.run("palette");
                 }
@@ -1520,10 +1482,9 @@ impl Workspace {
                 let text = self.prompt.take().map(|p| p.text).unwrap_or_default();
                 let path = std::path::PathBuf::from(text.trim());
                 let r = if save {
-                    self.path = Some(path);
-                    self.save()
+                    self.save_to(&path)
                 } else {
-                    self.open_path(&path)
+                    self.open_file(&path)
                 };
                 if let Err(e) = r {
                     self.status = e;
@@ -1841,6 +1802,10 @@ impl App {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut ws = ws;
         ws.use_saved_prefs();
+        // The first run, once prefs are read (not when the app opened a song it was given).
+        if ws.shell.start_wanted {
+            ws.start_first_run();
+        }
         // Plug-in windows open in (or above) the app's window.
         #[cfg(windows)]
         {
