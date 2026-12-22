@@ -214,6 +214,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-roll.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Session View frame-time gate (64 tracks x 64 scenes, 20 clips playing, release, llvmpipe)
+        run: |
+          RIPPLE_UI_SESSION_BENCH_OUT=bench-session.json cargo test --release --test session_bench -- --nocapture
+          echo '## Native UI frame time with the Session View open (64 x 64, 20 clips playing, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-session.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Mixer frame-time gate (200 strips, live meters, release, llvmpipe)
         run: |
           RIPPLE_UI_MIXER_BENCH_OUT=bench-mixer.json cargo test --release --test mixer_bench -- --nocapture

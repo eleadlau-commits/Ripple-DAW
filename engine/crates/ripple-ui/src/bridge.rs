@@ -144,6 +144,9 @@ pub struct NullBridge {
     /// Live changes and notes sent, in order (tests read them).
     pub lives: Vec<(LiveTarget, f64)>,
     pub notes: Vec<(usize, u8, f32)>,
+    /// Session View calls, in order (tests read them): `launch lane row at [origin]`,
+    /// `stop lane at`, `repeat lane row|off`, `arrangement`.
+    pub session: Vec<String>,
     /// Simulated VST3 plug-ins (tests of the plug-in cards off Windows): `None` has none.
     pub plugins: Option<SimPlugins>,
     /// The meters it reports (tests and the mixer's frame gate): as set, or, with `wobble`,
@@ -280,9 +283,23 @@ impl EngineBridge for NullBridge {
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, _: bool) {
         self.notes.push((lane, pitch, velocity));
     }
-    fn launch_slot(&mut self, _: usize, _: usize, _: u64) {}
-    fn stop_slot(&mut self, _: usize, _: u64) {}
-    fn back_to_arrangement(&mut self) {}
+    fn launch_slot(&mut self, lane: usize, scene: usize, at: u64) {
+        self.launch_slot_from(lane, scene, at, None);
+    }
+    fn launch_slot_from(&mut self, lane: usize, scene: usize, at: u64, origin: Option<u64>) {
+        let o = origin.map_or(String::new(), |o| format!(" from {o}"));
+        self.session.push(format!("launch {lane} {scene} {at}{o}"));
+    }
+    fn stop_slot(&mut self, lane: usize, at: u64) {
+        self.session.push(format!("stop {lane} {at}"));
+    }
+    fn repeat_slot(&mut self, lane: usize, scene: Option<usize>, _: [f64; 2]) {
+        let s = scene.map_or("off".to_string(), |s| s.to_string());
+        self.session.push(format!("repeat {lane} {s}"));
+    }
+    fn back_to_arrangement(&mut self) {
+        self.session.push("arrangement".into());
+    }
     fn audio_devices(&self) -> Vec<String> {
         Vec::new()
     }
