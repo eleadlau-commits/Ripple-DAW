@@ -1,20 +1,49 @@
 // The songs ripple-bridge's oracle test plays besides the demo and the templates
 // (scripts/bridge-oracle.mjs): the templates with every instrument on their instrument tracks,
 // and with effects, racks, macros, modulators, MIDI effects and grooves on their tracks,
-// returns and master, made through the page's own commands (made each time: the templates'
+// returns and master; and their recordings warped (every warp mode, Seg. BPM, transposition,
+// warp markers, a tempo change, clip envelopes and a groove on warped clips), made through the
+// page's own commands (made each time: the templates'
 // recordings make them too big to keep).
 import { Song } from '../app/web/lite/song.js';
 import { buildTemplate } from '../app/web/lite/templates/index.js';
+import { readFileSync } from 'node:fs';
+
+const DEMO = () => readFileSync(new URL('../core/samples/demo.briktion', import.meta.url), 'utf8');
 const INSTRUMENTS = ['wavetable', 'drift', 'fm', 'analog', 'electric', 'mallet', 'tension', 'collision', 'bass', 'poli', 'meld'];
 const EFFECTS = ['saturator', 'chorus', 'phaser', 'autoFilter', 'overdrive', 'eqThree', 'glue', 'redux', 'utility', 'amp', 'cabinet', 'eq8', 'multiband', 'echo', 'clipper', 'drumBuss'];
 
 async function made(Engine, template, edit) {
   const song = new Song(new Engine());
-  await song.open(buildTemplate(template, 1700000000000));
+  await song.open(template === 'demo' ? DEMO() : buildTemplate(template, 1700000000000));
   await song.sync();
   const n = song.tracks().length;
   await edit(song, n);
   return song.save().text;
+}
+
+const WARP_MODES = ['beats', 'tones', 'complex', 'repitch', 'complexpro', 'texture'];
+
+// Every recording warped, one mode each (Seg. BPM, transposition, sound settings), with warp
+// markers, clip envelopes and (`groove`) a groove on some, and (`tempo`) a tempo change.
+async function warped(song, { offset = 0, tempo = false, groove = false } = {}) {
+  const clips = song.audioClips();
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
+    const mode = WARP_MODES[(i + offset) % WARP_MODES.length];
+    const changes = { on: true, mode, bpm: 96 + 9 * i };
+    if (i % 3 === 1) Object.assign(changes, { transpose: -5 + i, envelope: 60, formants: 40 });
+    if (mode === 'texture') Object.assign(changes, { grain: 25, flux: 30 });
+    await run(song, { cmd: 'setWarp', id: c.id, changes });
+    if (i % 2 === 0) {
+      await run(song, { cmd: 'addWarpMarker', id: c.id, s: 0.5 });
+      await run(song, { cmd: 'moveWarpMarker', id: c.id, i: 0, b: 1.25 });
+    }
+    if (i % 4 === 1) await run(song, { cmd: 'setClipEnvelope', id: c.id, key: 'gain', points: [[0, 1], [0.8, 0.2], [1.6, 0.9]] });
+    if (i % 4 === 3) await run(song, { cmd: 'setClipEnvelope', id: c.id, key: 'pan', points: [[0.2, -0.8], [1.2, 0.6]] });
+    if (groove && i % 3 === 0) await run(song, { cmd: 'setClipGroove', id: c.id, groove: 'swing16-62' });
+  }
+  if (tempo) await run(song, { cmd: 'addTempoPoint', b: 4, bpm: 140 });
 }
 
 const run = async (song, cmd) => { try { await song.command('edit', cmd); } catch { /* refused: as the page leaves it */ } };
@@ -50,5 +79,9 @@ export async function extraSongs(Engine) {
       await run(song, { cmd: 'insertDevice', lane: l, kind: 'lfo' });
     }
   })]);
+  // The demo's recordings warped (the templates have none).
+  songs.push(['warp-modes', await made(Engine, 'demo', (song) => warped(song, { groove: true }))]);
+  songs.push(['warp-tempo', await made(Engine, 'demo', (song) => warped(song, { offset: 1, tempo: true }))]);
+  songs.push(['warp-more', await made(Engine, 'demo', (song) => warped(song, { offset: 3, groove: true, tempo: true }))]);
   return songs;
 }

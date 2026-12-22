@@ -7,9 +7,10 @@
 //! What it plays (docs/bridge.md "What the sync covers"): tracks' mixers, routing and
 //! sidechains; device chains on tracks, returns and the master (racks, macros, modulators,
 //! MIDI effects) and every instrument but Pd's; mixer and device automation; audio clips
-//! (unwarped) and MIDI clips (with grooves); the tempo, loop and punch; VST3 plug-ins
-//! (desktop); the Session view's slot tables. What it doesn't yet (warped clips, frozen
-//! tracks, MIDI clips' envelopes, per-note expression, ARA, Pd) is reported in
+//! (warped too: every warp mode warped by the engine as it plays, with their clip envelopes
+//! and grooves) and MIDI clips (with grooves); the tempo, loop and punch; VST3 plug-ins
+//! (desktop); the Session view's slot tables. What it doesn't yet (frozen tracks, unlinked
+//! clip envelopes, MIDI clips' envelopes, per-note expression, ARA, Pd) is reported in
 //! [`SongSync::skipped`].
 
 use crate::devices::{self as dev, DevCtx, DeviceSlots, Probes};
@@ -100,9 +101,12 @@ struct TrackSent {
 #[derive(Clone, Debug, PartialEq)]
 struct Placed {
     lane: usize,
-    /// Everything but its lane and place: the same key moves it, another sends it again.
+    /// Everything but its lane and place: the same key moves it, another sends it again (a
+    /// warped clip's: without its offset and length, which its warp has).
     key: ClipKey,
     at: u64,
+    /// A warped clip's warp as the engine has it (song.js placed's `warp`).
+    warp: Option<crate::msg::ClipWarp>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -253,6 +257,9 @@ pub struct SongSync {
     used_media: HashSet<String>,
     /// Media a client decoded and handed over (kept: the bridge can't decode it again).
     client_media: HashSet<String>,
+    /// The hits found in each recording (frames; song.js transients), for warped clips: found
+    /// once per recording, when a warped clip first needs them.
+    hits: HashMap<String, std::sync::Arc<Vec<u32>>>,
     /// The song's undo steps' renumberings, so an undo or redo moves the tracks back.
     history: RelaneHistory,
     /// Per lane: the devices (and what their numbers need) the last devices message was made
@@ -673,6 +680,156 @@ struct AudioClip {
     xfade: f64,
     media: String,
     envelopes: Obj,
+    /// Its time map: (seconds into the clip's audio, seconds of the recording).
+    map: Vec<[f64; 2]>,
+    /// A warped clip's warp (lite.js clipOf's warp, beat0, raw and groove).
+    warp: Option<WarpOf>,
+}
+
+/// What song.js warpOf reads of a warped clip.
+#[derive(Clone, Debug)]
+struct WarpOf {
+    /// lite.js warpOf, normalised.
+    w: Obj,
+    warp: ripple_song::cmd::clips::Warp,
+    /// The song beat of the recording's first frame.
+    beat0: f64,
+    /// The recording's length, seconds.
+    raw: f64,
+    /// Its groove (a warped clip's: its transients move with it).
+    groove: Option<String>,
+}
+
+/// song.js MODE_CODES.
+fn mode_code(mode: &str) -> u32 {
+    match mode {
+        "beats" => 0,
+        "complex" => 2,
+        "repitch" => 3,
+        "complexpro" => 6,
+        "texture" => 7,
+        _ => 1,
+    }
+}
+
+/// lite.js warpMode.
+fn warp_mode(w: &Obj) -> &str {
+    match w.get("mode") {
+        Some(Value::Str(m)) if !m.is_empty() => m.as_str(),
+        _ => "tones",
+    }
+}
+
+/// song.js warpSound (with transposeOf), without the hits.
+fn warp_sound(w: &Obj) -> (f64, f64, f64) {
+    let mode = warp_mode(w);
+    let texture = mode == "texture";
+    let get = |k: &str, d: f64| match w.get(k) {
+        Some(Value::Null) | None => d,
+        v => to_number(v),
+    };
+    let transpose = if matches!(mode, "beats" | "complex" | "complexpro" | "texture") {
+        match w.get("transpose") {
+            Some(v) if truthy(Some(v)) => to_number(Some(v)),
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let envelope = if texture {
+        get("grain", 40.0)
+    } else {
+        get("envelope", 100.0)
+    } / 100.0;
+    let formants = if texture {
+        get("flux", 0.0)
+    } else {
+        get("formants", 100.0)
+    } / 100.0;
+    (envelope, transpose, formants)
+}
+
+/// song.js warpMarks: the cuts a Beats clip slices at (frames): the hits and its warp markers;
+/// with no hits at all, every sixteenth of the recording's own tempo (up to `frames`). Other
+/// modes: the hits.
+fn warp_marks(w: &WarpOf, hits: &[u32], frames: f64) -> Vec<f64> {
+    let mut marks: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
+    if warp_mode(&w.w) != "beats" {
+        return marks;
+    }
+    for &(sec, _) in &w.warp.markers {
+        marks.push(round(sec * RATE));
+    }
+    if marks.is_empty() {
+        let step = (15.0 / w.warp.bpm) * RATE;
+        let mut f = 0.0;
+        while f < frames {
+            marks.push(round(f));
+            f += step;
+        }
+    }
+    marks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    marks.dedup();
+    marks
+}
+
+/// Rounded to 1e-5 (song.js warpOf's `r`).
+fn r5(x: f64) -> f64 {
+    round(x * 1e5) / 1e5
+}
+
+/// song.js warpOf (live, as the desktop plays every mode): the warp of a clip that plays from
+/// `at` for `len` seconds (its crossfaded place), with the recording's hits (spectral modes'
+/// marks) and its groove applied to its points.
+fn warp_msg(
+    w: &WarpOf,
+    tm: &TempoMap,
+    at: f64,
+    len: f64,
+    hits: Option<&[u32]>,
+    groove: Option<(f64, &ripple_song::groove::Groove)>,
+) -> crate::msg::ClipWarp {
+    let mode = warp_mode(&w.w);
+    let spectral = mode != "tones" && mode != "repitch";
+    let end = w.warp.beat(w.raw);
+    let mut beats: Vec<f64> = std::iter::once(0.0)
+        .chain(w.warp.markers.iter().map(|m| m.1))
+        .chain(std::iter::once(end))
+        .filter(|b| b.is_finite())
+        .map(|b| if b == 0.0 { 0.0 } else { b })
+        .collect();
+    beats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    beats.dedup();
+    let mut points: Vec<(f64, f64)> = beats
+        .iter()
+        .map(|&b| (r5(b), round(w.warp.second(b) * RATE * 100.0) / 100.0))
+        .collect();
+    if let (Some((amount, g)), Some(h)) = (groove, hits) {
+        let hs: Vec<f64> = h.iter().map(|&x| x as f64).collect();
+        points = ripple_song::groove::groove_points(&points, &hs, w.beat0, g, amount);
+    }
+    let sound = spectral.then(|| {
+        let (envelope, transpose, formants) = warp_sound(&w.w);
+        let marks = if matches!(mode, "beats" | "complex" | "complexpro") {
+            warp_marks(w, hits.unwrap_or(&[]), round(w.raw * RATE))
+        } else {
+            Vec::new()
+        };
+        crate::msg::WarpSound {
+            marks,
+            envelope,
+            transpose,
+            formants,
+        }
+    });
+    crate::msg::ClipWarp {
+        mode: mode_code(mode),
+        beat0: r5(w.beat0),
+        from: r5(tm.beat_at(at)),
+        to: r5(tm.beat_at(at + len)),
+        points,
+        sound,
+    }
 }
 
 /// What the engine plays of a clip with its crossfades (core/arrange.js crossfaded's entry).
@@ -792,8 +949,8 @@ fn crossfaded(clips: &[AudioClip]) -> Vec<Played> {
     out
 }
 
-/// core/arrange.js clipEnvelopeFrames for an unwarped clip: [[frames from where the engine's
-/// clip starts, value]].
+/// core/arrange.js clipEnvelopeFrames (linked): [[frames from where the engine's clip starts,
+/// value]], through its warp (the points are at seconds of the recording).
 fn envelope_frames(c: &AudioClip, key: &str, start: f64) -> Vec<(u64, f32)> {
     let Some(Value::Arr(pts)) = c.envelopes.get(key) else {
         return Vec::new();
@@ -801,7 +958,8 @@ fn envelope_frames(c: &AudioClip, key: &str, start: f64) -> Vec<(u64, f32)> {
     pts.iter()
         .filter_map(|p| {
             let a = p.as_arr()?;
-            let t = to_number(a.first()) - c.offset + start;
+            let at = ripple_song::cmd::clips::lerp_map(&c.map, to_number(a.first()), 1, 0);
+            let t = at - c.offset + start;
             Some((round(t * RATE).max(0.0) as u64, to_number(a.get(1)) as f32))
         })
         .collect()
@@ -1015,6 +1173,9 @@ impl SongSync {
 
     /// Audio a client decoded itself (a format the bridge doesn't read), for media `id`.
     pub fn add_media(&mut self, sink: &mut dyn Sink, id: &str, audio: Audio) -> SampleId {
+        // Its hits now (it can't be read again here), for when a warped clip plays it.
+        let hits = ripple_engine::stretch::transients(&audio.left, &audio.right);
+        self.hits.insert(id.to_string(), std::sync::Arc::new(hits));
         let s = sink.add_sample(audio);
         self.media.insert(id.to_string(), Ok(s));
         self.client_media.insert(id.to_string());
@@ -1281,6 +1442,27 @@ impl SongSync {
         got
     }
 
+    /// The hits in recording `id` (frames; song.js transients: the engine's detector on the
+    /// recording as decoded), found once. None for nothing (it isn't there or isn't read).
+    fn hits(&mut self, song: &Song, id: &str) -> std::sync::Arc<Vec<u32>> {
+        if let Some(h) = self.hits.get(id) {
+            return h.clone();
+        }
+        let found = song
+            .files()
+            .get(id)
+            .and_then(|f| {
+                let mime = f.get("mime").and_then(Value::as_str).unwrap_or("");
+                let b = media::base64(f.get("data")?.as_str()?)?;
+                media::decode(&b, mime).ok()
+            })
+            .map(|a| ripple_engine::stretch::transients(&a.left, &a.right))
+            .unwrap_or_default();
+        let h = std::sync::Arc::new(found);
+        self.hits.insert(id.to_string(), h.clone());
+        h
+    }
+
     /// A new song: every clip off, and everything else compared afresh (song.js openRoom then
     /// sync). The engine keeps its lanes' settings; only what differs is sent.
     pub fn open(&mut self, song: &Song, sink: &mut dyn Sink) {
@@ -1363,7 +1545,7 @@ impl SongSync {
         true
     }
 
-    /// The audio clips of the room as clipOf reads them (warped ones listed as skipped).
+    /// The audio clips of the room as clipOf reads them.
     fn audio_clips(&mut self, song: &Song, only: Option<&HashSet<String>>) -> Vec<AudioClip> {
         let room = song.room();
         let empty = Obj::new();
@@ -1381,10 +1563,24 @@ impl SongSync {
             let Some(c) = clip_of(it, room_obj) else {
                 continue;
             };
-            if c.warp.on {
-                self.skipped.push(format!("warped clip {id}"));
-                continue;
-            }
+            let warp = c.warp.on.then(|| {
+                let raw = c.raw;
+                let trim_start = clamp(
+                    num(it.get("trim").and_then(|t| t.get("start")), 0.0),
+                    0.0,
+                    raw,
+                );
+                let tm = TempoMap::of_room(room_obj);
+                let gid = it.get("groove");
+                WarpOf {
+                    w: lite::warp_of(Some(it)),
+                    beat0: tm.beat_at(c.at) - c.warp.beat(trim_start),
+                    warp: c.warp.clone(),
+                    raw,
+                    groove: ripple_song::groove::is_groove_id(gid)
+                        .then(|| ripple_song::js::to_string(gid)),
+                }
+            });
             if num(it.get("envLoop"), 0.0) > 0.0 {
                 self.skipped
                     .push(format!("the unlinked envelopes of clip {id}"));
@@ -1406,13 +1602,17 @@ impl SongSync {
                 xfade: clamp(num(it.get("xfade"), 0.0), 0.0, 60.0),
                 media,
                 envelopes: lite::clip_envelopes_of(it.get("envelopes")),
+                map: c.map,
+                warp,
             });
         }
         out
     }
 
-    /// Places clips (song.js placeClips for unwarped clips): sent where the engine doesn't
-    /// hold them as they are, moved where only their place changed.
+    /// Places clips (song.js placeClips): sent where the engine doesn't hold them as they are,
+    /// moved where only their place changed. A warped clip is warped by the engine as it plays
+    /// (every mode, from the recording, placed by beats): sent again only when it changes there,
+    /// not for a tempo change, which moves nothing in beats.
     fn place_clips(
         &mut self,
         song: &Song,
@@ -1421,6 +1621,13 @@ impl SongSync {
         sink: &mut dyn Sink,
     ) {
         let played = crossfaded(clips);
+        let room = song.room();
+        let empty = Obj::new();
+        let room_obj = room.as_obj().unwrap_or(&empty);
+        let tm = clips
+            .iter()
+            .any(|c| c.warp.is_some())
+            .then(|| TempoMap::of_room(room_obj));
         for (c, e) in clips.iter().zip(played) {
             seen.insert(c.id.clone());
             let sample = match self.media(song, sink, &c.media) {
@@ -1431,6 +1638,87 @@ impl SongSync {
                 }
             };
             let start = c.at - e.at;
+            if let (Some(w), Some(tm)) = (&c.warp, &tm) {
+                // Beats and Complex play with the recording's hits; a groove moves them.
+                let mode = warp_mode(&w.w);
+                let spectral = matches!(mode, "beats" | "complex" | "complexpro");
+                let groove = w
+                    .groove
+                    .as_deref()
+                    .and_then(|g| ripple_song::groove::find(room.get("groove"), g));
+                let hits = (spectral || groove.is_some()).then(|| self.hits(song, &c.media));
+                let warp = warp_msg(
+                    w,
+                    tm,
+                    e.at,
+                    e.len,
+                    hits.as_deref().map(|h| &h[..]),
+                    groove.as_ref().map(|(a, g)| (*a, g)),
+                );
+                let len = frames(e.len).max(1);
+                let key = ClipKey {
+                    sample,
+                    offset: 0,
+                    len: 0,
+                    gain: c.gain,
+                    fade_in: frames(e.fade_in),
+                    fade_out: frames(e.fade_out),
+                    power_in: e.power_in,
+                    power_out: e.power_out,
+                    gain_env: envelope_frames(c, "gain", start),
+                    pan_env: envelope_frames(c, "pan", start),
+                };
+                let at = frames(e.at);
+                let n = self.number(&c.id);
+                let was = self.placed.get(&c.id).cloned();
+                let send = match &was {
+                    Some(p) => {
+                        p.lane != c.lane
+                            || p.key != key
+                            || !p.warp.as_ref().is_some_and(|x| x.same(&warp))
+                    }
+                    None => true,
+                };
+                if send {
+                    if let Some(p) = &was {
+                        sink.send(EngineMsg::Remove {
+                            track: p.lane,
+                            clip: n,
+                        });
+                    }
+                    sink.send(EngineMsg::Clip {
+                        track: c.lane,
+                        clip: n,
+                        sample,
+                        start: at,
+                        offset: 0,
+                        len,
+                        gain: key.gain,
+                        fade_in: key.fade_in,
+                        fade_out: key.fade_out,
+                        power_in: key.power_in,
+                        power_out: key.power_out,
+                        gain_env: key.gain_env.clone(),
+                        pan_env: key.pan_env.clone(),
+                        warp: Some(warp.clone()),
+                    });
+                }
+                let warp = if send {
+                    Some(warp)
+                } else {
+                    was.and_then(|p| p.warp)
+                };
+                self.placed.insert(
+                    c.id.clone(),
+                    Placed {
+                        lane: c.lane,
+                        key,
+                        at,
+                        warp,
+                    },
+                );
+                continue;
+            }
             let key = ClipKey {
                 sample,
                 offset: frames(e.offset),
@@ -1447,7 +1735,7 @@ impl SongSync {
             let n = self.number(&c.id);
             let was = self.placed.get(&c.id).cloned();
             match was {
-                Some(w) if w.key == key && w.lane == c.lane => {
+                Some(w) if w.key == key && w.lane == c.lane && w.warp.is_none() => {
                     if w.at != at {
                         sink.send(EngineMsg::Move {
                             track: c.lane,
@@ -1477,6 +1765,7 @@ impl SongSync {
                         power_out: key.power_out,
                         gain_env: key.gain_env.clone(),
                         pan_env: key.pan_env.clone(),
+                        warp: None,
                     });
                 }
             }
@@ -1486,6 +1775,7 @@ impl SongSync {
                     lane: c.lane,
                     key,
                     at,
+                    warp: None,
                 },
             );
         }
