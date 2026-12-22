@@ -167,13 +167,20 @@ pub fn mixer_knob(
         automated: !points.is_empty(),
         overridden,
     };
-    let (_, turn) = knob::knob(
+    let (kr, turn) = knob::knob(
         ui,
         rect.intersect(clip),
         Id::unique(("head-knob", lane, key)),
         &k,
         ctx.enabled,
     );
+    crate::midimap::mark_resp(ui, &kr, || {
+        if lane == automation::MASTER_LANE {
+            "master:gain".into()
+        } else {
+            format!("track:{lane}:{key}")
+        }
+    });
     let to_song = |v: f64| match which {
         Which::Volume => knob::from_db(v),
         Which::Pan => (v.round() / 50.0).clamp(-1.0, 1.0),

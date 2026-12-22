@@ -87,6 +87,12 @@ pub trait ClipPainter {
     /// A recording just made (48 kHz, its audio as recorded): its waveform from now on,
     /// without reading the song's files again.
     fn add_recording(&mut self, _media: &str, _left: &[f32], _right: &[f32]) {}
+    /// Waits until the overviews asked for so far are made (or `timeout` passes), so no
+    /// background thread asks for a repaint after it: tests and the snapshot harness, whose
+    /// `run` stops at the first frame that asks for none. True if settled.
+    fn settle(&mut self, _timeout: std::time::Duration) -> bool {
+        true
+    }
 }
 
 /// The plain painter: a block in the track's colour, a header band with the name.

@@ -235,6 +235,7 @@ impl Workspace {
             }
         }
         let web = self.web_audio.is_some();
+        self.shell.settings.sync = self.link.state.clone().map(|st| (self.link.now(), st));
         for a in self
             .shell
             .settings
@@ -250,6 +251,7 @@ impl Workspace {
                     self.shell.keys.show();
                 }
                 SettingsAct::Scale(s) => self.prefs.set(SCALE, Some(Value::Num(s as f64))),
+                SettingsAct::Sync(s) => self.set_sync(s),
             }
         }
         self.shell.keys.ui(ctx, &self.commands.list);

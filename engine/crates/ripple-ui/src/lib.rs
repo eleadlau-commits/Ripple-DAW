@@ -24,7 +24,9 @@ pub mod help;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;
 pub mod knob;
+pub mod link;
 pub mod meter;
+pub mod midimap;
 pub mod mirror;
 pub mod mixer;
 pub mod open;
@@ -32,6 +34,7 @@ pub mod prefs;
 pub mod record;
 pub mod session;
 pub mod settings;
+pub mod surfaces;
 pub mod tokens;
 #[cfg(target_arch = "wasm32")]
 mod web;

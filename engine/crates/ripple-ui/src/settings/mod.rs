@@ -27,6 +27,8 @@ pub enum SettingsAct {
     AudioSetup,
     Keys,
     Scale(f32),
+    /// The Sync rows changed (N6: Link, MIDI clock out).
+    Sync(ripple_bridge::SyncSettings),
 }
 
 /// The logo at the transport bar's left: a button that opens Settings.
@@ -81,6 +83,9 @@ pub struct Settings {
     pub open: bool,
     /// What the buffer's change did.
     pub note: Option<(String, bool)>,
+    /// The sync settings and what the sync side says (where there is one: the desktop), for
+    /// the Sync section's rows (`link::rows`); set by the Workspace each frame.
+    pub sync: Option<(ripple_bridge::SyncSettings, ripple_bridge::SyncState)>,
 }
 
 impl Settings {
@@ -199,6 +204,12 @@ impl Settings {
                 });
                 ui.add_space(8.0);
                 section(ui, "Sync");
+                if let Some((s, st)) = &self.sync {
+                    if let Some(changed) = crate::link::rows(ui, s, st) {
+                        acts.push(SettingsAct::Sync(changed));
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     egui::RichText::new("Shared songs sync in Flowstate and the browser app. Here a song is a project folder: share it, or open it from a synced folder.")
                         .font(t::small())

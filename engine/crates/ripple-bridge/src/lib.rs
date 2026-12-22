@@ -30,6 +30,7 @@
 //! bridge.song_changed(&song, &change);
 //! ```
 
+pub mod control;
 pub mod devices;
 pub mod encode;
 pub mod instruments;
@@ -47,6 +48,7 @@ pub mod native;
 #[cfg(target_arch = "wasm32")]
 pub mod worklet;
 
+pub use control::{ControlKind, ControlMsg, LinkEvent, Mapped, SyncSettings, SyncState};
 pub use media::Audio;
 pub use msg::EngineMsg;
 #[cfg(not(target_arch = "wasm32"))]
@@ -566,6 +568,30 @@ pub trait EngineBridge {
 
     /// Call every UI frame: frees what the engine let go of, reads its status.
     fn poll(&mut self);
+
+    // ---- Controllers and sync (N6 surfaces: `control`) ----
+
+    /// The controller messages (CCs, notes, bends) heard since last asked, for MIDI mapping and
+    /// control surfaces. None where there is no MIDI input.
+    fn take_controls(&mut self) -> Vec<ControlMsg> {
+        Vec::new()
+    }
+    /// The messages mappings take: the MIDI path swallows them rather than playing them.
+    fn set_mapped(&mut self, _list: &[Mapped]) {}
+    /// Bytes to a MIDI output by name (a grid controller's lights).
+    fn midi_out(&mut self, _device: &str, _data: &[u8]) {}
+    /// Link, MIDI clock out and their settings.
+    fn set_sync(&mut self, _settings: &SyncSettings) {}
+    /// The song's tempo, for the Link session.
+    fn link_tempo(&mut self, _bpm: f64) {}
+    /// What the sync side says now; None where there is none (the browser).
+    fn sync_status(&self) -> Option<SyncState> {
+        None
+    }
+    /// Link's news since last asked (its tempo, starts and stops, where to play from).
+    fn take_link_events(&mut self) -> Vec<LinkEvent> {
+        Vec::new()
+    }
 }
 
 /// The engine message for a live change the bridges send as it is (sends and devices need the

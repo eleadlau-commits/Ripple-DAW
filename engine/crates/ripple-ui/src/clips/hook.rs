@@ -99,6 +99,11 @@ impl arrange::ClipPainter for ClipPainter {
         self.peaks.insert(media, Arc::new(p));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settle(&mut self, timeout: std::time::Duration) -> bool {
+        self.peaks.wait(timeout)
+    }
+
     fn paint(&mut self, painter: &Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>) {
         // Found where it starts, else (moved or trimmed while dragged) along its lane.
         let found = self

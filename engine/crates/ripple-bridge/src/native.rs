@@ -123,6 +123,14 @@ pub struct NativeBridge {
     /// The browser's preview playing on the cue bus (its sample, freed when the next one
     /// comes).
     cue: Option<u32>,
+    /// MIDI outputs, MIDI clock out and Link (made at the first use: they start threads).
+    sync_side: Option<ripple_native::sync::Sync>,
+    /// Link's news read at [`EngineBridge::poll`], not yet asked for.
+    link_events: Vec<crate::LinkEvent>,
+    /// Controller messages not yet asked for ([`NativeBridge::push_control`]).
+    controls: Vec<crate::ControlMsg>,
+    /// Polls since the MIDI outputs were last looked for.
+    polls: u32,
     /// The MIDI keyboards (N6: `midi_in`), once started.
     midi: Option<crate::midi_in::NativeMidi>,
 }
@@ -141,6 +149,10 @@ impl NativeBridge {
             plugin_errors: HashMap::new(),
             cpu: None,
             cue: None,
+            sync_side: None,
+            link_events: Vec::new(),
+            controls: Vec::new(),
+            polls: 0,
             midi: None,
         }
         .with_midi()
@@ -165,6 +177,35 @@ impl NativeBridge {
         if let Some(m) = &mut self.midi {
             m.feed(device, msg);
         }
+    }
+
+    /// A controller's message, for the UI's next [`EngineBridge::take_controls`] (the MIDI
+    /// inputs hand them here; tests too).
+    pub fn push_control(&mut self, m: crate::ControlMsg) {
+        if self.controls.len() < 4096 {
+            self.controls.push(m);
+        }
+    }
+
+    /// The sync side (MIDI outputs, clock out, Link), started at the first ask: on the audio
+    /// interface's clock where there is one.
+    fn sync_side(&mut self) -> &mut ripple_native::sync::Sync {
+        if self.sync_side.is_none() {
+            let shared = match &self.output {
+                Output::Device(a) => a.shared.clone(),
+                #[cfg(feature = "sim")]
+                Output::Sim(l) => l.shared.clone(),
+                _ => Arc::new(audio::Shared::default()),
+            };
+            let mut outputs = ripple_native::midi::MidiOutputs::default();
+            let _ = outputs.refresh();
+            self.sync_side = Some(ripple_native::sync::Sync::start(
+                self.status.clone(),
+                shared,
+                outputs,
+            ));
+        }
+        self.sync_side.as_mut().expect("made above")
     }
 
     /// The engine held here, run by [`NativeBridge::process`] (no audio device): the desktop
@@ -744,5 +785,112 @@ impl EngineBridge for NativeBridge {
             let _ = a.poll();
             self.backend.set_record_offset(a.shared.record_offset());
         }
+        // Link's news and its phase lock's nudges (as the desktop app's tick does).
+        if let Some(s) = self.sync_side.as_mut() {
+            self.polls += 1;
+            if self.polls.is_multiple_of(120) {
+                s.refresh();
+            }
+            for e in s.take_events() {
+                if e["type"] == "link" {
+                    self.link_events.extend(crate::LinkEvent::of_json(&e));
+                }
+            }
+            if self.link_events.len() > 256 {
+                self.link_events.drain(..128);
+            }
+            let nudge = s.take_nudge();
+            if nudge != 0 {
+                let _ = self.backend.handle(Msg::Nudge {
+                    frames: nudge as f64,
+                });
+            }
+        }
+    }
+
+    fn take_controls(&mut self) -> Vec<crate::ControlMsg> {
+        std::mem::take(&mut self.controls)
+    }
+
+    fn set_mapped(&mut self, list: &[crate::Mapped]) {
+        use ripple_native::midi::{MapEntry, MapKind};
+        let entries = list
+            .iter()
+            .map(|m| MapEntry {
+                kind: match m.kind {
+                    crate::ControlKind::Cc => MapKind::Cc,
+                    crate::ControlKind::Note => MapKind::Note,
+                    crate::ControlKind::Bend => MapKind::Bend,
+                },
+                channel: m.channel,
+                number: m.number,
+                device: m.device.clone(),
+            })
+            .collect();
+        self.backend.midi_mapped().set_entries(entries);
+    }
+
+    fn midi_out(&mut self, device: &str, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Ok(mut o) = self.sync_side().outputs.lock() {
+            o.send_to(device, data);
+        }
+    }
+
+    fn set_sync(&mut self, st: &crate::SyncSettings) {
+        let s = self.sync_side();
+        let outputs = s
+            .outputs
+            .lock()
+            .map(|o| o.names().to_vec())
+            .unwrap_or_default();
+        s.handle(&serde_json::json!({
+            "type": "sync",
+            "clockOut": if st.clock_out { outputs } else { Vec::new() },
+            "clockDelay": st.clock_delay_ms,
+            "quantum": st.quantum,
+            "arrange": st.arrange,
+            // Arrangement Sync shares starts and stops too (Live 13's Arrangement mode).
+            "startStop": st.start_stop || st.arrange,
+            "followOnly": st.follow_only,
+            "link": st.link,
+        }));
+    }
+
+    fn link_tempo(&mut self, bpm: f64) {
+        self.sync_side()
+            .handle(&serde_json::json!({ "type": "linktempo", "bpm": bpm }));
+    }
+
+    fn sync_status(&self) -> Option<crate::SyncState> {
+        let Some(s) = self.sync_side.as_ref() else {
+            return Some(crate::SyncState {
+                bpm: 120.0,
+                ..Default::default()
+            });
+        };
+        let v = s.status();
+        let l = &v["link"];
+        Some(crate::SyncState {
+            link: l["enabled"].as_bool().unwrap_or(false),
+            peers: l["peers"].as_u64().unwrap_or(0) as usize,
+            bpm: l["bpm"].as_f64().unwrap_or(120.0),
+            error: l["error"].as_str().map(str::to_string),
+            outputs: v["outputs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            clock: v["clock"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn take_link_events(&mut self) -> Vec<crate::LinkEvent> {
+        std::mem::take(&mut self.link_events)
     }
 }

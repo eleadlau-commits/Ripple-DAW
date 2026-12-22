@@ -601,6 +601,7 @@ fn slot(
         Id::unique(("ses-slot", col.lane, row)),
         Sense::click_and_drag(),
     );
+    crate::midimap::mark_resp(ui, &body, || format!("slot:{}:{}", col.lane, sc.id));
     info(
         &body,
         Role::Button,
@@ -890,6 +891,7 @@ fn scene(
     let label = sc.label(row);
     let selected = s.sel.scene_col && s.sel.scene == row;
     let body = ui.interact(r, Id::unique(("ses-scene", row)), Sense::click());
+    crate::midimap::mark_resp(ui, &body, || format!("scene:{}", sc.id));
     info(
         &body,
         Role::Button,

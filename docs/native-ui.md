@@ -578,7 +578,52 @@ clip envelopes, the groove menu, an audio slot's editor, clip colours (the forma
 slot takes its track's colour), velocity-sensitive launches, a scene's tempo landing to the
 sample (the UI applies it on the frame it reaches the launch), a queued launch requantised on a
 seek, a session mixer under the grid (Live's; the page has none: its mixer, Q, covers the grid
-as it covers the arrangement, and so does this one), grid controllers and MIDI mapping.
+as it covers the arrangement, and so does this one). Grid controllers and MIDI mapping: see N6.
+
+## MIDI map, control surfaces and Link (N6, `src/midimap/`, `src/surfaces/`, `src/link/`)
+
+**MIDI map mode** (`midi-map`, Ctrl+Alt+K as the page has it, or the transport bar's MIDI button)
+lights every control a controller can move: track heads (volume, pan, sends, mute, solo, arm),
+return tracks, the mixer's strips and crossfader, device knobs that automate, the transport
+(play, stop, loop, punch, metronome) and the Session View's slots and scenes. Views mark their
+controls with `midimap::mark` while the mode is on (nothing is drawn or kept otherwise); an
+overlay above everything takes the click and picks the smallest mark under it without pressing
+it (a screen reader's click on a marked control picks it too). Then a CC, a note or the pitch
+bend learns it (`addMapping`; the device is kept). Delete takes the picked control's mappings
+away (`unmapTarget`), Esc or the button leaves. The mapping table (a panel at the right) lists
+each mapping with its current value, its range (Min, Max in %, `updateMapping`), its takeover
+(pickup, value scaling, none) and encoder mode (absolute or one of the relative ones), and
+removes it. Out of map mode a mapped message moves its control: continuous ones glide (20 ms)
+and a gesture is one undo step (it ends half a second after the controller rests); buttons
+press on a CC passing half way or on a note; a note flips a continuous control between its
+ends. `rules.rs` holds the arithmetic (takeover, encoders, ranges, names) with tests.
+
+**Control surfaces** (`control-surface`, `grid-controller`, `boxup/down/left/right`): a
+Launchpad-class grid is found from its first message (or picked in the panel) and put in
+programmer mode. Session mode plays the box of 8 × 8 slots and its scenes and lights them from
+the slots' states; Note mode plays the selected instrument in key (Push's 4ths) or chromatic;
+Drum mode four 4 × 4 blocks from note 36; Custom plays a Custom Layout. Custom Layouts are
+kept in the song (`addSurfaceLayout`, `updateSurfaceLayout`, `removeSurfaceLayout`) and edited
+in the Control Surface panel: new, new from the pads, rename, delete, and each pad's note
+(typed, or ↑ ↓ with Shift an octave, Delete to empty). `grid.rs` is the pure port of grid.js and
+launchpad.js.
+
+**Link** (the desktop's clean-room Link in ripple-native): the transport bar's Link button shows
+the peers; Settings' Sync has Ableton Link, its quantum, Start Stop Sync, Arrangement Sync,
+Follow Only and Send MIDI clock (with its delay and the outputs). Settings are kept in the
+prefs (`sync`, as the page's `ripple.sync`). The session's tempo is followed quietly and ends in
+one `endFollow` step; Follow Only holds the song's own Play. In the browser there is no sync
+side: the button is hidden and the commands say so.
+
+`tests/surfaces.rs` drives each action on the null bridge's simulated controllers, outputs and
+Link session (`link::SimSync`); `tests/surfaces_sim.rs` plays a controller through the desktop's
+own MIDI input on the simulated interface (`NativeBridge::feed_midi`): a mapped knob moves its
+fader, a Launchpad's pad launches its slot on the engine, and neither (nor a mapped note) is
+written down as a note while a keyboard's note is. Not yet: Push 2/3 (User mode, encoders, the display, touch strip,
+Repeat), Steps mode, RGB lights (the palette's nearest colours are used), the session box
+outline on the Session View, MIDI clock in, Link Audio, the Tempo Follower, a clip's own scale in
+Note mode, recording into an empty slot from a pad and a computer-key map mode (the page has
+none).
 
 ## Recording (N6, `src/record/`)
 

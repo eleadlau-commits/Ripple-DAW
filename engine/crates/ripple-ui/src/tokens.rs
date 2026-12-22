@@ -280,6 +280,16 @@ pub fn tiny_mono() -> FontId {
     FontId::new(10.0, FontFamily::Monospace)
 }
 
+// ---- MIDI map mode (N6 surfaces; lite.css `--map` and `body.midi-map [data-map]`) ----
+
+/// The map mode's blue (its button, the table's border and title, a mapping's label).
+pub const MAP: Color32 = Color32::from_rgb(0x6f, 0x8c, 0xff);
+/// A mappable control's tint and outline in map mode.
+pub const MAP_FILL: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 41);
+pub const MAP_MAPPED: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 87);
+pub const MAP_SELECTED: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 128);
+pub const MAP_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 191);
+
 #[cfg(test)]
 mod tests {
     use super::*;

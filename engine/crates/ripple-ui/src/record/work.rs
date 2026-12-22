@@ -656,6 +656,11 @@ impl Workspace {
         let here = tr.position / RATE;
         let lanes = self.record.targets.clone();
         for m in got {
+            // The controllers see it first (a mapped knob, a grid controller's pad): one they
+            // take is not recorded (midi-input.js `nativeNote` / `nativeControl`).
+            if ripple_bridge::ControlMsg::of_midi(&m).is_some_and(|c| self.controller_message(&c)) {
+                continue;
+            }
             match m.kind {
                 MidiInKind::Note { pitch, velocity } => {
                     let e = NoteEvent {
