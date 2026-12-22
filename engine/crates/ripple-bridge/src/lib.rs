@@ -70,6 +70,73 @@ pub struct Transport {
     pub recording: bool,
 }
 
+/// What a track's session does, as the engine's clock last had it (mixwasm.js sessionView;
+/// `ripple_engine::session::SessionView`): what plays, from which row, and what waits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SlotState {
+    /// It has launched something: the arrangement is not heard on it.
+    pub active: bool,
+    /// The launches the engine has taken (a UI counts its own, so a state from before its last
+    /// launch is not taken for the answer).
+    pub launches: u32,
+    pub playing: Option<SlotPlaying>,
+    pub next: Option<SlotNext>,
+}
+
+/// The clip a track's session plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SlotPlaying {
+    /// Its row (none: a clip sent with its launch).
+    pub scene: Option<usize>,
+    /// The frame its loop is counted from, and the frame it started on.
+    pub base: u64,
+    pub start: u64,
+    /// The time round its loop the playhead is in: where it began, and its frames.
+    pub loop_start: u64,
+    pub loop_len: u64,
+}
+
+/// What waits on a track's session: a row (or a stop) at frame `at`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SlotNext {
+    pub scene: Option<usize>,
+    pub stop: bool,
+    pub at: u64,
+    /// A follow action or a repeat (not shown as waiting).
+    pub auto: bool,
+    pub follow: bool,
+}
+
+impl SlotState {
+    /// From the numbers a status carries per track (mixwasm.js sessionView, SESSION_FIELDS).
+    pub fn of_numbers(v: &[f64]) -> SlotState {
+        let Some(&f) = v.first() else {
+            return SlotState::default();
+        };
+        let n = |i: usize| v.get(i).copied().unwrap_or(0.0);
+        let f = f as u32;
+        let row = |x: f64| (x >= 0.0).then_some(x as usize);
+        SlotState {
+            active: f & 1 != 0,
+            launches: n(1) as u32,
+            playing: (f & 2 != 0).then(|| SlotPlaying {
+                scene: row(n(2)),
+                base: n(3) as u64,
+                start: n(4) as u64,
+                loop_start: n(5) as u64,
+                loop_len: n(6) as u64,
+            }),
+            next: (f & 4 != 0).then(|| SlotNext {
+                scene: row(n(7)),
+                stop: f & 8 != 0,
+                at: n(8) as u64,
+                auto: f & 16 != 0,
+                follow: f & 32 != 0,
+            }),
+        }
+    }
+}
+
 /// The meters since they were last read: peaks (linear, 0..), gain reductions (dB, ≤ 0) and
 /// loudness (LUFS, -inf unmeasured).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -316,6 +383,21 @@ pub trait EngineBridge {
     fn stop_slot(&mut self, lane: usize, at: u64);
     /// Session view: every track back to the arrangement.
     fn back_to_arrangement(&mut self);
+    /// Session view: as [`EngineBridge::launch_slot`], its loop counted from frame `origin`
+    /// (Legato: it carries on from where the clip it takes over has got to).
+    fn launch_slot_from(&mut self, lane: usize, scene: usize, at: u64, origin: Option<u64>) {
+        let _ = origin;
+        self.launch_slot(lane, scene, at);
+    }
+    /// Session view: Repeat held on row `scene` of the track on `lane` (none: let go): the
+    /// engine launches it again on each line of `quant` ([kind: 0 a sixteenth, 1 bars, 2
+    /// beats; value], session.js repeatQuant).
+    fn repeat_slot(&mut self, _lane: usize, _scene: Option<usize>, _quant: [f64; 2]) {}
+    /// Session view: what the track on `lane` (a return's at `sync::RETURN_LANE + r`) plays
+    /// and what waits, as the engine last said; none where the bridge can't tell.
+    fn slot_state(&self, _lane: usize) -> Option<SlotState> {
+        None
+    }
 
     // ---- The audio interface ----
 

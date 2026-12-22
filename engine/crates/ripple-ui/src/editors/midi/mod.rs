@@ -354,11 +354,44 @@ impl Default for Roll {
 }
 
 /// The MIDI clip `id` in the room, or None.
-fn clip_value<'a>(room: &'a Value, id: &str) -> Option<&'a Value> {
+fn clip_value(room: &Value, id: &str) -> Option<Value> {
+    // A Session slot's MIDI clip (`slot:<lane>:<scene>`): its loop from beat 0.
+    if let Some((lane, scene)) = crate::session::parse_slot_clip_id(id) {
+        return slot_clip_value(room, lane, scene);
+    }
     room.get("midi")?
         .as_arr()?
         .iter()
         .find(|c| c.get("id").and_then(Value::as_str) == Some(id))
+        .cloned()
+}
+
+/// A Session slot's MIDI clip as the roll reads a clip: on its track, from 0, its loop long
+/// (seconds at the song's tempo), its notes and lanes (session.js editMidi).
+fn slot_clip_value(room: &Value, lane: usize, scene: &str) -> Option<Value> {
+    let x = ripple_song::session::session_slot(
+        room.as_obj()?,
+        &Value::Num(lane as f64),
+        &Value::Str(scene.into()),
+    )?;
+    if x.get("kind").and_then(Value::as_str) != Some("midi") {
+        return None;
+    }
+    let tempo = ripple_song::time::tempo_of(room.get("tempo"));
+    let bpm = tempo.get("bpm").and_then(Value::as_f64).unwrap_or(120.0);
+    let beats = x.get("loop").and_then(Value::as_f64).unwrap_or(4.0);
+    let mut o = Obj::new();
+    o.insert("id", crate::session::slot_clip_id(lane, scene));
+    o.insert("lane", Value::Num(lane as f64));
+    o.insert("at", Value::Num(0.0));
+    o.insert("offset", Value::Num(0.0));
+    o.insert("len", Value::Num(beats * 60.0 / bpm));
+    for k in ["name", "notes", "cc"] {
+        if let Some(v) = x.get(k) {
+            o.insert(k, v.clone());
+        }
+    }
+    Some(Value::Obj(o))
 }
 
 /// Whether `id` is a MIDI clip of the song.
@@ -776,6 +809,28 @@ fn pts_of(v: Option<&Value>) -> Vec<(f64, f64)> {
 }
 
 fn update(id: &str, changes: Obj, label: &str) -> Action {
+    // A Session slot's clip: its notes and lanes (`updateSlot`); its loop is set in its
+    // properties, and slots have no scale of their own.
+    if let Some((lane, scene)) = crate::session::parse_slot_clip_id(id) {
+        let mut ch = Obj::new();
+        for k in ["notes", "cc"] {
+            if let Some(v) = changes.get(k) {
+                ch.insert(k, v.clone());
+            }
+        }
+        if ch.is_empty() {
+            return Action::Status(
+                "A Session clip's loop is set in its properties under the grid".into(),
+            );
+        }
+        let mut o = Obj::new();
+        o.insert("cmd", "updateSlot");
+        o.insert("lane", Value::Num(lane as f64));
+        o.insert("scene", scene);
+        o.insert("changes", Value::Obj(ch));
+        o.insert("label", label);
+        return Action::Apply(Value::Obj(o));
+    }
     let mut o = Obj::new();
     o.insert("cmd", "updateMidi");
     o.insert("id", id);

@@ -140,6 +140,9 @@ pub struct WebBridge<P: Port> {
     takes: Vec<Take>,
     asked_takes: bool,
     next_ref: u32,
+    /// Each track's and return's session as the last status said.
+    session: Vec<crate::SlotState>,
+    returns_session: Vec<crate::SlotState>,
 }
 
 impl<P: Port> WebBridge<P> {
@@ -164,6 +167,8 @@ impl<P: Port> WebBridge<P> {
             takes: Vec::new(),
             asked_takes: false,
             next_ref: 1_000_000,
+            session: Vec::new(),
+            returns_session: Vec::new(),
         }
     }
 
@@ -338,6 +343,21 @@ impl<P: Port> EngineBridge for WebBridge<P> {
         self.send(SongSync::back_to_arrangement());
         self.link.flush();
     }
+    fn launch_slot_from(&mut self, lane: usize, scene: usize, at: u64, origin: Option<u64>) {
+        self.send(SongSync::launch_slot(lane, scene, at, origin));
+        self.link.flush();
+    }
+    fn repeat_slot(&mut self, lane: usize, scene: Option<usize>, quant: [f64; 2]) {
+        self.send(SongSync::repeat_slot(lane, scene, quant));
+        self.link.flush();
+    }
+    fn slot_state(&self, lane: usize) -> Option<crate::SlotState> {
+        let r = crate::sync::RETURN_LANE;
+        if lane >= r {
+            return self.returns_session.get(lane - r).copied();
+        }
+        self.session.get(lane).copied().or(Some(crate::SlotState::default()))
+    }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
         self.send(if audition {
             EngineMsg::Audition {
@@ -429,6 +449,8 @@ impl<P: Port> EngineBridge for WebBridge<P> {
                     }
                     self.transport.position = st.position;
                     self.transport.counting = st.counting > 0.0;
+                    self.session = st.session;
+                    self.returns_session = st.returns_session;
                     self.at = self.link.port.now();
                     // Peaks are held until read.
                     let m = &mut self.meters;

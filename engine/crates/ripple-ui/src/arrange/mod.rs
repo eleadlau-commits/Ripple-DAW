@@ -384,6 +384,21 @@ impl Arrange {
         &self.rows
     }
 
+    /// The clip a drag is moving (its grabbed one), if a clip is being dragged: the Session
+    /// View takes it into a slot when it is let go over the grid.
+    pub fn moving_clip(&self) -> Option<&str> {
+        match &self.drag {
+            Some(Drag::Move { m, .. }) => Some(m.anchor.id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Lets go of the gesture under way without doing it (the Session View took the clip).
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+        self.press = None;
+    }
+
     /// A ripple-song command's answer: a track command's renumbered lanes move the selection,
     /// heights and arming with their tracks; a section just added gets its name typed.
     pub fn answered(&mut self, v: &Value) {

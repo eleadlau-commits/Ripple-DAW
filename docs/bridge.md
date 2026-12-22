@@ -69,6 +69,11 @@ Rules for a UI:
   `launch_slot(lane, row, at)`, `stop_slot(lane, at)` and `back_to_arrangement()` play it
   (rows are `SongSync::scene_rows`; the engine runs follow actions and Repeat on its own
   clock). A quantised launch's frame is the caller's to work out.
+  `launch_slot_from(lane, row, at, origin)` is a Legato launch (the new clip picks up at the
+  old one's place from `origin`), `repeat_slot(lane, Some(row), [kind, value])` retriggers a
+  slot on a grid while held (`None` lets go), and `slot_state(lane)` reads what the engine
+  plays (`SlotState`: active, launches taken, the clip playing with its start and loop, the
+  next launch or stop and when): the native UI's grid reconciles its rings and blinking with it.
 - Export: `render` then `Rendered::encode(Format::Wav32 | Wav { bits } | Flac { bits } |
   Mp3 { kbps })` (`encode.rs`: flac.js ported byte for byte, MP3 through `ripple-mp3`).
 - A loop brace or tempo dragged: `preview_loop` / `preview_tempo`, then `end_preview` (or the

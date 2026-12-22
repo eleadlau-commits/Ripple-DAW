@@ -137,6 +137,29 @@ pub const ROLL_OUTSIDE: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0,
 pub const ROLL_SLIDE: Color32 = Color32::from_rgb(0x7c, 0xf2, 0xff);
 pub const ROLL_PRESSURE: Color32 = Color32::from_rgb(0xff, 0xd3, 0x6b);
 
+// ---- The Session View (lite.css .session, .slot, .scene) ----
+
+/// A clip playing: its border, ▶, ring and loop bar (#5ee3a1).
+pub const SES_PLAY: Color32 = Color32::from_rgb(0x5e, 0xe3, 0xa1);
+/// Back to Arrangement lit (a track left the arrangement), "Session" on a head.
+pub const SES_BACK: Color32 = Color32::from_rgb(0xff, 0xb5, 0x47);
+pub const ON_SES_BACK: Color32 = Color32::from_rgb(0x1a, 0x12, 0x05);
+/// An empty slot, and a return's.
+pub const SLOT: Color32 = Color32::from_rgb(0x11, 0x13, 0x19);
+pub const SLOT_RET: Color32 = Color32::from_rgb(0x0f, 0x11, 0x16);
+/// A full slot's ground the track's colour is mixed into.
+pub const SLOT_FULL: Color32 = Color32::from_rgb(0x12, 0x14, 0x1a);
+pub const SLOT_HOVER: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x3a);
+/// A group's head.
+pub const SES_GROUP: Color32 = Color32::from_rgb(0x12, 0x15, 0x1d);
+/// The grid's rows and columns.
+pub const SES_ROW_H: f32 = 30.0;
+pub const SES_GAP: f32 = 2.0;
+pub const SES_COL_W: f32 = 112.0;
+pub const SES_SCENE_W: f32 = 150.0;
+pub const SES_TOP_H: f32 = 36.0;
+pub const SES_PROPS_H: f32 = 64.0;
+
 /// The body text (13 px system UI), the readouts (15 px monospace) and small labels (11 px).
 pub fn body() -> FontId {
     FontId::new(13.0, FontFamily::Proportional)

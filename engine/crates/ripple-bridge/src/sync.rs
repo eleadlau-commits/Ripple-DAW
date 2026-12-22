@@ -1220,6 +1220,15 @@ impl SongSync {
         )
     }
 
+    /// Session view: Repeat held on row `scene` of the track on `lane` (none: let go), on lines
+    /// of `quant` (session.js repeatQuant: [kind, value]).
+    pub fn repeat_slot(lane: usize, scene: Option<usize>, quant: [f64; 2]) -> EngineMsg {
+        EngineMsg::json(
+            serde_json::json!({ "type": "repeat", "track": lane, "scene": scene, "quant": quant }),
+            vec![],
+        )
+    }
+
     /// Session view: every track back to the arrangement.
     pub fn back_to_arrangement() -> EngineMsg {
         EngineMsg::json(serde_json::json!({ "type": "arrangement" }), vec![])
