@@ -87,11 +87,13 @@ mod tests {
         s[12 + 2] = 0.25; // return C
         s[HEAD + 5] = 0.75; // track 6's peak
         s[HEAD + t + 5] = -3.0; // its reduction
+
         // Track 3 plays row 2 from frame 9600 and waits to stop at 19200 (flags: active,
         // playing, next, stop).
         let ses = HEAD + 3 * t + 3 * SESSION_FIELDS;
-        s[ses..ses + SESSION_FIELDS]
-            .copy_from_slice(&[15.0, 2.0, 2.0, 9600.0, 9600.0, 9600.0, 96000.0, -1.0, 19200.0]);
+        s[ses..ses + SESSION_FIELDS].copy_from_slice(&[
+            15.0, 2.0, 2.0, 9600.0, 9600.0, 9600.0, 96000.0, -1.0, 19200.0,
+        ]);
         let r = read(&s).unwrap();
         let v = r.session[3];
         assert!(v.active);

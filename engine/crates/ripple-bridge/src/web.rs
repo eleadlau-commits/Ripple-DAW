@@ -356,7 +356,10 @@ impl<P: Port> EngineBridge for WebBridge<P> {
         if lane >= r {
             return self.returns_session.get(lane - r).copied();
         }
-        self.session.get(lane).copied().or(Some(crate::SlotState::default()))
+        self.session
+            .get(lane)
+            .copied()
+            .or(Some(crate::SlotState::default()))
     }
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool) {
         self.send(if audition {
