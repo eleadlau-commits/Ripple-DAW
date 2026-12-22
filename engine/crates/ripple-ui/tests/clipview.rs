@@ -253,8 +253,19 @@ fn a_double_click_opens_the_clip_view_and_shift_tab_switches_with_the_devices() 
         .and_then(Value::as_str)
         .unwrap()
         .to_string();
+    // A MIDI clip opens in the piano roll; an audio clip after it in the clip view, closing the
+    // roll (one editor at a time), and the other way round.
     h.state_mut().open_clip(&id);
     h.run_steps(2);
+    assert!(h.state().clip_view.open.is_none());
+    assert!(h.state().roll.showing());
+    h.state_mut().open_clip(KICK);
+    h.run_steps(2);
+    assert!(h.state().clip_view.showing());
+    assert!(!h.state().roll.is_open());
+    h.state_mut().open_clip(&id);
+    h.run_steps(2);
+    assert!(h.state().roll.showing());
     assert!(h.state().clip_view.open.is_none());
     // Its × too.
     h.state_mut().open_clip(KICK);

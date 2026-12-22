@@ -102,7 +102,7 @@ Loop button has a ▾ whose popover holds Loop, Punch-In and Punch-Out as toggle
 
 Not yet: audio clips in Consolidate (they need rendering), clip colours (the song format has
 none: clips take their track's), moving automation with clips (core/arrange.js
-movedAutomation, not in ripple-song yet), a double-click opening the piano roll.
+movedAutomation, not in ripple-song yet). A double-click on a clip opens its editor (below).
 
 Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
 `renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
@@ -246,6 +246,53 @@ the plug-in cards run on the null engine's simulated plug-ins (`NullBridge::plug
 `SimPlugins`, which counts the windows opened). Not yet: a macro's Min/Max/curve knobs and renaming,
 reordering macros, a chain's VST3 instrument (the bridge doesn't play one yet), a crashed
 plug-in's Restart, plug-in parameter automation from the card, Drum Rack kits.
+
+### The piano roll (N3, `src/editors/midi/`)
+
+The MIDI clip editor, as the page's (pianoroll.js, notes.js, drumpads.js). A double-click on a
+MIDI clip (or Ctrl+Shift+E on the selected one) opens it in the bottom panel in place of the
+device panel (the arrangement answers `Action::OpenClip(id)`; `Workspace::open_clip`);
+Shift+Tab switches between the two while a clip is open, Escape closes it. Its own keys
+(`roll-*` in the command list, `Place::PianoRoll`) come first while it has the keyboard (a
+press in it; a press elsewhere takes the keyboard back).
+
+- `notes.rs` the note maths (notes.js: quantise with amount, start and end; moves as a block;
+  transpose in or out of the scale; lengths, velocity, duplicate, legato, reverse, invert,
+  split, join, delete, the box; the scales; the rows: all, folded to the notes, to the scale, or
+  to a Drum Rack's pads). A note's other fields (chance, velocity range, its own expression,
+  unknown ones) are kept as they are.
+- `geo.rs` the grid (the arrangement's rule at the roll's zoom, so Ctrl+1, Ctrl+2 and Snap,
+  Ctrl+4, are shared), the clip on the song's beats (through the tempo map), the controller
+  lanes (laneInfo).
+- `mod.rs` the panel: the tool bar (Draw, the grid and Snap, Scale with its root and mode from
+  Ripple's own menus, Fold, Fold to scale, Quantise and its settings, Legato, Reverse, Invert,
+  the controller lane and Clear, the selection's velocity), the keys (named at each C, 60 is
+  C3; every row when folded; a Drum Rack's pads by name, the lowest at the bottom), the notes
+  (one mesh: 5,000 notes cost a few draw calls), the ruler (bar numbers, the clip's start and
+  end markers to drag, a click moves the playhead, a double-click fits the clip), the
+  velocity lane and the controller lane. Notes show chance, velocity range and their own bend,
+  slide and pressure.
+
+Pointer: drag empty space for a box (Shift adds), double-click to add a note, Draw mode (B): a
+click draws, a drag its length, a click on a note takes it away; a note clicked (Shift or Ctrl:
+add or take away), dragged (Alt: off the grid), its right edge resized, Alt-dragged for
+velocity, double-clicked to delete. A note or key pressed is heard through ripple-bridge's
+`note` (armed or not), and heard again at each pitch a move reaches. The wheel scrolls the
+rows, Shift+wheel or a trackpad the beats, Ctrl+wheel or a pinch zooms round the pointer; while
+playing with Follow on, the view pages with the playhead. Keys: arrows transpose (a scale degree
+in scale mode; Shift: an octave) and move by the grid, Shift+Left/Right lengths, Alt+Up/Down
+velocity, Ctrl+D duplicate (the lanes under the notes too), Ctrl+L legato, Ctrl+E split,
+Ctrl+J join, Alt+R reverse, Alt+I invert, Ctrl+U quantise (Ctrl+Shift+U its settings), Alt+F
+fold, Alt+Shift+F fold to scale, Alt+K scale, Ctrl+A, Delete.
+
+Every edit is one `updateMidi` (the notes and lanes; `scale`; `offset` and `len` for the
+markers): one undo step, committed when a drag lets go. `tests/pianoroll.rs` drives each action;
+`tests/pianoroll_bench.rs` is the frame gate with a 5,000-note clip open on the 500-track song.
+Not yet: several clips at once (multi-clip editing), the step sequencer view (Alt+S), the
+generators and transformations (Live 12's MIDI tools), the groove pool, the chance, velocity
+range and velocity fields, drawing a note's own expression (Alt+X), every CC in the lane menu
+(the common lanes and those the clip uses are listed), triplet grids, the roll's height kept
+between visits.
 
 ### Drawing clips: `ClipPainter`
 

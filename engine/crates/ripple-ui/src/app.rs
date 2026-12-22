@@ -17,6 +17,7 @@ use crate::clips;
 use crate::commands::{Commands, Place};
 use crate::devices::{self, Panel};
 use crate::editors;
+use crate::editors::midi::{self as roll, Roll};
 use crate::meter::{self, Stereo};
 use crate::mirror::{Mirror, TrackRow};
 use crate::open;
@@ -138,6 +139,8 @@ pub struct Workspace {
     /// How many files the song keeps, as the clip painters last read them (a new one, such as
     /// a reversed recording, makes them read the song again).
     files_seen: usize,
+    /// The MIDI clip editor (the piano roll): in the bottom panel while a clip is open.
+    pub roll: Roll,
 }
 
 impl Workspace {
@@ -168,6 +171,7 @@ impl Workspace {
             prefs: Prefs::memory(),
             clip_view: Default::default(),
             files_seen: 0,
+            roll: Roll::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -224,6 +228,7 @@ impl Workspace {
         self.master = Stereo::default();
         self.view = View::default();
         self.devices.forget();
+        self.roll.close();
         self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.clip_view = Default::default();
         self.files_seen = self.files_count();
@@ -294,6 +299,7 @@ impl Workspace {
             || arrange::USABLE.contains(&id)
             || devices::USABLE.contains(&id)
             || editors::audio::USABLE.contains(&id)
+            || roll::USABLE.contains(&id)
     }
 
     /// How many files the song keeps.
@@ -321,9 +327,14 @@ impl Workspace {
         self.clip_view.insert_peaks(&self.mirror, media, peaks);
     }
 
-    /// Opens clip `id` in its editor (an audio clip: the clip view).
+    /// Opens clip `id` in its editor in the bottom panel (a MIDI clip: the piano roll; an
+    /// audio clip: the clip view). One editor is open at a time.
     pub fn open_clip(&mut self, id: &str) {
-        if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
+        if self.roll.open(id, &mut self.mirror) {
+            self.clip_view.close();
+            self.view.arrange.sel.only(id);
+        } else if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
+            self.roll.close();
             let folder = self.song_folder();
             self.clip_view.open(id, folder);
             self.view.arrange.sel.only(id);
@@ -381,6 +392,14 @@ impl Workspace {
                 self.status = format!("{} isn't in this build yet", c.name);
             }
             return false;
+        }
+        if let Some(acts) = roll::run(id, &mut self.roll, &mut self.view, &mut self.mirror) {
+            // One editor at a time: the roll opened from the selection closes the clip view.
+            if self.roll.is_open() {
+                self.clip_view.close();
+            }
+            self.act(acts);
+            return true;
         }
         let folder = self.song_folder();
         if let Some(acts) = editors::audio::run(
@@ -868,6 +887,10 @@ impl Workspace {
         // Shift+Tab switches the clip view and the devices even when the last one moved the
         // keyboard's focus to a control (egui's Tab), as long as nothing is being typed.
         let clip_open = self.clip_view.open.is_some() && !palette_open && !self.devices.typing();
+        let roll_keys = self.roll.has_keys();
+        // Shift+Tab also moves egui's focus (to whatever is focusable): only a text field
+        // focused keeps it from switching the panel.
+        let text_field = ctx.text_edit_focused();
         let mut run = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
@@ -923,20 +946,31 @@ impl Workspace {
                         })
                         .flatten()
                 });
+                // The piano roll's keys stay in the roll while it has the keyboard.
+                let device = roll_keys
+                    .then(|| {
+                        self.commands
+                            .for_key(*key, *modifiers, |p| p == Place::PianoRoll)
+                    })
+                    .flatten()
+                    .or(device);
                 let Some(c) =
                     device.or_else(|| self.commands.for_key(*key, *modifiers, Workspace::active))
                 else {
                     return true;
                 };
                 // While typing (the palette's field, a path) only the palette's own keys work.
-                if (typing || palette_open) && c.id != "palette" {
+                let tab = c.id == "devices" && !text_field && !palette_open;
+                if (typing || palette_open) && c.id != "palette" && !tab {
                     return true;
                 }
                 run.push((c.id.clone(), *modifiers));
                 false
             });
         });
-        if run.iter().any(|(id, _)| id == "devices") && self.clip_view.open.is_some() {
+        // Shift+Tab is a command (the devices or the clip's editor), not egui's focus move:
+        // whatever that focused lets go, or the keys after it would be taken for typing.
+        if run.iter().any(|(id, _)| id == "devices") {
             ctx.memory_mut(|m| {
                 if let Some(f) = m.focused() {
                     m.surrender_focus(f);
@@ -1034,8 +1068,21 @@ impl Workspace {
             self.clip_painter =
                 Box::new(clips::ClipPainter::for_song(&self.song, folder.as_deref()));
         }
-        // The clip view, in the device panel's place while it shows.
-        {
+        // The bottom panel: the piano roll, the clip view or the devices.
+        if self.roll.showing() {
+            let tr = self.bridge.transport();
+            let enabled = !self.palette.open && !self.prompt_open();
+            let acts = roll::show(
+                ui,
+                &mut self.roll,
+                &mut self.view,
+                &mut self.mirror,
+                self.bridge.as_mut(),
+                tr,
+                enabled,
+            );
+            self.act(acts);
+        } else {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             if let Some(lane) = self.clip_view.refresh(&self.mirror).map(|c| c.lane) {
@@ -1046,7 +1093,7 @@ impl Workspace {
             let acts = editors::audio::show(ui, &mut self.clip_view, &self.mirror, tr, enabled);
             self.act(acts);
         }
-        if !self.clip_view.showing() {
+        if !self.roll.showing() && !self.clip_view.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             let acts = devices::show(
