@@ -1,0 +1,42 @@
+[
+ {
+  "id": "beat",
+  "name": "Beat",
+  "about": "Drums, bass and chords. A four-bar loop at 92 bpm.",
+  "title": "New beat",
+  "hint": "Beat: press Space to play",
+  "session": false,
+  "build": true,
+  "kit": true
+ },
+ {
+  "id": "song",
+  "name": "Song",
+  "about": "Intro, verse and chorus at 100 bpm, and a track for vocals.",
+  "title": "New song",
+  "hint": "Song: press Space to play",
+  "session": false,
+  "build": true,
+  "kit": true
+ },
+ {
+  "id": "live",
+  "name": "Live set",
+  "about": "Four scenes of loops at 124 bpm, ready to launch in Session View.",
+  "title": "New live set",
+  "hint": "Live set: Space launches the first scene",
+  "session": true,
+  "build": true,
+  "kit": true
+ },
+ {
+  "id": "empty",
+  "name": "Empty",
+  "about": "Eight tracks, two returns, nothing on them.",
+  "title": "Untitled song",
+  "hint": "New song",
+  "session": false,
+  "build": false,
+  "kit": false
+ }
+]

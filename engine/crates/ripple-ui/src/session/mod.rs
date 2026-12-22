@@ -184,6 +184,10 @@ pub struct Session {
     hot: Option<(usize, usize)>,
     /// The grid's rect last drawn (an arrangement clip dropped there goes into a slot).
     rect: egui::Rect,
+    /// The slots' geometry last drawn (a browser row let go there loads into a slot).
+    geo: Option<grid::Geo>,
+    /// A browser row is being dragged (the slot under the pointer lights up).
+    pub browser_drag: bool,
 }
 
 impl Default for Session {
@@ -211,6 +215,8 @@ impl Default for Session {
             dice: Dice::default(),
             hot: None,
             rect: egui::Rect::NOTHING,
+            geo: None,
+            browser_drag: false,
         }
     }
 }
@@ -271,6 +277,42 @@ impl Session {
             self.model = Some(Arc::new(Model::of(mirror)));
         }
         self.model.clone().expect("made")
+    }
+
+    /// Whether a point is on the grid last drawn.
+    pub fn covers(&self, p: egui::Pos2) -> bool {
+        self.open && self.rect.contains(p)
+    }
+
+    /// The slot under a point of the grid last drawn: (lane, scene id), where a browser row
+    /// let go there loads (the page's slot drop target).
+    pub fn slot_at(&self, p: egui::Pos2) -> Option<(usize, String)> {
+        if !self.covers(p) {
+            return None;
+        }
+        let (g, m) = (self.geo?, self.model.as_ref()?);
+        let (c, r) = g.at(p)?;
+        Some((m.cols.get(c)?.lane, m.scenes.get(r)?.id.clone()))
+    }
+
+    /// The selected slot, (lane, scene id), while the grid shows: where Enter loads a sample
+    /// or a clip from the browser (the page's sessionSlot).
+    pub fn selected_slot(&self) -> Option<(usize, String)> {
+        if !self.open || self.sel.scene_col {
+            return None;
+        }
+        let m = self.model.as_ref()?;
+        Some((self.sel.lane, m.scenes.get(self.sel.scene)?.id.clone()))
+    }
+
+    /// A browser row went into slot (`lane`, scene id `scene`): it is selected and the grid
+    /// has the keyboard.
+    pub fn loaded_into(&mut self, cx: &mut Cx<'_>, lane: usize, scene: &str) {
+        let m = self.model(cx.mirror);
+        if let Some(i) = m.scenes.iter().position(|s| s.id == scene) {
+            self.select(cx, &m, lane, i, false);
+            self.focused = true;
+        }
     }
 
     /// Opens or closes the grid (Tab): full or split as this computer last had it.

@@ -93,8 +93,11 @@ impl Workspace {
                 Act::Drop(id, at) => match self.drop_target(&id, at) {
                     Some(target) => self.browser_load(&id, Some(target)),
                     None => {
-                        self.status =
+                        self.status = if self.session.open && !self.mixer.inline() {
+                            "Drop it on a slot, a track or the devices".into()
+                        } else {
                             "Drop it on a track, the empty space under them or the devices".into()
+                        }
                     }
                 },
                 Act::Preview(id) => self.preview(id),
@@ -149,7 +152,8 @@ impl Workspace {
     }
 
     /// Where Enter (or a double-click) loads a row: the hot-swapped place; a device, a preset or
-    /// a plug-in into the chain shown; anything else onto the selected track at the playhead.
+    /// a plug-in into the chain shown; a sample or a clip into the Session View's selected slot
+    /// while the grid shows; anything else onto the selected track at the playhead.
     fn default_target(&self, item: &Item) -> Target {
         if let Some(c) = &self.browser.hot {
             return Target::Replace {
@@ -166,6 +170,15 @@ impl Workspace {
                     into: None,
                 }
             }
+            Item::Sample(_) | Item::Clip { .. } if !self.mixer.inline() => {
+                match self.session.selected_slot() {
+                    Some((lane, scene)) => Target::Slot { lane, scene },
+                    None => Target::Track {
+                        lane: self.view.selected,
+                        at: None,
+                    },
+                }
+            }
             _ => Target::Track {
                 lane: self.view.selected,
                 at: None,
@@ -174,8 +187,8 @@ impl Workspace {
     }
 
     /// What is under a point a row was let go at: a Drum Rack's pad, a rack's chain or the
-    /// device panel; a track's head or lane (at that time, on the beat); the empty space
-    /// under the tracks (a new track).
+    /// device panel; a Session View slot; a track's head or lane (at that time, on the beat);
+    /// the empty space under the tracks (a new track).
     pub fn drop_target(&mut self, _id: &str, at: Pos2) -> Option<Target> {
         if self.devices.shown
             && self.devices.rect.contains(at)
@@ -217,6 +230,16 @@ impl Workspace {
             });
         }
         if self.mixer.inline() {
+            return None;
+        }
+        // The Session View's grid (all of the window, or above the arrangement).
+        if self.session.covers(at) {
+            return self
+                .session
+                .slot_at(at)
+                .map(|(lane, scene)| Target::Slot { lane, scene });
+        }
+        if self.session.open && self.session.full {
             return None;
         }
         let lanes = self.view.arrange.lanes;
@@ -304,6 +327,9 @@ impl Workspace {
                     if let Target::Replace { .. } = target {
                         self.follow_hot_swap(&node.item);
                     }
+                    if let Target::Slot { lane, scene } = &target {
+                        self.with_session(|s, cx, _| s.loaded_into(cx, *lane, scene));
+                    }
                 }
                 Err(e) => self.status = e,
             },
@@ -341,8 +367,8 @@ impl Workspace {
         }
     }
 
-    /// The audio a row loads as a sample (a sample row; an audio clip loaded onto a pad or into
-    /// a slot), read and made the project's WAV.
+    /// The audio a row loads as a sample (a sample row; an audio clip loaded onto a pad), read
+    /// and made the project's WAV.
     fn sample_for(
         &self,
         item: &Item,
@@ -354,9 +380,8 @@ impl Workspace {
                 let bytes = self.read_src(src)?;
                 load::sample_of(&self.song, src, name, bytes.as_deref()).map(Some)
             }
-            Item::Clip { id, midi: false }
-                if matches!(target, Target::Pad { .. } | Target::Slot { .. }) =>
-            {
+            // (Into a slot a song's clip is copied as it is: `clipToSlot`.)
+            Item::Clip { id, midi: false } if matches!(target, Target::Pad { .. }) => {
                 let (media, name) = load::clip_media(&self.song, id)
                     .ok_or("That clip's audio isn't in the song")?;
                 load::sample_of(&self.song, &Src::Media { media, item: None }, &name, None)

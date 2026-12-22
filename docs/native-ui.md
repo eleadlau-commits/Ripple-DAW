@@ -326,10 +326,12 @@ remembered with whether it shows (`Prefs`: `browser.*`).
   `m-ripple-<key>` id, kept once) and `addClip` at the time it was dropped at (Enter: the
   playhead), on an instrument track into its Drum Rack's selected pad (`setDrumPad`) or its
   Sampler (`setInstrument` + `setTrackInstrument`), a Recording placed (`moveClip`), a song's
-  clip `copyClip`, a Session slot `setSlot`; the empty space under the tracks makes the track
+  clip `copyClip`, a sample into a Session slot `setSlot`, a song's clip into one `clipToSlot`
+  (a copy, if the track takes it); the empty space under the tracks makes the track
   in the same step (`insertTrack`). Hot-swap: the same kind `setDevice` (a preset's settings,
   its on/off kept), another kind `deleteDevice` + `insertDevice` at its index. What doesn't fit
-  says why (a group, a return's instrument, the slots full, VST3 in the browser build).
+  says why (a group, a return's instrument or audio clip, a MIDI clip on an audio track, the
+  slots full, VST3 in the browser build).
 - `tags.rs` Collections (keys 1 to 7 on the selected row, 0 out of all) and tags (T, `#tag` in
   the search, the tag bar), remembered on this computer.
 - `view.rs` the panel: search, the tag bar, the hot-swap bar, the categories' column, the list
@@ -340,8 +342,10 @@ remembered with whether it shows (`Prefs`: `browser.*`).
   right-click menu: the collections, Add Tag…, Remove #tag, Remove from Places.
 - `work.rs` (a child of `app`) where a load goes: Enter or a double-click loads onto the
   selected track at the playhead, a device, preset or plug-in into the chain the panel shows,
-  the hot-swapped place while hot-swapping; a row dragged out and let go on a track's head or
-  lane (on the beat), on the empty space under the tracks, on the device panel (a rack's chain
+  the hot-swapped place while hot-swapping, a sample or a song's clip into the Session View's
+  selected slot while the grid shows; a row dragged out and let go on a track's head or
+  lane (on the beat), on the empty space under the tracks, on a Session View slot (the one
+  under the pointer lights up: `Session::slot_at`, the grid full or split), on the device panel (a rack's chain
   under the pointer, a Drum Rack's pad: `DeviceUi::pad_zones`). The preview: a sample or an
   audio clip selected is heard through ripple-bridge's `preview` (the native engine's cue bus,
   `Command::SetCue`, after the master; the null engine counts them).
@@ -356,8 +360,7 @@ Not yet: Show Similar and Swap to similar (the page's sound analysis), the tag f
 tempo), Packs and the User Library (saving presets and clips: the page keeps them in the
 browser's own store), Grooves and Templates (the page's browser has neither), Places and drops
 in the browser build (no folders there; dropped audio is listed on the desktop only), decoding
-AIFF, FLAC, MP3 (WAV only: the bridge reads WAV), audio clips into a Session slot by the
-browser (the Session View's own drag does it), the browser in its own window
+AIFF, FLAC, MP3 (WAV only: the bridge reads WAV), the browser in its own window
 (Ctrl+Alt+Shift+B), Contextual Browsing from a track's header and the mixer's slots.
 
 ## The mixer (N4, `src/mixer/`)
@@ -412,6 +415,44 @@ its input again. `tests/mixer.rs` drives each action; `tests/mixer_bench.rs` is 
 Not yet: Device Slots (Live 13's chain list on each strip; not offered in Configure Mixer), Cue Out on the master (a per-computer engine setting the bridge doesn't take
 yet), a plug-in's other outputs in the tap menu, a true RMS meter (the engines report block
 peaks; the body is their average power), resizing the strips' height, renaming from a strip.
+
+## Settings, first run, help, files and export (N5)
+
+The parts around the song, as the page has them (settings.js, firstrun.js, manual.js, info.js,
+report.js, files.js, export.js). Each runs from the palette by the page's command id, with the
+page's keys; `src/settings/shell.rs` (`Shell`) holds them and wires them into the Workspace.
+
+- `src/settings/` Settings opens from the logo at the transport bar's left (and `settings`):
+  Audio and MIDI setup, Keyboard shortcuts (every command with its keys, searchable), the
+  buffer, the latency measured, the interface's size (90-125%, kept on this computer; the theme
+  stays the one in `tokens.rs`), and where sync lives.
+- `src/audio_setup.rs` Audio and MIDI setup: the drivers with Refresh, the buffer, the sentence
+  saying where the sound goes and why a driver failed (ripple-native `audio_devices::explain`),
+  the WASAPI fallback named as Windows audio, Restart audio (Ctrl+Alt+Shift+R) and Stop all
+  sound (Ctrl+.).
+- `src/firstrun/` the first run (choose the audio, then Empty or a template: Beat, Song, Live),
+  New from template, the six-step tour and What's new (CHANGELOG.md). The template songs are the
+  page's own, built by `node scripts/gen-ui-templates.mjs` into `src/firstrun/templates/`
+  (`app/web/lite/uitemplates.test.mjs` fails when they are stale).
+- `src/help/` F1: the manual (docs/manual, its pages, links between them and a search), opened
+  on the device picked or the view in front; the Info View (hover text of what is under the
+  mouse, from the AccessKit tree); Report a problem writes the page's zip (README, about, the
+  logs, audio and MIDI, plug-ins, settings, the song) into the song's `Problem reports` folder.
+- `src/export/` Save (Ctrl+S), Save As, Open and New on ripple-native's project folders
+  (`project.rs`), native file dialogs (rfd), the title's unsaved dot, and the close-with-unsaved
+  question (Save / Don't save / Cancel); Export audio (Ctrl+Shift+R): WAV 16/24/32f, FLAC, MP3,
+  the master or every track or one track (stems named by a pattern), the song, the loop or the
+  selection, a LUFS target (a limiter after the master, true peak at or under -1 dBTP, as the
+  page's targetSearch) or peak normalising, and "Make it the song's draft" (one undo step).
+  Rendered offline by the same engine through ripple-bridge `render`/`encode`.
+
+`tests/settings.rs` drives each action through the AccessKit tree.
+
+Not yet: MIDI inputs and outputs in the setup (the bridge has no MIDI input yet), rebinding
+keys, the lessons, the render matrix and the tempo `.mid` export, stems without the returns and
+the master (a stem is always its track soloed through them), Export, Report a problem and Save As in the
+browser build, sync itself (a note says where it lives), and a session template's first scene
+playing on Play.
 
 ### Drawing clips: `ClipPainter`
 

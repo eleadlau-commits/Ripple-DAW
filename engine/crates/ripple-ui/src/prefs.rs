@@ -67,6 +67,18 @@ impl Prefs {
             .unwrap_or_default()
     }
 
+    pub fn text(&self, key: &str) -> Option<String> {
+        self.values
+            .get(key)
+            .and_then(Value::as_str)
+            .map(String::from)
+    }
+
+    /// Everything remembered (a problem report's settings.json).
+    pub fn to_value(&self) -> Value {
+        Value::Obj(self.values.clone())
+    }
+
     /// Sets `key` (none: forgets it) and keeps the lot.
     pub fn set(&mut self, key: &str, v: Option<Value>) {
         if self.values.get(key) == v.as_ref() {

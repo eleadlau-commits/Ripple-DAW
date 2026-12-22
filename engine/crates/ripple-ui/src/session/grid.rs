@@ -18,7 +18,7 @@ use crate::widgets;
 
 /// The grid's geometry this frame.
 #[derive(Clone, Copy, Debug)]
-struct Geo {
+pub(super) struct Geo {
     /// Where the slots scroll (under the names, over the stop buttons, left of the scenes).
     body: Rect,
     cw: f32,
@@ -43,7 +43,7 @@ impl Geo {
         )
     }
     /// The cell under a point in the body: (column, scene).
-    fn at(&self, p: Pos2) -> Option<(usize, usize)> {
+    pub(super) fn at(&self, p: Pos2) -> Option<(usize, usize)> {
         if !self.body.contains(p) {
             return None;
         }
@@ -329,9 +329,11 @@ fn grid(s: &mut Session, ui: &mut Ui, r: Rect, cx: &mut Cx<'_>, m: &Model, enabl
         sx: s.scroll.x,
         sy: s.scroll.y,
     };
+    s.geo = Some(g);
     let pos = cx.tr.position;
     let lit = blink(ui);
     let hovering_drag = s.drag.as_ref().is_some_and(|d| d.moved)
+        || s.browser_drag
         || (!s.full && cx.view.arrange.moving_clip().is_some());
     s.hot = if hovering_drag {
         ui.input(|i| i.pointer.hover_pos())

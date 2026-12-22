@@ -2,7 +2,8 @@
 //! hidden (Ctrl+Alt+B), its width dragged and reset, a search typed (Ctrl+F) and its best hit
 //! loaded with Enter, a category picked and walked with the arrows (the sample heard on the
 //! preview), a sample double-clicked onto the selected track, rows dragged onto a track's lane,
-//! the empty space under the tracks (a new track), the device panel and a Drum Rack's pad, an
+//! the empty space under the tracks (a new track), the device panel, a Drum Rack's pad and a
+//! Session View slot (a song's clip entered into the selected slot), an
 //! instrument loaded, a device hot-swapped from its card's ⇄, a collection by its key, a
 //! folder of this computer in Places. Each load is one ripple-song command, undone with Ctrl+Z.
 
@@ -526,4 +527,127 @@ fn loads_that_dont_fit_say_why() {
 
 fn browser_return() -> usize {
     ripple_ui::automation::RETURN_LANE
+}
+
+/// The Session View's slot (`lane`, scene `scene`), if it holds a clip.
+fn session_slot(ws: &Workspace, lane: usize, scene: &str) -> Option<ripple_song::Obj> {
+    ripple_song::session::session_slot(
+        ws.song().room().as_obj().unwrap(),
+        &Value::Num(lane as f64),
+        &Value::Str(scene.into()),
+    )
+}
+
+fn first_scene(ws: &Workspace) -> String {
+    let ses = ripple_song::session::session_of(ws.song().room().as_obj().unwrap());
+    ses.get("scenes")
+        .and_then(Value::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_sample_dropped_on_a_session_slot_and_a_song_clip_entered_into_the_selected_one() {
+    let mut h = harness();
+    open(&mut h);
+    assert!(h.state_mut().run("session"));
+    h.run_steps(3);
+    assert!(h.state().session.open);
+    // An audio track's first slot.
+    let lane = h
+        .state_mut()
+        .tracks()
+        .iter()
+        .position(|r| !r.instrument && !r.group)
+        .unwrap();
+    let name = h.state_mut().tracks()[lane].name.clone();
+    let scene = first_scene(h.state());
+    assert!(session_slot(h.state(), lane, &scene).is_none(), "empty");
+    let target = h.get_by_label(&format!("Slot {name} 1")).rect().center();
+    h.state_mut().browser.show("smp-snare");
+    h.run_steps(2);
+    let r = row(&h, "Snare");
+    drag(&mut h, r, target);
+    let x = session_slot(h.state(), lane, &scene).expect("the sample went into the slot");
+    assert_eq!(x.get("kind").and_then(Value::as_str), Some("audio"));
+    assert_eq!(
+        x.get("media").and_then(Value::as_str),
+        Some("m-ripple-snare")
+    );
+    assert!(h.state().song().files().get("m-ripple-snare").is_some());
+    assert_eq!(h.state().session.sel.lane, lane, "the slot is selected");
+    undo(&mut h);
+    assert!(session_slot(h.state(), lane, &scene).is_none(), "one step");
+    assert!(h.state().song().files().get("m-ripple-snare").is_none());
+
+    // A song's audio clip, Enter with that slot selected: a copy goes in (clipToSlot).
+    let clip = {
+        let s = h.state().song();
+        let ix = ripple_ui::arrange::clips::Index::of(s);
+        ix.lanes
+            .iter()
+            .flatten()
+            .find(|c| !c.is_midi())
+            .map(|c| c.id.clone())
+            .expect("the demo has an audio clip")
+    };
+    h.state_mut().session.sel.lane = lane;
+    h.state_mut().session.sel.scene = 0;
+    h.state_mut().session.sel.scene_col = false;
+    h.state_mut().browser.ensure_built();
+    h.state_mut().browser_load(&format!("sc-{clip}"), None);
+    h.run_steps(2);
+    assert!(
+        session_slot(h.state(), lane, &scene).is_some(),
+        "{}",
+        h.state().status()
+    );
+    undo(&mut h);
+    assert!(session_slot(h.state(), lane, &scene).is_none());
+
+    // A MIDI clip doesn't go on an audio track; a return holds envelope clips only.
+    let midi = {
+        let s = h.state().song();
+        let ix = ripple_ui::arrange::clips::Index::of(s);
+        ix.lanes
+            .iter()
+            .flatten()
+            .find(|c| c.is_midi())
+            .map(|c| c.id.clone())
+    };
+    let steps = h.state().song().undo_labels().len();
+    if let Some(midi) = midi {
+        h.state_mut().browser_load(
+            &format!("sc-{midi}"),
+            Some(Target::Slot {
+                lane,
+                scene: scene.clone(),
+            }),
+        );
+        assert!(
+            h.state().status().contains("audio clips"),
+            "{}",
+            h.state().status()
+        );
+    }
+    h.state_mut().browser_load(
+        "smp-snare",
+        Some(Target::Slot {
+            lane: browser_return(),
+            scene: scene.clone(),
+        }),
+    );
+    assert!(
+        h.state().status().contains("envelope"),
+        "{}",
+        h.state().status()
+    );
+    assert_eq!(
+        h.state().song().undo_labels().len(),
+        steps,
+        "nothing changed"
+    );
 }

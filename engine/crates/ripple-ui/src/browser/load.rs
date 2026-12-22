@@ -652,6 +652,8 @@ fn on_slot(
         return Err(group_refused());
     }
     let inst_track = o.as_ref().is_some_and(|o| o.inst_track());
+    let ret = is_return_or_master(lane);
+    let ret_refused = || "A return track holds envelope clips (double-click an empty slot)".into();
     let set_slot = |slot: Value| {
         obj(vec![
             ("cmd", s("setSlot")),
@@ -662,6 +664,9 @@ fn on_slot(
     };
     match item {
         Item::Sample(_) => {
+            if ret {
+                return Err(ret_refused());
+            }
             if inst_track {
                 return Err("An audio track takes audio clips".into());
             }
@@ -683,8 +688,28 @@ fn on_slot(
                 status: format!("{name} in the slot"),
             })
         }
-        Item::Clip { .. } => {
-            Err("Drag a clip from the arrangement onto the slot to put it there".into())
+        // One of the song's clips: a copy goes in (session.js dropClip), if the track takes it.
+        Item::Clip { id, midi } => {
+            if ret {
+                return Err(ret_refused());
+            }
+            if *midi != inst_track {
+                return Err(if inst_track {
+                    "An instrument track takes MIDI clips".into()
+                } else {
+                    "An audio track takes audio clips".into()
+                });
+            }
+            Ok(Plan {
+                cmd: obj(vec![
+                    ("cmd", s("clipToSlot")),
+                    ("label", s("Copy clip to slot")),
+                    ("id", s(id)),
+                    ("lane", num(lane as f64)),
+                    ("scene", s(scene)),
+                ]),
+                status: format!("{name} in the slot"),
+            })
         }
         _ => on_track(item, name, lane, None, cx, sample, false),
     }
