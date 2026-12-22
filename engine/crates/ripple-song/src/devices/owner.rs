@@ -1034,6 +1034,12 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
     returns_in(tx.room(), reg)
 }
 
+/// [`returns`] of a song, read without a change (a client's return rows: the native UI).
+pub fn song_returns(song: &crate::Song) -> Result<Vec<Ret>, Error> {
+    let empty = Obj::new();
+    returns_in(song.room().as_obj().unwrap_or(&empty), &Reg::get()?)
+}
+
 /// [`returns`] of a room.
 fn returns_in(room: &Obj, reg: &Reg) -> Result<Vec<Ret>, Error> {
     let saved: Vec<Value> = match room.get("returns") {
@@ -1299,6 +1305,12 @@ fn limiter_of(l: Option<&Value>) -> Value {
 
 pub fn master(tx: &Tx, reg: &Reg) -> Result<Master, Error> {
     master_in(tx.room(), reg)
+}
+
+/// [`master`] of a song, read without a change (a client's master row: the native UI).
+pub fn song_master(song: &crate::Song) -> Result<Master, Error> {
+    let empty = Obj::new();
+    master_in(song.room().as_obj().unwrap_or(&empty), &Reg::get()?)
 }
 
 /// [`master`] of a room.

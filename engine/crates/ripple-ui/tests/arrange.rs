@@ -63,6 +63,21 @@ fn wheel(h: &mut Harness<'static, Workspace>, at: Pos2, delta: egui::Vec2, modif
     h.run_steps(30);
 }
 
+/// A click at `p`.
+fn tap(h: &mut Harness<'static, Workspace>, p: Pos2) {
+    h.hover_at(p);
+    h.run_steps(1);
+    h.drag_at(p);
+    h.run_steps(1);
+    h.drop_at(p);
+    h.run_steps(2);
+}
+
+/// A head's name, in its first row (its knobs, monitor and input are under it).
+fn name_spot(r: egui::Rect) -> Pos2 {
+    egui::pos2(r.left() + 60.0, r.top() + 12.0)
+}
+
 fn room(h: &Harness<'static, Workspace>, key: &str) -> Value {
     h.state()
         .song()
@@ -180,9 +195,7 @@ fn a_drag_over_the_lanes_selects_time_and_z_zooms_to_it() {
 fn heads_pick_tracks_with_shift_and_ctrl_and_commands_take_them_all() {
     let mut h = demo();
     let row = |h: &Harness<'static, Workspace>, name: &str| {
-        h.get_by_role_and_label(Role::ListItem, name)
-            .rect()
-            .center()
+        name_spot(h.get_by_role_and_label(Role::ListItem, name).rect())
     };
     let click = |h: &mut Harness<'static, Workspace>, p: Pos2, m: Modifiers| {
         h.hover_at(p);
@@ -264,8 +277,8 @@ fn a_heads_buttons_mute_solo_arm_and_fold() {
     h.run_steps(2);
     assert!(!h.state_mut().tracks()[1].mute && !h.state_mut().tracks()[1].solo);
     // A group's arrow folds it.
-    h.get_by_role_and_label(Role::ListItem, "Track 4").click();
-    h.run_steps(2);
+    let p = name_spot(h.get_by_role_and_label(Role::ListItem, "Track 4").rect());
+    tap(&mut h, p);
     h.key_press_modifiers(Modifiers::COMMAND, Key::G);
     h.run_steps(2);
     let g = h.get_by_label_contains(", group");
@@ -455,10 +468,7 @@ fn a_track_is_renamed_and_recoloured_from_its_head() {
         .with_context_setup(tokens::apply)
         .build_ui_state(|ui, ws: &mut Workspace| ws.ui(ui), Workspace::demo());
     h.run();
-    let head = h
-        .get_by_role_and_label(Role::ListItem, "Track 3")
-        .rect()
-        .center();
+    let head = name_spot(h.get_by_role_and_label(Role::ListItem, "Track 3").rect());
     h.hover_at(head);
     h.run_steps(1);
     // Two clicks in quick succession (frames a twentieth of a second apart).

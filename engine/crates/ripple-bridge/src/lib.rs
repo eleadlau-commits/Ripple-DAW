@@ -255,6 +255,10 @@ pub trait EngineBridge {
     /// The drag ended: `target` goes back to what the song says (if the drag committed a
     /// command, call after `song_changed`).
     fn end_live(&mut self, song: &Song, target: &LiveTarget);
+    /// A mixer envelope (`gain`, `pan`, `sendA`..) of `lane` overridden by hand (`on`: the
+    /// engine stops playing it, Live's override) or played again; `key` None: every one played
+    /// again (Re-enable Automation).
+    fn override_automation(&mut self, _song: &Song, _lane: usize, _key: Option<&str>, _on: bool) {}
     /// A note played now on a track's instrument (velocity 0..1; 0 lets it go): `audition`
     /// plays it armed or not.
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool);
@@ -292,6 +296,13 @@ pub trait EngineBridge {
 
     /// Arms a track with its input (none disarms it).
     fn arm(&mut self, lane: usize, input: Option<TrackInput>);
+    /// A track hears the interface's `input` without being armed (Monitor In; None: it
+    /// hears none). The engine's own input routing, as the page's `trackInput`.
+    fn listen(&mut self, _lane: usize, _input: Option<TrackInput>) {}
+    /// How many inputs the audio interface has open (0: none, or no interface).
+    fn audio_inputs(&self) -> u32 {
+        0
+    }
     /// Recording on or off (with the transport: Live's arrangement record).
     fn record(&mut self, on: bool);
     /// The recordings finished since the last call (the UI adds them to the song).

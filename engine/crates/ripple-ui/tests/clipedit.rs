@@ -231,7 +231,8 @@ fn clicks_shift_ctrl_and_a_box_select_clips_and_empty_space_lets_go() {
     assert_eq!(sel(&h), vec!["i-m-bass", "i-m-kick", "i-m-pad"]);
     let t = h.state().view.arrange.sel.time.unwrap();
     assert_eq!((t.start, t.end, t.first, t.last), (3.0, 9.0, 0, 2));
-    // Escape lets everything go; so does a click on a head.
+    // Escape lets everything go; so does a click on a head (by its name: its second row has
+    // the knobs, the monitor and the input).
     key(&mut h, Modifiers::NONE, Key::Escape);
     assert!(sel(&h).is_empty() && h.state().view.arrange.sel.time.is_none());
     key(&mut h, Modifiers::COMMAND, Key::A);
@@ -239,7 +240,8 @@ fn clicks_shift_ctrl_and_a_box_select_clips_and_empty_space_lets_go() {
     let head = h
         .get_by_role_and_label(Role::ListItem, "Track 3")
         .rect()
-        .center();
+        .left_top()
+        + egui::vec2(48.0, 14.0);
     {
         let a_ = (head, Modifiers::NONE);
         click(&mut h, a_.0, a_.1)
@@ -434,7 +436,8 @@ fn split_duplicate_delete_cut_copy_and_paste() {
     let row0 = h
         .get_by_role_and_label(Role::ListItem, "Track 1")
         .rect()
-        .center();
+        .left_top()
+        + egui::vec2(48.0, 14.0);
     {
         let a_ = (row0, Modifiers::NONE);
         click(&mut h, a_.0, a_.1)

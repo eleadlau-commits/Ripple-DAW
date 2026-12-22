@@ -15,7 +15,7 @@ use ripple_song::{Error, Song, Value};
 use crate::tokens;
 
 /// One row of the track list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackRow {
     pub lane: usize,
     pub name: String,
@@ -29,6 +29,16 @@ pub struct TrackRow {
     pub depth: usize,
     /// Inside a folded group: not shown.
     pub hidden: bool,
+    /// The fader (linear gain 0..4) and pan (-1..1) as set (without automation).
+    pub gain: f64,
+    pub pan: f64,
+    /// Live's monitor switch: "in", "auto" or "off".
+    pub monitor: String,
+    /// The interface input it records (0-based channel, stereo pair), or None when it hears
+    /// another track, a return, the master or Link Audio (ripple-song `interface_input`).
+    pub input: Option<(u16, bool)>,
+    /// An instrument track (MIDI in: no audio input).
+    pub instrument: bool,
 }
 
 /// The mirror.
@@ -172,6 +182,11 @@ fn rows_of(song: &Song) -> Vec<TrackRow> {
                 solo: flag("solo"),
                 depth: lanes.groups_of(lane).len(),
                 hidden: hidden[lane],
+                gain: field("gain").as_f64().unwrap_or(1.0),
+                pan: field("pan").as_f64().unwrap_or(0.0),
+                monitor: field("monitor").as_str().unwrap_or("auto").to_string(),
+                input: ripple_song::tracks::interface_input(s.and_then(|t| t.get("input"))),
+                instrument: ripple_song::js::truthy(s.and_then(|t| t.get("instrument"))),
             }
         })
         .collect()

@@ -19,9 +19,12 @@
 mod canvas;
 pub mod clips;
 pub mod edit;
+mod envelope;
 pub mod grid;
+mod head;
 pub mod layout;
 pub mod menus;
+mod returns;
 pub mod select;
 
 use std::collections::{BTreeSet, HashMap};
@@ -34,6 +37,7 @@ use ripple_song::time::loop_of;
 use ripple_song::Obj;
 
 use crate::app::View;
+use crate::automation::{self, Auto};
 use crate::bridge::{Transport, RATE};
 use crate::commands::{Chord, Command, Place};
 use crate::mirror::Mirror;
@@ -41,6 +45,7 @@ pub use canvas::show;
 pub use clips::{ClipFrame, ClipKind, ClipPainter, ClipView, PlainClips};
 use grid::{Meter, GRID_PX};
 use layout::{Rows, TimeView};
+pub use ripple_bridge::LiveTarget;
 use select::{Selection, TimeSel};
 
 /// What the arrangement asks the Workspace to do.
@@ -55,12 +60,27 @@ pub enum Action {
     /// Arm a track for recording or not (the engine's input; the provisional bridge has none
     /// yet: ripple-bridge's `arm(lane, input)` takes it).
     Arm(usize, bool),
+    /// A knob turned, not yet let go: the engine hears it at once (ripple-bridge `live`).
+    Live(LiveTarget, f64),
+    /// The knob let go (after its command): the engine back in line with the song.
+    EndLive(LiveTarget),
+    /// A mixer envelope of a lane overridden by hand (`true`) or played again; no key: every
+    /// one played again (Re-enable Automation).
+    Override(usize, Option<String>, bool),
+    /// A track's input chosen or its monitor switched: the engine listens to its input again
+    /// if it is armed or monitoring In.
+    Listen(usize),
     /// Run a command of the list by id (a menu's item, the loop popover's toggles).
     Run(String),
 }
 
 /// The commands the arrangement runs (the Workspace's list adds them to its usable ones).
-pub const USABLE: [&str; 26] = [
+pub const USABLE: [&str; 31] = [
+    "automation",
+    "automation-arm",
+    "reenable-automation",
+    "clear-automation",
+    "returns-shown",
     "zoom-in",
     "zoom-out",
     "fit",
@@ -146,6 +166,8 @@ enum Drag {
     Ruler { x: f64, view: TimeView },
     /// A track's height.
     Height { lane: usize, h0: f32 },
+    /// A point, line or curve of an envelope (the gesture is `auto.drag`).
+    Envelope,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -211,6 +233,18 @@ pub struct Arrange {
     colours: Option<usize>,
     colours_opened: bool,
     lines: Vec<grid::Line>,
+    /// Automation: the mode, each lane's parameter, overrides, the arm, a gesture under way.
+    pub auto: Auto,
+    /// The interface's inputs a track can record (the Workspace reads them from the engine).
+    pub inputs: Vec<InputChoice>,
+    /// A knob held: (lane, key, value as shown), until the song has it.
+    pub(crate) held: Option<(usize, &'static str, f64)>,
+    /// The record-input menu of a track's head.
+    input_menu: Option<usize>,
+    input_menu_opened: bool,
+    input_at: egui::Pos2,
+    /// The return tracks' and the master's rows as last read (by the mirror's version).
+    ret_rows: Option<(u64, Vec<returns::RetRow>)>,
     /// The grid's finest spacing (points: Ctrl+1 narrower, Ctrl+2 wider) and Snap (Ctrl+4).
     pub grid_px: f64,
     pub snap_on: bool,
@@ -226,6 +260,16 @@ pub struct Arrange {
     select_made: bool,
     /// The playhead (s) as last drawn (the menus' "at the playhead").
     pub playhead: f64,
+    /// The press under way began on an automation envelope (it, not a clip, has the gesture).
+    env_press: bool,
+}
+
+/// An input of the audio interface a track can record: each alone and each pair.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputChoice {
+    pub channel: u16,
+    pub stereo: bool,
+    pub name: String,
 }
 
 impl Default for Arrange {
@@ -255,6 +299,13 @@ impl Default for Arrange {
             colours: None,
             colours_opened: false,
             lines: Vec::new(),
+            auto: Auto::default(),
+            inputs: Vec::new(),
+            held: None,
+            input_menu: None,
+            input_menu_opened: false,
+            input_at: egui::Pos2::ZERO,
+            ret_rows: None,
             grid_px: GRID_PX,
             snap_on: true,
             clipboard: Vec::new(),
@@ -264,6 +315,7 @@ impl Default for Arrange {
             loop_pop_fresh: false,
             select_made: false,
             playhead: 0.0,
+            env_press: false,
         }
     }
 }
@@ -285,6 +337,7 @@ impl Arrange {
     /// Everything read from the mirror read again (a new mirror).
     pub fn invalidate(&mut self) {
         self.index = None;
+        self.ret_rows = None;
         self.meter = None;
     }
 
@@ -347,6 +400,9 @@ impl Arrange {
                     .filter_map(|(l, h)| Some((to(*l)?, *h)))
                     .collect();
                 self.armed = self.armed.iter().filter_map(|l| to(*l)).collect();
+                self.auto.relane(&map);
+                self.held = None;
+                self.input_menu = None;
             }
         }
         if std::mem::take(&mut self.select_made) {
@@ -616,6 +672,78 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
                 ("t", Value::Num(t)),
                 ("name", "Section".into()),
                 ("label", "Add section".into()),
+            ])));
+        }
+        "automation" => {
+            a.auto.on = !a.auto.on;
+            a.auto.drag = None;
+            a.auto.picker = None;
+            out.push(Action::Status(
+                if a.auto.on {
+                    "Automation mode: click a lane to add points, drag to move, double-click to delete (Shift+A to leave)"
+                } else {
+                    "Automation mode off"
+                }
+                .into(),
+            ));
+        }
+        "automation-arm" => {
+            a.auto.armed = !a.auto.armed;
+            out.push(Action::Status(
+                if a.auto.armed {
+                    "Automation Arm on: moves you make while recording are written as automation"
+                } else {
+                    "Automation Arm off"
+                }
+                .into(),
+            ));
+        }
+        "reenable-automation" => {
+            if a.auto.overrides.is_empty() {
+                out.push(Action::Status("No automation is overridden".into()));
+            } else {
+                a.auto.overrides.clear();
+                out.push(Action::Override(0, None, false));
+                out.push(Action::Status("Automation plays again".into()));
+            }
+        }
+        "clear-automation" => {
+            // The selected tracks' shown envelopes (the page's clear-automation).
+            let version = mirror.version;
+            let song = mirror.song();
+            let mut cmds = Vec::new();
+            for l in a.sel.lanes_or(view.selected) {
+                let key = a.auto.key(l).to_string();
+                if !a.auto.points(song, version, l, &key).is_empty() {
+                    cmds.push(automation::set_command(l, &key, &[], "Clear automation"));
+                }
+            }
+            match cmds.len() {
+                0 => out.push(Action::Status(
+                    "The selected track's lane has no automation to clear".into(),
+                )),
+                1 => out.extend(cmds.into_iter().map(Action::Apply)),
+                _ => out.push(Action::Apply(obj(&[
+                    ("cmd", "batch".into()),
+                    ("cmds", Value::Arr(cmds)),
+                    ("label", "Clear automation".into()),
+                ]))),
+            }
+        }
+        "returns-shown" => {
+            let hidden = ripple_song::cmd::view::returns_hidden(mirror.song().room());
+            out.push(Action::Apply(obj(&[
+                ("cmd", "setReturnsHidden".into()),
+                ("hidden", Value::Bool(!hidden)),
+                (
+                    "label",
+                    if hidden {
+                        "Show return tracks"
+                    } else {
+                        "Hide return tracks"
+                    }
+                    .into(),
+                ),
             ])));
         }
         "arm" => {

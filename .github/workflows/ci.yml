@@ -186,6 +186,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-linux.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Automation frame-time gate (500 tracks, each lane open, release, llvmpipe)
+        run: |
+          RIPPLE_UI_AUTO_BENCH_OUT=bench-auto.json cargo test --release --test automation_bench -- --nocapture
+          echo '## Native UI frame time with automation lanes (500 tracks, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-auto.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture
       - name: Clip editing gate (500 clips dragged at once, release)

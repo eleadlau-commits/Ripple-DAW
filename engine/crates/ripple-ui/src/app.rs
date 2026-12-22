@@ -122,6 +122,8 @@ pub struct Workspace {
     /// Files dropped on the page, as the browser read them.
     #[cfg(target_arch = "wasm32")]
     dropped: Dropped,
+    /// The interface's input count and name when its inputs were last read.
+    inputs_seen: Option<(u32, String)>,
 }
 
 impl Workspace {
@@ -147,7 +149,10 @@ impl Workspace {
             prompt: None,
             #[cfg(target_arch = "wasm32")]
             dropped: Default::default(),
+            inputs_seen: None,
         };
+        // ripple-song asks the device registry when it reads returns and devices.
+        ripple_bridge::registry::install();
         w.commands.list.extend(arrange::extra_commands());
         w.song.set_logging(true);
         let _ = w.song.take_log();
@@ -485,6 +490,15 @@ impl Workspace {
                 }
                 Action::Status(s) => self.status = s,
                 Action::Arm(lane, on) => self.arm(lane, on),
+                Action::Live(target, v) => {
+                    self.bridge.live(&target, v);
+                }
+                Action::EndLive(target) => self.bridge.end_live(&self.song, &target),
+                Action::Override(lane, key, on) => {
+                    self.bridge
+                        .override_automation(&self.song, lane, key.as_deref(), on)
+                }
+                Action::Listen(lane) => self.listen(lane),
                 Action::Run(id) => {
                     self.run(&id);
                 }
@@ -501,11 +515,63 @@ impl Workspace {
             self.status = "A frozen track records nothing: unfreeze it to arm it".into();
             return;
         }
-        let input = on.then_some(TrackInput {
-            channel: 0,
-            stereo: false,
-        });
+        let input = on.then(|| self.track_input(lane));
         self.bridge.arm(lane, input);
+    }
+
+    /// The interface input a track records (input 1, mono, when it hears another source).
+    fn track_input(&mut self, lane: usize) -> TrackInput {
+        let (channel, stereo) = self
+            .mirror
+            .tracks()
+            .get(lane)
+            .and_then(|r| r.input)
+            .unwrap_or((0, false));
+        TrackInput { channel, stereo }
+    }
+
+    /// A track's input or monitor changed: an armed track listens to its input again, one
+    /// monitoring In (an audio track) hears its input, any other none (the page's
+    /// listenToInput).
+    fn listen(&mut self, lane: usize) {
+        if self.view.arrange.armed.contains(&lane) {
+            self.arm(lane, true);
+            return;
+        }
+        let Some(r) = self.mirror.tracks().get(lane).cloned() else {
+            return;
+        };
+        let input =
+            (r.monitor == "in" && !r.instrument && !r.group).then(|| self.track_input(lane));
+        self.bridge.listen(lane, input);
+    }
+
+    /// The interface's inputs by name for the heads' menus, read again when the interface
+    /// changes (gaps-found 7: "Focusrite In 1", "Focusrite In 1+2").
+    fn refresh_inputs(&mut self) {
+        let count = self.bridge.audio_inputs();
+        let device = self
+            .bridge
+            .audio_setup()
+            .map(|s| s.device)
+            .unwrap_or_default();
+        if self.inputs_seen.as_ref() == Some(&(count, device.clone())) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let list: Vec<arrange::InputChoice> =
+            ripple_native::recording::input_choices(&device, &[], count as usize)
+                .into_iter()
+                .map(|c| arrange::InputChoice {
+                    channel: c.channel as u16,
+                    stereo: c.stereo,
+                    name: c.name,
+                })
+                .collect();
+        #[cfg(target_arch = "wasm32")]
+        let list: Vec<arrange::InputChoice> = Vec::new();
+        self.view.arrange.inputs = list;
+        self.inputs_seen = Some((count, device));
     }
 
     /// Moves the selection to the next shown track up or down.
@@ -691,6 +757,7 @@ impl Workspace {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(t::BG))
             .show(ui, |ui| {
+                self.refresh_inputs();
                 let tr = self.bridge.transport();
                 let enabled = !self.palette.open && !self.prompt_open();
                 let acts = arrange::show(
@@ -784,6 +851,23 @@ impl Workspace {
             // Loop and its settings (Punch-In, Punch-Out).
             let acts = arrange::menus::loop_bar(ui, &mut self.view.arrange, &self.mirror);
             self.act(acts);
+            // Automation Arm and Re-enable Automation (the page's #auto-arm, #reenable).
+            let auto = &self.view.arrange.auto;
+            let (armed, overridden) = (auto.armed, !auto.overrides.is_empty());
+            if icon_button(ui, Icon::AutoArm, "Automation Arm", armed, true).clicked() {
+                self.run("automation-arm");
+            }
+            if icon_button(
+                ui,
+                Icon::Reenable,
+                "Re-enable Automation",
+                false,
+                overridden,
+            )
+            .clicked()
+            {
+                self.run("reenable-automation");
+            }
             ui.add_space(t::GAP);
             meter::stereo_meter(ui, "Master level", &self.master, Vec2::new(72.0, 8.0));
             ui.add_space(t::GAP);
@@ -1024,10 +1108,15 @@ pub enum Icon {
     Stop,
     Undo,
     Redo,
+    /// The Automation Arm: an "A", red while on.
+    AutoArm,
+    /// Re-enable Automation: an arrow round.
+    Reenable,
 }
 
 /// A square transport button: its icon painted in the tokens' colours, its name for AccessKit
-/// and the tooltip; `on` lit in the accent (Play while playing).
+/// and the tooltip; `on` lit: Play in white (with a glow), the Automation Arm in red, the rest in
+/// the accent.
 pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), Sense::click());
     let resp = if enabled {
@@ -1044,7 +1133,11 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool)
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let (fill, stroke, fg) = if on {
-            (t::ACCENT, t::ACCENT, t::ON_ACCENT)
+            match icon {
+                Icon::Play => (t::PLAY_ON, t::PLAY_ON, t::ON_PLAY),
+                Icon::AutoArm => (t::RECORD, t::RECORD, t::ON_RECORD),
+                _ => (t::ACCENT, t::ACCENT, t::ON_ACCENT),
+            }
         } else if !enabled {
             (t::PANEL_2, t::LINE, t::QUIET)
         } else if resp.hovered() {
@@ -1057,6 +1150,17 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool)
         } else {
             rect
         };
+        if on && matches!(icon, Icon::Play) {
+            p.add(
+                egui::epaint::Shadow {
+                    offset: [0, 0],
+                    blur: 12,
+                    spread: 0,
+                    color: t::PLAY_GLOW,
+                }
+                .as_shape(rect, CornerRadius::same(t::RADIUS)),
+            );
+        }
         p.rect(
             rect,
             CornerRadius::same(t::RADIUS),
@@ -1123,6 +1227,35 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
                     pos2(c.x + 5.0, c.y - 6.0),
                     pos2(c.x + 5.0, c.y + 6.0),
                     pos2(c.x - 3.0, c.y),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        Icon::AutoArm => {
+            p.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "A",
+                egui::FontId::proportional(15.0),
+                fg,
+            );
+        }
+        Icon::Reenable => {
+            // Most of a circle, its arrowhead at the open end.
+            let pts: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let a = -0.6 + 1.6 * std::f32::consts::PI * (i as f32 / 16.0);
+                    pos2(c.x + 6.0 * a.cos(), c.y + 6.0 * a.sin())
+                })
+                .collect();
+            let tip = pts[0];
+            p.add(Shape::line(pts, s));
+            p.add(Shape::convex_polygon(
+                vec![
+                    pos2(tip.x - 3.5, tip.y),
+                    pos2(tip.x + 3.5, tip.y),
+                    pos2(tip.x, tip.y + 4.0),
                 ],
                 fg,
                 Stroke::NONE,

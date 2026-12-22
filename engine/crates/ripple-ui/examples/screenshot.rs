@@ -32,4 +32,16 @@ fn main() {
         true,
         &dir.join("native-500-palette.png"),
     );
+    // Automation mode: the demo with an envelope on its first track, and the 500 tracks'.
+    let mut demo = Workspace::demo();
+    let _ = demo.apply(ripple_ui::app::cmd(
+        r#"{"cmd":"setAutomation","lane":0,"key":"gain","points":[[0,0.2],[4,1,0.6],[8,0.5],[12,1.2]]}"#,
+    ));
+    demo.run("automation");
+    shot(demo, false, &dir.join("native-automation.png"));
+    shot(
+        bench::automation_workspace(),
+        false,
+        &dir.join("native-500-automation.png"),
+    );
 }

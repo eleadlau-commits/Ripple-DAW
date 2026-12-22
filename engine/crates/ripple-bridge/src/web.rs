@@ -311,6 +311,16 @@ impl<P: Port> EngineBridge for WebBridge<P> {
         self.link.flush();
         true
     }
+    fn override_automation(&mut self, song: &Song, lane: usize, key: Option<&str>, on: bool) {
+        let changed = match key {
+            Some(k) => self.sync.set_overridden(lane, k, on),
+            None => self.sync.clear_overridden(),
+        };
+        if changed {
+            self.sync.sync_all(song, &mut self.link);
+            self.link.flush();
+        }
+    }
     fn end_live(&mut self, song: &Song, target: &LiveTarget) {
         self.sync.forget_live(target);
         self.sync.sync_all(song, &mut self.link);

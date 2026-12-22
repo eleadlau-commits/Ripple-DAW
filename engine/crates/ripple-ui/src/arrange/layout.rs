@@ -183,6 +183,7 @@ mod tests {
                 solo: false,
                 depth: 0,
                 hidden: hidden.contains(&lane),
+                ..Default::default()
             })
             .collect()
     }
