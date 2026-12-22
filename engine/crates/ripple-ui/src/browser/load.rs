@@ -159,17 +159,13 @@ pub fn sample_of(
                 (Src::Bytes(b), None) => b.as_slice(),
                 _ => return Err("the file wasn't read".into()),
             };
-            if !crate::devices::drum::is_wav(b) {
-                return Err(format!("{name}: only WAV files load in this build yet"));
-            }
-            let a = ripple_bridge::media::decode(b, "audio/wav")?;
-            let wav =
-                crate::clips::peaks::wav_f32(ripple_bridge::RATE as u32, &[&a.left, &a.right]);
+            // WAV, AIFF, FLAC or MP3, converted to the project's 48 kHz float WAV (N7a).
+            let c = crate::import::convert(b, name)?;
             Ok(Sample {
                 media: fresh_media(song, name),
                 name: name.to_string(),
-                seconds: a.frames() as f64 / ripple_bridge::RATE,
-                wav: Some(wav),
+                seconds: c.seconds(),
+                wav: Some(c.wav),
                 item: None,
             })
         }
@@ -1160,7 +1156,7 @@ mod tests {
             assert_eq!(cmds(&p), ["setSlot"]);
             run(&mut s, &p);
         }
-        // A file that isn't WAV says so.
+        // A file that can't be read says so (here: no MP3 in it).
         let e = sample_of(
             &s,
             &Src::Bytes(std::rc::Rc::new(b"ID3 not a wav".to_vec())),
@@ -1168,6 +1164,6 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(e.contains("WAV"), "{e}");
+        assert!(e.contains("MP3"), "{e}");
     }
 }

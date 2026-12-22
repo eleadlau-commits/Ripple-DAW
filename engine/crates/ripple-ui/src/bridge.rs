@@ -189,6 +189,12 @@ pub struct SimPlugins {
     pub windows: Vec<(usize, i32, isize)>,
     /// Scans run.
     pub scans: usize,
+    /// The sandbox settings as last set (N7a: `plugin-sandbox`, `plugin-stable-in-app`,
+    /// `pd-isolate`), and the reloads asked for (one slot, or all): a reload clears a crash.
+    pub sandbox: Option<bool>,
+    pub stable: Option<Vec<String>>,
+    pub isolated: Option<bool>,
+    pub reloads: Vec<Option<(usize, i32)>>,
 }
 
 impl SimPlugins {
@@ -430,6 +436,29 @@ impl EngineBridge for NullBridge {
         p.loaded
             .contains_key(&(lane, slot))
             .then(|| b"RV3S-sim".to_vec())
+    }
+    fn set_plugin_sandbox(&mut self, on: bool) {
+        if let Some(p) = &mut self.plugins {
+            p.sandbox = Some(on);
+        }
+    }
+    fn set_stable_plugins(&mut self, ids: Option<Vec<String>>) {
+        if let Some(p) = &mut self.plugins {
+            p.stable = ids;
+        }
+    }
+    fn reload_plugins(&mut self, song: &Song, which: Option<(usize, i32)>) {
+        if let Some(p) = &mut self.plugins {
+            p.follow(song);
+            p.reloads.push(which);
+            p.status.crashed = false;
+        }
+    }
+    fn set_patch_isolation(&mut self, on: bool) -> Vec<String> {
+        if let Some(p) = &mut self.plugins {
+            p.isolated = Some(on);
+        }
+        Vec::new()
     }
     fn render(&mut self, _: &Song, _: &RenderRequest) -> Result<Rendered, String> {
         Err("the null engine renders nothing".into())

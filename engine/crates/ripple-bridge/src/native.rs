@@ -18,6 +18,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// Where the engine runs.
+// One per bridge, never moved about: the device's size (Windows' ASIO and WASAPI state) costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Output {
     /// Held here, run by [`NativeBridge::process`].
     Manual(Box<Engine>),
@@ -756,6 +758,28 @@ impl EngineBridge for NativeBridge {
 
     fn plugin_state(&mut self, lane: usize, slot: i32) -> Option<Vec<u8>> {
         self.backend.plugin_state(lane, slot)
+    }
+    fn set_plugin_sandbox(&mut self, on: bool) {
+        self.backend.handle(Msg::Sandbox { on });
+    }
+    fn set_stable_plugins(&mut self, ids: Option<Vec<String>>) {
+        self.sync.stable_in_app = ids.map(|v| v.into_iter().collect());
+    }
+    fn reload_plugins(&mut self, song: &Song, which: Option<(usize, i32)>) {
+        self.sync.forget_plugins(which);
+        self.run(|s, h| s.sync_all(song, h));
+    }
+    fn set_patch_isolation(&mut self, on: bool) -> Vec<String> {
+        self.backend
+            .handle(Msg::Pdisolate { on })
+            .and_then(|a| {
+                a["failed"].as_array().map(|l| {
+                    l.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn render(&mut self, song: &Song, request: &RenderRequest) -> Result<Rendered, String> {

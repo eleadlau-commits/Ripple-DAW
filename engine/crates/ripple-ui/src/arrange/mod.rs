@@ -16,6 +16,7 @@
 //! - `clips.rs`: the clip index and the [`ClipPainter`] hook;
 //! - `canvas.rs`: drawing and the pointer.
 
+pub mod arranging;
 mod canvas;
 pub mod clips;
 pub mod edit;
@@ -177,6 +178,9 @@ enum Drag {
     Height { lane: usize, h0: f32 },
     /// A point, line or curve of an envelope (the gesture is `auto.drag`).
     Envelope,
+    /// N7a: a track's head dragged up or down: its tracks (the selected ones, if it is one of
+    /// them) go before the track at `to` when let go.
+    Tracks { lane: usize, to: Option<usize> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

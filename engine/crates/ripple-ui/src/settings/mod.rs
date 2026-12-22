@@ -29,6 +29,8 @@ pub enum SettingsAct {
     Scale(f32),
     /// The Sync rows changed (N6: Link, MIDI clock out).
     Sync(ripple_bridge::SyncSettings),
+    /// N7a: the Plug-ins or Autosave rows.
+    Safety(crate::safety::RowAct),
 }
 
 /// The logo at the transport bar's left: a button that opens Settings.
@@ -86,6 +88,8 @@ pub struct Settings {
     /// The sync settings and what the sync side says (where there is one: the desktop), for
     /// the Sync section's rows (`link::rows`); set by the Workspace each frame.
     pub sync: Option<(ripple_bridge::SyncSettings, ripple_bridge::SyncState)>,
+    /// N7a: the Plug-ins and Autosave rows (the desktop), set by the Workspace each frame.
+    pub safety: Option<crate::safety::Rows>,
 }
 
 impl Settings {
@@ -203,6 +207,12 @@ impl Settings {
                     }
                 });
                 ui.add_space(8.0);
+                if let Some(r) = &self.safety {
+                    if let Some(a) = crate::safety::rows(ui, r) {
+                        acts.push(SettingsAct::Safety(a));
+                    }
+                    ui.add_space(8.0);
+                }
                 section(ui, "Sync");
                 if let Some((s, st)) = &self.sync {
                     if let Some(changed) = crate::link::rows(ui, s, st) {

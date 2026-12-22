@@ -155,6 +155,18 @@ pub fn show(
             // Its chain shows in the device panel.
             a.row = Some(r.lane);
         }
+        // N7a: a return's own menu (Delete return track); not the master's.
+        if ctx.enabled && rr.secondary_clicked() && r.lane < crate::automation::MASTER_LANE {
+            if let Some(p) = rr.interact_pointer_pos() {
+                a.row = Some(r.lane);
+                super::menus::open(
+                    a,
+                    super::menus::MenuKind::Return { lane: r.lane },
+                    super::menus::return_items(),
+                    p,
+                );
+            }
+        }
         if a.row == Some(r.lane) {
             p.rect_filled(head_rect.intersect(area), CornerRadius::ZERO, t::SELECTED);
         }

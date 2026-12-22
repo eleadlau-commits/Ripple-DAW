@@ -424,7 +424,11 @@ impl Workspace {
                     Src::Bytes(b) => b.as_ref().clone(),
                     _ => self.read_src(src).ok()??,
                 };
-                ripple_bridge::media::decode(&bytes, "audio/wav").ok()
+                let name = match src {
+                    Src::File(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    _ => None,
+                };
+                crate::import::decode(&bytes, name.as_deref().unwrap_or("")).ok()
             }
             Item::Clip { id, midi: false } => {
                 let (media, _) = load::clip_media(&self.song, id)?;
@@ -455,8 +459,10 @@ impl Workspace {
                 self.bridge.preview(None, 0.0);
                 self.browser.previewing = None;
                 if let Item::Sample(Src::File(p)) = item {
-                    self.status =
-                        format!("{}: only WAV files preview in this build yet", p.display());
+                    self.status = format!(
+                        "{}: couldn't be read (WAV, AIFF, FLAC and MP3 play)",
+                        p.display()
+                    );
                 }
             }
         }

@@ -273,7 +273,14 @@ pub fn clip_items(n: usize, can_paste: bool) -> Vec<Item> {
             },
         ),
         Item::act("consolidate", "Consolidate"),
+        Item::act("crop", if many { "Crop clips" } else { "Crop" }),
+        Item::act("crossfade", "Crossfade where they meet"),
     ]
+}
+
+/// N7a: a return track's head right-clicked.
+pub fn return_items() -> Vec<Item> {
+    vec![Item::act("remove-return", "Delete return track")]
 }
 
 /// Which menu is open, and what it acts on.
@@ -291,6 +298,8 @@ pub enum MenuKind {
     Clip { id: String },
     /// Another view's menu, by its name (the device panel's): the view runs what is picked.
     Named(&'static str),
+    /// N7a: a return track's head (`RETURN_LANE + r`).
+    Return { lane: usize },
 }
 
 /// An open menu.
@@ -317,6 +326,7 @@ fn menu_name(kind: &MenuKind) -> &'static str {
         MenuKind::Loop { .. } => "Loop menu",
         MenuKind::Marker { .. } => "Section menu",
         MenuKind::Clip { .. } => "Clip menu",
+        MenuKind::Return { .. } => "Return track menu",
         MenuKind::Named(n) => n,
     }
 }
@@ -576,6 +586,10 @@ pub(super) fn act(
             other => out.push(Action::Run(other.into())),
         },
         MenuKind::Named(_) => {}
+        MenuKind::Return { lane } => {
+            a.row = Some(lane);
+            out.push(Action::Run(id.into()));
+        }
     }
     out
 }

@@ -160,6 +160,10 @@ pub struct Workspace {
     /// Recording (N6, `src/record`): the count-in, overdub, what is being recorded, the MIDI
     /// played, Capture's memories.
     pub record: crate::record::Recorder,
+    /// N7a: autosave, crash recovery, versions, plug-in and patch isolation (`src/safety/`).
+    pub safety: crate::safety::Safety,
+    /// N7a: arranging's state (what Cut Time took out: `arrange::arranging`).
+    pub arranging: crate::arrange::arranging::Arranging,
     /// The transport bar's tempo field, Tap, time signature and CPU meter (N7a,
     /// `src/transport.rs`).
     pub transport: crate::transport::TransportBar,
@@ -202,6 +206,8 @@ impl Workspace {
             midimap: Default::default(),
             surface: Default::default(),
             record: Default::default(),
+            safety: Default::default(),
+            arranging: Default::default(),
             transport: Default::default(),
         };
         w.files_seen = w.files_count();
@@ -346,6 +352,8 @@ impl Workspace {
             || crate::midimap::USABLE.contains(&id)
             || crate::surfaces::USABLE.contains(&id)
             || crate::record::USABLE.contains(&id)
+            || (crate::safety::USABLE.contains(&id) && !cfg!(target_arch = "wasm32"))
+            || self.arranging_usable(id)
             || crate::make::USABLE.contains(&id)
             || arrange::tempo::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
@@ -452,6 +460,14 @@ impl Workspace {
             return true;
         }
         if self.shell_run(id).is_some() {
+            return true;
+        }
+        // N7a: safety (versions, isolation) and arranging (tracks, time, crop, crossfade, add).
+        if self
+            .safety_run(id)
+            .or_else(|| self.arranging_run(id))
+            .is_some()
+        {
             return true;
         }
         // N6: Link and clock out (and Play held while the session leads), MIDI map mode, the
@@ -658,8 +674,13 @@ impl Workspace {
     }
 
     fn command(&mut self, cmd: Value) -> Result<(), String> {
+        // N7a: a moved track keeps the focus (a head dragged).
+        let moved = cmd.get("cmd").and_then(Value::as_str) == Some("moveTracks");
         let v = self.apply(cmd).map_err(|e| e.to_string())?;
         self.view.arrange.answered(&v);
+        if moved {
+            self.view.selected = crate::arrange::arranging::relaned(&v, self.view.selected);
+        }
         Ok(())
     }
 
@@ -1034,6 +1055,14 @@ impl Workspace {
                     })
                     .flatten()
                     .or(device);
+                // N7a: Ctrl+I inserts time while a range is selected, else adds audio (the
+                // page's later command wins while it is available).
+                let device = device.or_else(|| {
+                    self.commands
+                        .get("insert-time")
+                        .filter(|c| c.chords.iter().any(|ch| ch.matches(*key, *modifiers)))
+                        .filter(|_| self.usable("insert-time"))
+                });
                 let Some(c) = device
                     .or_else(|| {
                         // Two commands on one key (the list has Ctrl+Alt+Shift+M twice):
@@ -1126,6 +1155,7 @@ impl Workspace {
         self.midimap_begin(&ctx);
         self.shell_keys(&ctx);
         self.record_frame(&ctx);
+        self.safety_frame();
         self.with_session(|s, cx, _| s.tick(cx));
         // The browser's list takes its keys first while it has the keyboard (not under a
         // settings, help or export window).
@@ -1314,6 +1344,8 @@ impl Workspace {
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
         self.shell_ui(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.safety_ui(&ctx);
         self.surfaces_frame();
         self.surfaces_ui(&ctx);
         self.midimap_end(&ctx);
@@ -1392,6 +1424,11 @@ impl Workspace {
         let at = ctx.input(|i| i.pointer.latest_pos());
         #[cfg(not(target_arch = "wasm32"))]
         if !files.is_empty() && self.browser_dropped(&files, at) {
+            return;
+        }
+        // N7a: audio dropped on a track's lane is added there (converted to the project's WAV).
+        #[cfg(not(target_arch = "wasm32"))]
+        if !files.is_empty() && self.arrange_dropped(&files, at) {
             return;
         }
         let _ = at;
@@ -2024,6 +2061,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // N7a: a panic in any view writes the song as a recovery copy, then the app closes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(e) = crate::safety::catch(&mut self.ws, |ws| ws.ui(ui)) {
+            crate::safety::crashed(&e);
+        }
+        #[cfg(target_arch = "wasm32")]
         self.ws.ui(ui);
     }
 }

@@ -171,11 +171,44 @@ fn slot_row(ui: &mut Ui, cx: &mut Cx<'_>, slot: i32) {
                     .font(t::small())
                     .color(if warn { t::RECORD } else { t::MUTED }),
             );
+            // N7a: a crashed plug-in loaded again (its settings as the song last kept them).
+            if st.crashed
+                && widgets::button(ui, &format!("Restart {name}"), "Restart", true)
+                    .on_hover_text("Load it again: a crash only bypassed it")
+                    .clicked()
+            {
+                cx.bridge.reload_plugins(cx.song, Some((lane, slot)));
+                cx.state.params.remove(&(lane, slot));
+                cx.push(Act::Do(crate::arrange::Action::Status(format!(
+                    "Restarted {name}"
+                ))));
+            }
             if st.editor && widgets::button(ui, &format!("Edit {name}"), "Edit", true)
                 .on_hover_text(format!("Open {name}'s window"))
                 .clicked()
             {
                 cx.push(Act::OpenEditor { lane, slot });
+            }
+        }
+        // N7a: with "stable plug-ins in the app" on, a plug-in marked stable runs in the app.
+        if let Some(marks) = &cx.state.stable_marks {
+            let id = p
+                .get("cid")
+                .and_then(Value::as_str)
+                .or_else(|| p.get("path").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let on = marks.contains(&id);
+            if widgets::toggle(ui, &format!("{name} stable"), "Stable", on, t::ACCENT)
+                .on_hover_text(if on {
+                    "Marked stable on this computer: runs in the app. Click to sandbox it again"
+                } else {
+                    "Mark it stable on this computer: it runs in the app, where it costs nothing to reach"
+                })
+                .clicked()
+                && !id.is_empty()
+            {
+                cx.state.stable_asked.push((id, !on));
             }
         }
         let in_app = model::flag(&p, "inApp");

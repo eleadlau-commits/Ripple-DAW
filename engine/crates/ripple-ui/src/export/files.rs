@@ -384,6 +384,9 @@ impl Workspace {
                 }
                 Some(1) => {
                     self.shell.files.asking = None;
+                    // N7a: changes left deliberately aren't recovered next time.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.forget_autosave();
                     self.perform(p);
                 }
                 Some(_) => self.shell.files.asking = None,

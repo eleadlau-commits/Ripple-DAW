@@ -66,12 +66,19 @@ fn main() -> Result<(), String> {
     // or the WebView2 app's choice (its settings.json).
     let device = value("--device");
     let buffer = value("--buffer").and_then(|b| b.parse().ok());
+    // N7a: a panic's text kept beside the autosaves (the window's catch keeps the song).
+    let autosave = ripple_ui::safety::store::default_root();
+    ripple_ui::safety::install_panic_hook(autosave.clone());
     let (engine, note) = ripple_ui::audio_prefs::open_desktop(device, buffer);
     let mut ws = ripple_ui::Workspace::demo_on(engine);
     ws.shell.start_wanted = song.is_none();
     if let Some(p) = song {
         ws.open_path(std::path::Path::new(p))?;
     }
+    // Autosave, and what a crashed (or killed) session left: restored when no song was given,
+    // else offered.
+    ws.use_autosave(&autosave);
+    ws.start_recovery(song.is_some());
     if let Some(n) = note {
         ws.set_status(n);
     }
