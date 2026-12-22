@@ -324,9 +324,11 @@ fn the_automation_arm_writes_a_knob_s_moves_while_recording() {
     h.key_press_modifiers(Modifiers::ALT, Key::A);
     h.run_steps(2);
     assert!(h.state().view.arrange.auto.armed);
-    h.state_mut().bridge_mut().record(true);
-    h.state_mut().run("play");
+    // R records (N6): with the Automation Arm on, with no track armed (Live's).
+    h.key_press(Key::R);
     h.run_steps(2);
+    assert!(h.state().bridge().transport().recording);
+    assert!(h.state().view.arrange.armed.is_empty());
     let knob = h
         .get_by_role_and_label(Role::ListItem, "Track 3")
         .get_by_label("Pan")

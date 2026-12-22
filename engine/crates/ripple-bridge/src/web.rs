@@ -400,6 +400,10 @@ impl<P: Port> EngineBridge for WebBridge<P> {
         });
         self.link.flush();
     }
+    fn arm_notes(&mut self, lane: usize, on: bool) {
+        self.send(EngineMsg::Arm { track: lane, on });
+        self.link.flush();
+    }
     fn record(&mut self, on: bool) {
         self.transport.recording = on;
         self.send(EngineMsg::Record { on });

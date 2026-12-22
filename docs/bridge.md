@@ -143,6 +143,12 @@ pub trait EngineBridge {
     fn audio_inputs(&self) -> u32;
     fn record(&mut self, on: bool);
     fn take_recordings(&mut self) -> Vec<Take>;
+    fn take_note(&mut self) -> Option<String>;        // a take the engine missed, in a sentence
+    fn arm_notes(&mut self, lane: usize, on: bool);   // live notes into an instrument track
+    fn set_midi_targets(&mut self, lanes: &[usize]);  // the armed lanes MIDI input plays
+    fn take_midi(&mut self) -> Vec<MidiIn>;           // notes and controls since the last call
+    fn midi_ports(&self) -> MidiPorts;                // MIDI inputs, outputs, the ones off
+    fn set_midi_off(&mut self, off: Vec<String>);
     // Plug-in windows
     unsafe fn open_plugin_window(&mut self, lane: usize, slot: i32, parent: WindowParent)
         -> Result<PluginWindow, String>;

@@ -151,6 +151,9 @@ pub struct Workspace {
     /// Settings, the first run, Help, the Info View, Export and the song's files (N5,
     /// `src/settings/shell.rs`).
     pub shell: crate::settings::Shell,
+    /// Recording (N6, `src/record`): the count-in, overdub, what is being recorded, the MIDI
+    /// played, Capture's memories.
+    pub record: crate::record::Recorder,
 }
 
 impl Workspace {
@@ -186,6 +189,7 @@ impl Workspace {
             mixer: crate::mixer::Mixer::default(),
             browser: crate::browser::Browser::default(),
             shell: Default::default(),
+            record: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -248,6 +252,7 @@ impl Workspace {
         self.roll.close();
         self.session.forget();
         self.mixer.forget();
+        self.record.forget();
         self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.clip_view = Default::default();
         self.files_seen = self.files_count();
@@ -318,6 +323,7 @@ impl Workspace {
             || session::USABLE.contains(&id)
             || crate::mixer::USABLE.contains(&id)
             || crate::browser::USABLE.contains(&id)
+            || crate::record::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -418,6 +424,9 @@ impl Workspace {
             return false;
         }
         if self.shell_run(id).is_some() {
+            return true;
+        }
+        if self.record_run(id).is_some() {
             return true;
         }
         if self
@@ -630,6 +639,7 @@ impl Workspace {
                 Action::Status(s) => self.status = s,
                 Action::Arm(lane, on) => self.arm(lane, on),
                 Action::Live(target, v) => {
+                    self.record_live(&target, v);
                     self.bridge.live(&target, v);
                 }
                 Action::EndLive(target) => self.bridge.end_live(&self.song, &target),
@@ -642,6 +652,7 @@ impl Workspace {
                     self.run(&id);
                 }
                 Action::OpenClip(id) => self.open_clip(&id),
+                Action::RecordSlot(lane, row) => self.record_slot(lane, row),
             }
         }
     }
@@ -672,6 +683,17 @@ impl Workspace {
         if on && frozen {
             self.view.arrange.armed.remove(&lane);
             self.status = "A frozen track records nothing: unfreeze it to arm it".into();
+            return;
+        }
+        // An instrument track hears the MIDI keyboards and records notes, no audio input
+        // (the page's toggleArm).
+        if self.mirror.tracks().get(lane).is_some_and(|r| r.instrument) {
+            self.bridge.arm_notes(lane, on);
+            if on && self.bridge.midi_ports().inputs.is_empty() && !self.record.computer {
+                self.status =
+                    "No MIDI keyboard found: Ctrl+Shift+K plays notes on the computer keyboard"
+                        .into();
+            }
             return;
         }
         let input = on.then(|| self.track_input(lane));
@@ -1049,6 +1071,7 @@ impl Workspace {
         }
         self.dropped(&ctx);
         self.shell_keys(&ctx);
+        self.record_frame(&ctx);
         self.with_session(|s, cx, _| s.tick(cx));
         // The browser's list takes its keys first while it has the keyboard (not under a
         // settings, help or export window).
@@ -1372,6 +1395,7 @@ impl Workspace {
                     self.run("home");
                 }
             }
+            self.record_buttons(ui);
             ui.add_space(t::GAP);
             readout(ui, "Position", &clock(tr.position / RATE), 110.0);
             readout(ui, "Tempo", &format!("{:.2}", self.mirror.bpm()), 70.0);
@@ -1643,6 +1667,10 @@ pub enum Icon {
     AutoArm,
     /// Re-enable Automation: an arrow round.
     Reenable,
+    /// Record: a dot, red while recording.
+    Record,
+    /// Capture MIDI: a dot in a square's corners.
+    Capture,
 }
 
 /// A square transport button: its icon painted in the tokens' colours, its name for AccessKit
@@ -1666,7 +1694,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str, on: bool, enabled: bool)
         let (fill, stroke, fg) = if on {
             match icon {
                 Icon::Play => (t::PLAY_ON, t::PLAY_ON, t::ON_PLAY),
-                Icon::AutoArm => (t::RECORD, t::RECORD, t::ON_RECORD),
+                Icon::AutoArm | Icon::Record => (t::RECORD, t::RECORD, t::ON_RECORD),
                 _ => (t::ACCENT, t::ACCENT, t::ON_ACCENT),
             }
         } else if !enabled {
@@ -1762,6 +1790,18 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, fg: Color32) {
                 fg,
                 Stroke::NONE,
             ));
+        }
+        Icon::Record => {
+            let col = if fg == t::ON_RECORD { fg } else { t::RECORD };
+            p.circle_filled(c, 6.0, col);
+        }
+        Icon::Capture => {
+            p.circle_filled(c, 3.0, fg);
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = pos2(c.x + dx * 7.0, c.y + dy * 7.0);
+                p.line_segment([corner, pos2(corner.x - dx * 4.0, corner.y)], s);
+                p.line_segment([corner, pos2(corner.x, corner.y - dy * 4.0)], s);
+            }
         }
         Icon::AutoArm => {
             p.text(
@@ -1938,6 +1978,8 @@ impl eframe::App for App {
 
 #[path = "browser/work.rs"]
 mod browser_work;
+#[path = "record/work.rs"]
+mod record_work;
 
 #[cfg(test)]
 mod tests {
@@ -1980,7 +2022,7 @@ mod tests {
         assert!(!w.song().can_undo());
         w.run("redo");
         assert_eq!(w.tracks().len(), n + 1);
-        assert!(!w.run("record"));
+        assert!(!w.run("import-midi"));
         assert!(w.status().contains("isn't in this build yet"));
     }
 }

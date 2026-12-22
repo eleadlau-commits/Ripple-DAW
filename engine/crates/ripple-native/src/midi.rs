@@ -761,6 +761,23 @@ impl MidiInputs {
     }
 }
 
+/// The MIDI outputs there are, by name, without opening any (Settings' Audio and MIDI setup).
+#[cfg(windows)]
+pub fn output_names() -> Result<Vec<String>, String> {
+    let probe = midir::MidiOutput::new("Ripple Workspace").map_err(|e| e.to_string())?;
+    Ok(probe
+        .ports()
+        .iter()
+        .map(|p| probe.port_name(p).unwrap_or_default())
+        .collect())
+}
+
+/// No native MIDI here: no outputs.
+#[cfg(not(windows))]
+pub fn output_names() -> Result<Vec<String>, String> {
+    Err("native MIDI is Windows only".into())
+}
+
 /// The inputs to open: every one there is but those switched off.
 pub fn wanted(all: &[String], off: &[String]) -> Vec<String> {
     all.iter().filter(|n| !off.contains(n)).cloned().collect()
