@@ -22,6 +22,7 @@ use crate::meter::{self, Stereo};
 use crate::mirror::{Mirror, TrackRow};
 use crate::open;
 use crate::prefs::Prefs;
+use crate::session::{self, Session};
 use crate::tokens::{self as t};
 
 /// The commands this build runs (the rest of the list is shown in the palette, dimmed).
@@ -141,6 +142,8 @@ pub struct Workspace {
     files_seen: usize,
     /// The MIDI clip editor (the piano roll): in the bottom panel while a clip is open.
     pub roll: Roll,
+    /// The Session View (Tab): the clip-launch grid in the arrangement's place, or above it.
+    pub session: Session,
     /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
     pub mixer: crate::mixer::Mixer,
     /// The browser (Ctrl+Alt+B): a sidebar on the left.
@@ -176,6 +179,7 @@ impl Workspace {
             clip_view: Default::default(),
             files_seen: 0,
             roll: Roll::default(),
+            session: Session::default(),
             mixer: crate::mixer::Mixer::default(),
             browser: crate::browser::Browser::default(),
         };
@@ -238,6 +242,7 @@ impl Workspace {
         self.view = View::default();
         self.devices.forget();
         self.roll.close();
+        self.session.forget();
         self.mixer.forget();
         self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.clip_view = Default::default();
@@ -310,6 +315,7 @@ impl Workspace {
             || devices::USABLE.contains(&id)
             || editors::audio::USABLE.contains(&id)
             || roll::USABLE.contains(&id)
+            || session::USABLE.contains(&id)
             || crate::mixer::USABLE.contains(&id)
             || crate::browser::USABLE.contains(&id)
     }
@@ -342,12 +348,15 @@ impl Workspace {
     /// Opens clip `id` in its editor in the bottom panel (a MIDI clip: the piano roll; an
     /// audio clip: the clip view). One editor is open at a time.
     pub fn open_clip(&mut self, id: &str) {
+        // The editor takes the keys from the grid (the page's openRoll: session.blur()).
         if self.roll.open(id, &mut self.mirror) {
+            self.session.focused = false;
             self.clip_view.close();
             self.view.arrange.sel.only(id);
         } else if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
             self.roll.close();
             let folder = self.song_folder();
+            self.session.focused = false;
             self.clip_view.open(id, folder);
             self.view.arrange.sel.only(id);
         }
@@ -404,6 +413,16 @@ impl Workspace {
                 self.status = format!("{} isn't in this build yet", c.name);
             }
             return false;
+        }
+        if self
+            .with_session(|s, cx, prefs| s.run(id, cx, prefs))
+            .is_some()
+        {
+            // The grid opened takes the keys from the piano roll (the page's toggleSession).
+            if self.session.open && self.session.focused {
+                self.roll.focus = false;
+            }
+            return true;
         }
         if let Some(acts) = roll::run(id, &mut self.roll, &mut self.view, &mut self.mirror) {
             // One editor at a time: the roll opened from the selection closes the clip view.
@@ -626,6 +645,25 @@ impl Workspace {
                 Action::OpenClip(id) => self.open_clip(&id),
             }
         }
+    }
+
+    /// Runs `f` on the Session View with what it works with, then does what it asked.
+    pub fn with_session<R>(
+        &mut self,
+        f: impl FnOnce(&mut Session, &mut session::Cx<'_>, &mut Prefs) -> R,
+    ) -> R {
+        let tr = self.bridge.transport();
+        let mut cx = session::Cx {
+            view: &mut self.view,
+            mirror: &mut self.mirror,
+            bridge: self.bridge.as_mut(),
+            tr,
+            out: Vec::new(),
+        };
+        let r = f(&mut self.session, &mut cx, &mut self.prefs);
+        let out = cx.out;
+        self.act(out);
+        r
     }
 
     /// Arms a track for recording or not: the engine listens to the interface's input 1, mono,
@@ -913,6 +951,12 @@ impl Workspace {
         // Shift+Tab also moves egui's focus (to whatever is focusable): only a text field
         // focused keeps it from switching the panel.
         let text_field = ctx.text_edit_focused();
+        // The Session View's own keys first, while it has the keyboard (not while the mixer
+        // stands in its place: the page's mixer covers the grid too).
+        if !palette_open && !self.mixer.inline() {
+            self.with_session(|s, cx, _| s.keys(ctx, cx));
+        }
+
         let mut run = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
@@ -991,7 +1035,7 @@ impl Workspace {
                     return true;
                 };
                 // While typing (the palette's field, a path) only the palette's own keys work.
-                let tab = c.id == "devices" && !text_field && !palette_open;
+                let tab = (c.id == "devices" || c.id == "session") && !text_field && !palette_open;
                 if (typing || palette_open) && c.id != "palette" && !tab {
                     return true;
                 }
@@ -1001,11 +1045,13 @@ impl Workspace {
         });
         // Shift+Tab is a command (the devices or the clip's editor), not egui's focus move:
         // whatever that focused lets go, or the keys after it would be taken for typing.
-        if run.iter().any(|(id, _)| id == "devices") {
+        if run.iter().any(|(id, _)| id == "devices" || id == "session") {
             ctx.memory_mut(|m| {
                 if let Some(f) = m.focused() {
                     m.surrender_focus(f);
                 }
+                // Nor does egui's own Tab move the focus to the next field.
+                m.move_focus(egui::FocusDirection::None);
             });
         }
         for (id, m) in run {
@@ -1059,6 +1105,7 @@ impl Workspace {
             };
         }
         self.dropped(&ctx);
+        self.with_session(|s, cx, _| s.tick(cx));
         // The browser's list takes its keys first while it has the keyboard.
         let acts = crate::browser::view::keys(&ctx, &mut self.browser);
         self.browser_acts(acts);
@@ -1167,6 +1214,39 @@ impl Workspace {
                 let enabled = !self.palette.open && !self.prompt_open();
                 if self.mixer.inline() {
                     self.mixer_ui(ui, enabled);
+                    return;
+                }
+                // The Session View: the grid in the arrangement's place, or above it (split).
+                if self.session.open {
+                    let all = ui.max_rect();
+                    let grid = if self.session.full {
+                        all
+                    } else {
+                        all.with_max_y(all.min.y + (all.height() * 0.6).round())
+                    };
+                    let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
+                    g.set_clip_rect(grid.intersect(ui.clip_rect()));
+                    self.with_session(|s, cx, _| s.show(&mut g, cx, enabled));
+                    if self.session.full {
+                        return;
+                    }
+                    let rest = all.with_min_y(grid.max.y + 1.0);
+                    ui.painter()
+                        .hline(all.x_range(), grid.max.y + 0.5, Stroke::new(1.0, t::LINE));
+                    let mut a = ui.new_child(egui::UiBuilder::new().max_rect(rest));
+                    a.set_clip_rect(rest.intersect(ui.clip_rect()));
+                    let acts = arrange::show(
+                        &mut a,
+                        &mut self.view,
+                        &mut self.mirror,
+                        self.clip_painter.as_mut(),
+                        tr,
+                        enabled,
+                    );
+                    self.act(acts);
+                    let seconds = self.playhead();
+                    let lanes = self.view.arrange.lanes;
+                    playhead(&mut a, lanes, self.view.arrange.screen_x(seconds), seconds);
                     return;
                 }
                 let acts = arrange::show(

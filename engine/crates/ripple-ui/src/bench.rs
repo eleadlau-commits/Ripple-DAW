@@ -194,6 +194,12 @@ pub fn view_at(step: usize, rows: usize, height: f32) -> ViewAt {
 pub(crate) fn set_view(ws: &mut Workspace, v: &ViewAt) {
     ws.view.scroll_to = Some(v.scroll_y);
     ws.view.track_h = v.track_h;
+    if ws.session.open {
+        // The Session View's grid scrolls with the list (down and across; it clamps), its
+        // clips playing throughout (stopping the transport would stop them).
+        ws.session.scroll = egui::vec2(v.scroll_y, v.scroll_y);
+        return;
+    }
     if let Some(pps) = v.pps {
         ws.view.arrange.time.pps = pps.clamp(MIN_PPS, MAX_PPS);
     }

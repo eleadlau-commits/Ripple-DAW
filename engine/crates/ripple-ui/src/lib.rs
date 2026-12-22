@@ -26,6 +26,7 @@ pub mod mirror;
 pub mod mixer;
 pub mod open;
 pub mod prefs;
+pub mod session;
 pub mod tokens;
 #[cfg(target_arch = "wasm32")]
 mod web;
