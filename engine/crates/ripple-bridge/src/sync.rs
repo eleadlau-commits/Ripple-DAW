@@ -2627,21 +2627,61 @@ impl SongSync {
         field: &str,
         value: f64,
     ) -> Option<EngineMsg> {
+        // A field, or a path into the device (`macros.2.value`, `chains.0.volume`,
+        // `chains.3.sends.1`, `returns.0.pan`: a rack's macros and chains).
+        fn put(o: &mut ripple_song::json::Obj, field: &str, value: f64) -> bool {
+            let Some((head, rest)) = field.split_once('.') else {
+                o.insert(field, Value::Num(value));
+                return true;
+            };
+            let mut at = match o.get_mut(head) {
+                Some(v) => v,
+                None => return false,
+            };
+            let mut parts = rest.split('.').peekable();
+            while let Some(k) = parts.next() {
+                let last = parts.peek().is_none();
+                if let Ok(i) = k.parse::<usize>() {
+                    let Some(a) = at.as_arr_mut().and_then(|a| a.get_mut(i)) else {
+                        return false;
+                    };
+                    if last {
+                        *a = Value::Num(value);
+                        return true;
+                    }
+                    at = a;
+                } else {
+                    let Some(m) = at.as_obj_mut() else {
+                        return false;
+                    };
+                    if last {
+                        m.insert(k, Value::Num(value));
+                        return true;
+                    }
+                    match m.get_mut(k) {
+                        Some(v) => at = v,
+                        None => return false,
+                    }
+                }
+            }
+            false
+        }
         fn set(list: &mut [Value], id: &str, field: &str, value: f64) -> bool {
             for d in list.iter_mut() {
                 let Some(o) = d.as_obj_mut() else { continue };
                 if o.get("id").and_then(Value::as_str) == Some(id) {
-                    o.insert(field, Value::Num(value));
-                    return true;
+                    return put(o, field, value);
                 }
-                if let Some(chains) = o.get_mut("chains").and_then(Value::as_arr_mut) {
-                    for c in chains.iter_mut() {
-                        let inner = c
-                            .as_obj_mut()
-                            .and_then(|c| c.get_mut("devices"))
-                            .and_then(Value::as_arr_mut);
-                        if inner.is_some_and(|l| set(l, id, field, value)) {
-                            return true;
+                for sub in ["chains", "returns"] {
+                    if let Some(chains) = o.get_mut(sub).and_then(Value::as_arr_mut) {
+                        for c in chains.iter_mut() {
+                            let inner = c
+                                .as_obj_mut()
+                                .and_then(|c| c.get_mut("devices"))
+                                .and_then(Value::as_arr_mut);
+                            if inner.is_some_and(|l| set(l, id, field, value)) {
+                                return true;
+                            }
                         }
                     }
                 }

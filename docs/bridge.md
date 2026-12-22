@@ -84,6 +84,15 @@ Rules for a UI:
   empty (gaps-found 5 and 7).
 - A seek's `seq` in the native status is the engine's `Status::ack`: told once the engine has
   moved, so a status from before it (the old position) is never taken for after it.
+- A rack's chains and macros move live by a path in `LiveTarget::Device`'s field:
+  `macros.2.value`, `chains.0.volume`, `chains.1.key.lo`, `chains.3.sends.1`, `returns.0.pan`
+  (a path that isn't there sends nothing).
+- Plug-ins (the desktop; the others answer none): `plugin_list()` scans for VST3 plug-ins
+  (`PluginClass`: path, class id, name, vendor, instrument, or why it couldn't be read);
+  `plugin_status(lane, slot)` says how one runs (`PluginStatus`: sandboxed, crashed, late
+  blocks, latency in frames, whether it has a window, or why it didn't load);
+  `plugin_params` its parameters with their text; `plugin_state` its settings for
+  `setPluginState`.
 - `open_plugin_window` is `unsafe`: `parent` must be a live window (an HWND) on the UI thread.
   A sandboxed plug-in opens its own window above `parent` (`handle` is none).
 - Audio the bridge can't read (it reads WAV of any rate and depth from the song's files and
@@ -132,6 +141,10 @@ pub trait EngineBridge {
     // Plug-in windows
     unsafe fn open_plugin_window(&mut self, lane: usize, slot: i32, parent: WindowParent)
         -> Result<PluginWindow, String>;
+    fn plugin_list(&mut self) -> Vec<PluginClass>;                       // default: none
+    fn plugin_status(&self, lane: usize, slot: i32) -> Option<PluginStatus>;
+    fn plugin_params(&mut self, lane: usize, slot: i32) -> Vec<PluginParam>;
+    fn plugin_state(&mut self, lane: usize, slot: i32) -> Option<Vec<u8>>;
     // Export
     fn render(&mut self, song: &Song, request: &RenderRequest) -> Result<Rendered, String>;
     // Every UI frame

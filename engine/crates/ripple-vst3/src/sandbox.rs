@@ -1150,6 +1150,11 @@ impl SandboxControl {
             .then(|| self.shared.head().latency.load(Ordering::Relaxed))
     }
 
+    /// The delay it adds, frames, as its sandbox last read it.
+    pub fn latency(&self) -> u32 {
+        self.shared.head().latency.load(Ordering::Relaxed)
+    }
+
     /// The plug-in's state; after a crash, the last one read (or given).
     pub fn state(&self) -> Vec<u8> {
         match self.ask("state").and_then(|h| from_hex(&h)) {
