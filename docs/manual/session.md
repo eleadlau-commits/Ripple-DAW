@@ -1,6 +1,6 @@
 # The Session View
 
-The Session View is a grid of clips for playing live and trying ideas. Press **Tab** to open it, or click **Session** in the top bar. **Ctrl+Shift+F** fills the window with it.
+The Session View is a grid of clips for playing live and trying ideas. Press **Tab** to switch to it (and back to the arrangement), or click **Session** in the top bar. It takes the arrangement's place, as in Live; **Ctrl+Shift+F** splits it above the arrangement instead (to drag clips between them), and back. The choice is remembered.
 
 ## The grid
 

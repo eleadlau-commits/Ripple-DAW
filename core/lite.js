@@ -3359,6 +3359,10 @@ export function setMaster(world, roomId, changes) {
 // name, color, gain, pan, mute, solo, sends and sendsPre (to later returns only), eq, comp,
 // saturator, gate, utility, reverb, delay (on and all wet unless saved otherwise), autoFilter,
 // chorus, phaser, multiband, chain, plugins, automation (as a track's) }.
+// Whether the song hides its return tracks from the arrangement and the mixer (they still play):
+// `apps.workspace.returnsHidden`, set by ripple-song's setReturnsHidden (cmd/view.rs).
+export const returnsHidden = (room) => !!room?.apps?.workspace?.returnsHidden;
+
 export function returnsOf(room) {
   const saved = Array.isArray(room?.returns) ? room.returns.slice(0, MAX_RETURNS) : [{}, {}];
   const out = saved.map((x, i) => normReturn(x, i));

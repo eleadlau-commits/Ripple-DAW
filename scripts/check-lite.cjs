@@ -2490,6 +2490,11 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.keyboard.press('Escape');
     await page.keyboard.press('Tab');
     await page.waitForSelector('#session:not([hidden]) .slot');
+    // Tab: the grid alone, as Live's; Ctrl+Shift+F splits it above the arrangement (remembered),
+    // so an arrangement clip can be dragged onto a slot below.
+    assert.ok(await page.evaluate(() => document.body.classList.contains('session-full')), 'Tab: the grid in the arrangement\'s place');
+    await page.keyboard.press('Control+Shift+F');
+    assert.ok(await page.evaluate(() => !document.body.classList.contains('session-full') && getComputedStyle(document.querySelector('main')).display !== 'none'), 'split');
     assert.equal(await page.locator('.ses-head:not(.scenes)').count(), await page.evaluate(() => ripple.ui.tracks.length + ripple.song.returns().length), 'a column per track and per return');
     assert.equal(await page.locator('.scene').count(), 8, 'eight scenes');
     // The mixer under the clips (M19): a strip under each column and the master's, sticky at the
@@ -2870,10 +2875,13 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     await page.waitForFunction(() => !ripple.song.clips().some((c) => c.lane === 3));
     // Punch: the loop brace on 0.5-1.5 s (loop off), Punch-In and Punch-Out on, record 2.2 s.
     await page.evaluate(() => ripple.testEdit('Loop', (w, r) => ripple.L.setLoop(w, r, { start: 0.5, end: 1.5, on: false })));
-    await barClick(page, '#punch-in');
-    await barClick(page, '#punch-out');
+    // The punch toggles live in the loop settings (the ▾ by the loop button).
+    await page.click('#loop-more');
+    await page.click('label:has(#punch-in)');
+    await page.click('label:has(#punch-out)');
     await page.waitForFunction(() => ripple.song.loop().punchIn && ripple.song.loop().punchOut && !ripple.song.loop().on);
-    assert.ok(await page.evaluate(() => document.getElementById('punch-in').classList.contains('on')), 'the punch buttons light');
+    assert.ok(await page.evaluate(() => document.getElementById('punch-in').checked && document.getElementById('loop-more').classList.contains('punch-on')), 'the punch toggles are on');
+    await page.keyboard.press('Escape');
     await page.evaluate(() => ripple.engine.seek(0));
     await page.keyboard.press('r');
     await page.waitForTimeout(2200);
@@ -3958,7 +3966,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       // MIDI takes: track 5 (an instrument) records two passes from the computer keyboard.
       await q.keyboard.press('Space');
       await q.waitForFunction(() => !ripple.ui.playing);
-      await q.click('.head >> nth=4 >> .name');
+      // The grid has the window (Tab): its column head picks the track, as in Live.
+      await q.click('#session .ses-head:not(.scenes) >> nth=4');
       await q.waitForFunction(() => ripple.ui.lane === 4);
       await q.evaluate(() => ripple.commands.run('arm'));
       await q.waitForFunction(() => ripple.ui.armed.has(4));
@@ -4442,9 +4451,10 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await q.evaluate((id) => ripple.session.launchSceneOf(id), scenes.ids[0]);
       await q.waitForFunction((l) => ripple.session.state.get(l)?.playing, scenes.pad, { timeout: 5000 });
       await q.waitForFunction(({ l, id }) => ripple.session.state.get(l)?.playing?.scene === id, { l: scenes.kick, id: scenes.ids[1] }, { timeout: 6000 });
-      // Full-screen Session View.
-      await q.keyboard.press('Control+Shift+F');
+      // Tab opened the grid alone (it fills the window); Ctrl+Shift+F splits it and back.
       assert.ok(await q.evaluate(() => document.body.classList.contains('session-full') && getComputedStyle(document.querySelector('main')).display === 'none'), 'the grid fills the window');
+      await q.keyboard.press('Control+Shift+F');
+      assert.ok(await q.evaluate(() => !document.body.classList.contains('session-full') && getComputedStyle(document.querySelector('main')).display !== 'none'), 'split above the arrangement');
       await q.keyboard.press('Control+Shift+F');
       await q.keyboard.press('Space');
       await lctx.close();
@@ -5116,6 +5126,10 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // Returns, the master, Freeze and Flatten as ripple-song commands (M30 songreturns).
     await require('./check-lite-returns.cjs')(browser, url, errors);
+
+    // E's list of 21 Dec: Settings from the logo, Tab and Q, the loop settings and menus, no
+    // web-view menu, the selection letting go, the browser's width, return tracks hidden.
+    await require('./check-lite-uifixes.cjs')(browser, url, errors);
 
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);

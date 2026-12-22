@@ -21,7 +21,8 @@ button.on { background: var(--accent); color: #031316; border-color: var(--accen
 .logo { height: 44px; width: auto; margin-right: 6px; flex: none; user-select: none; -webkit-user-drag: none; }
 .transport { display: flex; gap: 6px; }
 button.icon { width: 34px; height: 32px; padding: 0; font-size: 14px; }
-button.play.on { box-shadow: 0 0 14px rgba(70, 209, 224, 0.35); }
+/* Playing: white, not the accent blue (21 Dec: the blue flash was too loud). */
+button.play.on { background: #f4f6fa; color: #10131a; border-color: #f4f6fa; box-shadow: 0 0 12px rgba(255, 255, 255, 0.28); }
 .readout { display: flex; gap: 10px; align-items: baseline; font: 600 15px ui-monospace, 'Cascadia Mono', Consolas, monospace; min-width: 170px; }
 #clock { color: var(--muted); font-size: 12px; }
 .tempo { display: flex; align-items: center; gap: 4px; color: var(--muted); }
@@ -644,7 +645,7 @@ body.midi-map [data-map][data-mapped]::after { content: attr(data-mapped); posit
 body.midi-map .slot[data-mapped]::after, body.midi-map .scene[data-mapped]::after { left: auto; right: 3px; top: 3px; transform: none; }
 /* ---- The browser (Ctrl+Alt+B): a sidebar on the left; the rest moves over once ---- */
 :root { --browser-w: 0px; }
-body.browser-open { --browser-w: 344px; }
+body.browser-open { --browser-w: var(--browser-open-w, 344px); }
 main, .devices, .roll, .session, .mixer { left: var(--browser-w); }
 .browser { position: absolute; top: var(--bar-h); bottom: 0; left: 0; width: var(--browser-w); display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--panel); border-right: 1px solid var(--line); z-index: 6; contain: strict; }
 .browser[hidden] { display: none; }
@@ -1146,3 +1147,42 @@ button.pt-aud.on { background: var(--c); border-color: var(--c); color: #0d0f14;
 button.device.plugins.folded { min-width: 0; width: 30px; padding: 10px 0; align-items: center; justify-content: flex-start; cursor: pointer; font: inherit; color: var(--muted); }
 button.device.plugins.folded .dev-title { flex: none; writing-mode: vertical-rl; transform: rotate(180deg); }
 button.device.plugins.folded:hover .dev-title { color: var(--text); }
+
+/* ---- 21 Dec fixes ---- */
+/* The logo opens Settings. */
+.bar .logo { cursor: pointer; border-radius: 6px; }
+.bar .logo:hover { filter: brightness(1.2); }
+.bar .logo:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.dialog h3 { margin: 4px 0 0; font-size: 13px; color: var(--text); }
+.dialog .row.settings-links { justify-content: flex-start; flex-wrap: wrap; }
+/* The browser's right edge: drag to resize it (panesize.js), as the panel splitter. */
+.browser-split { position: fixed; top: var(--bar-h); bottom: 0; left: calc(var(--browser-w) - 4px); width: 8px; z-index: 9; cursor: ew-resize; touch-action: none; outline: none; display: none; }
+body.browser-open:not(.browser-detached):not(.panel-window) .browser-split { display: block; }
+.browser-split::after { content: ''; position: absolute; top: 50%; left: 2px; width: 4px; height: 44px; margin-top: -22px; border-radius: 2px; background: #3a4050; opacity: 0.9; transition: background 0.12s; }
+.browser-split:hover::after, .browser-split:focus-visible::after, body.pane-resizing .browser-split::after { background: var(--accent); }
+body.pane-resizing, body.pane-resizing * { cursor: ew-resize !important; user-select: none; }
+/* Loop settings: the ▾ by the loop button and its popover (Loop, Punch-In, Punch-Out toggles). */
+.loop-group { display: inline-flex; }
+.loop-group #loop { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+button.icon.loop-more { width: 16px; font-size: 9px; border-left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; color: var(--muted); }
+button.icon.loop-more.on { background: var(--panel-2); color: var(--text); border-color: var(--line); }
+button.icon.loop-more.punch-on { color: #f2c14e; }
+.loop-pop { position: fixed; z-index: 12; width: 230px; padding: 10px 12px; display: grid; gap: 8px; background: var(--panel); border: 1px solid #333949; border-radius: 10px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); }
+.loop-pop[hidden] { display: none; }
+.loop-pop h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.loop-pop .hint { margin: 0; color: var(--muted); font-size: 11px; }
+label.toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+label.toggle small { margin-left: auto; color: var(--muted); font-size: 11px; }
+label.toggle input { appearance: none; -webkit-appearance: none; width: 28px; height: 16px; margin: 0; padding: 0; border-radius: 8px; border: 1px solid var(--line); background: #0d0f14; position: relative; cursor: pointer; flex: none; transition: background 0.12s; }
+label.toggle input::after { content: ''; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); transition: transform 0.12s; }
+label.toggle input:checked { background: var(--accent); border-color: var(--accent); }
+label.toggle input:checked::after { transform: translateX(12px); background: #031316; }
+label.toggle input#punch-in:checked, label.toggle input#punch-out:checked { background: #f2c14e; border-color: #f2c14e; }
+label.toggle input:disabled { opacity: 0.4; cursor: default; }
+/* The ruler's menus (barmenus.js). */
+.br-menu .br-sep { height: 1px; margin: 3px 4px; background: var(--line); }
+.br-menu .br-mi:disabled { opacity: 0.4; cursor: default; background: transparent; }
+/* Return tracks hidden (saved with the song): one slim row says so. */
+.ret-foot .ret-toggle { margin-left: auto; }
+.mixer .mix-returns.hidden-returns { display: flex; align-items: flex-start; }
+.mixer .mix-returns .ret-show { writing-mode: vertical-rl; padding: 10px 4px; font-size: 11px; }

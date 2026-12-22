@@ -59,12 +59,18 @@ import { createLayout } from './layout.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 import * as SB from './sandbox-mode.js';
+import { suppressNativeMenus, popMenu, loopMenuItems, loopChange, loopShown, markerMenuItems } from './barmenus.js';
+import { installPaneSizes } from './panesize.js';
 import * as INS from './inputs.js';
 
 // The interface's inputs as the headers last showed them (JSON of status.audio.inputs).
 let inputsKey = null;
 
 const $ = (id) => document.getElementById(id);
+// Right-click never shows the web view's own menu (Save image...); text fields keep theirs.
+suppressNativeMenus(document);
+// The browser's width, by dragging its edge (panesize.js).
+installPaneSizes(document);
 captureConsole(window); // errors and warnings into the log a problem report keeps
 // The browser's AudioWorklet, or the native engine (ASIO, VST3) inside the desktop app.
 const engine = isNative() ? new NativeLink({ tracks: L.MAX_TRACKS }) : new EngineLink({ tracks: L.MAX_TRACKS });
@@ -95,6 +101,9 @@ const ui = {
   range: null, // the time selection, dragged across empty space: { start, end, lanes: Set }
 };
 const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
+// Nothing selected in the arrangement: clips, the time selection, take, warp and tempo picks
+// (Esc, a click on empty space, a track's or a return's header, after Delete).
+function clearSelection() { ui.sel = new Set(); ui.range = null; ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; }
 let midimap = null; // MIDI mapping (made below, once the controls it moves exist)
 
 // ---- Automation recording and overrides (autorec.js) ----
@@ -199,8 +208,7 @@ song.onChange(() => {
   if (ui.tempoSel != null && ui.tempoSel >= L.tempoPoints(song.room).length) ui.tempoSel = null;
   const loop = song.loop();
   $('loop').classList.toggle('on', loop.on);
-  $('punch-in').classList.toggle('on', !!loop.punchIn);
-  $('punch-out').classList.toggle('on', !!loop.punchOut);
+  showLoopPop(loop);
   if (ui.countIn) engine.countIn(Math.round(ui.countIn * L.barLength(L.tempoMapOf(song.room), engine.position() / RATE) * RATE));
   if (document.activeElement !== $('title')) $('title').value = song.room?.title || '';
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
@@ -246,6 +254,8 @@ const mixActions = {
   toggleArm: (lane) => toggleArm(lane),
   setMonitor: (lane, mode) => setMonitor(lane, mode),
   addReturn: () => addReturn(),
+  // Hide or show the return tracks (saved with the song: ripple-song setReturnsHidden).
+  toggleReturns: () => toggleReturns(),
   // Audio From changed: an armed or monitoring track listens to its new input at once.
   inputChanged: (lane) => { if (ui.armed.has(lane) || ui.tracks[lane]?.monitor === 'in') listenToInput(lane); },
   // The mixer's device slots (mixslots.js): one shown in the devices panel, and the browser
@@ -308,6 +318,11 @@ const session = createSession({
   quantEl: $('quant'),
   // Slot recordings use the page's MIDI capture (made just below).
   midiRec: { start: () => midi.startRecording(), recorded: (from, to) => midi.recorded(from, to), stop: () => midi.stopRecording(0, 0) },
+  // A track (or return) picked in the grid: its devices show below.
+  onLane: (lane) => {
+    if (L.isReturnLane(lane)) { if (ui.ret !== lane - L.RETURN_LANE) selectReturn(lane - L.RETURN_LANE); return; }
+    if (lane < ui.tracks.length && (lane !== ui.lane || ui.ret != null || ui.master)) selectLane(lane);
+  },
 });
 // While audio records, the tempo stays: an audio take is played to the beat as it is now, and
 // a tempo change would move the beats under it. Recording MIDI alone, the tempo may change (as
@@ -379,21 +394,30 @@ browser.target($('devices'), (e) => {
   return { type: 'chain', lane: ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane, ...(into ? { into } : {}) };
 });
 
-// Full-screen Session View: the grid takes the arrangement's place too (the devices stay).
-function setSessionFull(on) {
+// Tab switches between the Arrangement and the Session View, as Live's: the grid takes the
+// arrangement's place (the devices stay). Ctrl+Shift+F splits it instead (the grid above the
+// arrangement, to drag clips between them) and back; the choice is remembered.
+const SPLIT_KEY = 'ripple-lite:session-split';
+const sessionSplit = () => { try { return localStorage.getItem(SPLIT_KEY) === '1'; } catch { return false; } };
+function setSessionFull(on, quiet = false) {
   if (on && !session.open) toggleSession();
   document.body.classList.toggle('session-full', on);
   $('session-full-btn')?.classList.toggle('on', on);
-  if (on) toast('Full-screen Session View (Ctrl+Shift+F to go back)');
+  try { localStorage.setItem(SPLIT_KEY, on ? '0' : '1'); } catch { /* private mode */ }
+  if (!quiet) toast(on ? 'Session View fills the window (Ctrl+Shift+F: split with the arrangement)' : 'Session View above the arrangement (Ctrl+Shift+F: the grid alone)');
 }
 function toggleSession() {
   if (session.open) document.body.classList.remove('session-full');
+  else document.body.classList.toggle('session-full', !sessionSplit());
   session.setOpen(!session.open);
   $('session-btn').classList.toggle('on', session.open);
+  $('session-full-btn')?.classList.toggle('on', session.open && document.body.classList.contains('session-full'));
   if (session.open) roll.blur();
 }
 // A press in the arrangement takes the keys back from the grid.
 for (const el of [$('stage'), $('heads')]) el.addEventListener('pointerdown', () => session.blur(), true);
+// A press on the headers' empty space, below the last track, lets the selection go too.
+$('heads').addEventListener('pointerdown', (e) => { if (e.button === 0 && !e.target.closest('.head, .heads-top, button, input, select')) clearSelection(); });
 $('roll').addEventListener('pointerdown', () => session.blur(), true);
 const midi = createMidiInput({
   engine,
@@ -890,7 +914,12 @@ function renderHeads() {
     const depth = L.groupsOf(ui.tracks, t.lane).length;
     if (depth) { row.style.paddingLeft = `${depth * 12}px`; row.style.setProperty('--group', ui.tracks[t.output].color); row.classList.add('in-group'); }
     row.hidden = view.hidden(t.lane);
-    row.onpointerdown = (e) => { selectLane(t.lane, e.shiftKey || e.ctrlKey || e.metaKey); tracksUi.dragHead(e, t.lane); };
+    row.onpointerdown = (e) => {
+      // A plain click on a header picks the track alone: the clips and time selected let go.
+      if (!(e.shiftKey || e.ctrlKey || e.metaKey) && e.button === 0) clearSelection();
+      selectLane(t.lane, e.shiftKey || e.ctrlKey || e.metaKey);
+      tracksUi.dragHead(e, t.lane);
+    };
     const els = [row];
     let filled = false;
     const fill = () => { filled = true; fillHead(row, t); };
@@ -1169,6 +1198,8 @@ $('master').onclick = () => showMaster(true);
 
 // Shows a return track's chain in the device panel.
 function selectReturn(i) {
+  // A return picked: the arrangement's clips let go (Delete would have removed them).
+  if (ui.ret !== i) { ui.sel = new Set(); ui.range = null; }
   ui.master = false;
   document.body.classList.remove('master-shown');
   ui.ret = i;
@@ -1179,6 +1210,13 @@ async function addReturn(kind = 'reverb') {
   if (made == null) { toast(`${L.MAX_RETURNS} return tracks is the most`); return; }
   selectReturn(made);
   toast(`Return ${L.RETURN_KEYS[made]} added: turn up its send on a track`);
+}
+async function toggleReturns(hidden = !L.returnsHidden(song.room)) {
+  if (!song.room) return;
+  if (hidden && ui.ret != null) { ui.ret = null; devices?.render?.(); }
+  await song.command(hidden ? 'Hide return tracks' : 'Show return tracks', { cmd: 'setReturnsHidden', hidden });
+  const n = L.returnsOf(song.room).length;
+  toast(hidden ? `Return tracks hidden (${n}): they still play. Ctrl+Alt+Shift+H shows them` : 'Return tracks shown');
 }
 function toggleMixer() {
   mixer.setOpen(!mixer.open);
@@ -1227,7 +1265,7 @@ function timelineKey(pos, tempo, loop, sections) {
     JSON.stringify(tempo), ui.gridPx, ui.lane, ui.recording, ui.auto, ui.tempoLane, ui.tempoSel, ui.tempoHot,
     ui.warpSel ? `${ui.warpSel.clip}:${ui.warpSel.i}` : '', ui.warpHot ? `${ui.warpHot.clip}:${ui.warpHot.i}` : '',
     ui.autoHot?.lane, ui.autoHot?.point, autokeys.stamp(), [...ui.sel].join(), [...ui.armed].join(),
-    loop.on, loop.start, loop.end, ui.range ? `${ui.range.start}-${ui.range.end}:${[...ui.range.lanes].join()}` : '', sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
+    loop.on, loop.start, loop.end, !!loop.punchIn, !!loop.punchOut, ui.range ? `${ui.range.start}-${ui.range.end}:${[...ui.range.lanes].join()}` : '', sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
     ui.takeSel ? JSON.stringify(ui.takeSel) : '', [...song.rendering].join(),
   ].join('|');
 }
@@ -1345,8 +1383,9 @@ const ink = $('ink');
 // What the Info View says about the timeline under the mouse.
 info.provide(ink, (e) => {
   const r = ink.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-  if (y < LOOP_H) return 'Loop brace: drag to set the loop, Ctrl+L turns it on or off';
-  if (y >= SECTION_Y && y < RULER_H) return 'Sections: click one to jump there, drag its mark to move it, double-click to add or rename one';
+  if (y < LOOP_H && loopShown(song.loop())) return 'Loop brace: drag to set the loop, click it to turn it off; right-click for Start loop here, Punch-In and more';
+  if (y < LOOP_H) return 'Loop strip (the loop is off): drag to set a loop, click to move the playhead; right-click to start a loop here, Ctrl+L turns it on';
+  if (y >= SECTION_Y && y < RULER_H) return 'Sections: click one to jump there, drag its mark to move it, double-click to add or rename one; right-click to add, rename or delete';
   if (y < RULER_H) return 'Ruler: click or drag to move the playhead';
   if (inTempoLane(y)) return 'Tempo lane: double-click for a tempo change, drag one up and down, double-click it (or Alt+R) to ramp to the next';
   const lane = view.lane(y);
@@ -1451,8 +1490,10 @@ function startDrag(kind, c, x, y, e) {
     };
     d.finish = () => { if (d.loop.end > d.loop.start) command('Set loop', { cmd: 'setLoop', changes: d.loop }); };
     d.click = () => {
-      // A click inside the brace switches the loop on or off.
+      // A click inside the brace switches the loop on or off; with no brace shown (the loop off
+      // and no punch on) it isn't clickable: the click moves the playhead, as the ruler's.
       const l = song.loop();
+      if (!loopShown(l)) return seek(a);
       if (l.end > l.start && t0 >= l.start && t0 <= l.end) toggleLoop();
     };
   }
@@ -1503,6 +1544,76 @@ function renameSection(m) {
   input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); };
   input.onblur = () => done(true);
 }
+
+// ---- The ruler's right-click menus (barmenus.js): the loop bar and the sections strip ----
+
+// The selection's span: the time selection, else the selected clips'.
+function selectionSpan() {
+  if (ui.range && ui.range.end > ui.range.start) return { start: ui.range.start, end: ui.range.end };
+  const cs = selected();
+  return cs.length ? { start: Math.min(...cs.map((c) => c.at)), end: Math.max(...cs.map((c) => c.at + c.len)) } : null;
+}
+async function runLoopItem(id, at) {
+  const loop = song.loop();
+  const len = 4 * L.barLength(L.tempoMapOf(song.room), Math.max(0, at));
+  const changes = loopChange(id, { at, playhead: now(), loop, sel: selectionSpan(), len });
+  if (!changes) return id === 'loop-toggle' ? toggleLoop() : undefined;
+  if (id === 'punch-in' || id === 'punch-out') return togglePunch(id === 'punch-in' ? 'punchIn' : 'punchOut');
+  const label = { 'start-here': 'Start loop here', 'start-playhead': 'Start loop at the playhead', 'end-here': 'End loop here', 'end-playhead': 'End loop at the playhead', 'loop-selection': 'Loop the selection' }[id] || (changes.on ? 'Loop on' : 'Loop off');
+  await command(label, { cmd: 'setLoop', changes });
+}
+function rulerMenu(e, x, y) {
+  const at = snapped(view.time(x), e);
+  if (y >= SECTION_Y) {
+    const near = sectionAt(x);
+    const mark = sectionMark(x) || (near && x - view.x(near.t) < 90 ? near : null);
+    const list = L.sectionsOf(song.room);
+    const next = mark ? list.find((m) => m.t > mark.t)?.t ?? null : null;
+    return popMenu(e, markerMenuItems({ mark, next }), (id) => {
+      if (id === 'add-here') return addSection(at);
+      if (id === 'add-playhead') return addSection(now());
+      if (id === 'rename') return renameSection(mark);
+      if (id === 'delete') return command('Delete section', { cmd: 'renameSection', id: mark.id, name: '' });
+      if (id === 'loop-section') {
+        const end = next ?? Math.max(L.endOf(ui.clips), mark.t + 4 * L.barLength(L.tempoMapOf(song.room), mark.t));
+        return command('Loop this section', { cmd: 'setLoop', changes: { start: mark.t, end, on: true } });
+      }
+    }, 'marker-menu');
+  }
+  return popMenu(e, loopMenuItems({ at, playhead: now(), loop: song.loop(), sel: selectionSpan() }), (id) => runLoopItem(id, at), 'loop-menu');
+}
+
+// ---- Loop settings (the ▾ by the loop button): Loop, Punch-In and Punch-Out as toggles ----
+
+function showLoopPop(loop = song.loop()) {
+  const has = loop.end > loop.start;
+  $('loop-on').checked = !!loop.on;
+  $('punch-in').checked = !!loop.punchIn;
+  $('punch-out').checked = !!loop.punchOut;
+  $('punch-in').disabled = $('punch-out').disabled = !has;
+  // The loop button says when a punch locator is on (its toggles live in this popover).
+  $('loop-more').classList.toggle('punch-on', !!(loop.punchIn || loop.punchOut));
+  $('loop-range').textContent = has ? `${barBeat(loop.start, song.tempo())} to ${barBeat(loop.end, song.tempo())}` : 'No loop yet: drag in the ruler\'s top strip, or right-click it';
+}
+function setLoopPop(on = $('loop-pop').hidden) {
+  const pop = $('loop-pop');
+  if (on) {
+    showLoopPop();
+    const r = $('loop').getBoundingClientRect();
+    pop.style.left = `${Math.max(4, r.left)}px`;
+    pop.style.top = `${r.bottom + 6}px`;
+  }
+  pop.hidden = !on;
+  $('loop-more').setAttribute('aria-expanded', String(on));
+  $('loop-more').classList.toggle('on', on);
+}
+$('loop-more').onclick = (e) => { e.stopPropagation(); setLoopPop(); };
+for (const [id, run] of [['loop-on', () => commands.run('loop')], ['punch-in', () => commands.run('punchin')], ['punch-out', () => commands.run('punchout')]]) {
+  // A toggle gives the keys back at once (a checkbox with focus would take Space from Play).
+  $(id).onchange = (e) => { e.target.checked = !e.target.checked; run(); e.target.blur(); };
+}
+window.addEventListener('pointerdown', (e) => { if (!$('loop-pop').hidden && !e.target.closest('#loop-pop, #loop-more')) setLoopPop(false); }, true);
+$('loop-pop').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); setLoopPop(false); } });
 
 // ---- The tempo lane: tempo changes (steps and ramps) and time signatures ----
 
@@ -1887,6 +1998,8 @@ ink.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   const { x, y } = local(e);
   ink.setPointerCapture(e.pointerId);
+  // The loop strip: a drag sets the loop; a click on the brace switches it off (once off and
+  // unused, the brace is gone and a click there moves the playhead, as the ruler).
   if (y < LOOP_H) return startDrag('loop', null, x, y, e);
   if (y >= SECTION_Y && y < RULER_H) return startSection(x, y, e);
   if (y < RULER_H) {
@@ -1916,7 +2029,8 @@ ink.addEventListener('pointerdown', (e) => {
     else ui.sel.add(c.id);
     return;
   }
-  if (!ui.sel.has(c.id)) selectOnly(c.id);
+  // A clip not yet selected: it alone, and the time selection lets go (it stayed, lit).
+  if (!ui.sel.has(c.id)) { selectOnly(c.id); ui.range = null; ui.takeSel = null; }
   // MIDI clips have no fades: their fade handles move the clip.
   const part = c.midi && (g.part === 'fadeIn' || g.part === 'fadeOut') ? 'body' : g.part;
   // A clip that's moved picks its track when it lands (or on a click): so the device panel
@@ -1980,7 +2094,7 @@ ink.addEventListener('pointermove', (e) => {
   if (!d) {
     // Show what a press would grab.
     const g = y >= view.tracksTop ? grab(ui.clips, view, x, y) : null;
-    ink.style.cursor = y < LOOP_H ? 'ew-resize' : y >= SECTION_Y && y < RULER_H ? (sectionMark(x) ? 'ew-resize' : 'pointer') : g ? CURSORS[g.part] : 'default';
+    ink.style.cursor = y < LOOP_H && loopShown(song.loop()) ? 'ew-resize' : y >= SECTION_Y && y < RULER_H ? (sectionMark(x) ? 'ew-resize' : 'pointer') : g ? CURSORS[g.part] : 'default';
     return;
   }
   if (!d.moved && Math.hypot(x - d.x0, y - d.y0) < 3) return;
@@ -2040,6 +2154,7 @@ ink.addEventListener('pointerup', async (e) => {
 // selected, the one clicked among them.
 ink.addEventListener('contextmenu', (e) => {
   const { x, y } = local(e);
+  if (y < RULER_H) { e.preventDefault(); return rulerMenu(e, x, y); }
   const g = y >= RULER_H && !inTempoLane(y) ? grab(ui.clips, view, x, y) : null;
   if (!g || g.clip.midi || g.clip.frozen) return;
   e.preventDefault();
@@ -2594,7 +2709,7 @@ add({ id: 'midi-overdub', name: 'MIDI Arrangement Overdub on or off (record into
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
-add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Ctrl+Alt+M', 'Alt+M'], run: () => detach.focus('mixer') || toggleMixer() });
+add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Q', 'Ctrl+Alt+M', 'Alt+M'], run: () => detach.focus('mixer') || toggleMixer() });
 add({ id: 'unsolo-all', name: 'Unsolo all: every track\'s and return\'s solo off (the master strip\'s Unsolo)', when: () => !!song.room, run: () => { if (!unsoloCommand(song, change)) toast('Nothing is soloed'); } });
 add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s sections (Device Slots, Performance Impact, In/Out, Sends, Returns, Crossfader)', run: () => openMixMenu({ preventDefault() {}, stopPropagation() {}, clientX: innerWidth / 2 - 100, clientY: 120 }) });
 add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });
@@ -2634,8 +2749,8 @@ add({
 });
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
-add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; command('Delete clips', ids.map((id) => ({ cmd: 'removeClip', id }))); } });
-add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.range = null; ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; } });
+add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; clearSelection(); command('Delete clips', ids.map((id) => ({ cmd: 'removeClip', id }))); } });
+add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { clearSelection(); setLoopPop(false); } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
 for (const c of tracksUi.commands) add(c);
 add({ id: 'group', name: 'Group the selected tracks', keys: ['Ctrl+G'], run: groupSelected });
@@ -2700,7 +2815,7 @@ add({ id: 'save-version', name: 'Save a version of the project (a named snapshot
 add({ id: 'versions', name: 'Project versions: save, list and restore named snapshots…', keys: ['Ctrl+Alt+V'], run: () => openVersions() });
 add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: () => detach.focus('devices') || toggleDevices() });
 add({ id: 'session', name: 'Session View: the clip-launch grid, or back to the arrangement', keys: ['Tab'], run: toggleSession });
-add({ id: 'session-full', name: 'Full-screen Session View: the clip grid fills the window (again: back)', keys: ['Ctrl+Shift+F'], run: () => setSessionFull(!document.body.classList.contains('session-full')) });
+add({ id: 'session-full', name: 'Session View: the clip grid alone, or split above the arrangement (remembered)', keys: ['Ctrl+Shift+F'], run: () => setSessionFull(!(session.open && document.body.classList.contains('session-full'))) });
 add({ id: 'info', name: 'Info View: what the control under the mouse does', keys: ['?'], run: () => info.setOpen() });
 // The Help panel (help.js): the manual, the device reference and the shortcuts. F1 opens on the
 // device under the mouse or the one last clicked, else on the view in front.
@@ -2924,9 +3039,7 @@ $('overdub').onclick = () => setOverdub(!ui.overdub);
 for (const [name] of L.REC_QUANTS) $('rec-quant').append(new Option(name === 'none' ? 'Rec Q off' : `Rec ${name}`, name));
 $('rec-quant').onchange = () => { ui.recQuant = $('rec-quant').value; $('rec-quant').blur(); };
 $('loop').onclick = () => commands.run('loop');
-$('punch-in').onclick = () => commands.run('punchin');
 $('link-btn').onclick = () => commands.run('link');
-$('punch-out').onclick = () => commands.run('punchout');
 $('metro').onclick = () => commands.run('metronome');
 $('countin').onclick = () => commands.run('countin');
 $('auto-arm').onclick = () => commands.run('automation-arm');
@@ -2973,7 +3086,16 @@ function showAudio() {
     ? 'Smaller buffers answer sooner but need more of the computer: if you hear crackles, pick a bigger one.'
     : 'The browser and the system set this latency. For the lowest, use Ripple Workspace for Windows with your interface’s ASIO driver.';
 }
-$('audio').onclick = () => { showAudio(); $('audio-box').hidden = false; $('audio-close').focus(); };
+// Settings (the logo, the Audio button, or the palette): the audio, links to Audio and MIDI
+// setup and the keyboard shortcuts, and sync.
+function openSettings() { setLoopPop(false); showAudio(); $('audio-box').hidden = false; $('audio-close').focus(); }
+$('audio').onclick = openSettings;
+$('logo').onclick = () => commands.run('settings');
+$('logo').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); commands.run('settings'); } });
+$('settings-audio-setup').onclick = () => { $('audio-box').hidden = true; commands.run('audio-setup'); };
+$('settings-keys').onclick = () => { $('audio-box').hidden = true; commands.run('keys'); };
+add({ id: 'returns-shown', name: 'Hide or show the return tracks (arrangement and mixer; saved with the song)', keys: ['Ctrl+Alt+Shift+H'], run: () => toggleReturns() });
+add({ id: 'settings', name: 'Settings: audio, MIDI, keyboard shortcuts and sync (or click the logo)', run: openSettings });
 $('audio-close').onclick = () => { $('audio-box').hidden = true; };
 $('audio-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') $('audio-box').hidden = true; });
 $('audio-buffer').onchange = async (e) => {
@@ -3220,7 +3342,7 @@ async function openTemplate(id, ask = false) {
   if (!!tpl.session !== session.open) toggleSession();
   // A Live set is all Session: it opens full, every scene and the mixer in view, and its first
   // Space (or ▶) launches the first scene.
-  if (tpl.session) setSessionFull(true);
+  if (tpl.session) { document.body.classList.add('session-full'); $('session-full-btn')?.classList.add('on'); }
   const first = tpl.session && L.sessionOf(song.room).scenes[0];
   sceneOnPlay = first ? { room: song.room.id, scene: first.id } : null;
   toast(tpl.hint || tpl.name);
