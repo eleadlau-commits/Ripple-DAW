@@ -179,6 +179,11 @@ pub enum EngineMsg {
         track: usize,
         on: bool,
     },
+    /// A frozen group's track heard only through its sends (lite.js sendsOnly).
+    SendsOnly {
+        track: usize,
+        on: bool,
+    },
     TrackDelay {
         track: usize,
         frames: i32,
@@ -455,6 +460,7 @@ impl EngineMsg {
             Mute { track, on } => json!({ "type": "mute", "track": track, "on": on }),
             Solo { track, on } => json!({ "type": "solo", "track": track, "on": on }),
             Active { track, on } => json!({ "type": "active", "track": track, "on": on }),
+            SendsOnly { track, on } => json!({ "type": "sendsOnly", "track": track, "on": on }),
             TrackDelay { track, frames } => {
                 json!({ "type": "trackDelay", "track": track, "frames": frames })
             }
@@ -685,6 +691,7 @@ mod native {
                 Mute { track, on } => Msg::Mute { track, on },
                 Solo { track, on } => Msg::Solo { track, on },
                 Active { track, on } => Msg::Active { track, on },
+                SendsOnly { track, on } => Msg::SendsOnly { track, on },
                 TrackDelay { track, frames } => Msg::TrackDelay { track, frames },
                 Sends {
                     track,

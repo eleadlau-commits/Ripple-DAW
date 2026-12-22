@@ -83,7 +83,8 @@ fn clip_ids(song: &Song) -> (Vec<String>, Vec<String>) {
 }
 
 /// One random edit as a ripple-song command (tracks inserted, moved, deleted and grouped
-/// among mixer, clip, MIDI, tempo, loop, automation, return and master edits), or an undo or
+/// among mixer, clip, MIDI, tempo, loop, automation, return and master edits, tracks frozen
+/// and switched off), or an undo or
 /// redo. Its change for the bridge.
 pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
     let lanes = ripple_song::lite::track_count(song) as u64;
@@ -121,10 +122,18 @@ pub fn random_edit(song: &mut Song, rng: &mut Rng) -> SongChange {
             r,
             1.0 - r
         ),
-        5 => format!(
+        5 if r < 0.4 => format!(
             r#"{{"cmd":"setTrack","lane":{lane},"changes":{{"active":{}}}}}"#,
-            r < 0.7
+            r < 0.3
         ),
+        // Frozen (its recording plays in place of its clips; a group's tracks rest) and
+        // unfrozen. Unwarped: a warped one plays Complex, whose hop grid follows the clip's
+        // number (history), so the oracle compares those (frozen-tempo).
+        5 if r < 0.75 => format!(
+            r#"{{"cmd":"setFrozen","lane":{lane},"frozen":{{"media":"{media}","at":{:.2},"len":2,"hits":[0,0.5]}}}}"#,
+            r
+        ),
+        5 => format!(r#"{{"cmd":"setFrozen","lane":{lane},"frozen":null}}"#),
         6 => format!(
             r#"{{"cmd":"addClip","lane":{lane},"at":{:.2},"media":"{media}","seconds":2}}"#,
             r * 6.0
