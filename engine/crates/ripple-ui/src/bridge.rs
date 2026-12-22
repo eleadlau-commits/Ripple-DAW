@@ -140,8 +140,62 @@ pub struct NullBridge {
     pub metronome: bool,
     /// The armed tracks and the input each listens to.
     pub armed: std::collections::BTreeMap<usize, TrackInput>,
+    /// Live changes and notes sent, in order (tests read them).
+    pub lives: Vec<(LiveTarget, f64)>,
+    pub notes: Vec<(usize, u8, f32)>,
+    /// Simulated VST3 plug-ins (tests of the plug-in cards off Windows): `None` has none.
+    pub plugins: Option<SimPlugins>,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
+}
+
+/// The null engine's simulated plug-ins: the list a scan finds, and each plug-in the song puts
+/// in a slot "loaded" (its status and parameters) as the song changes; windows opened are
+/// counted. What the plug-in cards are tested on off Windows.
+#[derive(Debug, Default)]
+pub struct SimPlugins {
+    pub installed: Vec<ripple_bridge::PluginClass>,
+    /// What a loaded plug-in reports (its name is the song's).
+    pub status: ripple_bridge::PluginStatus,
+    pub params: Vec<ripple_bridge::PluginParam>,
+    /// (lane, slot) → its name, as the song has it.
+    pub loaded: std::collections::BTreeMap<(usize, i32), String>,
+    /// Windows opened: (lane, slot, parent).
+    pub windows: Vec<(usize, i32, isize)>,
+    /// Scans run.
+    pub scans: usize,
+}
+
+impl SimPlugins {
+    /// Follows the song's plug-in slots (tracks' `plugins`).
+    fn follow(&mut self, song: &Song) {
+        self.loaded.clear();
+        let tracks = song
+            .room()
+            .get("tracks")
+            .and_then(|v| v.as_arr())
+            .cloned()
+            .unwrap_or_default();
+        for t in tracks {
+            let Some(lane) = t.get("lane").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            for p in t
+                .get("plugins")
+                .and_then(|v| v.as_arr())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let slot = p.get("slot").and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
+                let name = p
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.loaded.insert((lane as usize, slot), name);
+            }
+        }
+    }
 }
 
 impl NullBridge {
@@ -154,11 +208,17 @@ impl NullBridge {
 }
 
 impl EngineBridge for NullBridge {
-    fn open_song(&mut self, _: &Song) {
+    fn open_song(&mut self, song: &Song) {
+        if let Some(p) = &mut self.plugins {
+            p.follow(song);
+        }
         self.opened += 1;
         self.transport = Transport::default();
     }
-    fn song_changed(&mut self, _: &Song, change: &SongChange) {
+    fn song_changed(&mut self, song: &Song, change: &SongChange) {
+        if let Some(p) = &mut self.plugins {
+            p.follow(song);
+        }
         self.ops_seen += change.ops.len();
     }
     fn add_media(&mut self, _: &str, _: Audio) {}
@@ -187,11 +247,14 @@ impl EngineBridge for NullBridge {
     fn meters(&mut self) -> Meters {
         Meters::default()
     }
-    fn live(&mut self, _: &LiveTarget, _: f64) -> bool {
+    fn live(&mut self, target: &LiveTarget, v: f64) -> bool {
+        self.lives.push((target.clone(), v));
         true
     }
     fn end_live(&mut self, _: &Song, _: &LiveTarget) {}
-    fn note(&mut self, _: usize, _: u8, _: f32, _: bool) {}
+    fn note(&mut self, lane: usize, pitch: u8, velocity: f32, _: bool) {
+        self.notes.push((lane, pitch, velocity));
+    }
     fn launch_slot(&mut self, _: usize, _: usize, _: u64) {}
     fn stop_slot(&mut self, _: usize, _: u64) {}
     fn back_to_arrangement(&mut self) {}
@@ -231,11 +294,51 @@ impl EngineBridge for NullBridge {
     }
     unsafe fn open_plugin_window(
         &mut self,
-        _: usize,
-        _: i32,
-        _: WindowParent,
+        lane: usize,
+        slot: i32,
+        parent: WindowParent,
     ) -> Result<PluginWindow, String> {
-        Err("the null engine has no plug-ins".into())
+        let Some(p) = &mut self.plugins else {
+            return Err("the null engine has no plug-ins".into());
+        };
+        let Some(name) = p.loaded.get(&(lane, slot)).cloned() else {
+            return Err("no plug-in there".into());
+        };
+        if !p.status.editor {
+            return Err(format!("{name} has no window"));
+        }
+        p.windows.push((lane, slot, parent.0));
+        Ok(PluginWindow {
+            name,
+            size: (400, 300),
+            handle: Some(Box::new(())),
+        })
+    }
+    fn plugin_list(&mut self) -> Vec<ripple_bridge::PluginClass> {
+        self.plugins.as_mut().map_or(Vec::new(), |p| {
+            p.scans += 1;
+            p.installed.clone()
+        })
+    }
+    fn plugin_status(&self, lane: usize, slot: i32) -> Option<ripple_bridge::PluginStatus> {
+        let p = self.plugins.as_ref()?;
+        let name = p.loaded.get(&(lane, slot))?;
+        Some(ripple_bridge::PluginStatus {
+            name: name.clone(),
+            ..p.status.clone()
+        })
+    }
+    fn plugin_params(&mut self, lane: usize, slot: i32) -> Vec<ripple_bridge::PluginParam> {
+        match &self.plugins {
+            Some(p) if p.loaded.contains_key(&(lane, slot)) => p.params.clone(),
+            _ => Vec::new(),
+        }
+    }
+    fn plugin_state(&mut self, lane: usize, slot: i32) -> Option<Vec<u8>> {
+        let p = self.plugins.as_ref()?;
+        p.loaded
+            .contains_key(&(lane, slot))
+            .then(|| b"RV3S-sim".to_vec())
     }
     fn render(&mut self, _: &Song, _: &RenderRequest) -> Result<Rendered, String> {
         Err("the null engine renders nothing".into())

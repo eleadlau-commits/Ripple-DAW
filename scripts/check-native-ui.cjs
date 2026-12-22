@@ -45,21 +45,47 @@ const shot = process.argv[3];
   await page.waitForTimeout(500);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
-  const png = await page.screenshot(shot ? { path: shot } : {});
-  // The pixels: the top bar's panel (#12141a) and the first track's strip (#46d1e0) are there.
-  const seen = await page.evaluate(async (b64) => {
-    const img = new Image();
-    img.src = 'data:image/png;base64,' + b64;
-    await img.decode();
-    const c = new OffscreenCanvas(img.width, img.height);
-    const g = c.getContext('2d');
-    g.drawImage(img, 0, 0);
-    const d = g.getImageData(0, 0, img.width, img.height).data;
-    const has = (r, gg, b) => { for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i] - r) < 6 && Math.abs(d[i + 1] - gg) < 6 && Math.abs(d[i + 2] - b) < 6) return true; return false; };
-    return { panel: has(0x12, 0x14, 0x1a), strip: has(0x46, 0xd1, 0xe0) };
-  }, png.toString('base64'));
+  // The pixels: the top bar's panel (#12141a), and the first track's colour (#46d1e0) in its
+  // head's strip, the 4 px at the window's left edge under the ruler (sampled there: the same
+  // colour is the accent, which the Follow button, the playhead and the knobs draw too).
+  // A capture can land on a canvas that holds only the frame's clear colour: eframe clears with
+  // the panel's #12141a, so "the top bar is drawn" held while nothing else was there, not even
+  // the accent (the intermittent CI failure of "the first track's colour is drawn"). The UI is
+  // idle here; a pointer move over empty lanes makes it paint a frame, and a capture of only a
+  // handful of colours is such an empty frame: it is taken again (a few times), never passed.
+  const look = async () => {
+    const png = await page.screenshot(shot ? { path: shot } : {});
+    return page.evaluate(async (b64) => {
+      const img = new Image();
+      img.src = 'data:image/png;base64,' + b64;
+      await img.decode();
+      const c = new OffscreenCanvas(img.width, img.height);
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, img.width, img.height).data;
+      const has = (r, gg, b) => { for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i] - r) < 6 && Math.abs(d[i + 1] - gg) < 6 && Math.abs(d[i + 2] - b) < 6) return true; return false; };
+      const colours = new Set();
+      for (let i = 0; i < d.length; i += 4 * 97) colours.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]);
+      const near = (i, r, gg, b) => Math.abs(d[i] - r) < 6 && Math.abs(d[i + 1] - gg) < 6 && Math.abs(d[i + 2] - b) < 6;
+      // The first track's head strip: x 0..3, from under the ruler (y 90) to y 220.
+      let strip = false;
+      for (let y = 90; y < 220 && !strip; y++) for (let x = 0; x < 4; x++) if (near((y * img.width + x) * 4, 0x46, 0xd1, 0xe0)) { strip = true; break; }
+      return { panel: has(0x12, 0x14, 0x1a), accent: has(0x46, 0xd1, 0xe0), strip, colours: colours.size };
+    }, png.toString('base64'));
+  };
+  let seen = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    await page.mouse.move(1200 + attempt * 7, 560);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.waitForTimeout(250);
+    seen = await look();
+    if (seen.colours >= 16 && seen.panel && seen.accent) break;
+    console.log(`capture ${attempt + 1}: ${JSON.stringify(seen)} (taken again)`);
+  }
+  assert.ok(seen.colours >= 16, `a drawn frame, not only the clear colour (${seen.colours} colours)`);
   assert.ok(seen.panel, 'the top bar is drawn');
-  assert.ok(seen.strip, 'the first track\'s colour is drawn');
+  assert.ok(seen.accent, 'the accent is drawn (Follow, the playhead)');
+  assert.ok(seen.strip, 'the first track\'s colour is drawn in its head\'s strip');
   assert.deepEqual(errors, [], 'no errors');
   await browser.close();
   console.log(`native UI in the browser: ok (played to ${played.seconds.toFixed(2)} s, master peak ${played.heard.toFixed(3)})`);

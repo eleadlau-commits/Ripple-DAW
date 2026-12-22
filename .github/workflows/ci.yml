@@ -223,6 +223,8 @@ jobs:
           sleep 1
           node scripts/check-native-ui.cjs http://localhost:8766/app/web/native/ engine/crates/ripple-ui/shots/native-web.png
       - uses: actions/upload-artifact@v4
+        # Also when a check failed: the browser check's screenshot shows what it saw.
+        if: always()
         with:
           name: native-ui-linux
           path: |

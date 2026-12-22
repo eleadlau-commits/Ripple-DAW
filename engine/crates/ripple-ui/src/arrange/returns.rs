@@ -152,6 +152,11 @@ pub fn show(
         // (as a track's head does).
         if ctx.enabled && rr.clicked() {
             a.sel.clear();
+            // Its chain shows in the device panel.
+            a.row = Some(r.lane);
+        }
+        if a.row == Some(r.lane) {
+            p.rect_filled(head_rect.intersect(area), CornerRadius::ZERO, t::SELECTED);
         }
         rr.widget_info(|| {
             WidgetInfo::labeled(

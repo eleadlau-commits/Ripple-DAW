@@ -513,6 +513,11 @@ impl Vst3 {
         (told || latency != was).then_some(latency)
     }
 
+    /// The delay it adds, frames, as last read (the plug-in card shows it).
+    pub fn latency(&self) -> u32 {
+        self.core.latency.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Everything the plug-in needs to come back as it is, for the song file.
     pub fn state(&self) -> Vec<u8> {
         let mut out = b"RV3S".to_vec();

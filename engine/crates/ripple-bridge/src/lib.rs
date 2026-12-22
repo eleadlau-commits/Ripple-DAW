@@ -162,6 +162,52 @@ pub struct PluginWindow {
     pub handle: Option<Box<dyn std::any::Any>>,
 }
 
+/// A VST3 plug-in found on this computer (the plug-in list a card picks from).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginClass {
+    /// The `.vst3` it is in, and its class id (hex): what `setPlugin` saves.
+    pub path: String,
+    pub cid: String,
+    pub name: String,
+    pub vendor: String,
+    pub categories: String,
+    pub instrument: bool,
+    /// Why the file couldn't be read (it is listed, but can't be picked).
+    pub error: Option<String>,
+}
+
+/// A plug-in as the engine runs it (its card's state).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginStatus {
+    pub name: String,
+    /// Runs in a sandbox of its own (a crash only bypasses it).
+    pub sandboxed: bool,
+    /// Crashed: bypassed until loaded again.
+    pub crashed: bool,
+    /// Blocks its sandbox answered too late for, of the blocks it played.
+    pub late: (u64, u64),
+    /// The delay it adds, frames at 48 kHz (compensated).
+    pub latency: u32,
+    /// It has a window of its own (`open_plugin_window`).
+    pub editor: bool,
+    /// Why it didn't load (it isn't running).
+    pub error: Option<String>,
+}
+
+/// One of a plug-in's parameters (normalised 0..1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginParam {
+    pub id: u32,
+    pub name: String,
+    pub units: String,
+    /// 0 continuous, else its number of steps.
+    pub steps: i32,
+    pub default: f64,
+    pub value: f64,
+    /// The value as the plug-in writes it ("-6.0 dB").
+    pub text: String,
+}
+
 /// What to render: frames from `start`, for `frames`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderRequest {
@@ -322,6 +368,27 @@ pub trait EngineBridge {
         slot: i32,
         parent: WindowParent,
     ) -> Result<PluginWindow, String>;
+
+    // ---- Plug-ins (the desktop; others have none) ----
+
+    /// The VST3 plug-ins on this computer (a scan of the standard folders: slow the first
+    /// time, so call it when the list is opened, not every frame).
+    fn plugin_list(&mut self) -> Vec<PluginClass> {
+        Vec::new()
+    }
+    /// The plug-in in `slot` (-1 the instrument) of `lane` as it runs, or why it doesn't; none
+    /// where the song has none there (or on a bridge without plug-ins).
+    fn plugin_status(&self, _lane: usize, _slot: i32) -> Option<PluginStatus> {
+        None
+    }
+    /// Its parameters, with their values now.
+    fn plugin_params(&mut self, _lane: usize, _slot: i32) -> Vec<PluginParam> {
+        Vec::new()
+    }
+    /// Its settings as the song keeps them (`setPluginState`, before saving).
+    fn plugin_state(&mut self, _lane: usize, _slot: i32) -> Option<Vec<u8>> {
+        None
+    }
 
     // ---- Export ----
 

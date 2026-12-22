@@ -126,7 +126,8 @@ pub struct Workspace {
     dropped: Dropped,
     /// The interface's input count and name when its inputs were last read.
     inputs_seen: Option<(u32, String)>,
-    /// The device panel (the selected track's chain).
+    /// The device panel (the selected track's chain; its rack and plug-in cards' state in
+    /// `devices.cards`).
     pub devices: Panel,
     /// What this computer remembers (the panel's height...): in memory until
     /// [`Workspace::use_saved_prefs`].
@@ -653,6 +654,7 @@ impl Workspace {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn save(&mut self) -> Result<(), String> {
+        self.keep_plugin_states();
         match self.path.clone() {
             Some(p) => {
                 open::save_path(&self.song, &p)?;
@@ -682,6 +684,110 @@ impl Workspace {
                 Ok(())
             }
         }
+    }
+
+    // ---- Rack and plug-in cards (`src/devices`; the device panel draws them) ----
+
+    /// Draws the card of device `id` of the owner on `lane` (a track, a return at
+    /// `RETURN_LANE + r`, the master at `MASTER_LANE`) as the device panel draws it (its head,
+    /// its body, the devices in its chains), sized to what it shows, and runs what it asked.
+    /// Whether there is such a device.
+    pub fn device_card(&mut self, ui: &mut Ui, lane: usize, id: &str) -> bool {
+        let tr = self.bridge.transport();
+        let acts = devices::standalone(
+            ui,
+            &mut self.devices,
+            &mut self.view,
+            &mut self.mirror,
+            self.bridge.as_mut(),
+            tr,
+            lane,
+            id,
+        );
+        match acts {
+            Some(acts) => {
+                self.device_acts(acts);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Draws a track's Plug-ins card (its VST3 slots) and runs what it asked.
+    pub fn plugins_card(&mut self, ui: &mut Ui, lane: usize) {
+        self.with_devices(lane, crate::devices::plugin::plugins_card, ui);
+    }
+
+    fn with_devices<R>(
+        &mut self,
+        lane: usize,
+        f: impl FnOnce(&mut Ui, &mut crate::devices::Cx<'_>) -> R,
+        ui: &mut Ui,
+    ) -> Option<R> {
+        let version = self.mirror.version;
+        let mut state = std::mem::take(&mut self.devices.cards);
+        let owner = state
+            .owners
+            .owner(self.mirror.song(), version, lane)
+            .cloned();
+        let Some(owner) = owner else {
+            self.devices.cards = state;
+            return None;
+        };
+        let instrument = owner.inst_track();
+        let (r, out) = {
+            let mut cx = crate::devices::Cx {
+                song: self.mirror.song(),
+                lane,
+                devices: &owner.devices,
+                plugins: &owner.plugins,
+                instrument,
+                bridge: self.bridge.as_mut(),
+                state: &mut state,
+                out: Vec::new(),
+            };
+            let r = f(ui, &mut cx);
+            (r, cx.out)
+        };
+        self.devices.cards = state;
+        self.device_acts(out);
+        Some(r)
+    }
+
+    /// Does what the cards asked.
+    pub fn device_acts(&mut self, acts: Vec<crate::devices::Act>) {
+        use crate::devices::Act;
+        for a in acts {
+            match a {
+                Act::Do(a) => self.act(vec![a]),
+                Act::Note {
+                    lane,
+                    pitch,
+                    velocity,
+                } => self.bridge.note(lane, pitch, velocity, true),
+                Act::OpenEditor { lane, slot } => {
+                    match crate::devices::plugin::open_editor(
+                        self.bridge.as_mut(),
+                        &mut self.devices.cards,
+                        lane,
+                        slot,
+                    ) {
+                        Ok(name) if !name.is_empty() => self.status = format!("Opened {name}"),
+                        Ok(_) => {}
+                        Err(e) => self.status = format!("No plug-in window: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every running plug-in's settings into the song (before saving; not an undo step).
+    pub fn keep_plugin_states(&mut self) {
+        let cmds = crate::devices::plugin::keep_states(&self.song, self.bridge.as_mut());
+        for c in cmds {
+            let _ = self.song.apply_quiet(&c);
+        }
+        self.follow();
     }
 
     // ---- Keys ----
@@ -803,10 +909,11 @@ impl Workspace {
                 &mut self.devices,
                 &mut self.view,
                 &mut self.mirror,
+                self.bridge.as_mut(),
                 tr,
                 enabled,
             );
-            self.act(acts);
+            self.device_acts(acts);
             self.devices.keep(&mut self.prefs);
         }
         egui::CentralPanel::no_frame()
@@ -841,6 +948,10 @@ impl Workspace {
     /// as the browser hands them over (a frame or two later).
     fn dropped(&mut self, ctx: &egui::Context) {
         let files = ctx.input(|i| i.raw.dropped_files.clone());
+        // Audio files are for the devices (a Drum Rack's pads), not songs.
+        let files = files
+            .into_iter()
+            .filter(|f| !crate::devices::is_audio_file(f));
         for f in files {
             #[cfg(not(target_arch = "wasm32"))]
             if let Err(e) = self.open_path(f.path()) {
@@ -1431,8 +1542,19 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, ws: Workspace) -> App {
         t::apply(&cc.egui_ctx);
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut ws = ws;
         ws.use_saved_prefs();
+        // Plug-in windows open in (or above) the app's window.
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    ws.devices.cards.parent = Some(ripple_bridge::WindowParent(w.hwnd.get()));
+                }
+            }
+        }
         App { ws }
     }
 }

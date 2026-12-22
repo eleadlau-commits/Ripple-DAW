@@ -18,12 +18,27 @@
 //! - The panel's top edge drags its height (double-click: back to 190; the arrows once
 //!   clicked), remembered on this computer with whether it shows (Shift+Tab, `devices`).
 //!
+//! - Racks and plug-ins ([`cards`], [`rack`], [`drum`], [`macros`], [`plugin`]): a rack's card
+//!   shows its macros and chains under the head, each device inside a chain the panel's own
+//!   card (so a knob there maps to a macro from its right-click: Map to Macro N); a chain's
+//!   devices take a card dragged onto them (`placeDevice` into the chain) and give one back
+//!   (dragged out to the chain's gaps); a chain clicked is where "+" adds while its rack is the
+//!   device picked (a chain's own "+" too). The Plug-ins card (its VST3 slots) sits before the
+//!   audio effects; a plug-in's entry shows how it runs, Edit and its parameters.
+//! - A return's or the master's head clicked shows its chain (`Arrange::row`).
+//!
 //! Every edit is a ripple-song command, one undo step (`setDevice`, `insertDevice`,
 //! `deleteDevice`, `duplicateDevice`, `placeDevice`, `setMacro`, `setPlugin`); a knob is heard
 //! while it turns through ripple-bridge's `live` (`LiveTarget::Device`) and is one step when let
 //! go.
 
 pub mod add;
+pub mod cards;
+pub mod drum;
+pub mod macros;
+pub mod model;
+pub mod plugin;
+pub mod rack;
 pub mod spec;
 
 use std::collections::BTreeSet;
@@ -37,6 +52,7 @@ use crate::app::View;
 use crate::arrange::menus::{self, Answer, Item, Menu, MenuKind};
 use crate::arrange::{Action, LiveTarget};
 use crate::automation::{self, env};
+use crate::bridge::Bridge;
 use crate::bridge::{Transport, RATE};
 use crate::knob;
 use crate::mirror::Mirror;
@@ -44,6 +60,11 @@ use crate::prefs::Prefs;
 use crate::tokens as t;
 use crate::widgets::{self, Cell, Turn, CELL};
 use spec::{Ctl, Curve, Spec};
+
+pub use cards::{
+    body as card_body, handles, is_audio_file, Act, Cx, DeviceUi, DropZone, Mapping, Slot, IDX,
+    MASTER_LANE, RETURN_LANE,
+};
 
 /// The panel's height when nothing was chosen (splitter.js DEFAULTS.devices), its least, and
 /// what the window above it always keeps.
@@ -60,6 +81,10 @@ pub const HEAD: f32 = 24.0;
 pub const TRACK_W: f32 = 150.0;
 /// A folded card's width.
 pub const FOLDED_W: f32 = 28.0;
+/// A card's height inside a rack's chain: its head and two rows of cells.
+pub const INNER_H: f32 = HEAD + 2.0 * CELL.y + 8.0;
+/// The Plug-ins card's key among the measured sizes.
+const PLUGINS: &str = "\u{1f}plugins";
 /// The most columns a card shows at once: a device with more controls (an instrument's
 /// dozens) shows them in pages, its head's 1/3 chip turning them.
 pub const MAX_COLS: usize = 8;
@@ -88,9 +113,59 @@ pub struct Card {
     pub title: String,
     pub on: bool,
     pub section: Section,
-    /// Its index in the owner's `devices`.
+    /// Its index in the owner's `devices` (`usize::MAX` inside a chain).
     pub index: usize,
     pub device: Value,
+    /// Inside a rack's chain: the rack and the chain.
+    pub inner: Option<(String, usize)>,
+    /// Sized to what it shows (inside a chain, or drawn on its own) rather than to the panel.
+    pub fit: bool,
+}
+
+impl Card {
+    /// The card of `d`, a device inside chain `chain` of `rack` (`plugins`: the owner's, for a
+    /// plug-in entry's name).
+    pub fn inner(d: &Value, plugins: &[Value], rack: &str, chain: usize) -> Card {
+        let mut c = Card::of(d, plugins, Section::Audio, usize::MAX);
+        c.inner = Some((rack.to_string(), chain));
+        c.fit = true;
+        c
+    }
+
+    fn of(d: &Value, plugins: &[Value], section: Section, index: usize) -> Card {
+        let kind = ripple_song::devices::kind_of(d).to_string();
+        let section = match (section, role(&kind)) {
+            (Section::Audio, "midi" | "midiRack") => Section::Midi,
+            (s, _) => s,
+        };
+        Card {
+            id: model::id(d).to_string(),
+            title: if kind == "plugin" {
+                plugin::entry_title(plugins, d)
+            } else {
+                automation::device_name(d)
+            },
+            on: !matches!(d.get("on"), Some(Value::Bool(false))),
+            kind,
+            section,
+            index,
+            device: d.clone(),
+            inner: None,
+            fit: false,
+        }
+    }
+}
+
+/// A kind's role in the chain (the registry's: "midi", "instrument", "audio", a rack's).
+fn role(kind: &str) -> &'static str {
+    let data = ripple_bridge::registry::data();
+    match data.kinds.get(kind).map(|d| d.role.as_str()) {
+        Some("midi") => "midi",
+        Some("midiRack") => "midiRack",
+        Some("instrument") => "instrument",
+        Some("instrumentRack") => "instrumentRack",
+        _ => "audio",
+    }
 }
 
 /// A track's chain as the panel shows it.
@@ -104,77 +179,116 @@ pub struct Chain {
     pub instrument: bool,
     /// In the order drawn: MIDI effects, the instrument, the audio effects.
     pub cards: Vec<Card>,
-    /// The plug-ins' names by slot.
-    pub plugins: Vec<(i64, String)>,
+    /// A return or the master (`RETURN_LANE + r`, `MASTER_LANE`).
+    pub ret: bool,
+    /// The owner's devices and plug-ins as ripple-song reads them (what the rack and plug-in
+    /// cards read).
+    pub all: Vec<Value>,
+    pub plugins: Vec<Value>,
 }
 
-/// The chain of track `lane` (None: no such track).
-pub fn chain_of(mirror: &mut Mirror, lane: usize) -> Option<Chain> {
-    let row = mirror.tracks().get(lane)?.clone();
-    let saved = ripple_song::lite::saved_tracks(mirror.song().room());
-    let t = saved.get(&lane).copied();
-    let list: &[Value] = t
-        .and_then(|t| t.get("devices"))
-        .and_then(Value::as_arr)
-        .map_or(&[], |a| a.as_slice());
-    let data = ripple_bridge::registry::data();
-    let role = |k: &str| data.kinds.get(k).map_or("audio", |d| d.role.as_str());
+/// The chain of the owner on `lane`: a track, a return (`RETURN_LANE + r`) or the master
+/// (None: no such owner).
+pub fn chain_of(
+    mirror: &mut Mirror,
+    owners: &mut model::OwnersCache,
+    lane: usize,
+) -> Option<Chain> {
+    let version = mirror.version;
+    let (name, color, group, frozen, instrument, list) = if lane >= RETURN_LANE {
+        let row = crate::arrange::returns::rows_of(mirror.song())
+            .into_iter()
+            .find(|r| r.lane == lane)?;
+        let room = mirror.song().room();
+        let saved = if lane == MASTER_LANE {
+            room.get("master")
+        } else {
+            room.get("returns")
+                .and_then(Value::as_arr)
+                .and_then(|r| r.get(lane - RETURN_LANE))
+        };
+        let list: Vec<Value> = saved
+            .and_then(|t| t.get("devices"))
+            .and_then(Value::as_arr)
+            .cloned()
+            .unwrap_or_default();
+        let name = if row.letter.is_empty() {
+            row.name
+        } else {
+            format!("{} {}", row.letter, row.name)
+        };
+        (name, row.color, false, false, false, list)
+    } else {
+        let row = mirror.tracks().get(lane)?.clone();
+        let saved = ripple_song::lite::saved_tracks(mirror.song().room());
+        let list: Vec<Value> = saved
+            .get(&lane)
+            .and_then(|t| t.get("devices"))
+            .and_then(Value::as_arr)
+            .cloned()
+            .unwrap_or_default();
+        (
+            row.name,
+            row.color,
+            row.group,
+            row.frozen,
+            row.instrument,
+            list,
+        )
+    };
+    let owner = owners.owner(mirror.song(), version, lane);
+    let all = owner.map(|o| o.devices.clone()).unwrap_or_default();
+    let plugins = owner.map(|o| o.plugins.clone()).unwrap_or_default();
     let mut midi = Vec::new();
     let mut inst = Vec::new();
     let mut audio = Vec::new();
     for (index, d) in list.iter().enumerate() {
-        let kind = ripple_song::devices::kind_of(d).to_string();
-        let Some(id) = d.get("id").and_then(Value::as_str) else {
+        if d.get("id").and_then(Value::as_str).is_none() {
             continue;
-        };
-        let section = match role(&kind) {
+        }
+        let kind = ripple_song::devices::kind_of(d);
+        let section = match role(kind) {
             "midi" | "midiRack" => Section::Midi,
-            "instrument" | "instrumentRack" if inst.is_empty() && row.instrument => {
-                Section::Instrument
-            }
+            "instrument" | "instrumentRack" if inst.is_empty() && instrument => Section::Instrument,
             _ => Section::Audio,
         };
-        let card = Card {
-            id: id.to_string(),
-            title: automation::device_name(d),
-            on: !matches!(d.get("on"), Some(Value::Bool(false))),
-            kind,
-            section,
-            index,
-            device: d.clone(),
-        };
+        let card = Card::of(d, &plugins, section, index);
         match section {
             Section::Midi => midi.push(card),
             Section::Instrument => inst.push(card),
             Section::Audio => audio.push(card),
         }
     }
-    let plugins = t
-        .and_then(|t| t.get("plugins"))
-        .and_then(Value::as_arr)
-        .map(|l| {
-            l.iter()
-                .filter_map(|p| {
-                    let slot = p.get("slot")?.as_f64()? as i64;
-                    let name = p.get("name").and_then(Value::as_str).unwrap_or("Plug-in");
-                    Some((slot, name.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let mut cards = midi;
     cards.extend(inst);
     cards.extend(audio);
     Some(Chain {
         lane,
-        name: row.name,
-        color: row.color,
-        group: row.group,
-        frozen: row.frozen,
-        instrument: row.instrument,
+        name,
+        color,
+        group,
+        frozen,
+        instrument,
         cards,
+        ret: lane >= RETURN_LANE,
+        all,
         plugins,
     })
+}
+
+impl Chain {
+    /// Device `id`'s card: one of the chain's, or one inside a rack's chain.
+    fn card(&self, id: &str) -> Option<Card> {
+        if let Some(c) = self.cards.iter().find(|c| c.id == id) {
+            return Some(c.clone());
+        }
+        let d = model::find(&self.all, id)?;
+        let r = model::rack_holding(&self.all, id)?;
+        let ci = model::sub_chains(r)
+            .iter()
+            .position(|c| model::list(c, "devices").iter().any(|x| model::id(x) == id))?;
+        Some(Card::inner(d, &self.plugins, model::id(r), ci))
+    }
 }
 
 /// A card's title being dragged along the chain.
@@ -184,6 +298,10 @@ struct Drag {
     section: Section,
     /// The gap it would land in, among its section's cards.
     gap: Option<usize>,
+    /// Or the rack's chain it would go into.
+    into: Option<(String, usize)>,
+    /// It is inside a chain now.
+    inner: bool,
 }
 
 /// The "+" popover.
@@ -194,6 +312,8 @@ pub struct AddPop {
     pub hi: Option<usize>,
     fresh: bool,
     anchor: Pos2,
+    /// Adding into a rack's chain: the rack, the chain, and what the list says ("Chain 2").
+    pub into: Option<(String, usize, String)>,
 }
 
 /// What an open menu acts on.
@@ -210,7 +330,6 @@ enum MenuFor {
 }
 
 /// The panel's state (the view's: nothing here is saved in the song).
-#[derive(Clone, Debug)]
 pub struct Panel {
     pub shown: bool,
     pub height: f32,
@@ -233,6 +352,8 @@ pub struct Panel {
     /// Something to remember changed (the Workspace keeps it).
     pub prefs_changed: bool,
     start_h: f32,
+    /// The rack and plug-in cards' state.
+    pub cards: DeviceUi,
 }
 
 impl Default for Panel {
@@ -252,6 +373,7 @@ impl Default for Panel {
             cache: None,
             prefs_changed: false,
             start_h: DEFAULT_H,
+            cards: DeviceUi::default(),
         }
     }
 }
@@ -324,6 +446,8 @@ impl Panel {
         self.menu = None;
         self.add = None;
         self.cache = None;
+        self.cards.mapping = None;
+        self.cards.menu = None;
     }
 
     /// Whether the panel is in the middle of something that wants the keys (the "+" popover).
@@ -337,7 +461,7 @@ impl Panel {
                 return Some(c.clone());
             }
         }
-        let c = Rc::new(chain_of(mirror, lane)?);
+        let c = Rc::new(chain_of(mirror, &mut self.cards.owners, lane)?);
         self.cache = Some((mirror.version, lane, c.clone()));
         Some(c)
     }
@@ -394,13 +518,38 @@ pub fn run(id: &str, p: &mut Panel) -> Option<Vec<Action>> {
     }
 }
 
-/// Static ids for a menu's numbered entries (menu items carry `&'static str` ids).
-const IDX: [&str; 64] = [
-    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
-    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
-    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
-    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63",
-];
+/// What the rack and plug-in bodies need beside the panel: their state (the panel's, taken
+/// for the frame), the bridge, and what they asked.
+struct Kit<'a> {
+    state: DeviceUi,
+    bridge: &'a mut dyn Bridge,
+    acts: Vec<Act>,
+}
+
+impl Kit<'_> {
+    /// Runs `f` with a card context on `chain`'s owner; keeps what it asked.
+    fn run<R>(
+        &mut self,
+        chain: &Chain,
+        song: &ripple_song::Song,
+        f: impl FnOnce(&mut Cx<'_>) -> R,
+    ) -> R {
+        let mut cx = Cx {
+            song,
+            lane: chain.lane,
+            devices: &chain.all,
+            plugins: &chain.plugins,
+            instrument: chain.instrument && !chain.group,
+            bridge: &mut *self.bridge,
+            state: &mut self.state,
+            out: Vec::new(),
+        };
+        let r = f(&mut cx);
+        let out = std::mem::take(&mut cx.out);
+        self.acts.extend(out);
+        r
+    }
+}
 
 /// What a frame needs beside the panel.
 struct Ctx<'a> {
@@ -418,13 +567,15 @@ pub fn show(
     p: &mut Panel,
     view: &mut View,
     mirror: &mut Mirror,
+    bridge: &mut dyn Bridge,
     tr: Transport,
     enabled: bool,
-) -> Vec<Action> {
+) -> Vec<Act> {
     let mut out = Vec::new();
+    let mut acts = Vec::new();
     if !p.shown {
         p.rect = Rect::NOTHING;
-        return out;
+        return acts;
     }
     let screen = root.ctx().content_rect().height();
     let h = clamp_height(p.height, screen);
@@ -438,11 +589,15 @@ pub fn show(
         .show(root, |ui| {
             p.rect = ui.max_rect();
             splitter(ui, p, screen);
-            let lane = view.selected;
+            // A return's or the master's head clicked shows its chain; else the track's.
+            let lane = view.arrange.row.unwrap_or(view.selected);
             if p.picked.as_ref().is_some_and(|(l, _)| *l != lane) {
                 p.forget();
             }
-            let Some(chain) = p.chain(mirror, lane) else {
+            let chain = p
+                .chain(mirror, lane)
+                .or_else(|| p.chain(mirror, view.selected));
+            let Some(chain) = chain else {
                 let r = ui.max_rect();
                 ui.painter().text(
                     r.center(),
@@ -461,7 +616,15 @@ pub fn show(
                 recording: tr.recording,
                 enabled: enabled && !chain.frozen,
             };
-            body(ui, p, view, &chain, &cx, &mut out);
+            let mut kit = Kit {
+                state: std::mem::take(&mut p.cards),
+                bridge,
+                acts: Vec::new(),
+            };
+            kit.state.begin();
+            body(ui, p, view, &chain, &cx, &mut out, &mut kit);
+            p.cards = kit.state;
+            acts = kit.acts;
         });
     // A press outside the panel lets the picked device go.
     let pressed_outside = root.ctx().input(|i| {
@@ -470,10 +633,57 @@ pub fn show(
                 .press_origin()
                 .is_some_and(|o| !p.rect.contains(o))
     });
-    if pressed_outside && p.add.is_none() && p.menu.is_none() {
+    if pressed_outside && p.add.is_none() && p.menu.is_none() && p.cards.menu.is_none() {
         p.picked = None;
     }
-    out
+    out.into_iter().map(Act::Do).chain(acts).collect()
+}
+
+/// Draws device `id` of the owner on `lane` as the panel would (its head, its body, the
+/// devices in its chains), outside the panel: sized to what it shows. What it asked, or None
+/// when there is no such device.
+#[allow(clippy::too_many_arguments)]
+pub fn standalone(
+    ui: &mut Ui,
+    p: &mut Panel,
+    view: &mut View,
+    mirror: &mut Mirror,
+    bridge: &mut dyn Bridge,
+    tr: Transport,
+    lane: usize,
+    id: &str,
+) -> Option<Vec<Act>> {
+    let chain = p.chain(mirror, lane)?;
+    let mut c = chain.card(id)?;
+    c.fit = true;
+    let cx = Ctx {
+        lane,
+        song: mirror.song(),
+        version: mirror.version,
+        playhead: tr.position / RATE,
+        recording: tr.recording,
+        enabled: !chain.frozen,
+    };
+    let mut kit = Kit {
+        state: std::mem::take(&mut p.cards),
+        bridge,
+        acts: Vec::new(),
+    };
+    kit.state.begin();
+    let mut out = Vec::new();
+    let size = kit.state.size_of(&c.device);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    card(ui, p, view, &chain, &c, rect, &cx, &mut out, &mut kit);
+    slots(ui, p, view, &chain, &cx, &mut out, &mut kit);
+    let rects = [rect];
+    drag_mark(ui, p, &chain, &rects, &cx, &mut out, &kit);
+    if let Some(pos) = kit.state.open_add.take() {
+        open_add(p, &chain, &kit.state, pos, true);
+    }
+    add_popover(ui.ctx(), p, &chain, &cx, &mut out);
+    menu(ui.ctx(), p, view, &chain, &cx, &mut out);
+    p.cards = kit.state;
+    Some(out.into_iter().map(Act::Do).chain(kit.acts).collect())
 }
 
 /// The panel's top edge: drag it, double-click it, or click it and use the arrows.
@@ -543,7 +753,12 @@ fn body(
     chain: &Chain,
     cx: &Ctx<'_>,
     out: &mut Vec<Action>,
+    kit: &mut Kit<'_>,
 ) {
+    let menus_before = (
+        p.menu.as_ref().map(|m| m.1.pos),
+        kit.state.menu.as_ref().map(|m| (m.0.clone(), m.1.pos)),
+    );
     let r = ui.max_rect();
     let inner = Rect::from_min_max(
         pos2(r.min.x + 8.0, r.min.y + GRIP + 4.0),
@@ -568,6 +783,10 @@ fn body(
         "Frozen: its devices rest until it is unfrozen"
     } else if chain.group {
         "Group: its devices play its tracks' sum"
+    } else if chain.lane == MASTER_LANE {
+        "Master: its devices play the mix"
+    } else if chain.ret {
+        "Return: its devices play what the sends feed it"
     } else if chain.instrument {
         "Instrument track"
     } else {
@@ -588,7 +807,7 @@ fn body(
 
     let area = Rect::from_min_max(pos2(tb.max.x + 8.0, inner.min.y), inner.max);
     let card_h = area.height() - 10.0;
-    // Each card's width (a folded one's narrow).
+    // Each card's width (a folded one's narrow; a rack's or a plug-in's as wide as it showed).
     let widths: Vec<f32> = chain
         .cards
         .iter()
@@ -596,14 +815,40 @@ fn body(
             if p.folded.contains(&c.id) {
                 return FOLDED_W;
             }
+            if handles(&c.kind) {
+                return kit
+                    .state
+                    .sizes
+                    .get(&c.id)
+                    .map_or(300.0, |s| s.x)
+                    .clamp(130.0, 1600.0);
+            }
             let n = cells(c);
             let (_, cols) = grid(n, card_h - HEAD - 4.0);
             (cols.min(MAX_COLS) as f32 * CELL.x + 12.0).max(130.0)
         })
         .collect();
+    // The Plug-ins card (a track's or a return's VST3 slots) before the audio effects.
+    let plugins_at = (chain.lane != MASTER_LANE).then(|| {
+        chain
+            .cards
+            .iter()
+            .position(|c| c.section == Section::Audio)
+            .unwrap_or(chain.cards.len())
+    });
+    let plugins_w = kit
+        .state
+        .sizes
+        .get(PLUGINS)
+        .map_or(220.0, |s| s.x)
+        .clamp(130.0, 900.0);
     let gap = 8.0;
-    let total: f32 = widths.iter().sum::<f32>() + gap * widths.len() as f32 + 40.0;
+    let total: f32 = widths.iter().sum::<f32>()
+        + gap * widths.len() as f32
+        + plugins_at.map_or(0.0, |_| plugins_w + gap)
+        + 40.0;
     let mut child = ui.new_child(UiBuilder::new().max_rect(area));
+    let mut taken = Vec::new();
     egui::ScrollArea::horizontal()
         .id_salt("devices-scroll")
         .auto_shrink([false, false])
@@ -611,9 +856,24 @@ fn body(
             let (rect, _) = ui.allocate_exact_size(vec2(total, card_h), Sense::hover());
             let mut x = rect.min.x;
             let mut rects = Vec::with_capacity(widths.len());
-            for w in &widths {
+            let mut plugins_r = None;
+            for (i, w) in widths.iter().enumerate() {
+                if plugins_at == Some(i) {
+                    plugins_r = Some(Rect::from_min_size(
+                        pos2(x, rect.min.y),
+                        vec2(plugins_w, card_h),
+                    ));
+                    x += plugins_w + gap;
+                }
                 rects.push(Rect::from_min_size(pos2(x, rect.min.y), vec2(*w, card_h)));
                 x += w + gap;
+            }
+            if plugins_at == Some(widths.len()) {
+                plugins_r = Some(Rect::from_min_size(
+                    pos2(x, rect.min.y),
+                    vec2(plugins_w, card_h),
+                ));
+                x += plugins_w + gap;
             }
             // The "+" after the audio effects.
             let plus = Rect::from_min_size(pos2(x, rect.min.y), vec2(28.0, 28.0));
@@ -622,35 +882,159 @@ fn body(
                     // Off screen: nothing drawn, but its id kept (nothing to keep).
                     continue;
                 }
-                card(ui, p, view, chain, c, rects[i], cx, out);
+                card(ui, p, view, chain, c, rects[i], cx, out, kit);
             }
-            drag_mark(ui, p, chain, &rects, cx, out);
-            add_button(ui, p, chain, plus, cx);
+            if let Some(r) = plugins_r.filter(|r| ui.is_rect_visible(*r)) {
+                plugins_in(ui, r, chain, cx, kit);
+            }
+            slots(ui, p, view, chain, cx, out, kit);
+            drag_mark(ui, p, chain, &rects, cx, out, kit);
+            add_button(ui, p, chain, plus, cx, &kit.state);
+            taken = rects;
+            taken.extend(plugins_r);
+            taken.push(plus);
         });
+    if let Some(pos) = kit.state.open_add.take() {
+        if cx.enabled {
+            open_add(p, chain, &kit.state, pos, true);
+        }
+    }
     add_popover(ui.ctx(), p, chain, cx, out);
     menu(ui.ctx(), p, view, chain, cx, out);
+    // One menu at a time: the one opened this frame stays.
+    let menus_after = (
+        p.menu.as_ref().map(|m| m.1.pos),
+        kit.state.menu.as_ref().map(|m| (m.0.clone(), m.1.pos)),
+    );
+    if menus_after.0.is_some() && menus_after.0 != menus_before.0 {
+        kit.state.menu = None;
+    } else if menus_after.1.is_some() && menus_after.1 != menus_before.1 {
+        p.menu = None;
+        p.add = None;
+    }
+    // A press on the panel's empty space lets the picked device go.
+    let empty_press = ui.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .press_origin()
+                .is_some_and(|o| area.contains(o) && !taken.iter().any(|r| r.contains(o)))
+    });
+    if empty_press && p.add.is_none() && p.menu.is_none() && kit.state.menu.is_none() {
+        p.picked = None;
+    }
+}
+
+/// The Plug-ins card at `r`: its frame and slots ([`plugin::plugins_card`]), scrolled when
+/// taller than the panel.
+fn plugins_in(ui: &mut Ui, r: Rect, chain: &Chain, cx: &Ctx<'_>, kit: &mut Kit<'_>) {
+    let mut child = ui.new_child(UiBuilder::new().max_rect(r));
+    child.set_clip_rect(r.intersect(ui.clip_rect()));
+    if !cx.enabled {
+        child.disable();
+    }
+    let out = egui::ScrollArea::both()
+        .id_salt(("device-plugins", chain.lane))
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            kit.run(chain, cx.song, |k| plugin::plugins_card(ui, k));
+        });
+    keep_size(ui, kit, PLUGINS, out.content_size);
+}
+
+/// Remembers the size a card's content took (its card is laid out to it next frame).
+fn keep_size(ui: &Ui, kit: &mut Kit<'_>, key: &str, size: egui::Vec2) {
+    let old = kit.state.sizes.insert(key.to_string(), size);
+    if old.is_none_or(|o| (o - size).length() > 0.5) {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The devices inside racks' chains, each the panel's own card where its chain laid it out
+/// (a rack among them lays out its own chains' devices in turn).
+fn slots(
+    ui: &mut Ui,
+    p: &mut Panel,
+    view: &mut View,
+    chain: &Chain,
+    cx: &Ctx<'_>,
+    out: &mut Vec<Action>,
+    kit: &mut Kit<'_>,
+) {
+    let mut i = 0;
+    while i < kit.state.slots.len() {
+        let s = kit.state.slots[i].clone();
+        i += 1;
+        if !s.clip.intersects(s.rect) && p.drag.is_none() {
+            continue;
+        }
+        let c = Card::inner(&s.device, &chain.plugins, &s.rack, s.chain);
+        let mut su = ui.new_child(UiBuilder::new().max_rect(s.rect));
+        su.set_clip_rect(s.clip);
+        card(&mut su, p, view, chain, &c, s.rect, cx, out, kit);
+    }
+}
+
+/// Opens the "+" list at `pos`; into the chain [`DeviceUi::add_into`] names when `chain_pick`
+/// (a chain's own "+") or while its rack is the device picked.
+fn open_add(p: &mut Panel, chain: &Chain, state: &DeviceUi, pos: Pos2, chain_pick: bool) {
+    let into = state
+        .add_into
+        .as_ref()
+        .filter(|(l, r, _)| {
+            *l == chain.lane
+                && (chain_pick
+                    || p.picked
+                        .as_ref()
+                        .is_some_and(|(pl, id)| *pl == chain.lane && id == r))
+        })
+        .and_then(|(_, r, ch)| {
+            let rack = model::find(&chain.all, r)?;
+            let sub = model::sub_chains(rack);
+            let c = sub.get(*ch)?;
+            let name = match model::text(c, "name") {
+                "" if model::kind(rack) == "drumRack"
+                    && *ch < model::list(rack, "chains").len() =>
+                {
+                    format!(
+                        "Pad {}",
+                        model::note_name(model::num(c, "note", 36.0) as u8)
+                    )
+                }
+                "" => format!("Chain {}", ch + 1),
+                x => x.to_string(),
+            };
+            Some((
+                r.clone(),
+                *ch,
+                format!("{} › {name}", automation::device_name(rack)),
+            ))
+        });
+    p.menu = None;
+    p.add = Some(AddPop {
+        fresh: true,
+        anchor: pos,
+        into,
+        ..AddPop::default()
+    });
 }
 
 /// How many cells a card's body has.
 fn cells(c: &Card) -> usize {
-    if spec::is_rack(&c.kind) {
-        return macro_count(&c.device);
-    }
-    if c.kind == "plugin" {
-        return 2;
-    }
     spec::spec(&c.kind).controls.len().max(1)
 }
 
-/// A rack's macros shown (lite.js macroCountOf: 8 unless set).
-fn macro_count(d: &Value) -> usize {
-    let n = d
-        .get("macroCount")
-        .and_then(Value::as_f64)
-        .unwrap_or(8.0)
-        .round();
-    let have = d.get("macros").and_then(Value::as_arr).map_or(0, Vec::len);
-    (n.clamp(1.0, 32.0) as usize).min(have)
+/// The size of device `d`'s card inside a rack's chain: [`INNER_H`] tall, its controls in two
+/// rows (pages past [`MAX_COLS`] columns).
+pub fn inner_size(d: &Value) -> egui::Vec2 {
+    let n = spec::spec(ripple_song::devices::kind_of(d))
+        .controls
+        .len()
+        .max(1);
+    let (_, cols) = grid(n, INNER_H - HEAD - 4.0);
+    vec2(
+        (cols.min(MAX_COLS) as f32 * CELL.x + 12.0).max(130.0),
+        INNER_H,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,6 +1047,7 @@ fn card(
     rect: Rect,
     cx: &Ctx<'_>,
     out: &mut Vec<Action>,
+    kit: &mut Kit<'_>,
 ) {
     let picked = p.picked.as_ref().is_some_and(|(_, id)| *id == c.id);
     let folded = p.folded.contains(&c.id);
@@ -671,8 +1056,9 @@ fn card(
     let title = c.title.clone();
     frame.widget_info(|| WidgetInfo::labeled(Role::Group, true, format!("{title} device")));
     // A press anywhere on the card picks it (Ctrl+D, Delete act on it).
+    let seen = rect.intersect(ui.clip_rect());
     let pressed = ui.input(|i| {
-        i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|o| rect.contains(o))
+        i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|o| seen.contains(o))
     });
     if cx.enabled && (pressed || frame.clicked() || frame.secondary_clicked()) {
         p.picked = Some((cx.lane, c.id.clone()));
@@ -694,7 +1080,7 @@ fn card(
     let enabled = cx.enabled;
     let lane = cx.lane;
     let sp = spec::spec(&c.kind);
-    let top_inst = c.section == Section::Instrument;
+    let top_inst = c.section == Section::Instrument && c.inner.is_none();
     // ---- The head ----
     let on_r = Rect::from_min_size(rect.min + vec2(7.0, 6.0), vec2(12.0, 12.0));
     let on_name = format!("{} on", c.title);
@@ -854,31 +1240,8 @@ fn card(
     if !c.on {
         ui.multiply_opacity(0.55);
     }
-    if spec::is_rack(&c.kind) {
-        rack_body(ui, p, view, c, body, cx, out);
-        return;
-    }
-    if c.kind == "plugin" {
-        let slot = c.device.get("slot").and_then(Value::as_f64).unwrap_or(-1.0) as i64;
-        let name = chain
-            .plugins
-            .iter()
-            .find(|(s, _)| *s == slot)
-            .map_or("Empty slot".to_string(), |x| x.1.clone());
-        ui.painter().text(
-            body.min + vec2(2.0, 10.0),
-            Align2::LEFT_CENTER,
-            &name,
-            t::body(),
-            t::TEXT,
-        );
-        ui.painter().text(
-            body.min + vec2(2.0, 28.0),
-            Align2::LEFT_CENTER,
-            "Its controls: in its own window",
-            t::small(),
-            t::MUTED,
-        );
+    if handles(&c.kind) {
+        kind_body(ui, c, body, chain, cx, kit);
         return;
     }
     if sp.controls.is_empty() {
@@ -901,14 +1264,41 @@ fn card(
         if !ui.is_rect_visible(cell) {
             continue;
         }
-        control(ui, p, view, c, &sp, i, cell, cx, out);
+        control(ui, p, view, chain, c, &sp, i, cell, cx, out, kit);
     }
+}
+
+/// A rack's or a plug-in entry's body ([`cards::body`]): scrolled in the panel, sized to what
+/// it shows elsewhere; the size it took is kept for the next frame's layout.
+fn kind_body(ui: &mut Ui, c: &Card, body: Rect, chain: &Chain, cx: &Ctx<'_>, kit: &mut Kit<'_>) {
+    // Sized to what it shows: laid out in room enough, clipped to the card.
+    let room = if c.fit {
+        Rect::from_min_size(body.min, vec2(4000.0, 4000.0))
+    } else {
+        body
+    };
+    let mut child = ui.new_child(UiBuilder::new().max_rect(room));
+    child.set_clip_rect(body.intersect(ui.clip_rect()));
+    let size = if c.fit {
+        kit.run(chain, cx.song, |k| card_body(&mut child, k, &c.device));
+        child.min_rect().size()
+    } else {
+        egui::ScrollArea::both()
+            .id_salt(("device-body", &c.id))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                kit.run(chain, cx.song, |k| card_body(ui, k, &c.device));
+            })
+            .content_size
+    };
+    let whole = vec2((size.x + 12.0).max(130.0), (size.y + HEAD + 8.0).max(60.0));
+    keep_size(ui, kit, &c.id, whole);
 }
 
 /// A title pressed and dragged along the chain moves the device (its section's cards only:
 /// MIDI effects among MIDI effects, audio among audio); right-click opens the card's menu.
 fn title_drag(ui: &mut Ui, p: &mut Panel, c: &Card, r: Rect, cx: &Ctx<'_>, _out: &mut [Action]) {
-    let movable = c.section != Section::Instrument;
+    let movable = c.section != Section::Instrument || c.inner.is_some();
     let sense = if movable {
         Sense::click_and_drag()
     } else {
@@ -918,7 +1308,7 @@ fn title_drag(ui: &mut Ui, p: &mut Panel, c: &Card, r: Rect, cx: &Ctx<'_>, _out:
     let title = c.title.clone();
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Move {title}")));
     let resp = resp.on_hover_text(if movable {
-        "Drag to move this device along the chain; right-click for more"
+        "Drag to move this device along the chain, into a rack's chain or out of it; right-click for more"
     } else {
         "The track's instrument; right-click for more"
     });
@@ -930,13 +1320,15 @@ fn title_drag(ui: &mut Ui, p: &mut Panel, c: &Card, r: Rect, cx: &Ctx<'_>, _out:
             id: c.id.clone(),
             section: c.section,
             gap: None,
+            into: None,
+            inner: c.inner.is_some(),
         });
     }
     if resp.secondary_clicked() {
         let pos = resp.interact_pointer_pos().unwrap_or(r.left_bottom());
         let mut items = vec![Item::new("duplicate", "Duplicate")];
         items.push(Item::new("fold", "Fold"));
-        if c.section != Section::Instrument {
+        if !(c.section == Section::Instrument && c.inner.is_none()) {
             items.push(Item::Sep);
             items.push(Item::new("delete", "Delete"));
         }
@@ -950,7 +1342,8 @@ fn title_drag(ui: &mut Ui, p: &mut Panel, c: &Card, r: Rect, cx: &Ctx<'_>, _out:
     }
 }
 
-/// While a title is dragged: the mark where it would land; let go, `placeDevice`.
+/// While a title is dragged: the mark where it would land (a gap among its section's cards,
+/// or a rack's chain); let go, `placeDevice` (with `into` for a chain).
 fn drag_mark(
     ui: &mut Ui,
     p: &mut Panel,
@@ -958,16 +1351,38 @@ fn drag_mark(
     rects: &[Rect],
     cx: &Ctx<'_>,
     out: &mut Vec<Action>,
+    kit: &Kit<'_>,
 ) {
     let Some(d) = p.drag.clone() else { return };
     let (pos, down) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
+    // A chain under the pointer (the innermost), not the dragged rack's own.
+    let dragged = model::find(&chain.all, &d.id);
+    let zone = pos.and_then(|pos| {
+        kit.state
+            .drops
+            .iter()
+            .filter(|z| z.rect.contains(pos) && z.rack != d.id)
+            .filter(|z| {
+                dragged.is_none_or(|x| model::find(std::slice::from_ref(x), &z.rack).is_none())
+            })
+            .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+            .cloned()
+    });
+    if let Some(z) = &zone {
+        ui.painter().rect_stroke(
+            z.rect.expand(2.0),
+            CornerRadius::same(t::RADIUS_CHIP),
+            Stroke::new(2.0, t::ACCENT),
+            StrokeKind::Outside,
+        );
+    }
     let section: Vec<(usize, &Card)> = chain
         .cards
         .iter()
         .enumerate()
         .filter(|(_, c)| c.section == d.section)
         .collect();
-    let gap = pos.and_then(|pos| {
+    let gap = pos.filter(|_| zone.is_none()).and_then(|pos| {
         let mut best = None;
         let mut best_d = f32::INFINITY;
         for (g, (i, _)) in section.iter().enumerate() {
@@ -990,23 +1405,54 @@ fn drag_mark(
         ui.painter().vline(x, y, Stroke::new(2.0, t::ACCENT));
     }
     if down {
-        p.drag = Some(Drag { gap, ..d });
+        let into = zone.map(|z| (z.rack, z.chain));
+        p.drag = Some(Drag { gap, into, ..d });
         return;
     }
     p.drag = None;
-    let cards: Vec<&Card> = section.iter().map(|(_, c)| *c).collect();
-    let Some(from) = cards.iter().find(|c| c.id == d.id).map(|c| c.index) else {
-        return;
-    };
-    let Some(g) = gap.or(d.gap) else { return };
-    if let Some(index) = drop_index(&cards, from, g) {
-        out.push(Action::Apply(obj(&[
+    let place = |extra: (&str, Value), label: &str| {
+        Action::Apply(obj(&[
             ("cmd", "placeDevice".into()),
             ("lane", Value::Num(cx.lane as f64)),
             ("id", d.id.as_str().into()),
-            ("index", Value::Num(index as f64)),
-            ("label", "Move device".into()),
-        ])));
+            extra,
+            ("label", label.into()),
+        ]))
+    };
+    if let Some((rack, ci)) = zone.map(|z| (z.rack, z.chain)).or(d.into.clone()) {
+        let into = obj(&[
+            ("rack", rack.as_str().into()),
+            ("chain", Value::Num(ci as f64)),
+        ]);
+        out.push(place(("into", into), "Move device into chain"));
+        return;
+    }
+    let cards: Vec<&Card> = section.iter().map(|(_, c)| *c).collect();
+    let from = if d.inner {
+        usize::MAX
+    } else {
+        let Some(from) = cards.iter().find(|c| c.id == d.id).map(|c| c.index) else {
+            return;
+        };
+        from
+    };
+    let Some(g) = gap.or(d.gap) else { return };
+    let index = if d.inner {
+        // Out of a chain: in the gap, nothing moved before it.
+        match cards.get(g) {
+            Some(c) => Some(c.index),
+            None => cards.last().map(|c| c.index + 1).or(Some(chain.all.len())),
+        }
+    } else {
+        drop_index(&cards, from, g)
+    };
+    if let Some(index) = index {
+        let label = if d.inner {
+            "Move device out of chain"
+        } else {
+            "Move device"
+        };
+        out.push(place(("index", Value::Num(index as f64)), label));
     }
 }
 
@@ -1021,12 +1467,14 @@ fn control(
     ui: &mut Ui,
     p: &mut Panel,
     view: &mut View,
+    chain: &Chain,
     c: &Card,
     sp: &Spec,
     i: usize,
     cell: Rect,
     cx: &Ctx<'_>,
     out: &mut Vec<Action>,
+    kit: &mut Kit<'_>,
 ) {
     let ctl = &sp.controls[i];
     let name = format!("{}: {}", c.title, ctl.name);
@@ -1104,12 +1552,25 @@ fn control(
                 automated: !points.is_empty(),
                 overridden,
                 enabled: cx.enabled,
+                mapped: c.inner.is_some()
+                    && model::rack_holding(&chain.all, &c.id)
+                        .is_some_and(|r| model::mapped_by(r, &c.id, &ctl.key).is_some()),
             };
             let (resp, turn) = if *curve == Curve::Int && ctl.max - ctl.min <= 64.0 {
                 widgets::slider(ui, cell, id, &cellv)
             } else {
                 widgets::param_knob(ui, cell, id, &cellv)
             };
+            // Inside a rack: right-click maps it to a macro; a click while a macro maps does.
+            if c.inner.is_some()
+                && cx.enabled
+                && kit.run(chain, cx.song, |k| {
+                    macros::knob_hooks(k, &resp, &c.id, &ctl.key)
+                })
+            {
+                p.menu = None;
+                return;
+            }
             if resp.secondary_clicked() && cx.enabled {
                 if key.is_some() {
                     let pos = resp
@@ -1251,121 +1712,6 @@ fn turned(
     out.push(Action::EndLive(target));
 }
 
-/// A rack's card: its macros as knobs (`setMacro`), and how many chains it has.
-fn rack_body(
-    ui: &mut Ui,
-    p: &mut Panel,
-    view: &mut View,
-    c: &Card,
-    body: Rect,
-    cx: &Ctx<'_>,
-    out: &mut Vec<Action>,
-) {
-    let n = macro_count(&c.device);
-    let macros = c
-        .device
-        .get("macros")
-        .and_then(Value::as_arr)
-        .cloned()
-        .unwrap_or_default();
-    let (rows, _) = grid(n.max(1), body.height());
-    let lane = cx.lane;
-    for (i, m) in macros.iter().take(n).enumerate() {
-        let (col, row) = (i / rows, i % rows);
-        let cell = Rect::from_min_size(
-            body.min + vec2(col as f32 * CELL.x, row as f32 * CELL.y),
-            CELL,
-        );
-        let label = m
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Macro")
-            .to_string();
-        let set = m.get("value").and_then(Value::as_f64).unwrap_or(0.0);
-        let field = format!("macro{i}");
-        let key = env::dev_key(&c.id, &field);
-        let points = view.arrange.auto.points(cx.song, cx.version, lane, &key);
-        let overridden = view.arrange.auto.overridden(lane, &key);
-        let shown = match &p.held {
-            Some((l, d, f, v)) if *l == lane && *d == c.id && *f == field => *v,
-            _ if !points.is_empty() && !overridden => {
-                env::value_at(&points, cx.playhead).unwrap_or(set)
-            }
-            _ => set,
-        };
-        let name = format!("{}: {label}", c.title);
-        let text = format!("{}", (shown * 127.0).round());
-        let (resp, turn) = widgets::param_knob(
-            ui,
-            cell,
-            Id::unique(("device-macro", &c.id, i)),
-            &Cell {
-                name: &name,
-                label: &label,
-                norm: shown,
-                reset: 0.0,
-                text: &text,
-                step: 0.01,
-                automated: !points.is_empty(),
-                overridden,
-                enabled: cx.enabled,
-            },
-        );
-        if resp.secondary_clicked() && cx.enabled {
-            let pos = resp
-                .interact_pointer_pos()
-                .unwrap_or(resp.rect.left_bottom());
-            open_menu(
-                p,
-                MenuFor::Knob {
-                    id: c.id.clone(),
-                    field: field.clone(),
-                },
-                "Knob menu",
-                vec![Item::new("show-automation", "Show automation")],
-                pos,
-            );
-        }
-        match turn {
-            Turn::None => {}
-            Turn::Moved(v) => {
-                if !points.is_empty() && !overridden {
-                    view.arrange.auto.overrides.insert((lane, key.clone()));
-                    out.push(Action::Override(lane, Some(key.clone()), true));
-                }
-                p.held = Some((lane, c.id.clone(), field, v));
-            }
-            Turn::Done(v) => {
-                p.held = None;
-                let mut ch = Obj::new();
-                ch.insert("value", Value::Num((v * 1e6).round() / 1e6));
-                out.push(Action::Apply(obj(&[
-                    ("cmd", "setMacro".into()),
-                    ("lane", Value::Num(lane as f64)),
-                    ("rack", c.id.as_str().into()),
-                    ("macro", Value::Num(i as f64)),
-                    ("changes", Value::Obj(ch)),
-                    ("label", label.as_str().into()),
-                ])));
-            }
-        }
-    }
-    let chains = c
-        .device
-        .get("chains")
-        .and_then(Value::as_arr)
-        .map_or(0, Vec::len);
-    if chains > 0 {
-        ui.painter().text(
-            pos2(body.max.x - 2.0, body.max.y - 2.0),
-            Align2::RIGHT_BOTTOM,
-            format!("{chains} chain{}", if chains == 1 { "" } else { "s" }),
-            t::small(),
-            t::QUIET,
-        );
-    }
-}
-
 fn open_menu(p: &mut Panel, what: MenuFor, name: &'static str, items: Vec<Item>, pos: Pos2) {
     p.add = None;
     p.menu = Some((
@@ -1402,7 +1748,7 @@ fn menu(
     let what = what.clone();
     p.menu = None;
     let lane = cx.lane;
-    let card = |id: &str| chain.cards.iter().find(|c| c.id == id);
+    let card = |id: &str| chain.card(id);
     match what {
         MenuFor::Knob { id, field } => {
             // Show automation: the track's lane shows this parameter, in automation mode.
@@ -1471,11 +1817,21 @@ fn menu(
 }
 
 /// The "+" at the chain's end (not on a frozen track).
-fn add_button(ui: &mut Ui, p: &mut Panel, chain: &Chain, r: Rect, cx: &Ctx<'_>) {
+fn add_button(ui: &mut Ui, p: &mut Panel, chain: &Chain, r: Rect, cx: &Ctx<'_>, state: &DeviceUi) {
     let open = p.add.is_some();
-    let what = if chain.group { "group" } else { "track" };
+    let what = if chain.group {
+        "group"
+    } else if chain.lane == MASTER_LANE {
+        "master"
+    } else if chain.ret {
+        "return"
+    } else {
+        "track"
+    };
     let resp = widgets::head_button(ui, r, Id::unique("device-add"), "Add a device", "+", open)
-        .on_hover_text(format!("Add a device to this {what}"));
+        .on_hover_text(format!(
+            "Add a device to this {what} (to a rack's chain when one of its chains is picked)"
+        ));
     ui.painter().rect_stroke(
         r,
         CornerRadius::same(t::RADIUS_CHIP),
@@ -1486,12 +1842,7 @@ fn add_button(ui: &mut Ui, p: &mut Panel, chain: &Chain, r: Rect, cx: &Ctx<'_>) 
         if open {
             p.add = None;
         } else {
-            p.menu = None;
-            p.add = Some(AddPop {
-                fresh: true,
-                anchor: r.left_top(),
-                ..AddPop::default()
-            });
+            open_add(p, chain, state, r.left_top(), false);
         }
     }
 }
@@ -1505,7 +1856,17 @@ fn add_popover(
     out: &mut Vec<Action>,
 ) {
     let Some(pop) = p.add.as_mut() else { return };
-    let entries = add::entries(chain.instrument && !chain.group);
+    let entries = match &pop.into {
+        // A MIDI Effect Rack's chain takes MIDI effects; any other chain audio effects and racks.
+        Some((rack, _, _)) => {
+            let midi = model::find(&chain.all, rack).is_some_and(|r| model::kind(r) == "midiRack");
+            add::entries(midi)
+                .into_iter()
+                .filter(|e| (e.category == add::MIDI) == midi)
+                .collect()
+        }
+        None => add::entries(chain.instrument && !chain.group),
+    };
     let cats = add::categories(&entries);
     let recents: Vec<String> = p
         .recents
@@ -1557,6 +1918,13 @@ fn add_popover(
                 .show(ui, |ui| {
                     ui.set_width(size.x - 16.0);
                     ui.set_height(size.y - 16.0);
+                    if let Some((_, _, label)) = &pop.into {
+                        ui.label(
+                            egui::RichText::new(format!("Adding to {label}"))
+                                .font(t::small())
+                                .color(t::MUTED),
+                        );
+                    }
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut pop.query)
                             .hint_text("Type to find a device")
@@ -1654,13 +2022,23 @@ fn add_popover(
             .map_or(kind.clone(), |e| e.name.clone());
         p.recents = add::push_recent(&p.recents, &kind);
         p.prefs_changed = true;
-        p.add = None;
-        out.push(Action::Apply(obj(&[
+        let into = p.add.take().and_then(|a| a.into);
+        let mut fields = vec![
             ("cmd", "insertDevice".into()),
             ("lane", Value::Num(cx.lane as f64)),
             ("kind", kind.as_str().into()),
             ("label", format!("Add {name}").into()),
-        ])));
+        ];
+        if let Some((rack, ci, _)) = into {
+            fields.push((
+                "into",
+                obj(&[
+                    ("rack", rack.as_str().into()),
+                    ("chain", Value::Num(ci as f64)),
+                ]),
+            ));
+        }
+        out.push(Action::Apply(obj(&fields)));
         return;
     }
     if pressed_elsewhere && !fresh {
@@ -1715,6 +2093,8 @@ mod tests {
             section: Section::Audio,
             index,
             device: Value::Null,
+            inner: None,
+            fit: false,
         }
     }
 

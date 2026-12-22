@@ -7,11 +7,13 @@ use crate::media::Audio;
 use crate::msg::EngineMsg;
 use crate::sync::{Sink, SongChange, SongSync, RETURNS};
 use crate::{
-    live_message, AudioRequest, AudioSetup, EngineBridge, LiveTarget, Meters, PluginWindow,
-    RenderRequest, Rendered, SampleId, Song, Take, TrackInput, Transport, WindowParent,
+    live_message, AudioRequest, AudioSetup, EngineBridge, LiveTarget, Meters, PluginClass,
+    PluginParam, PluginStatus, PluginWindow, RenderRequest, Rendered, SampleId, Song, Take,
+    TrackInput, Transport, WindowParent,
 };
 use ripple_engine::{Config, Engine};
 use ripple_native::{audio, Backend, Msg};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -35,12 +37,27 @@ struct Handler<'a> {
     /// A manual engine takes its commands now and then, so a big sync never fills the queue.
     engine: Option<&'a mut Engine>,
     sent: usize,
+    /// Why plug-ins didn't load, by (lane, slot): the answers to their `plugin` messages.
+    plugin_errors: &'a mut HashMap<(usize, i32), String>,
 }
 
 impl Sink for Handler<'_> {
     fn send(&mut self, m: EngineMsg) {
         if let Some(msg) = m.to_native() {
-            let _ = self.backend.handle(msg);
+            let answer = self.backend.handle(msg);
+            if let Some(a) = answer.filter(|a| a["type"] == "plugin") {
+                if let (Some(t), Some(sl)) = (a["track"].as_u64(), a["slot"].as_i64()) {
+                    let key = (t as usize, sl as i32);
+                    match a["error"].as_str() {
+                        Some(e) => {
+                            self.plugin_errors.insert(key, e.to_string());
+                        }
+                        None => {
+                            self.plugin_errors.remove(&key);
+                        }
+                    }
+                }
+            }
         }
         self.sent += 1;
         if self.sent.is_multiple_of(4096) {
@@ -87,8 +104,11 @@ impl Sink for Recorder<'_> {
 
 /// The bridge to the desktop's native engine.
 pub struct NativeBridge {
-    backend: Backend,
+    // The engine goes first, then the backend: plug-ins' audio halves before their control
+    // halves and modules (dropped the other way round, a loaded plug-in's processor outlived
+    // its module).
     output: Output,
+    backend: Backend,
     sync: SongSync,
     status: Arc<ripple_engine::Status>,
     tracks: usize,
@@ -96,6 +116,8 @@ pub struct NativeBridge {
     recording: bool,
     /// Recording was switched on since the takes were last ended and handed out.
     unfinished: bool,
+    /// Why plug-ins didn't load, by (lane, slot).
+    plugin_errors: HashMap<(usize, i32), String>,
 }
 
 impl NativeBridge {
@@ -109,6 +131,7 @@ impl NativeBridge {
             tracks,
             recording: false,
             unfinished: false,
+            plugin_errors: HashMap::new(),
         }
     }
 
@@ -220,6 +243,7 @@ impl NativeBridge {
             backend: &mut self.backend,
             engine,
             sent: 0,
+            plugin_errors: &mut self.plugin_errors,
         };
         f(&mut self.sync, &mut h)
     }
@@ -496,6 +520,72 @@ impl EngineBridge for NativeBridge {
             size,
             handle: Some(Box::new(editor)),
         })
+    }
+
+    fn plugin_list(&mut self) -> Vec<PluginClass> {
+        let Some(answer) = self.backend.handle(Msg::Plugins) else {
+            return Vec::new();
+        };
+        let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+        answer["list"]
+            .as_array()
+            .map(|l| {
+                l.iter()
+                    .map(|p| PluginClass {
+                        path: s(&p["path"]),
+                        cid: s(&p["cid"]),
+                        name: s(&p["name"]),
+                        vendor: s(&p["vendor"]),
+                        categories: s(&p["categories"]),
+                        instrument: p["instrument"].as_bool().unwrap_or(false),
+                        error: p["error"].as_str().map(String::from),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn plugin_status(&self, lane: usize, slot: i32) -> Option<PluginStatus> {
+        if let Some(e) = self.plugin_errors.get(&(lane, slot)) {
+            return Some(PluginStatus {
+                error: Some(e.clone()),
+                ..PluginStatus::default()
+            });
+        }
+        let p = self
+            .backend
+            .plugin_states()
+            .into_iter()
+            .find(|p| (p.track, p.slot) == (lane, slot))?;
+        Some(PluginStatus {
+            name: p.name,
+            sandboxed: p.sandboxed,
+            crashed: p.crashed,
+            late: p.late,
+            latency: p.latency,
+            editor: p.editor,
+            error: None,
+        })
+    }
+
+    fn plugin_params(&mut self, lane: usize, slot: i32) -> Vec<PluginParam> {
+        self.backend
+            .plugin_params(lane, slot)
+            .into_iter()
+            .map(|(q, text)| PluginParam {
+                id: q.id,
+                name: q.name,
+                units: q.units,
+                steps: q.steps,
+                default: q.default,
+                value: q.value,
+                text,
+            })
+            .collect()
+    }
+
+    fn plugin_state(&mut self, lane: usize, slot: i32) -> Option<Vec<u8>> {
+        self.backend.plugin_state(lane, slot)
     }
 
     fn render(&mut self, song: &Song, request: &RenderRequest) -> Result<Rendered, String> {

@@ -2627,7 +2627,8 @@ impl SongSync {
         field: &str,
         value: f64,
     ) -> Option<EngineMsg> {
-        // A dotted field (an instrument's `amp.attack`, `osc.0.detune`) is set where it is.
+        // A dotted field is set where it is: an instrument's `amp.attack`, `osc.0.detune`; a
+        // rack's `macros.2.value`, `chains.0.volume`, `chains.3.sends.1`, `returns.0.pan`.
         fn set_path(o: &mut ripple_song::json::Obj, field: &str, value: f64) -> bool {
             let Some((head, rest)) = field.split_once('.') else {
                 o.insert(field, Value::Num(value));
@@ -2668,14 +2669,16 @@ impl SongSync {
                 if o.get("id").and_then(Value::as_str) == Some(id) {
                     return set_path(o, field, value);
                 }
-                if let Some(chains) = o.get_mut("chains").and_then(Value::as_arr_mut) {
-                    for c in chains.iter_mut() {
-                        let inner = c
-                            .as_obj_mut()
-                            .and_then(|c| c.get_mut("devices"))
-                            .and_then(Value::as_arr_mut);
-                        if inner.is_some_and(|l| set(l, id, field, value)) {
-                            return true;
+                for sub in ["chains", "returns"] {
+                    if let Some(chains) = o.get_mut(sub).and_then(Value::as_arr_mut) {
+                        for c in chains.iter_mut() {
+                            let inner = c
+                                .as_obj_mut()
+                                .and_then(|c| c.get_mut("devices"))
+                                .and_then(Value::as_arr_mut);
+                            if inner.is_some_and(|l| set(l, id, field, value)) {
+                                return true;
+                            }
                         }
                     }
                 }

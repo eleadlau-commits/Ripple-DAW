@@ -93,6 +93,14 @@ impl Control {
         }
     }
 
+    /// The delay it adds, frames (the engine compensates it).
+    pub fn latency(&self) -> u32 {
+        match self {
+            Control::Local(p) => p.latency(),
+            Control::Sandboxed(p) => p.latency(),
+        }
+    }
+
     pub fn state(&self) -> Vec<u8> {
         match self {
             Control::Local(p) => p.state(),

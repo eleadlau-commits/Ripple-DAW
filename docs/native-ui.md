@@ -167,10 +167,22 @@ MIDI effects, its instrument, then its audio effects, each device a card.
 - `devices/mod.rs` the panel: the cards (on/off, the title dragged along the chain:
   `placeDevice`; right-click: Duplicate, Fold, Delete; Presets ▾; a page chip when a device has
   more controls than eight columns hold; fold ‹ ›, the view's; × `deleteDevice`, not the
-  track's own instrument), a rack's macros (`setMacro`) and a plug-in's name, the "+"
-  (`insertDevice`).
-- `src/widgets.rs` the reusable widget set (knob cell, slider, switch, menu chip, head
-  buttons), tokens only. `src/knob.rs` knobs take the arrows once clicked (a hundredth of their
+  track's own instrument), the "+" (`insertDevice`). A rack's or a plug-in entry's card body
+  is `devices::card_body` (below); a device inside a rack's chain is the panel's own card too,
+  laid out by its chain (`devices::Slot`) and drawn by the panel, so it has a head, pages,
+  presets, a drag handle and knobs at any depth. The Plug-ins card sits before the audio
+  effects (not on the master).
+- A card's title dragged onto a rack's chain moves it there (`placeDevice` with `into`; the
+  chain under the pointer, the innermost, is outlined); one inside a chain dragged to the
+  chain's gaps moves it out. A chain clicked (its name, or Key zones' chain button) is where
+  "+" adds while its rack is the device picked ("Adding to Rack › Chain 2", `insertDevice`
+  with `into`; a MIDI Effect Rack's chain lists MIDI effects); a chain's own "+" opens the same
+  list for it. A press on the panel's empty space lets the device picked go.
+- A return's or the master's head clicked (`Arrange::row`) shows its chain in the panel; a
+  press on the tracks shows the track's again.
+- `src/widgets.rs` the reusable widget set (knob in a cell and laid out, slider, switch, menu
+  chip, head buttons, text chips and toggles, a laid-out card frame, the zone bar, a vertical
+  rule), tokens only; menus are `arrange::menus` (Ripple's own) everywhere. `src/knob.rs` knobs take the arrows once clicked (a hundredth of their
   travel, Shift a thousandth); the Workspace leaves the arrows to a focused knob.
 - `src/prefs.rs` what this computer remembers: the panel's height (drag its top edge,
   double-click resets to 190, the arrows once clicked; the window above keeps 140), whether it
@@ -184,14 +196,56 @@ fields too) and is one step when let go. Right-click a knob: Show automation (th
 shows that parameter, in automation mode). Automated knobs follow their envelope, are
 overridden by hand and written with the Automation Arm on while recording, as the heads'. The
 device last clicked is picked: Ctrl+D duplicates it, Delete removes it (`device-duplicate`,
-`device-delete`); a press elsewhere lets it go. `tests/devices.rs` drives each;
+`device-delete`); a press elsewhere lets it go. `tests/devices.rs` drives each,
+`tests/panel_racks.rs` the racks, plug-ins, chains and returns in the panel;
 `tests/devices_bench.rs` is the frame gate with a 12-device chain open on the 500-track song.
 
-Not yet: racks' chains inside their cards (a rack shows its macros and how many chains it has),
-the instrument picker on the track's box, a plug-in's parameters (its window: desktop), saving
+Not yet: the instrument picker on the track's box, a plug-in's parameters (its window: desktop), saving
 a preset (the page keeps them in the browser's own store, which ripple-song doesn't reach),
-the devices' own drawings (EQ curves, meters, the Drum Rack's pads), returns' and the master's
-chains (the arrangement selects tracks only), Contextual Browsing on a title click.
+the devices' own drawings (EQ curves, meters), Contextual Browsing on a title click.
+
+### Racks and plug-ins (N2, `src/devices/`)
+
+The bodies the device panel draws under its head for racks and VST3 plug-ins, as the page's
+racks-ui.js, macros-ui.js and devices.js (rackCard, pluginsDevice): `devices::card_body(ui, cx,
+d)` for an Audio Effect, Instrument, MIDI Effect or Drum Rack, or a plug-in's entry
+(`devices::handles(kind)`), `plugin::plugins_card(ui, cx)` for the Plug-ins card.
+`Workspace::device_card(ui, lane, id)` draws one device's whole card outside the panel, as the
+panel does (`devices::standalone`), and `Workspace::plugins_card(ui, lane)` the Plug-ins card,
+of the owner on `lane` (a track, `RETURN_LANE + r`, `MASTER_LANE`). The owners are read from the mirror with ripple-song's
+`devices::song_owners` (once per mirror version).
+
+- `rack.rs`: chains (name, Mute lit while heard, Solo, volume, pan, ×, "+ Chain"); an Audio
+  Effect Rack shows every chain with its devices, an Instrument or MIDI Effect Rack its chain
+  list with Key, Vel and Chain zone bars (drag inside, near an end, Shift: its fade), Round
+  Robin, Chain Select and the selected chain's devices. A chain's devices are slots the panel
+  draws its cards in, then the chain's "+"; the row takes a dragged card.
+- `macros.rs`: up to 32 macros (− and +), each knob heard as it turns, Map, Rand, Store and the
+  variations. A knob inside the rack is mapped by its right-click menu ("Map to Macro N": the
+  one that maps it is checked, picking it unmaps, another moves the mapping) or by Map then a
+  click (again: unmap). `macros::knob_hooks(cx, response, device, field)` gives the panel's own
+  knobs the same.
+- `drum.rs`: 16 pads (the lowest bottom left, Up and Down by 16), a pad pressed is heard and
+  shows its chain (name, Mute, Solo, volume, pan, choke group, sends), "+ Pad chain", a pad's
+  menu (Drum Sampler, Drum Synth, Clear pad; Load sample… on Windows), a WAV dropped on a pad
+  (`setFile` and `setDrumPad`, one step; dropped audio is not opened as a song), the rack's
+  returns.
+- `plugin.rs`: a row per slot (the instrument's on an instrument track, then four effects): "+"
+  opens the list of plug-ins found (ripple-bridge `plugin_list`, read once), the fitting ones
+  picked with `setPlugin`; a loaded one says how it runs (`plugin_status`: sandboxed or in the
+  app, its latency in ms, late blocks, crashed, or why it didn't load), Edit opens its own
+  window (`open_plugin_window` in the app's window, whose HWND the App reads on Windows), In app
+  runs it in the app or sandboxed (its settings kept), ×. Its name shows its parameters as
+  knobs, heard as they turn (`LiveTarget::Plugin`). Saving puts every plug-in's settings into
+  the song first (`setPluginState`, not an undo step).
+
+Knobs are heard live (`LiveTarget::Device` with a path into the rack: `macros.2.value`,
+`chains.0.volume`, `chains.1.key.lo`, `returns.0.pan`) and committed when let go
+(`setMacro`, `setRackChain`, `setDrumReturn`, `setDevice`). `tests/racks.rs` drives each card;
+the plug-in cards run on the null engine's simulated plug-ins (`NullBridge::plugins`:
+`SimPlugins`, which counts the windows opened). Not yet: a macro's Min/Max/curve knobs and renaming,
+reordering macros, a chain's VST3 instrument (the bridge doesn't play one yet), a crashed
+plug-in's Restart, plug-in parameter automation from the card, Drum Rack kits.
 
 ### Drawing clips: `ClipPainter`
 
