@@ -3121,6 +3121,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "ripple-bridge",
+ "ripple-device-sdk",
  "ripple-engine",
  "ripple-native",
  "ripple-song",

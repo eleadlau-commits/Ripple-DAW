@@ -38,6 +38,14 @@ pub enum Item {
 }
 
 impl Item {
+    /// A plain item (another view's menus make their own).
+    pub fn new(id: &'static str, label: impl Into<String>) -> Item {
+        Item::act(id, label)
+    }
+    /// A toggle shown with its state.
+    pub fn toggle(id: &'static str, label: impl Into<String>, on: bool) -> Item {
+        Item::act(id, label).on(on)
+    }
     fn act(id: &'static str, label: impl Into<String>) -> Item {
         Item::Act {
             id,
@@ -281,6 +289,8 @@ pub enum MenuKind {
     },
     /// A clip (the selected clips: it among them).
     Clip { id: String },
+    /// Another view's menu, by its name (the device panel's): the view runs what is picked.
+    Named(&'static str),
 }
 
 /// An open menu.
@@ -307,6 +317,7 @@ fn menu_name(kind: &MenuKind) -> &'static str {
         MenuKind::Loop { .. } => "Loop menu",
         MenuKind::Marker { .. } => "Section menu",
         MenuKind::Clip { .. } => "Clip menu",
+        MenuKind::Named(n) => n,
     }
 }
 
@@ -564,6 +575,7 @@ pub(super) fn act(
             }
             other => out.push(Action::Run(other.into())),
         },
+        MenuKind::Named(_) => {}
     }
     out
 }

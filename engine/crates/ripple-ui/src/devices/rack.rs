@@ -4,19 +4,20 @@
 //! Round Robin), "+ Chain", and a chain's devices.
 //!
 //! An Audio Effect Rack shows every chain with its devices; the others show the chain list and
-//! the selected chain's devices beside it (Live's layout). A device inside a chain is drawn
-//! here as a small card of its parameters (the registry's, from core/lite.js) whose knobs a
-//! macro maps; the panel's own cards take its place when they come.
+//! the selected chain's devices beside it (Live's layout). A device inside a chain is the
+//! panel's own card (a [`super::Slot`] laid out here, drawn by the panel), whose knobs a macro
+//! maps; a chain's row takes a device dropped on it, and its "+" adds one there (the chain
+//! clicked is where the panel's "+" adds while the rack is picked).
 
 use egui::{Id, Ui};
 use ripple_bridge::LiveTarget;
 use ripple_song::Value;
 
 use super::model::{self, command, id, list, n, num, obj, s, text};
-use super::widgets::{self, KnobSpec, ZoneTurn};
 use super::{macros, Act, Cx};
 use crate::knob::{db_text, from_db, to_db, Turn};
 use crate::tokens as t;
+use crate::widgets::{self, KnobSpec, ZoneTurn};
 
 /// The engine's target for a field of a rack's chain (`chains.2.volume`) or a Drum Rack's
 /// return (`returns.0.pan`), turned live.
@@ -28,40 +29,33 @@ pub fn chain_target(lane: usize, rack: &str, sub: &str, ci: usize, field: &str) 
     }
 }
 
-/// An Audio Effect, Instrument or MIDI Effect Rack's card.
-pub fn card(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
+/// An Audio Effect, Instrument or MIDI Effect Rack's body (the panel draws its head).
+pub fn body(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
     let rack = id(r).to_string();
-    let name = match text(r, "name") {
-        "" => crate::automation::device_name(r),
-        x => x.to_string(),
-    };
-    let on = r.get("on") != Some(&Value::Bool(false));
-    let (toggled, _) = widgets::card(
-        ui,
-        Id::unique(("rack", cx.lane, &rack)),
-        &name,
-        Some(on),
-        |ui| {
-            ui.horizontal_top(|ui| {
-                macros::panel(ui, cx, r);
-                ui.separator();
-                if model::kind(r) == "rack" {
-                    parallel_chains(ui, cx, r, &rack);
-                } else {
-                    zoned_chains(ui, cx, r, &rack);
-                }
-            });
-        },
-    );
-    if toggled {
-        cx.apply(set_device(
-            cx.lane,
-            &rack,
-            "Rack on/off",
-            vec![("on", Value::Bool(!on))],
-        ));
-    }
+    ui.horizontal_top(|ui| {
+        macros::panel(ui, cx, r);
+        widgets::vrule(ui);
+        if model::kind(r) == "rack" {
+            parallel_chains(ui, cx, r, &rack);
+        } else {
+            zoned_chains(ui, cx, r, &rack);
+        }
+    });
     macros::menu_ui(ui.ctx(), cx, &rack);
+}
+
+/// Picks chain `ci` of `rack`: the one shown, and where the panel's "+" adds.
+pub(crate) fn pick_chain(cx: &mut Cx<'_>, rack: &str, ci: usize) {
+    cx.state.chain.insert((cx.lane, rack.to_string()), ci);
+    cx.state.add_into = Some((cx.lane, rack.to_string(), ci));
+}
+
+/// Whether chain `ci` of `rack` is where the panel's "+" adds.
+pub(crate) fn is_target(cx: &Cx<'_>, rack: &str, ci: usize) -> bool {
+    cx.state
+        .add_into
+        .as_ref()
+        .is_some_and(|(l, r, c)| *l == cx.lane && r == rack && *c == ci)
 }
 
 pub(crate) fn set_device(lane: usize, id: &str, label: &str, changes: Vec<(&str, Value)>) -> Value {
@@ -202,7 +196,13 @@ fn parallel_chains(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str) {
         for (ci, c) in chains.iter().enumerate() {
             let who = chain_name(c, ci);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&who).font(t::body()).color(t::TEXT));
+                let on = is_target(cx, rack, ci);
+                if widgets::toggle(ui, &format!("Pick {who}"), &who, on, t::ACCENT)
+                    .on_hover_text("Pick this chain: the panel's + adds a device here")
+                    .clicked()
+                {
+                    pick_chain(cx, rack, ci);
+                }
                 let lane = cx.lane;
                 let rk = rack.to_string();
                 vol_pan(ui, cx, rack, "chains", ci, c, &who, &|label, k, v| {
@@ -215,7 +215,7 @@ fn parallel_chains(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str) {
                     remove_chain(cx, rack, ci, "Remove chain");
                 }
             });
-            chain_devices(ui, cx, list(c, "devices"));
+            chain_devices(ui, cx, rack, ci, list(c, "devices"));
         }
         if chains.len() < model::RACK_CHAINS
             && r.get("split").is_none_or(Value::is_null)
@@ -277,7 +277,7 @@ fn zoned_chains(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str) {
                     .on_hover_text("Show this chain's devices")
                     .clicked()
                 {
-                    cx.state.chain.insert(key.clone(), ci);
+                    pick_chain(cx, rack, ci);
                 }
                 let (lo, hi) = if tab == "vel" { (1.0, 127.0) } else { (0.0, 127.0) };
                 let z = widgets::Zone::of(c.get(tab), lo, hi);
@@ -357,7 +357,7 @@ fn zoned_chains(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str) {
         }
     });
     if let Some(c) = chains.get(sel) {
-        ui.separator();
+        widgets::vrule(ui);
         ui.vertical(|ui| {
             ui.label(
                 egui::RichText::new(chain_name(c, sel))
@@ -377,108 +377,53 @@ fn zoned_chains(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str) {
                         .color(t::MUTED),
                 );
             }
-            chain_devices(ui, cx, list(c, "devices"));
+            chain_devices(ui, cx, rack, sel, list(c, "devices"));
         });
     }
 }
 
-/// A chain's devices in a row: a rack inside is its own card, any other device a card of its
-/// parameters.
-pub(crate) fn chain_devices(ui: &mut Ui, cx: &mut Cx<'_>, devices: &[Value]) {
-    ui.horizontal_wrapped(|ui| {
+/// Chain `ci` of `rack`'s devices in a row, each a slot the panel draws its card in, then
+/// "+" (the panel's list, adding here). The row takes a dragged device.
+pub(crate) fn chain_devices(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    rack: &str,
+    ci: usize,
+    devices: &[Value],
+) {
+    let row = ui.horizontal_top(|ui| {
         for d in devices {
-            if matches!(
-                model::kind(d),
-                "rack" | "instrumentRack" | "midiRack" | "drumRack"
-            ) {
-                super::card(ui, cx, d);
-            } else {
-                inner_card(ui, cx, d);
-            }
+            let size = cx.state.size_of(d);
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            cx.state.slots.push(super::Slot {
+                rect,
+                clip: ui.clip_rect(),
+                device: d.clone(),
+                rack: rack.to_string(),
+                chain: ci,
+            });
+        }
+        let r = widgets::button(ui, "Add a device to this chain", "+", true)
+            .on_hover_text("Add a device to this chain");
+        if r.clicked() {
+            pick_chain(cx, rack, ci);
+            cx.state.open_add = Some(r.rect.left_top());
         }
     });
-}
-
-/// The parameters a small card shows: the kind's own (its top-level numbers), eight at most.
-fn shown_params(d: &Value) -> Vec<(&'static str, String, f64, f64, &'static str, bool)> {
-    let Some(k) = crate::automation::env::kind(model::kind(d)) else {
-        return Vec::new();
-    };
-    let prefix = format!("{} ", k.1);
-    k.2.iter()
-        .filter(|p| !p.0.contains('.') && d.get(p.0).and_then(Value::as_f64).is_some())
-        .take(8)
-        .map(|p| {
-            let label = p.1.strip_prefix(&prefix).unwrap_or(p.1).to_string();
-            (p.0, label, p.2, p.3, p.4, p.5)
-        })
-        .collect()
-}
-
-/// A device inside a rack's chain: its name, on, × and a knob per parameter; a knob's
-/// right-click maps it to a macro.
-pub(crate) fn inner_card(ui: &mut Ui, cx: &mut Cx<'_>, d: &Value) {
-    let did = id(d).to_string();
-    let name = crate::automation::device_name(d);
-    let on = d.get("on") != Some(&Value::Bool(false));
-    let lane = cx.lane;
-    let rack = model::rack_holding(cx.devices, &did).cloned();
-    let (toggled, _) = widgets::card(ui, Id::unique(("dev", lane, &did)), &name, Some(on), |ui| {
-        ui.horizontal(|ui| {
-            for (field, label, min, max, unit, log) in shown_params(d) {
-                let v = num(d, field, min);
-                let mut k = KnobSpec::new(&label, format!("{name} {label}"), v, (min, max));
-                k.reset = v;
-                k.text = if unit.is_empty() {
-                    format!("{v:.2}")
-                } else {
-                    format!(
-                        "{} {unit}",
-                        if v.abs() >= 100.0 {
-                            format!("{v:.0}")
-                        } else {
-                            format!("{v:.2}")
-                        }
-                    )
-                };
-                k.mapped = rack
-                    .as_ref()
-                    .is_some_and(|r| model::mapped_by(r, &did, field).is_some());
-                let _ = log;
-                let (resp, turn) =
-                    widgets::knob_cell(ui, Id::unique(("param", lane, &did, field)), &k);
-                if macros::knob_hooks(cx, &resp, &did, field) {
-                    continue;
-                }
-                let target = LiveTarget::Device {
-                    lane,
-                    device: did.clone(),
-                    field: field.to_string(),
-                };
-                match turn {
-                    Turn::None => {}
-                    Turn::Moved(v) => cx.push(Act::live(target, v)),
-                    Turn::Done(v) => {
-                        cx.apply(set_device(lane, &did, &name, vec![(field, n(v))]));
-                        cx.push(Act::end_live(target));
-                    }
-                }
-            }
-            if widgets::button(ui, &format!("Remove {name}"), "×", true).clicked() {
-                cx.apply(command(
-                    "deleteDevice",
-                    &format!("Delete {name}"),
-                    vec![("lane", n(lane as f64)), ("id", s(&did))],
-                ));
-            }
-        });
-    });
-    if toggled {
-        cx.apply(set_device(
-            lane,
-            &did,
-            &format!("{name} on/off"),
-            vec![("on", Value::Bool(!on))],
-        ));
+    let mut rect = row.response.rect;
+    rect.max.x = rect.max.x.max(rect.min.x + 60.0);
+    rect.max.y = rect.max.y.max(rect.min.y + 24.0);
+    if is_target(cx, rack, ci) {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(t::RADIUS_CHIP),
+            egui::Stroke::new(1.0, t::ACCENT.gamma_multiply(0.5)),
+            egui::StrokeKind::Outside,
+        );
     }
+    cx.state.drops.push(super::DropZone {
+        rect,
+        rack: rack.to_string(),
+        chain: ci,
+    });
 }

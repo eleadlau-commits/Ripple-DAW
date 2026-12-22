@@ -188,7 +188,7 @@ fn a_macro_turns_live_and_maps_by_right_click_or_map_mode() {
     );
     assert!(m > 0.0, "the macro moved: {m}");
     // Right-click a knob inside the rack: Map to Macro 1.
-    right_click(&mut h, "Auto Filter cutoff");
+    right_click(&mut h, "Auto Filter: Cutoff");
     assert!(
         h.query_by_label("Map to Macro 1").is_some(),
         "the menu offers the macros"
@@ -208,13 +208,13 @@ fn a_macro_turns_live_and_maps_by_right_click_or_map_mode() {
         "the menu closed"
     );
     // Picking another moves the mapping there (one step).
-    right_click(&mut h, "Auto Filter cutoff");
+    right_click(&mut h, "Auto Filter: Cutoff");
     click(&mut h, "Map to Macro 3");
     assert!(maps(h.state(), 0).is_empty());
     assert_eq!(maps(h.state(), 2).len(), 1);
     // Map mode: Map on Macro 2, then a click on a knob maps it; again unmaps it.
     click(&mut h, "Map Macro 2");
-    click(&mut h, "Auto Filter resonance");
+    click(&mut h, "Auto Filter: Resonance");
     assert_eq!(
         maps(h.state(), 1),
         [("autoFilter".to_string(), "resonance".to_string())]
@@ -223,7 +223,7 @@ fn a_macro_turns_live_and_maps_by_right_click_or_map_mode() {
         h.query_by_label("Unmap Auto Filter resonance").is_some(),
         "listed while mapping"
     );
-    click(&mut h, "Auto Filter resonance");
+    click(&mut h, "Auto Filter: Resonance");
     assert!(maps(h.state(), 1).is_empty());
     click(&mut h, "Map Macro 2");
     // More macros: up to 32.

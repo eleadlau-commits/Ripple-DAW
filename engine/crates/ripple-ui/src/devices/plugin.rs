@@ -20,11 +20,11 @@ use ripple_bridge::{LiveTarget, PluginStatus, WindowParent};
 use ripple_song::{Song, Value};
 
 use super::model::{self, command, list, n, num, obj, s, text, INSERTS};
-use super::widgets::{self, KnobSpec};
 use super::{Act, Cx, DeviceUi};
 use crate::bridge::Bridge;
 use crate::knob::Turn;
 use crate::tokens as t;
+use crate::widgets::{self, KnobSpec};
 
 /// Bytes as base64 (the song keeps plug-in settings and files so).
 pub fn base64(bytes: &[u8]) -> String {
@@ -118,7 +118,7 @@ pub fn plugins_card(ui: &mut Ui, cx: &mut Cx<'_>) {
                 });
                 if let Some((lane, slot)) = cx.state.open_params {
                     if lane == cx.lane && plugin_in(cx.plugins, slot).is_some() {
-                        ui.separator();
+                        widgets::vrule(ui);
                         param_knobs(ui, cx, slot);
                     }
                 }
@@ -322,9 +322,18 @@ fn param_knobs(ui: &mut Ui, cx: &mut Cx<'_>, slot: i32) {
     });
 }
 
-/// A plug-in's entry in the chain (`{ kind: "plugin", slot }`): its name, how it runs, Edit,
-/// its parameters.
-pub fn entry_card(ui: &mut Ui, cx: &mut Cx<'_>, d: &Value) {
+/// The name a plug-in entry's card shows: its plug-in's (or "Plug-in N" while the slot is
+/// empty).
+pub fn entry_title(plugins: &[Value], d: &Value) -> String {
+    let slot = num(d, "slot", 0.0) as i32;
+    plugin_in(plugins, slot)
+        .map(|p| text(p, "name").to_string())
+        .unwrap_or_else(|| format!("Plug-in {}", slot + 1))
+}
+
+/// A plug-in's entry in the chain (`{ kind: "plugin", slot }`), under the panel's head: how it
+/// runs, Edit, its parameters.
+pub fn entry_body(ui: &mut Ui, cx: &mut Cx<'_>, d: &Value) {
     let slot = num(d, "slot", 0.0) as i32;
     let lane = cx.lane;
     let p = plugin_in(cx.plugins, slot).cloned();
@@ -332,37 +341,31 @@ pub fn entry_card(ui: &mut Ui, cx: &mut Cx<'_>, d: &Value) {
         .as_ref()
         .map(|p| text(p, "name").to_string())
         .unwrap_or_else(|| format!("Plug-in {}", slot + 1));
-    widgets::card(
-        ui,
-        Id::unique(("plugin-entry", lane, slot)),
-        &title,
-        None,
-        |ui| {
-            if p.is_none() {
+    ui.vertical(|ui| {
+        if p.is_none() {
+            ui.label(
+                egui::RichText::new("Empty slot")
+                    .font(t::small())
+                    .color(t::MUTED),
+            );
+            return;
+        }
+        if let Some(st) = cx.bridge.plugin_status(lane, slot) {
+            ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Empty slot")
+                    egui::RichText::new(status_text(&st))
                         .font(t::small())
                         .color(t::MUTED),
                 );
-                return;
-            }
-            if let Some(st) = cx.bridge.plugin_status(lane, slot) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(status_text(&st))
-                            .font(t::small())
-                            .color(t::MUTED),
-                    );
-                    if st.editor
-                        && widgets::button(ui, &format!("Edit {title}"), "Edit", true).clicked()
-                    {
-                        cx.push(Act::OpenEditor { lane, slot });
-                    }
-                });
-            }
-            param_knobs(ui, cx, slot);
-        },
-    );
+                if st.editor
+                    && widgets::button(ui, &format!("Edit {title}"), "Edit", true).clicked()
+                {
+                    cx.push(Act::OpenEditor { lane, slot });
+                }
+            });
+        }
+        param_knobs(ui, cx, slot);
+    });
 }
 
 /// Opens the plug-in's own window in the app's (`parent`; none: the bridge says why).

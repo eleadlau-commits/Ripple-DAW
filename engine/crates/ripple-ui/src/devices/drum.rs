@@ -14,10 +14,11 @@ use egui::{
 use ripple_song::Value;
 
 use super::model::{self, command, id, list, n, num, obj, s, text, FIRST_PAD, PADS};
-use super::widgets::{self, KnobSpec, Menu, MenuItem};
 use super::{macros, rack, Act, Cx};
+use crate::arrange::menus::Item;
 use crate::knob::{db_text, from_db, to_db, Turn};
 use crate::tokens as t;
+use crate::widgets::{self, KnobSpec};
 
 fn pad_cmd(lane: usize, rack: &str, note: u8, label: &str, changes: Vec<(&str, Value)>) -> Value {
     command(
@@ -87,60 +88,39 @@ fn media_id(seed: f64) -> String {
     format!("m{:x}{k:x}", (seed * 1000.0) as u64)
 }
 
-/// A Drum Rack's card.
-pub fn card(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
+/// A Drum Rack's body (the panel draws its head).
+pub fn body(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
     let rack = id(r).to_string();
     let key = (cx.lane, rack.clone());
     let first = cx.state.bank.get(&key).copied().unwrap_or(FIRST_PAD);
     let sel = cx.state.pad.get(&key).copied().unwrap_or(first);
-    let on = r.get("on") != Some(&Value::Bool(false));
-    let name = match text(r, "name") {
-        "" => "Drum Rack".to_string(),
-        x => x.to_string(),
-    };
-    let (toggled, _) = widgets::card(
-        ui,
-        Id::unique(("drum", cx.lane, &rack)),
-        &name,
-        Some(on),
-        |ui| {
-            ui.horizontal_top(|ui| {
-                macros::panel(ui, cx, r);
-                ui.separator();
-                ui.vertical(|ui| {
-                    pads(ui, cx, r, &rack, first, sel);
-                    ui.horizontal(|ui| {
-                        if widgets::button(ui, "Pads above", "Up", first < 112).clicked() {
-                            cx.state.bank.insert(key.clone(), (first + 16).min(112));
-                        }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}–{}",
-                                model::note_name(first),
-                                model::note_name(first.saturating_add(15).min(127))
-                            ))
-                            .font(t::small())
-                            .color(t::MUTED),
-                        );
-                        if widgets::button(ui, "Pads below", "Down", first > 0).clicked() {
-                            cx.state.bank.insert(key.clone(), first.saturating_sub(16));
-                        }
-                    });
-                });
-                ui.separator();
-                pad_chain(ui, cx, r, &rack, sel);
-                returns(ui, cx, r, &rack);
+    ui.horizontal_top(|ui| {
+        macros::panel(ui, cx, r);
+        widgets::vrule(ui);
+        ui.vertical(|ui| {
+            pads(ui, cx, r, &rack, first, sel);
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "Pads above", "Up", first < 112).clicked() {
+                    cx.state.bank.insert(key.clone(), (first + 16).min(112));
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}–{}",
+                        model::note_name(first),
+                        model::note_name(first.saturating_add(15).min(127))
+                    ))
+                    .font(t::small())
+                    .color(t::MUTED),
+                );
+                if widgets::button(ui, "Pads below", "Down", first > 0).clicked() {
+                    cx.state.bank.insert(key.clone(), first.saturating_sub(16));
+                }
             });
-        },
-    );
-    if toggled {
-        cx.apply(rack::set_device(
-            cx.lane,
-            &rack,
-            "Rack on/off",
-            vec![("on", Value::Bool(!on))],
-        ));
-    }
+        });
+        widgets::vrule(ui);
+        pad_chain(ui, cx, r, &rack, sel);
+        returns(ui, cx, r, &rack);
+    });
     macros::menu_ui(ui.ctx(), cx, &rack);
     pad_menu_ui(ui.ctx(), cx, &rack);
 }
@@ -223,37 +203,21 @@ fn pads(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, first: u8, sel: u8)
             }
             if resp.secondary_clicked() {
                 let mut items = vec![
-                    MenuItem {
-                        id: "sampler".into(),
-                        label: "Drum Sampler".into(),
-                        on: None,
-                    },
-                    MenuItem {
-                        id: "synth".into(),
-                        label: "Drum Synth".into(),
-                        on: None,
-                    },
+                    Item::new("sampler", "Drum Sampler"),
+                    Item::new("synth", "Drum Synth"),
                 ];
                 if c.is_some() {
-                    items.push(MenuItem {
-                        id: "clear".into(),
-                        label: "Clear pad".into(),
-                        on: None,
-                    });
+                    items.push(Item::new("clear", "Clear pad"));
                 }
                 #[cfg(windows)]
-                items.push(MenuItem {
-                    id: "load".into(),
-                    label: "Load sample…".into(),
-                    on: None,
-                });
+                items.push(Item::new("load", "Load sample…"));
                 cx.state.pad.insert(key.clone(), note);
-                cx.state.menu = Some(Menu {
-                    what: format!("pad\u{1f}{rack}\u{1f}{note}"),
+                cx.state.open_menu(
+                    format!("pad\u{1f}{rack}\u{1f}{note}"),
+                    "Pad menu",
                     items,
-                    pos: resp.interact_pointer_pos().unwrap_or(rect.center()),
-                    fresh: true,
-                });
+                    resp.interact_pointer_pos().unwrap_or(rect.center()),
+                );
             }
             // An audio file dropped here.
             if pointer.is_some_and(|p| rect.contains(p)) {
@@ -360,21 +324,16 @@ fn load_bytes(
 }
 
 fn pad_menu_ui(ctx: &egui::Context, cx: &mut Cx<'_>, rack: &str) {
-    let Some(menu) = cx.state.menu.as_mut() else {
+    let Some((what, picked)) = cx.state.menu_pick(ctx, &format!("pad\u{1f}{rack}\u{1f}")) else {
         return;
     };
-    let mut parts = menu.what.split('\u{1f}');
-    if parts.next() != Some("pad") || parts.next() != Some(rack) {
-        return;
-    }
-    let Some(note) = parts.next().and_then(|x| x.parse::<u8>().ok()) else {
+    let Some(note) = what
+        .rsplit('\u{1f}')
+        .next()
+        .and_then(|x| x.parse::<u8>().ok())
+    else {
         return;
     };
-    let mut close = false;
-    let picked = widgets::show_menu(ctx, menu, &mut close);
-    if close {
-        cx.state.menu = None;
-    }
     let Some(r) = model::find(cx.devices, rack) else {
         return;
     };
@@ -382,12 +341,12 @@ fn pad_menu_ui(ctx: &egui::Context, cx: &mut Cx<'_>, rack: &str) {
         .iter()
         .position(|c| num(c, "note", -1.0) == note as f64);
     let lane = cx.lane;
-    match picked.as_deref() {
-        Some("sampler") => cx.apply(match ci {
+    match picked {
+        "sampler" => cx.apply(match ci {
             None => pad_cmd(lane, rack, note, "Add pad", vec![]),
             Some(ci) => instrument_in(lane, rack, ci, "drumSampler"),
         }),
-        Some("synth") => cx.apply(match ci {
+        "synth" => cx.apply(match ci {
             // A new pad's chain (a Drum Sampler), then its instrument a Drum Synth: one step.
             None => {
                 let n_after = list(r, "chains")
@@ -408,7 +367,7 @@ fn pad_menu_ui(ctx: &egui::Context, cx: &mut Cx<'_>, rack: &str) {
             }
             Some(ci) => instrument_in(lane, rack, ci, "drumSynth"),
         }),
-        Some("clear") => {
+        "clear" => {
             if let Some(ci) = ci {
                 cx.apply(command(
                     "removeRackChain",
@@ -422,7 +381,7 @@ fn pad_menu_ui(ctx: &egui::Context, cx: &mut Cx<'_>, rack: &str) {
             }
         }
         #[cfg(windows)]
-        Some("load") => {
+        "load" => {
             if let Some(p) = rfd::FileDialog::new()
                 .add_filter("WAV", &["wav"])
                 .pick_file()
@@ -621,7 +580,7 @@ fn pad_chain(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, note: u8) {
                 ));
             }
         });
-        rack::chain_devices(ui, cx, list(c, "devices"));
+        rack::chain_devices(ui, cx, rack, ci, list(c, "devices"));
     });
 }
 
@@ -673,7 +632,9 @@ fn returns(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str) {
                     ));
                 }
             });
-            rack::chain_devices(ui, cx, list(ret, "devices"));
+            // A return is the rack's sub-chain after its pads' (lite.js subChains).
+            let at = list(r, "chains").len() + ri;
+            rack::chain_devices(ui, cx, rack, at, list(ret, "devices"));
         }
         if rets.len() < 6
             && widgets::button(ui, "Add return", "+ Return", true)

@@ -24,7 +24,7 @@ pub mod grid;
 mod head;
 pub mod layout;
 pub mod menus;
-mod returns;
+pub mod returns;
 pub mod select;
 
 use std::collections::{BTreeSet, HashMap};
@@ -245,6 +245,9 @@ pub struct Arrange {
     input_at: egui::Pos2,
     /// The return tracks' and the master's rows as last read (by the mirror's version).
     ret_rows: Option<(u64, Vec<returns::RetRow>)>,
+    /// The return's or the master's row whose head was clicked last (`RETURN_LANE + r`,
+    /// `MASTER_LANE`): the device panel shows its chain until a track is clicked.
+    pub row: Option<usize>,
     /// The grid's finest spacing (points: Ctrl+1 narrower, Ctrl+2 wider) and Snap (Ctrl+4).
     pub grid_px: f64,
     pub snap_on: bool,
@@ -306,6 +309,7 @@ impl Default for Arrange {
             input_menu_opened: false,
             input_at: egui::Pos2::ZERO,
             ret_rows: None,
+            row: None,
             grid_px: GRID_PX,
             snap_on: true,
             clipboard: Vec::new(),

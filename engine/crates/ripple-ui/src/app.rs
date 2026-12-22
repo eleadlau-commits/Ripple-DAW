@@ -15,10 +15,11 @@ use crate::audio_setup::AudioPanel;
 use crate::bridge::{self, Bridge, NullBridge, SongChange, RATE};
 use crate::clips;
 use crate::commands::{Commands, Place};
-use crate::devices::model as devices_model;
+use crate::devices::{self, Panel};
 use crate::meter::{self, Stereo};
 use crate::mirror::{Mirror, TrackRow};
 use crate::open;
+use crate::prefs::Prefs;
 use crate::tokens::{self as t};
 
 /// The commands this build runs (the rest of the list is shown in the palette, dimmed).
@@ -125,8 +126,12 @@ pub struct Workspace {
     dropped: Dropped,
     /// The interface's input count and name when its inputs were last read.
     inputs_seen: Option<(u32, String)>,
-    /// The rack and plug-in cards' own state (`src/devices`).
-    pub devices: crate::devices::DeviceUi,
+    /// The device panel (the selected track's chain; its rack and plug-in cards' state in
+    /// `devices.cards`).
+    pub devices: Panel,
+    /// What this computer remembers (the panel's height...): in memory until
+    /// [`Workspace::use_saved_prefs`].
+    pub prefs: Prefs,
 }
 
 impl Workspace {
@@ -153,7 +158,8 @@ impl Workspace {
             #[cfg(target_arch = "wasm32")]
             dropped: Default::default(),
             inputs_seen: None,
-            devices: Default::default(),
+            devices: Panel::default(),
+            prefs: Prefs::memory(),
         };
         // ripple-song asks the device registry when it reads returns and devices.
         ripple_bridge::registry::install();
@@ -163,6 +169,13 @@ impl Workspace {
         w.bridge.open_song(&w.song);
         w.note_skipped();
         w
+    }
+
+    /// Remembers this computer's choices (the device panel's height, whether it shows, the
+    /// devices added lately) between visits: the app does; tests keep them in memory.
+    pub fn use_saved_prefs(&mut self) {
+        self.prefs = Prefs::load();
+        self.devices = Panel::from_prefs(&self.prefs);
     }
 
     /// The demo song on `bridge`.
@@ -201,6 +214,7 @@ impl Workspace {
         self.bridge.open_song(&self.song);
         self.master = Stereo::default();
         self.view = View::default();
+        self.devices.forget();
         self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
         self.status = format!("Opened {}", self.mirror.title());
         self.note_skipped();
@@ -265,7 +279,7 @@ impl Workspace {
             // file handling (N5).
             return false;
         }
-        USABLE.contains(&id) || arrange::USABLE.contains(&id)
+        USABLE.contains(&id) || arrange::USABLE.contains(&id) || devices::USABLE.contains(&id)
     }
 
     /// The places whose keys work now (only the arrangement's, until the editors come).
@@ -319,6 +333,10 @@ impl Workspace {
                 self.status = format!("{} isn't in this build yet", c.name);
             }
             return false;
+        }
+        if let Some(acts) = devices::run(id, &mut self.devices) {
+            self.act(acts);
+            return true;
         }
         let tr = self.bridge.transport();
         if let Some(acts) = arrange::run(id, &mut self.view, &mut self.mirror, tr) {
@@ -671,18 +689,28 @@ impl Workspace {
     // ---- Rack and plug-in cards (`src/devices`; the device panel draws them) ----
 
     /// Draws the card of device `id` of the owner on `lane` (a track, a return at
-    /// `RETURN_LANE + r`, the master at `MASTER_LANE`) if it is a rack or a plug-in entry
-    /// ([`crate::devices::handles`]), and runs what it asked. Whether it drew.
+    /// `RETURN_LANE + r`, the master at `MASTER_LANE`) as the device panel draws it (its head,
+    /// its body, the devices in its chains), sized to what it shows, and runs what it asked.
+    /// Whether there is such a device.
     pub fn device_card(&mut self, ui: &mut Ui, lane: usize, id: &str) -> bool {
-        self.with_devices(
-            lane,
-            |ui, cx| match devices_model::find(cx.devices, id).cloned() {
-                Some(d) => crate::devices::card(ui, cx, &d),
-                None => false,
-            },
+        let tr = self.bridge.transport();
+        let acts = devices::standalone(
             ui,
-        )
-        .unwrap_or(false)
+            &mut self.devices,
+            &mut self.view,
+            &mut self.mirror,
+            self.bridge.as_mut(),
+            tr,
+            lane,
+            id,
+        );
+        match acts {
+            Some(acts) => {
+                self.device_acts(acts);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Draws a track's Plug-ins card (its VST3 slots) and runs what it asked.
@@ -697,13 +725,13 @@ impl Workspace {
         ui: &mut Ui,
     ) -> Option<R> {
         let version = self.mirror.version;
-        let mut state = std::mem::take(&mut self.devices);
+        let mut state = std::mem::take(&mut self.devices.cards);
         let owner = state
             .owners
             .owner(self.mirror.song(), version, lane)
             .cloned();
         let Some(owner) = owner else {
-            self.devices = state;
+            self.devices.cards = state;
             return None;
         };
         let instrument = owner.inst_track();
@@ -721,7 +749,7 @@ impl Workspace {
             let r = f(ui, &mut cx);
             (r, cx.out)
         };
-        self.devices = state;
+        self.devices.cards = state;
         self.device_acts(out);
         Some(r)
     }
@@ -740,7 +768,7 @@ impl Workspace {
                 Act::OpenEditor { lane, slot } => {
                     match crate::devices::plugin::open_editor(
                         self.bridge.as_mut(),
-                        &mut self.devices,
+                        &mut self.devices.cards,
                         lane,
                         slot,
                     ) {
@@ -767,8 +795,12 @@ impl Workspace {
     /// Runs the commands the frame's key presses name, taking those presses out of the input
     /// (so a focused button doesn't also take Space).
     fn keys(&mut self, ctx: &egui::Context) {
-        let typing = ctx.egui_wants_keyboard_input();
+        // A clicked knob or slider (or the panel's edge) has the arrows, and only them; a
+        // picked device takes its own keys first (Ctrl+D, Delete: `device-*`).
+        let knob_keys = crate::knob::has_keys(ctx);
+        let typing = (ctx.egui_wants_keyboard_input() && !knob_keys) || self.devices.typing();
         let palette_open = self.palette.open || self.audio.open;
+        let picked = self.devices.picked.is_some();
         let mut run = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
@@ -781,7 +813,23 @@ impl Workspace {
                 else {
                     return true;
                 };
-                let Some(c) = self.commands.for_key(*key, *modifiers, Workspace::active) else {
+                if knob_keys
+                    && matches!(
+                        key,
+                        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+                    )
+                {
+                    return true;
+                }
+                let device = picked
+                    .then(|| {
+                        self.commands
+                            .for_key(*key, *modifiers, |p| p == Place::Device)
+                    })
+                    .flatten();
+                let Some(c) =
+                    device.or_else(|| self.commands.for_key(*key, *modifiers, Workspace::active))
+                else {
                     return true;
                 };
                 // While typing (the palette's field, a path) only the palette's own keys work.
@@ -853,6 +901,21 @@ impl Workspace {
                     });
                 });
             });
+        {
+            let tr = self.bridge.transport();
+            let enabled = !self.palette.open && !self.prompt_open();
+            let acts = devices::show(
+                ui,
+                &mut self.devices,
+                &mut self.view,
+                &mut self.mirror,
+                self.bridge.as_mut(),
+                tr,
+                enabled,
+            );
+            self.device_acts(acts);
+            self.devices.keep(&mut self.prefs);
+        }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(t::BG))
             .show(ui, |ui| {
@@ -1481,13 +1544,14 @@ impl App {
         t::apply(&cc.egui_ctx);
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut ws = ws;
+        ws.use_saved_prefs();
         // Plug-in windows open in (or above) the app's window.
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = cc.window_handle() {
                 if let RawWindowHandle::Win32(w) = h.as_raw() {
-                    ws.devices.parent = Some(ripple_bridge::WindowParent(w.hwnd.get()));
+                    ws.devices.cards.parent = Some(ripple_bridge::WindowParent(w.hwnd.get()));
                 }
             }
         }

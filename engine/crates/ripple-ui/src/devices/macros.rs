@@ -14,9 +14,10 @@ use ripple_bridge::LiveTarget;
 use ripple_song::Value;
 
 use super::model::{self, command, list, macro_count, n, s, text};
-use super::widgets::{self, KnobSpec, Menu, MenuItem};
 use super::{Act, Cx, Mapping};
+use crate::arrange::menus::Item;
 use crate::knob::Turn;
+use crate::widgets::{self, KnobSpec};
 
 /// The engine's target for macro `i` of `rack` turned live.
 pub fn macro_target(lane: usize, rack: &str, i: usize) -> LiveTarget {
@@ -261,19 +262,19 @@ pub fn knob_hooks(cx: &mut Cx<'_>, resp: &egui::Response, device: &str, field: &
         let items = (0..macro_count(r))
             .map(|i| {
                 let m = list(r, "macros").get(i).cloned().unwrap_or(Value::Null);
-                MenuItem {
-                    id: i.to_string(),
-                    label: format!("Map to {}", macro_name(&m, i)),
-                    on: Some(at == Some(i)),
-                }
+                Item::toggle(
+                    super::IDX[i],
+                    format!("Map to {}", macro_name(&m, i)),
+                    at == Some(i),
+                )
             })
             .collect();
-        cx.state.menu = Some(Menu {
-            what: menu_what(&rack, device, field),
+        cx.state.open_menu(
+            menu_what(&rack, device, field),
+            "Knob menu",
             items,
-            pos: resp.interact_pointer_pos().unwrap_or(resp.rect.center()),
-            fresh: true,
-        });
+            resp.interact_pointer_pos().unwrap_or(resp.rect.center()),
+        );
         return true;
     }
     if resp.clicked() {
@@ -302,21 +303,13 @@ pub fn knob_hooks(cx: &mut Cx<'_>, resp: &egui::Response, device: &str, field: &
 /// Draws the mapping menu if one of `rack`'s knobs opened it, and maps what is picked: the
 /// macro that maps it already unmaps it; another maps it there (a parameter has one macro).
 pub fn menu_ui(ctx: &egui::Context, cx: &mut Cx<'_>, rack: &str) {
-    let Some(menu) = cx.state.menu.as_mut() else {
+    let Some((what, picked)) = cx.state.menu_pick(ctx, &format!("map\u{1f}{rack}\u{1f}")) else {
         return;
     };
-    let mut parts = menu.what.split('\u{1f}');
-    if parts.next() != Some("map") || parts.next() != Some(rack) {
-        return;
-    }
+    let mut parts = what.split('\u{1f}').skip(2);
     let device = parts.next().unwrap_or("").to_string();
     let field = parts.next().unwrap_or("").to_string();
-    let mut close = false;
-    let picked = widgets::show_menu(ctx, menu, &mut close);
-    if close {
-        cx.state.menu = None;
-    }
-    let Some(mi) = picked.and_then(|p| p.parse::<usize>().ok()) else {
+    let Ok(mi) = picked.parse::<usize>() else {
         return;
     };
     let Some(r) = model::find(cx.devices, rack) else {

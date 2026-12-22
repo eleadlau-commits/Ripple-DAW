@@ -126,7 +126,12 @@ pub fn mapped_by(r: &Value, device: &str, field: &str) -> Option<usize> {
 pub fn chain_instrument(c: &Value) -> Option<&Value> {
     list(c, "devices")
         .first()
-        .filter(|d| crate::devices::widgets::is_instrument(kind(d)))
+        .filter(|d| is_instrument(kind(d)))
+}
+
+/// Whether `kind` is an instrument that plays a chain (lite.js isPlainInstrument).
+pub fn is_instrument(kind: &str) -> bool {
+    ripple_song::devices::registry().is_ok_and(|r| r.schema().is_plain(kind))
 }
 
 /// A note's name as the racks name pads (C1 = 36, lite.js noteName).

@@ -140,6 +140,18 @@ pub fn show(
     a.width = lanes.width();
     a.height = lanes.height();
     a.lanes = lanes;
+    // A press on the tracks (their heads or lanes) leaves a return's or the master's row: the
+    // device panel shows the track's chain again.
+    if enabled
+        && ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .press_origin()
+                    .is_some_and(|o| heads.contains(o) || lanes.contains(o))
+        })
+    {
+        a.row = None;
+    }
     let w = lanes.width() as f64;
 
     // ---- Vertical scroll: a scroll asked for, the focused track revealed ----
@@ -212,6 +224,7 @@ pub fn show(
             a.sel.anchor = anchor;
             view.selected = lane;
             view.reveal_selected = true;
+            a.row = None;
         }
     }
 
