@@ -81,8 +81,17 @@ Every edit can be undone with **Ctrl+Z** and redone with **Ctrl+Shift+Z**.
 ## Save and open
 
 - **Ctrl+N** starts a new song, as in Live (**Alt+N** works too). It asks first if your song isn't saved.
-- **Ctrl+S** saves the song as one `.ripple` file, with its audio inside. Flowstate opens it too.
-- **Ctrl+O** opens a `.ripple` file, or a `.briktion` file from Flowstate.
+- **Ctrl+S** saves the song. In the desktop app the first save asks for a name and a place and
+  makes a **project folder** there: the song file (`My Song.ripple`), its audio in `Media`, and its
+  exports, versions, frozen tracks and patches beside them. Later saves write into that folder
+  (only new audio is written). The title bar shows the song's name, with **•** while it has
+  unsaved changes; closing the window then asks whether to save. In the browser Ctrl+S
+  downloads one `.ripple` file with its audio inside, which Flowstate opens too.
+- **Ctrl+Shift+S** (Save As) saves a copy of the whole project folder under a new name or place
+  and carries on in the copy.
+- **Ctrl+O** opens a song: a project folder's song file, any `.ripple` file (a download, say), or
+  a `.briktion` file from Flowstate. A loose `.ripple` file asks for its project folder the first
+  time you save it.
 - **Ctrl+Alt+S** saves a named version of the song, and **Ctrl+Alt+V** lists them, so you can go back to any one.
 
 ## If the app closes

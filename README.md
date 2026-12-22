@@ -21,7 +21,9 @@ Every action has a key and is in the command palette (Ctrl+K).
 
 **Ripple Workspace for Windows:** download `ripple-workspace-windows.zip` from the latest release, unzip it
 anywhere and run `ripple-workspace.exe`. It is the same app as the browser's, playing through your
-audio interface (ASIO, 128-frame buffer) with its inputs for recording, and it can host VST3
+audio interface (ASIO, 128-frame buffer) with its inputs for recording, or through Windows audio
+(WASAPI: any device, the PC's speakers too, playback only) where there is no ASIO driver; Audio
+and MIDI setup says where the sound goes. It can host VST3
 plug-ins. Keep the `web` folder next to the exe. Plug-ins go on the selected track from the **Plug-ins** device in the
 bottom panel (+ on a slot: up to four effects, and an instrument on an instrument track); click a
 plug-in's name for its parameters, or **Edit** to open its own window. They are saved in the song with their settings; the browser app
@@ -414,7 +416,7 @@ check page is `app/web/engine-check.html`.
 | Delete | Send the clip to the bin |
 | = / - / 0 | Zoom in / out / to fit |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
-| Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
+| Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+I | Open, save (the desktop app: into the song's project folder), save as, add audio |
 | Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192); the render matrix |
 | Ctrl+Alt+Shift+M | Export the song as a MIDI file |
 | Shift+Tab | Show or hide the devices (the bottom panel) |
@@ -430,7 +432,8 @@ check page is `app/web/engine-check.html`.
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
 | Ctrl+Alt+W | Warp on or off on the selected audio clips |
 | Q, Ctrl+Alt+M, Alt+M | Mixer (Q, beside Tab: one key, as Tab for the Session View) |
-| Ctrl+Alt+Shift+R | Hide or show the return tracks (arrangement, mixer, Session View; saved with the song) |
+| Ctrl+Alt+Shift+H | Hide or show the return tracks (arrangement, mixer, Session View; saved with the song) |
+| Ctrl+., Ctrl+Alt+Shift+R | Stop all sound (panic); Restart audio (desktop app: close the audio device and open it again) |
 | Right-click the ruler | The loop bar: Start or End loop here or at the playhead, Loop the selection, Loop on/off, Punch-In/Out. The sections strip: Add a section here or at the playhead, Rename, Delete, Loop this section |
 | Ctrl+Alt+T | Insert a return track |
 | Ctrl+K, Ctrl+Shift+P | All commands: fuzzy search, the ones you ran last first, each with its keys |

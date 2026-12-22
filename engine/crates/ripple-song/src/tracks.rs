@@ -146,8 +146,41 @@ pub fn input_of(x: Option<&Value>) -> Obj {
             out.insert("out", *o);
         }
     }
+    // The audio interface (from none): which input it records, and with `stereo` the pair
+    // from it (gaps-found 7). Input 1 mono, as before, is saved as nothing.
+    if out.get("from").is_some_and(Value::is_null) {
+        let ch = match x.and_then(|x| x.get("channel")) {
+            Some(Value::Num(c)) if is_int(*c) && *c >= 0.0 && *c < INPUT_CHANNELS => *c,
+            _ => 0.0,
+        };
+        let stereo = matches!(x.and_then(|x| x.get("stereo")), Some(Value::Bool(true)));
+        if ch > 0.0 || stereo {
+            out.insert("channel", ch);
+        }
+        if stereo {
+            out.insert("stereo", true);
+        }
+    }
     out
 }
+
+/// The audio interface's input a track's `input` records (0-based channel, stereo pair), or
+/// None when it hears something else (another track, a return, the master, Link Audio).
+/// For a UI arming the track (ripple-bridge `arm`, as the page's `interfaceInput`).
+pub fn interface_input(x: Option<&Value>) -> Option<(u16, bool)> {
+    let i = input_of(x);
+    if !i.get("from").is_some_and(Value::is_null) {
+        return None;
+    }
+    let ch = match i.get("channel") {
+        Some(Value::Num(c)) => *c as u16,
+        _ => 0,
+    };
+    Some((ch, i.get("stereo") == Some(&Value::Bool(true))))
+}
+
+/// The most interface inputs a track can name (lite.js INPUT_CHANNELS).
+pub const INPUT_CHANNELS: f64 = 64.0;
 
 /// One mixer or routing field of a track on `lane` as lite.js normTrackFields reads it from
 /// `x` (the saved track with the changes made).

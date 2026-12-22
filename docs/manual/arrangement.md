@@ -33,7 +33,7 @@ Right-click the sections strip to add a section where you clicked or at the play
 
 Drag the browser's right edge to make it wider or narrower, and the bottom panel's top edge to make it taller; double-click an edge to go back. Each is remembered, separately for the Session View.
 
-The return tracks' **Hide returns** button (or **Ctrl+Alt+Shift+R**) hides them in the arrangement, the mixer and the Session View; they still play, and the song remembers it.
+The return tracks' **Hide returns** button (or **Ctrl+Alt+Shift+H**) hides them in the arrangement, the mixer and the Session View; they still play, and the song remembers it.
 
 ## Sections
 

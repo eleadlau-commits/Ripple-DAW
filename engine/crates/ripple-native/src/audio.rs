@@ -1,11 +1,20 @@
-//! The audio interface: ASIO at 48 kHz in the standard setup (build with the `asio` feature;
-//! without it the system's default driver is used, for development only). Shared by
-//! ripple-host and the desktop app.
+//! The audio interface at 48 kHz: ASIO in the standard setup (build with the `asio` feature),
+//! WASAPI (Windows' own audio, shared mode) as the fallback that needs no driver. Off Windows
+//! the system's default audio is used, for development only. Shared by ripple-host, the
+//! desktop app and ripple-bridge; which device to open and what to say about it is in
+//! [`crate::audio_devices`].
 //!
 //! The engine lives in the output callback. When the driver asks for a reset the stream is
-//! reopened and the engine carries on where it was ([`Audio::poll`]).
+//! reopened and the engine carries on where it was ([`Audio::poll`]); [`Audio::restart`]
+//! does the same when asked.
+//!
+//! ASIO loads one driver at a time, and cpal lists ASIO devices by loading each: while a
+//! stream holds one driver, the list stops at the first other one. So the ASIO drivers are
+//! listed by name from the registry ([`list`]: nothing is loaded), and a switch closes the
+//! open driver before it looks for the next ([`Audio::set_device`]).
 
-use crate::tap::{Choice, Tap};
+use crate::audio_devices::{self, Choice, Driver, Listed};
+use crate::tap::{Choice as TapChoice, Tap};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
 use ripple_engine::{Engine, Input, SAMPLE_RATE};
@@ -16,17 +25,90 @@ use std::time::{Duration, Instant};
 
 pub type Res<T> = Result<T, String>;
 
-/// The driver host: ASIO in the standard setup.
+/// The build's main driver: ASIO with the `asio` feature, else WASAPI on Windows, else the
+/// system's default audio.
+pub fn main_driver() -> Driver {
+    if cfg!(all(windows, feature = "asio")) {
+        Driver::Asio
+    } else if cfg!(windows) {
+        Driver::Wasapi
+    } else {
+        Driver::System
+    }
+}
+
+/// The drivers this build can open, the main one first.
+pub fn drivers() -> Vec<Driver> {
+    let mut d = vec![main_driver()];
+    if cfg!(all(windows, feature = "asio")) {
+        d.push(Driver::Wasapi);
+    }
+    d
+}
+
+/// The host of the build's main driver (ripple-host's `devices`).
 pub fn host() -> cpal::Host {
-    #[cfg(feature = "asio")]
-    {
-        cpal::host_from_id(cpal::HostId::Asio).expect("ASIO is not available on this computer")
+    host_for(main_driver()).unwrap_or_else(|_| cpal::default_host())
+}
+
+/// The cpal host for a driver.
+pub fn host_for(driver: Driver) -> Res<cpal::Host> {
+    match driver {
+        #[cfg(all(windows, feature = "asio"))]
+        Driver::Asio => cpal::host_from_id(cpal::HostId::Asio).map_err(|e| e.to_string()),
+        #[cfg(windows)]
+        Driver::Wasapi => cpal::host_from_id(cpal::HostId::Wasapi).map_err(|e| e.to_string()),
+        Driver::System => Ok(cpal::default_host()),
+        #[allow(unreachable_patterns)]
+        d => Err(format!("this build can't use {}", d.label())),
     }
-    #[cfg(not(feature = "asio"))]
+}
+
+/// The ASIO drivers installed, by name, read from the registry: none is loaded, so this works
+/// while one is open (cpal's own list loads each, and stops at the first while another is
+/// open: why only ASIO4ALL showed).
+fn asio_names() -> Vec<String> {
+    #[cfg(all(windows, feature = "asio"))]
     {
-        eprintln!("note: built without ASIO; using the default driver (development only)");
-        cpal::default_host()
+        asio_sys::Asio::new().driver_names()
     }
+    #[cfg(not(all(windows, feature = "asio")))]
+    {
+        Vec::new()
+    }
+}
+
+/// The devices there are, in the order they are offered and tried ([`audio_devices::order`]).
+/// Safe to call while a device is open: ASIO's are listed by name without loading them.
+pub fn list() -> Vec<Listed> {
+    let mut all = Vec::new();
+    for driver in drivers() {
+        if driver == Driver::Asio {
+            all.extend(
+                asio_names()
+                    .into_iter()
+                    .map(|n| Listed::new(Driver::Asio, n, false)),
+            );
+            continue;
+        }
+        let Ok(host) = host_for(driver) else { continue };
+        let default = host.default_output_device().map(|d| name_of(&d));
+        if let Ok(devices) = host.output_devices() {
+            for d in devices {
+                let n = name_of(&d);
+                if !n.is_empty() {
+                    let is_default = default.as_deref() == Some(n.as_str());
+                    all.push(Listed::new(driver, n, is_default));
+                }
+            }
+        }
+    }
+    audio_devices::order(all)
+}
+
+/// The keys of the devices there are ([`list`]), for a picker.
+pub fn device_names() -> Res<Vec<String>> {
+    Ok(list().into_iter().map(|l| l.choice.key()).collect())
 }
 
 /// How the device is opened.
@@ -41,30 +123,112 @@ pub struct Options {
 /// An open audio interface playing an engine.
 pub struct Audio {
     pub device: cpal::Device,
+    /// The device open, and how it is reached.
+    pub choice: Choice,
     pub options: Options,
+    /// Whether inputs were asked for: a device that can't record (WASAPI) opens without them,
+    /// and the next one that can opens with them again.
+    pub want_record: bool,
     pub shared: Arc<Shared>,
     back_tx: mpsc::Sender<Engine>,
     back_rx: mpsc::Receiver<Engine>,
     streams: Option<Streams>,
+    /// The engine while no stream plays it (a restart that failed): the next open takes it.
+    parked: Option<Box<Engine>>,
 }
 
 impl Audio {
-    /// Opens the device named like `name` (or the default) and starts `engine` on it.
-    pub fn start(name: Option<&str>, options: Options, engine: Engine) -> Res<Audio> {
+    /// Opens the device a key names (`None`: the first of [`list`]) and starts `engine` on
+    /// it. A part of a name finds the first device named like it (ripple-host's `--device`).
+    pub fn start(key: Option<&str>, options: Options, engine: Engine) -> Res<Audio> {
         epoch(); // the clocks start before the first callback
-        let host = host();
-        let device = pick_device(&host, name.map(str::to_lowercase).as_deref())?;
+        let choice = match key {
+            Some(k) => Choice::parse(k, main_driver()),
+            None => list()
+                .into_iter()
+                .next()
+                .map(|l| l.choice)
+                .ok_or_else(|| NO_DRIVER.to_string())?,
+        };
+        let (device, choice) = find(&choice).map_err(|e| audio_devices::explain(&choice, &e))?;
         let shared = Arc::new(Shared::default());
         let (back_tx, back_rx) = mpsc::channel();
-        let streams = Some(open(&device, &options, engine, &shared, &back_tx)?);
+        let o = Options {
+            record: options.record && choice.driver.records(),
+            ..options
+        };
+        let streams = Some(
+            open(&device, choice.driver, &o, engine, &shared, &back_tx)
+                .map_err(|e| audio_devices::explain(&choice, &e))?,
+        );
         Ok(Audio {
             device,
-            options,
+            choice,
+            options: o,
+            want_record: options.record,
             shared,
             back_tx,
             back_rx,
             streams,
+            parked: None,
         })
+    }
+
+    /// Whether a stream is playing the engine (false after a restart that failed).
+    pub fn running(&self) -> bool {
+        self.streams.is_some()
+    }
+
+    /// Stops the streams and takes the engine back.
+    fn take_engine(&mut self) -> Res<Engine> {
+        if let Some(e) = self.parked.take() {
+            return Ok(*e);
+        }
+        drop(self.streams.take()); // the engine comes back through back_rx
+        self.back_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "the driver kept the engine".to_string())
+    }
+
+    /// Opens `device` with inputs (if wanted and it records) then without; on failure the
+    /// engine comes back with the error.
+    #[allow(clippy::result_large_err)] // the engine itself, handed back once
+    fn open_with(
+        &mut self,
+        device: &cpal::Device,
+        choice: &Choice,
+        mut engine: Engine,
+    ) -> Result<(Streams, Options), (Option<Engine>, String)> {
+        let mut tries = vec![false];
+        if self.want_record && choice.driver.records() {
+            tries.insert(0, true);
+        }
+        let mut last = String::new();
+        for rec in tries {
+            let o = Options {
+                record: rec,
+                ..self.options
+            };
+            match open(
+                device,
+                choice.driver,
+                &o,
+                engine,
+                &self.shared,
+                &self.back_tx,
+            ) {
+                Ok(st) => return Ok((st, o)),
+                Err(e) => {
+                    last = e;
+                    match self.back_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(e) => engine = e,
+                        // A failed open drops its holder, which sends the engine back.
+                        Err(_) => return Err((None, format!("{last}; and the engine was lost"))),
+                    }
+                }
+            }
+        }
+        Err((Some(engine), last))
     }
 
     /// Call regularly: reopens the device when the driver asked for a reset. True if it did.
@@ -72,135 +236,159 @@ impl Audio {
         if !self.shared.reopen.swap(false, Ordering::Relaxed) {
             return Ok(false);
         }
-        drop(self.streams.take()); // the engine comes back through back_rx
-        let engine = self
-            .back_rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "the driver kept the engine after a reset")?;
-        self.streams = Some(open(
-            &self.device,
-            &self.options,
-            engine,
-            &self.shared,
-            &self.back_tx,
-        )?);
+        self.restart()?;
         Ok(true)
+    }
+
+    /// Closes the device and opens it again (Restart audio), the engine and the song carrying
+    /// on where they were. The device is looked up afresh, so one plugged back in is found.
+    /// If it won't open, the engine waits ([`Audio::running`] is false) for the next restart
+    /// or another device.
+    pub fn restart(&mut self) -> Res<()> {
+        let engine = self.take_engine()?;
+        let choice = self.choice.clone();
+        let device = find(&choice)
+            .map(|(d, _)| d)
+            .unwrap_or_else(|_| self.device.clone());
+        match self.open_with(&device, &choice, engine) {
+            Ok((st, o)) => {
+                self.streams = Some(st);
+                self.options = o;
+                self.device = device;
+                Ok(())
+            }
+            Err((engine, e)) => {
+                self.parked = engine.map(Box::new);
+                Err(audio_devices::explain(&choice, &e))
+            }
+        }
     }
 
     /// Opens the device again with `frames` frames per callback. If the driver refuses, the
     /// old size is opened again and the error returned.
     pub fn set_buffer(&mut self, frames: u32) -> Res<()> {
-        if frames == self.options.buffer {
+        if frames == self.options.buffer && self.running() {
             return Ok(());
         }
-        drop(self.streams.take()); // the engine comes back through back_rx
-        let engine = self
-            .back_rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "the driver kept the engine")?;
+        let engine = self.take_engine()?;
         let old = self.options.buffer;
         self.options.buffer = frames;
-        // If `open` fails, the engine's holder is dropped with the half-made stream and sends
-        // it back through back_rx, so the old size can be opened again.
-        match open(
-            &self.device,
-            &self.options,
-            engine,
-            &self.shared,
-            &self.back_tx,
-        ) {
-            Ok(st) => {
+        let (device, choice) = (self.device.clone(), self.choice.clone());
+        match self.open_with(&device, &choice, engine) {
+            Ok((st, o)) => {
                 self.streams = Some(st);
+                self.options = o;
                 Ok(())
             }
-            Err(e) => {
+            Err((engine, e)) => {
                 self.options.buffer = old;
-                let engine = self
-                    .back_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .map_err(|_| format!("{e}; and the engine was lost"))?;
-                self.streams = Some(open(
-                    &self.device,
-                    &self.options,
-                    engine,
-                    &self.shared,
-                    &self.back_tx,
-                )?);
-                Err(e)
+                self.reopen_old(engine, &device, &choice);
+                Err(audio_devices::explain(&choice, &e))
             }
         }
     }
 
-    /// The driver open now, by name.
+    /// The device open now, by key ([`Choice::key`]: an ASIO driver's name, `WASAPI: …`).
     pub fn device_name(&self) -> String {
-        name_of(&self.device)
+        self.choice.key()
     }
 
-    /// Moves the engine to the driver named like `name` (the first-run flow's choice). If it
-    /// can't be opened (with its inputs, else without), the old one is opened again and the
-    /// error returned.
-    pub fn set_device(&mut self, name: &str) -> Res<()> {
-        let host = host();
-        let next = pick_device(&host, Some(&name.to_lowercase()))?;
-        if name_of(&next) == self.device_name() {
+    /// Where the sound goes, in a sentence ([`audio_devices::route`]).
+    pub fn route(&self) -> String {
+        if !self.running() {
+            return format!(
+                "{} is closed: no sound plays. Restart audio, or pick another device.",
+                self.choice.label()
+            );
+        }
+        audio_devices::route(
+            &self.choice,
+            self.shared.out_channels.load(Ordering::Relaxed),
+            if self.options.record {
+                self.shared.in_channels.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+        )
+    }
+
+    /// Moves the engine to the device a key names (the first-run flow's choice). The open
+    /// driver is closed first (ASIO loads one at a time), then the next is looked for and
+    /// opened (with its inputs, else without). If it can't be, the old one is opened again and
+    /// why returned.
+    pub fn set_device(&mut self, key: &str) -> Res<()> {
+        let want = Choice::parse(key, main_driver());
+        if want == self.choice && self.running() {
             return Ok(());
         }
-        drop(self.streams.take()); // the engine comes back through back_rx
-        let back = |rx: &mpsc::Receiver<Engine>| {
-            rx.recv_timeout(Duration::from_secs(2))
-                .map_err(|_| "the driver kept the engine".to_string())
-        };
-        let mut engine = back(&self.back_rx)?;
-        let record = self.options.record;
-        let mut tries = if record {
-            vec![true, false]
-        } else {
-            vec![false]
-        };
-        let mut last = String::new();
-        for rec in tries.drain(..) {
-            let o = Options {
-                record: rec,
-                ..self.options
-            };
-            match open(&next, &o, engine, &self.shared, &self.back_tx) {
-                Ok(st) => {
+        let engine = self.take_engine()?;
+        let found = find(&want);
+        let (engine, err) = match found {
+            Ok((next, choice)) => match self.open_with(&next, &choice, engine) {
+                Ok((st, o)) => {
                     self.streams = Some(st);
-                    self.device = next;
                     self.options = o;
+                    self.device = next;
+                    self.choice = choice;
                     return Ok(());
                 }
-                Err(e) => {
-                    last = e;
-                    engine = back(&self.back_rx)?;
-                }
+                Err((engine, e)) => (engine, audio_devices::explain(&choice, &e)),
+            },
+            Err(e) => (Some(engine), audio_devices::explain(&want, &e)),
+        };
+        // Back to the one that was open.
+        let (device, choice) = (self.device.clone(), self.choice.clone());
+        let device = find(&choice).map(|(d, _)| d).unwrap_or(device);
+        self.reopen_old(engine, &device, &choice);
+        Err(err)
+    }
+
+    /// After a failed change: the device that was open, opened again (or the engine parked).
+    fn reopen_old(&mut self, engine: Option<Engine>, device: &cpal::Device, choice: &Choice) {
+        let Some(engine) = engine else { return };
+        match self.open_with(device, choice, engine) {
+            Ok((st, o)) => {
+                self.streams = Some(st);
+                self.options = o;
+                self.device = device.clone();
             }
+            Err((engine, _)) => self.parked = engine.map(Box::new),
         }
-        self.streams = Some(open(
-            &self.device,
-            &self.options,
-            engine,
-            &self.shared,
-            &self.back_tx,
-        )?);
-        Err(last)
     }
 
     /// Stops the device; the engine is handed back.
     pub fn stop(mut self) -> Option<Engine> {
-        drop(self.streams.take());
-        self.back_rx.recv_timeout(Duration::from_secs(2)).ok()
+        self.take_engine().ok()
     }
 }
 
-/// The names of the drivers there are.
-pub fn device_names() -> Res<Vec<String>> {
-    let host = host();
-    Ok(host
-        .output_devices()
-        .map_err(|e| e.to_string())?
-        .map(|d| name_of(&d))
-        .collect())
+/// The device a choice names, found among its driver's: the one named exactly (case aside),
+/// else the first named like it. With the choice as listed. Call with no ASIO driver open
+/// (other than this one): cpal loads each in turn to list them.
+pub fn find(choice: &Choice) -> Res<(cpal::Device, Choice)> {
+    let host = host_for(choice.driver)?;
+    let devices: Vec<cpal::Device> = host.output_devices().map_err(|e| e.to_string())?.collect();
+    if devices.is_empty() {
+        return Err(NO_DRIVER.into());
+    }
+    let want = choice.name.to_lowercase();
+    let exact = devices
+        .iter()
+        .position(|d| name_of(d).to_lowercase() == want);
+    let like = || {
+        devices
+            .iter()
+            .position(|d| name_of(d).to_lowercase().contains(&want))
+    };
+    let i = exact.or_else(like).ok_or_else(|| {
+        format!(
+            "no device named like \"{}\" was found (its driver didn't load)",
+            choice.name
+        )
+    })?;
+    let d = devices[i].clone();
+    let listed = Choice::new(choice.driver, name_of(&d));
+    Ok((d, listed))
 }
 
 /// A driver's name as the device list shows it.
@@ -210,9 +398,8 @@ pub fn name_of(d: &cpal::Device) -> String {
         .unwrap_or_default()
 }
 
-pub const NO_DRIVER: &str =
-    "no ASIO driver found. Install your audio interface's own driver from its \
-maker's website (it includes ASIO), or ASIO4ALL (asio4all.org) for built-in sound, then try again";
+pub const NO_DRIVER: &str = "no audio device found. Install your audio interface's own driver \
+from its maker's website (it includes ASIO), or plug in a device Windows can play through";
 
 /// The moment every clock here counts from: [`now_ns`].
 fn epoch() -> Instant {
@@ -315,7 +502,7 @@ pub struct Shared {
     pub in_channels: AtomicU32,
     /// The Tempo Follower's input ([`crate::tempo_follow`]): the chosen channel, mono.
     pub follow: Tap,
-    pub follow_channel: Choice,
+    pub follow_channel: TapChoice,
     /// Link Audio ([`crate::link::audio`]): the master going out, stereo interleaved, and the
     /// peer's channel coming in, played as two more input channels.
     pub link_send: Tap,
@@ -430,49 +617,33 @@ pub struct Streams {
     _input: Option<cpal::Stream>,
 }
 
-/// The driver named (by part of its name), else the default, else the first there is.
-pub fn pick_device(host: &cpal::Host, name: Option<&str>) -> Res<cpal::Device> {
-    let devices: Vec<cpal::Device> = host.output_devices().map_err(|e| e.to_string())?.collect();
-    if devices.is_empty() {
-        return Err(NO_DRIVER.into());
-    }
-    match name {
-        // The one named exactly (as the device list shows it), else the first named like it.
-        Some(want) => {
-            let exact = devices
-                .iter()
-                .position(|d| name_of(d).to_lowercase() == want);
-            let like = || {
-                devices
-                    .iter()
-                    .position(|d| name_of(d).to_lowercase().contains(want))
-            };
-            exact
-                .or_else(like)
-                .map(|i| devices[i].clone())
-                .ok_or_else(|| {
-                    format!("no driver named like \"{want}\"; the device list shows them")
-                })
-        }
-        None => Ok(host
-            .default_output_device()
-            .unwrap_or_else(|| devices.into_iter().next().expect("not empty"))),
-    }
-}
+/// The frames of a WASAPI shared-mode callback: Windows' audio engine period (10 ms), which
+/// the app can't choose; the engine's rings are sized for it.
+pub const WASAPI_PERIOD: u32 = 480;
 
 /// Opens the output (and, when recording, the input) at the standard rate and the asked buffer.
+///
+/// ASIO runs the interface at 48 kHz itself. WASAPI is opened in shared mode at 48 kHz with
+/// Windows' sample-rate conversion on (cpal asks for AUTOCONVERTPCM), so a device that runs at
+/// 44.1 or 96 kHz is converted at the edge by Windows and the engine stays at 48 kHz; its
+/// callbacks come at Windows' period, whatever buffer was asked for.
 pub fn open(
     device: &cpal::Device,
+    driver: Driver,
     o: &Options,
     engine: Engine,
     shared: &Arc<Shared>,
     back: &mpsc::Sender<Engine>,
 ) -> Res<Streams> {
     let out_cfg = device.default_output_config().map_err(|e| e.to_string())?;
+    let (buffer_size, ring_block) = match driver {
+        Driver::Wasapi => (BufferSize::Default, WASAPI_PERIOD),
+        _ => (BufferSize::Fixed(o.buffer), o.buffer),
+    };
     let out = StreamConfig {
         channels: out_cfg.channels(),
         sample_rate: SAMPLE_RATE,
-        buffer_size: BufferSize::Fixed(o.buffer),
+        buffer_size,
     };
     let name = device
         .description()
@@ -488,7 +659,7 @@ pub fn open(
         let cfg = StreamConfig {
             channels: in_cfg.channels(),
             sample_rate: SAMPLE_RATE,
-            buffer_size: BufferSize::Fixed(o.buffer),
+            buffer_size,
         };
         input_parts = Some((in_cfg.sample_format(), cfg));
     }
@@ -508,7 +679,7 @@ pub fn open(
         out_cfg.sample_format()
     );
 
-    let holder = Returning::new(engine, back, Some(o.buffer));
+    let holder = Returning::new(engine, back, Some(ring_block));
     // The input first: cpal's ASIO runs the streams' callbacks in the order they were made, each
     // buffer switch, so this way the output's block finds this same switch's input waiting
     // instead of the one before it (a whole buffer of monitoring latency).
@@ -852,6 +1023,11 @@ impl OutputCallback {
                     _ => ext.get(c / 2 - 1).map_or(0.0, |p| p[c % 2][i]),
                 });
             }
+        }
+        // A callback longer than the engine's largest block (never at the sizes asked for)
+        // plays silence past it rather than what the buffer held.
+        if let Some(rest) = out.get_mut(frames * channels..) {
+            rest.fill(T::EQUILIBRIUM);
         }
         // Waits for sandboxed plug-ins begun from here on (workers rendering ahead) have their
         // own limits again, until the next callback starts.

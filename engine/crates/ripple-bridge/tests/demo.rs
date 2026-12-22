@@ -263,3 +263,69 @@ fn a_launched_slot_plays_as_its_notes_in_the_arrangement() {
     assert!(rms(&played.left) > 1e-3);
     assert_eq!(first_difference(&launched, &played), None);
 }
+
+#[test]
+fn stop_all_sound_stops_and_silences() {
+    let song = demo();
+    let mut b = manual();
+    b.open_song(&song);
+    b.play();
+    let out = b.process(48_000 * 5);
+    assert!(rms(&out.left[48_000 * 4..]) > 0.01, "it plays");
+    b.stop_all_sound();
+    let after = b.process(48_000);
+    assert!(!b.transport().playing, "the transport stopped");
+    // Notes released and the effects made afresh: past the instruments' short release,
+    // nothing rings on.
+    let tail = rms(&after.left[24_000..]);
+    assert!(tail < 1e-4, "still sounding after stop all sound: {tail}");
+    // The song plays again afterwards.
+    b.locate(0);
+    b.play();
+    let again = b.process(48_000 * 5);
+    assert!(rms(&again.left[48_000 * 4..]) > 0.01, "it plays again");
+}
+
+/// A take recorded while the UI asks for takes every frame comes back whole once recording
+/// ends (the bridge ends it with `Backend::finish_takes`), not cut into pieces.
+#[test]
+fn a_take_asked_for_every_frame_comes_back_whole() {
+    use ripple_bridge::TrackInput;
+    let _one = ripple_native::sim::exclusive();
+    let tone: Vec<f32> = (0..48_000 * 10)
+        .map(|i| 0.25 * (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin())
+        .collect();
+    let options = ripple_native::sim::Options::at(256);
+    let mut b = NativeBridge::simulated_with_inputs(config(), options, vec![tone]);
+    b.arm(
+        1,
+        Some(TrackInput {
+            channel: 0,
+            stereo: false,
+        }),
+    );
+    b.record(true);
+    b.play();
+    let started = b.sim_frames();
+    let mut early = 0;
+    while b.sim_frames() < started + 48_000 {
+        b.poll();
+        early += b.take_recordings().len();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(early, 0, "no takes handed out while recording");
+    b.record(false);
+    let takes = b.take_recordings();
+    b.stop();
+    assert_eq!(takes.len(), 1, "one take");
+    let t = &takes[0];
+    assert_eq!(t.lane, 1);
+    assert!(
+        t.audio.left.len() >= 48_000 * 9 / 10,
+        "the whole take: {} frames",
+        t.audio.left.len()
+    );
+    assert!(rms(&t.audio.left) > 0.05, "with the input's sound");
+    assert!(b.take_recordings().is_empty(), "handed out once");
+    b.stop_sim();
+}

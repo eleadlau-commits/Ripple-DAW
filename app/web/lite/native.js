@@ -22,7 +22,11 @@ export function packSample(left, right) {
 }
 
 // [count: u32] then per take [track: u32][start: f64][frames: u32][left][right].
-export function unpackTakes(buf) {
+export function unpackTakes(buf) { return readTakes(buf).takes; }
+
+// The takes, then (the desktop app's GET /takes, gaps-found 5) [length: u32] and JSON of what
+// the recording lost and why: { dropped, missed, note }. `about` is {} where there is none.
+export function readTakes(buf) {
   const v = new DataView(buf);
   const takes = [];
   let at = 4;
@@ -36,7 +40,12 @@ export function unpackTakes(buf) {
     at += 8 * n;
     takes.push({ track, start, left, right });
   }
-  return takes;
+  let about = {};
+  if (at + 4 <= buf.byteLength) {
+    const n = v.getUint32(at, true);
+    try { about = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, at + 4, Math.min(n, buf.byteLength - at - 4)))) || {}; } catch { about = {}; }
+  }
+  return { takes, about };
 }
 
 export class NativeLink extends EngineLink {
@@ -147,6 +156,12 @@ export class NativeLink extends EngineLink {
 
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
+  // Stop all sound: as the browser's, and the app makes every audio effect afresh (ripple-native
+  // Backend::stop_all_sound): { renewed }.
+  stopAllSound() { super.stopAllSound(); return this.ask({ type: 'panic' }); }
+  // Restart audio: the app closes the audio device and opens it again, the song kept:
+  // { name, route, error }.
+  restartAudio() { return this.ask({ type: 'restartaudio' }); }
 
   send(m) {
     window.ipc.postMessage(JSON.stringify(m));
@@ -180,6 +195,40 @@ export class NativeLink extends EngineLink {
   pdStatus() { return 'ready'; }
   // Every loaded patch's console (ripple-native Msg::Pdconsole).
   pdConsole() { return this.ask({ type: 'pdconsole' }).then((m) => m?.list || []); }
+
+  // ---- Save, Save As and Open: the app's own file windows and project folders ----
+  // (ripple-native project.rs: a song is a folder with its song file and its Media.)
+
+  // Where a save goes: the open project (`asNew` false and the song saved before), else the
+  // Save window asks. { path, name, media: [ids the folder has] } or { cancelled } / { error }.
+  saveTarget(asNew, title) { return this.ask({ type: 'savetarget', as: !!asNew, title: title || '' }); }
+  // Writes the song's text where saveTarget said. { path, name } or { missing: [ids] } (the
+  // folder lacks audio the text left out: save again with it); throws when the disk refused.
+  async writeSong(text) {
+    const r = await fetch('/save', { method: 'POST', body: text });
+    if (r.status === 409) return r.json();
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  }
+  // The Open window: { path, name, project, missing, text } (the song with its media), or
+  // { cancelled } / { error }.
+  async openSong() {
+    const m = await this.ask({ type: 'opensong' });
+    if (m.cancelled || m.error) return m;
+    const r = await fetch('/song');
+    if (!r.ok) return { error: await r.text() };
+    return { ...m, text: await r.text() };
+  }
+  // The title bar (the song's name, marked while unsaved) and which saved song is open; sent
+  // when it changes. Closing the window with unsaved changes asks first.
+  docState(name, dirty, file) {
+    const key = JSON.stringify([name, !!dirty, file]);
+    if (key === this.docKey) return;
+    this.docKey = key;
+    this.send({ type: 'doc', name, dirty: !!dirty, file: file || null });
+  }
+  // Closes the app (after saving on the way out).
+  closeApp() { this.send({ type: 'close' }); }
 
   // Sends a message and waits for the answer of type `type`.
   ask(m, type = m.type) {
@@ -246,6 +295,7 @@ export class NativeLink extends EngineLink {
     if (m.type === 'error') { console.error(m.message); return; }
     // A sandboxed plug-in's window didn't open in its sandbox ({ track, slot, message }).
     if (m.type === 'editorfailed') { this.onEditorFailed?.(m); return; }
+    if (m.type === 'saveandclose') { this.onSaveAndClose?.(); return; }
     if (m.type === 'renderprogress') { this.onRenderProgress?.(m.p); return; }
     // A note from a MIDI keyboard the app opened itself: already playing; told for recording.
     if (m.type === 'midiin') { this.onMidiIn?.(m); return; }
@@ -285,9 +335,13 @@ export class NativeLink extends EngineLink {
     return this.input;
   }
 
-  async takes() {
-    const r = await fetch('/takes');
-    return { takes: unpackTakes(await r.arrayBuffer()), dropped: 0 };
+  // The finished takes. With `end` recording ends with the hand-out (the app turns the record
+  // switch off and waits for the engine to have), so a take is never cut by the `record`
+  // message arriving after this request. `note`: why audio was lost, in words, if it was.
+  async takes({ end = false } = {}) {
+    const r = await fetch(end ? '/takes?end=1' : '/takes');
+    const { takes, about } = readTakes(await r.arrayBuffer());
+    return { takes, dropped: about.dropped || 0, note: about.note || null };
   }
 
   // An export through this engine, plug-ins and all: `messages` describe the song from a fresh

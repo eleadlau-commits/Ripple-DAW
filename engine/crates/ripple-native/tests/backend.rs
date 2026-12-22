@@ -40,8 +40,23 @@ fn a_clip_plays_and_the_status_reports_it() {
     b.handle(msg(json!({ "type": "spectrum", "on": true })));
     let bands = b.status()["spectrum"].as_array().unwrap().len();
     assert_eq!(bands, ripple_engine::master::BANDS);
-    b.handle(msg(json!({ "type": "seek", "frame": 0, "seq": 3 })));
+    // A seek's seq is told only once the engine has moved there (gaps-found 6): a status
+    // read before then has the old position, and the page skips it rather than snapping back.
+    b.handle(msg(json!({ "type": "seek", "frame": 4800, "seq": 3 })));
+    let s = b.status();
+    assert_eq!(
+        (s["seq"].as_u64(), s["position"].as_u64()),
+        (Some(0), Some(1024))
+    );
+    engine.process(&mut l, &mut r);
+    let s = b.status();
+    assert_eq!(s["seq"], 3);
+    assert_eq!(s["position"], 4800 + 256, "the seek, then one block played");
+    // A tempo change that moves the playhead (`timing` with a seq) the same way.
+    b.handle(msg(json!({ "type": "timing", "bpm": 90, "beats": 4, "offset": 0, "points": [], "meters": [], "keep": true, "seq": 4 })));
     assert_eq!(b.status()["seq"], 3);
+    engine.process(&mut l, &mut r);
+    assert_eq!(b.status()["seq"], 4);
 }
 
 /// The CPU meters in the status (cpumeter.js reads them): the engine's load, each track's
@@ -925,4 +940,51 @@ fn a_multi_output_instrument_feeds_another_track_and_a_plug_in_hears_its_key() {
     drop(engine);
     drop(b);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Stop all sound (the page's `panic`): the transport stops and a return's delay, whose
+/// feedback would ring on for seconds after a plain stop, is silent at once.
+#[test]
+fn stop_all_sound_clears_a_ringing_delay() {
+    let ring_after = |panic: bool| {
+        let (mut b, mut engine) = Backend::new(config(256));
+        let ret = ripple_engine::RETURN_LANE;
+        // A short burst sent to return A: a 100 ms delay, its most feedback, all wet.
+        let id = b.add_sample(vec![0.5; 2_400], vec![0.5; 2_400]);
+        for m in [
+            json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 2400, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+            json!({ "type": "fx", "track": 0, "sends": [1.0] }),
+            json!({ "type": "devices", "track": ret, "units": [{ "slot": 0, "code": 7, "on": true, "floats": [1.0, 0.0, 1.0, 100.0, 0.95, 0.0, 20000.0, 1.0] }], "order": [0] }),
+            json!({ "type": "play" }),
+        ] {
+            b.handle(msg(m));
+        }
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        for _ in 0..60 {
+            engine.process(&mut l, &mut r);
+        }
+        let answer = b.handle(msg(json!({ "type": if panic { "panic" } else { "stop" } })));
+        if panic {
+            assert_eq!(answer.unwrap()["renewed"], 1);
+        }
+        let mut peak = 0.0f32;
+        for i in 0..40 {
+            engine.process(&mut l, &mut r);
+            // (The block the commands arrive in, then a few frames of the old device's
+            // last output.)
+            if i >= 2 {
+                peak = l.iter().chain(&r).fold(peak, |p, x| p.max(x.abs()));
+            }
+        }
+        b.collect();
+        assert!(!b.status()["playing"].as_bool().unwrap());
+        peak
+    };
+    let stopped = ring_after(false);
+    assert!(
+        stopped > 0.05,
+        "a plain stop leaves the delay ringing: {stopped}"
+    );
+    let panicked = ring_after(true);
+    assert!(panicked < 1e-6, "stop all sound leaves no tail: {panicked}");
 }

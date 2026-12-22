@@ -67,6 +67,14 @@ export const TOUR = [
   { at: '#palette-btn', title: 'Every command', text: 'Ctrl+K finds any command, this tour and What’s new too.' },
 ];
 
+// The desktop app's devices for the picker, [{ key, label, driver }], from what it said as it
+// started (or on Refresh): its list with labels, else just the keys (an older app).
+export function deviceOptions(info = {}) {
+  if (Array.isArray(info.deviceList) && info.deviceList.length) return info.deviceList.map((d) => ({ key: d.key, label: d.label || d.key, driver: d.driver || 'asio' }));
+  const keys = Array.isArray(info.devices) ? info.devices : [];
+  return keys.map((k) => (k.startsWith('WASAPI: ') ? { key: k, label: `${k.slice(8)} (Windows audio)`, driver: 'wasapi' } : { key: k, label: k, driver: 'asio' }));
+}
+
 // The element a tour step points at: the first of its selectors that shows wholly inside the
 // window; else the nearest showing ancestor of the first (a control tucked away in a menu or
 // past the window's edge: its group, or the bar), when it is small enough to point at; else
@@ -175,33 +183,67 @@ export function createFirstRun({ engine, midi, openTemplate, toast, store = glob
     c.querySelector('.fr-next').focus();
   }
 
-  // The desktop app: its ASIO drivers (the app lists them as it starts) and the one open now.
+  // The desktop app: its audio devices (ASIO drivers first, then Windows audio, WASAPI; the
+  // app lists them before it opens one) and the one open now, a Refresh for one plugged in
+  // since, and why a pick didn't open. The rules are the app's (ripple-native audio_devices.rs).
   function driverPicker(body) {
     const info = globalThis.__RIPPLE_NATIVE__ || {};
     const field = el('label', 'fr-field');
-    field.append(el('span', '', 'Audio interface (ASIO)'));
+    field.append(el('span', '', 'Audio device'));
+    const line = el('div', 'fr-inline');
     const sel = el('select', 'fr-driver');
-    const names = Array.isArray(info.devices) ? info.devices : [];
-    for (const n of names.length ? names : [info.device || 'No ASIO driver found']) {
-      const o = el('option', '', n);
-      o.value = n;
-      o.selected = n === info.device;
-      sel.append(o);
-    }
-    sel.disabled = names.length < 2;
-    const note = el('small', 'fr-note', names.length ? '' : 'Install your interface’s ASIO driver, or ASIO4ALL, then restart.');
+    const note = el('small', 'fr-note');
+    const fill = () => {
+      sel.replaceChildren();
+      const list = deviceOptions(info);
+      for (const d of list.length ? list : [{ key: info.device || '', label: info.device || 'No audio device found' }]) {
+        const o = el('option', '', d.label);
+        o.value = d.key;
+        o.selected = d.key === info.device;
+        sel.append(o);
+      }
+      sel.disabled = list.length < 2;
+      if (!list.length) note.textContent = 'No audio device found. Plug one in and Refresh, or install your interface’s ASIO driver.';
+    };
+    fill();
     sel.onchange = async () => {
       sel.disabled = true;
+      note.classList.remove('bad');
       note.textContent = 'Opening…';
       const r = await engine.ask({ type: 'audiodevice', name: sel.value });
       sel.disabled = false;
-      if (r?.error) { note.textContent = `It didn’t open: ${r.error}`; note.classList.add('bad'); sel.value = r.name || info.device || sel.value; return; }
-      note.classList.remove('bad');
+      if (r?.route) info.route = r.route;
+      if (r?.error) { note.textContent = r.error; note.classList.add('bad'); sel.value = r.name || info.device || sel.value; return; }
       info.device = r?.name || sel.value;
-      note.textContent = `${info.device} is open.`;
+      note.textContent = `${sel.selectedOptions[0]?.textContent || info.device} is open.`;
     };
-    field.append(sel, note);
+    const refresh = button('Refresh', 'ghost fr-refresh', async () => {
+      refresh.disabled = true;
+      const r = await engine.ask({ type: 'audiodevices' });
+      refresh.disabled = false;
+      if (r?.devices) { info.devices = r.devices; info.deviceList = r.deviceList; }
+      if (r?.device) info.device = r.device;
+      note.classList.remove('bad');
+      note.textContent = '';
+      fill();
+    });
+    line.append(sel, refresh);
+    field.append(line, note);
+    // Why a device didn't open when the app started (the one asked for, then the next).
+    const errors = Array.isArray(info.openErrors) ? info.openErrors : [];
+    if (errors.length) { note.textContent = errors.join(' '); note.classList.add('bad'); }
     body.append(field);
+    // Where the sound goes: the device, its driver, the outputs (and that ASIO doesn't play
+    // through the PC's speakers). The app says it; kept current.
+    const route = el('small', 'fr-note fr-route');
+    body.append(route);
+    const show = () => {
+      if (!route.isConnected && route.dataset.filled) return;
+      route.dataset.filled = '1';
+      route.textContent = engine.status?.audio?.route || info.route || '';
+      setTimeout(show, 500);
+    };
+    show();
   }
 
   // The line that says what actually plays: the driver and the buffer it runs at (the desktop

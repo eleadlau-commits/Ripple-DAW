@@ -428,6 +428,9 @@ export class Song {
   // The song from now on: `store`'s (its copy is `world`).
   useStore(store) {
     this.replaced = (this.replaced || 0) + 1; // what's focused in the old song isn't in this one
+    // Where the song is saved in the desktop app ({ path, name } of its project's song file, set
+    // by Save and Open there); another song is saved nowhere yet.
+    this.file = null;
     this.store?.close();
     this.store = store;
     this.world = store.world;
@@ -2079,9 +2082,12 @@ export class Song {
   // The song as a .ripple file: what Flowstate opens.
   // Written by Rust (every field kept, those no app here knows too); the files the song uses
   // from the page.
-  save() {
+  // `kept`: media ids the song's project folder has already (the desktop app's Save): those go
+  // without their audio ({ mime } only), so a save sends only what's new.
+  save({ kept = null } = {}) {
     const used = this.usedMedia();
-    const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)));
+    const lean = ([k, f]) => [k, kept?.has(k) ? Object.fromEntries(Object.entries(f).filter(([key]) => key !== 'data')) : f];
+    const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)).map(lean));
     const text = this.store.save(files);
     this.dirty = false;
     this.emit();

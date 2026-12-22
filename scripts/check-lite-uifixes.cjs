@@ -160,6 +160,12 @@ module.exports = async function checkUiFixes(browser, url, errors) {
     await page.evaluate(() => ripple.song.undo());
     await page.waitForFunction(() => !ripple.song.room.apps?.workspace?.returnsHidden);
     assert.equal(await page.locator('#returns .ret-row:not(.master-row)').count(), rets, 'undone: shown');
+    // Its key, Ctrl+Alt+Shift+H (Ctrl+Alt+Shift+R is Restart audio's).
+    await page.keyboard.press('Control+Alt+Shift+H');
+    await page.waitForFunction(() => ripple.song.room.apps?.workspace?.returnsHidden === true, null, { timeout: 3000 });
+    await page.keyboard.press('Control+Alt+Shift+H');
+    await page.waitForFunction(() => !ripple.song.room.apps?.workspace?.returnsHidden, null, { timeout: 3000 });
+    assert.deepEqual(await page.evaluate(() => ripple.commands.get('returns-shown').keys), ['Ctrl+Alt+Shift+H']);
   }
   await ctx.close();
 };

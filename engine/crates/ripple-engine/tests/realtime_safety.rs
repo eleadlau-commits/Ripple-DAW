@@ -1742,6 +1742,8 @@ fn check(workers: usize) {
             })
             .unwrap();
             ctl.send(Command::SetRecording(round % 90 != 0)).unwrap();
+            // A seek's mark (gaps-found 6): the status says once it is applied.
+            ctl.send(Command::Ack(round as u64)).unwrap();
         }
         // Timed live notes (a native MIDI input): ahead, late, on synth and player tracks, to a
         // missing track; enough some rounds to fill a track's queue.

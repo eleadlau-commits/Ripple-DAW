@@ -2221,8 +2221,19 @@ export function inputOf(x) {
   // W1: from a track, one of its instrument plug-in's extra outputs in place of the track
   // (0: outs 3-4, as the plug-in lists them; ripple_engine::PLUGIN_OUTS of them).
   if (laneOrNull(from) != null && Number.isInteger(x?.out) && x.out >= 0 && x.out < PLUGIN_OUTS) out.out = x.out;
+  // The audio interface (from none): which input it records, 0-based, and with `stereo` the
+  // pair from it (gaps-found 7). Input 1 mono, as before, is saved as nothing.
+  if (from == null) {
+    const ch = Number.isInteger(x?.channel) && x.channel >= 0 && x.channel < INPUT_CHANNELS ? x.channel : 0;
+    if (ch > 0 || x?.stereo === true) out.channel = ch;
+    if (x?.stereo === true) out.stereo = true;
+  }
   return out;
 }
+// The most interface inputs a track can name (ripple-song tracks::INPUT_CHANNELS).
+export const INPUT_CHANNELS = 64;
+// The interface input a track records and monitors: { channel (0-based), stereo }.
+export const interfaceInput = (input) => ({ channel: input?.channel ?? 0, stereo: input?.stereo === true });
 // How many extra outputs of one plug-in other tracks can hear (ripple_engine::PLUGIN_OUTS).
 export const PLUGIN_OUTS = 15;
 // A plug-in's extra output's name for the Audio From menus: "Kontakt 3-4" (its label, as the
