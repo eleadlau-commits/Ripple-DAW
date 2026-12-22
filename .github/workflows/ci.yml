@@ -200,6 +200,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-devices.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Clip view frame-time gate (500 tracks, a 10-minute clip with 200 warp markers open, release, llvmpipe)
+        run: |
+          RIPPLE_UI_CLIPVIEW_BENCH_OUT=bench-clipview.json cargo test --release --test clipview_bench -- --nocapture
+          echo '## Native UI frame time with the clip view open (500 tracks, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-clipview.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture
       - name: Clip editing gate (500 clips dragged at once, release)

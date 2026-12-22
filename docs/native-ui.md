@@ -271,6 +271,50 @@ recording, ripple-song `clip_of`; MIDI: beats into its notes), name, track colou
 `folded` (drawn on a folded group's row); `source` is the clip as saved (the item, or the
 `room.midi` entry) and `frame.song` the mirror, both read only.
 
+## The audio clip view (N3, `src/editors/audio/`)
+
+A double-click on an audio clip in the arrangement opens it in the bottom panel, in the device
+panel's place (as the page's piano roll and envelope editor take it); Shift+Tab switches
+between it and the devices, Esc or its × closes it. It is the page's audio clip editing in one
+view (devices.js clipDevice: the Clip card; clipenv.js: clip envelopes; app.js: warp markers),
+laid out as Live's Clip View.
+
+- `controls.rs` the column: Warp, the warp mode (Beats, Tones, Complex, Re-Pitch, Complex Pro,
+  Texture: Ripple's menu) and its own knobs (Beats' transient envelope, Texture's grain and
+  flux, Complex Pro's formants), Seg. BPM, Detect and Auto-warp (desktop:
+  `ripple_engine::stretch::detect_tempo`, `autowarp::markers`, off the UI thread), Song tempo,
+  Transpose and Detune (whole semitones and cents of the warp's `transpose`, kept to the
+  hundredth; the modes that shift pitch), Gain (the item's `gain`), Fade in and out, Reverse (a
+  reversed copy of the recording kept with the song: `setFile` + `reverseAudio`, off the UI
+  thread; Ctrl+Alt+R from the arrangement), Clear markers, the envelopes (Volume, Pan; Linked
+  or Unlinked with its length in beats; Clear) and the recording's length, rate, channels,
+  takes and media.
+- `wave.rs` the waveform: the whole recording (its rendered audio, through the warp map) on
+  the song's bars and beats, painted by the clip painters (`ClipPainter::paint_wave`, its mesh
+  cached); the Start and End markers on the ruler drag the clip's trim (`resizeClip`, the audio
+  staying where it is in the song); warp markers in the strip (a double-click on the waveform
+  adds one, `addWarpMarker`; a handle drags, the audio round it stretching as it goes, snapped
+  to the grid, Alt free, `moveWarpMarker`; a click selects it, a double-click or Delete deletes
+  it, the arrows move it a grid step, Shift a bar, Alt+Left/Right pick the one before or after,
+  Alt+I adds one at the playhead); the fades; the envelope shown (a click adds a point, a point
+  drags, a double-click deletes it, Delete the one selected: `setClipEnvelope`); the playhead
+  (a click moves it). Ctrl+wheel or a pinch zooms round the pointer, the wheel scrolls.
+- `model.rs` the clip as the view reads it (ripple-song `clip_of`, `warp_of`), and its
+  arithmetic: rendered and recording seconds, a marker's beat limits and the map while one is
+  dragged, Transpose and Detune, the envelopes' scales and readouts (tested).
+- `jobs.rs` Reverse, Detect and Auto-warp, on a thread (the browser: at once; no Detect or
+  Auto-warp there, as the browser build links no engine).
+
+Every edit is one ripple-song command, one undo step; knobs commit when let go, as the page's
+card does. Ctrl+Alt+W (`warp`), `warp-mode`, Alt+I, Alt+E (the clip view on the selected
+clip's envelopes) and Ctrl+Alt+R work from the arrangement. `tests/clipview.rs` drives each;
+`tests/clipview_bench.rs` is the frame gate with a 10-minute recording warped by 200 markers
+open on the 500-track song. Not yet: Live's clip loop (the song format has no loop on an
+arrangement audio clip), a transposition envelope (the page's clips have volume and pan),
+transients shown to snap to (the page's hit ticks), the groove (the page's Groove menu and
+Commit), and hearing warped clips in the native app (ripple-bridge skips warped clips today;
+the page plays them).
+
 ## Run, test, bench
 
 ```sh

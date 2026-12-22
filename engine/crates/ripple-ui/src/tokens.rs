@@ -121,6 +121,19 @@ pub const MENU_W: f32 = 190.0;
 pub const MENU_ITEM_H: f32 = 24.0;
 pub const RADIUS_MENU: u8 = 8;
 
+// ---- The clip view (N3, editors/audio) ----
+
+/// The clip view's controls column.
+pub const CLIP_VIEW_W: f32 = 330.0;
+/// Its ruler over the waveform.
+pub const CLIP_RULER_H: f32 = 20.0;
+/// A clip envelope's line and points (clipenv.js `#ffcf5a`).
+pub const ENVELOPE: Color32 = Color32::from_rgb(0xff, 0xcf, 0x5a);
+/// What of the recording the clip doesn't play (before Start, after End): shaded.
+pub const OUTSIDE: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 140);
+/// The Start and End markers.
+pub const CLIP_MARK: Color32 = Color32::from_rgb(0xe8, 0xea, 0xf0);
+
 /// The body text (13 px system UI), the readouts (15 px monospace) and small labels (11 px).
 pub fn body() -> FontId {
     FontId::new(13.0, FontFamily::Proportional)

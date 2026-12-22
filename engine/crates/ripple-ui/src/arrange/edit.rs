@@ -387,6 +387,14 @@ pub(super) fn pointer(
         }
         a.press = None;
     }
+    // A double-click on a clip opens it in its editor (Live's; the bottom panel).
+    if resp.double_clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            if let Some(e) = grab(a, g, p).and_then(|(lane, i, _)| entry(a, lane, i)) {
+                out.push(Action::OpenClip(e.id.clone()));
+            }
+        }
+    }
     if resp.secondary_clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
             if let Some((lane, i, _)) = grab(a, g, p) {
