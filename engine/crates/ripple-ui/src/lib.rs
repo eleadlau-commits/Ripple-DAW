@@ -23,6 +23,7 @@ pub mod firstrun;
 pub mod help;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;
+pub mod import;
 pub mod knob;
 pub mod link;
 pub mod meter;
@@ -32,6 +33,7 @@ pub mod mixer;
 pub mod open;
 pub mod prefs;
 pub mod record;
+pub mod safety;
 pub mod session;
 pub mod settings;
 pub mod surfaces;

@@ -657,6 +657,48 @@ Not yet: take lanes drawn under the track and comping (the takes land as a take 
 `takeLanes` on; the arrangement shows the active take), MPE expression recording, tempo lock
 while recording audio.
 
+## Keeping work safe and arranging (N7a, `src/safety/`, `src/arrange/arranging.rs`, `src/import.rs`)
+
+- **Plug-in sandboxes** (Settings, Plug-ins): Sandboxes on (the default) runs every VST3 in a
+  process of its own (`--plughost`): one that crashes is bypassed and the song plays on; off,
+  all run in the app. "Stable ones in the app" runs the plug-ins marked Stable on their card in
+  the app and the rest sandboxed (ripple-bridge `set_plugin_sandbox`, `set_stable_plugins`;
+  the song's plug-ins are loaded again where the setting moves them, their states kept first).
+  A crashed plug-in's card shows **Restart** (`reload_plugins` for that slot). "Isolate
+  patches" runs each Pd patch in a process of its own (`--pdhost`, `set_patch_isolation`).
+  Commands: `plugin-sandbox`, `plugin-stable-in-app`, `pd-isolate`; kept in the prefs.
+- **Autosave** (`safety/store.rs`): the song is kept every 30 s (Settings: 10 s to 5 min) after
+  a change not saved yet, by a writer thread (the UI thread only hands it the text; recordings
+  are written once). Layout: `<settings>/Autosave/<session>/` with `lock` (held while the app
+  runs), `record.json` (`title`, `source`, `crashed`, `savedAt`) and the song as a project
+  (`Song.ripple`, `Media/`). Saving the song, or Don't save, takes the copy away.
+- **Recovery**: at the next start a copy whose session is gone (its lock free: closed by a crash
+  or killed) is opened at once when the app starts empty, unsaved and belonging to its project,
+  or offered (Recover, Discard, Later) when a song was opened. The web app keeps its autosave in
+  WebView2's IndexedDB, which the native app can't read, so each app recovers its own.
+- **Panics**: the window's frame runs inside `safety::catch`; a panic writes the song as a
+  recovery copy on the UI thread (`crashed: true`), says so and closes. A panic hook keeps
+  `crash-<ms>.txt` (the message and a backtrace) beside the autosaves.
+- **Versions** (`safety/versions.rs`, commands `save-version`, `versions`): the desktop page's
+  format, so both apps list each other's: `<song folder>/Versions/<YYYY-MM-DD HH-MM-SS> <name>
+  <tag>.version.json` and each recording once as `<media>.media`. The Versions window saves,
+  lists, restores (`restoreVersion`, one undo step) and deletes (asked first). Times are UTC.
+- **Arranging**: tracks move with Ctrl+Alt+Up/Down and by dragging their heads (`moveTracks`,
+  the focus moves with them); a return track's head menu deletes it (`remove-return`); the five
+  time operations over the time selection: Insert Time (Ctrl+I with a range), Delete Time
+  (Ctrl+Shift+Delete), Duplicate Time (Ctrl+Shift+D), Cut Time and Paste Time (Ctrl+Shift+X/V);
+  Crop (Ctrl+Shift+J, also on the clip menu: audio becomes a new take of just what shows, MIDI
+  keeps its notes inside); Crossfade (Ctrl+Alt+F, on the clip menu: 10 ms where selected audio
+  clips meet).
+- **Add audio** (Ctrl+I without a range; drops): WAV at any rate and depth, AIFF/AIFF-C, FLAC
+  (`claxon`) and MP3 (`nanomp3`) are converted to the project's 48 kHz 32-bit float WAV on the
+  way in and kept in the song (Media/ when saved); the browser and the Drum Rack read them too.
+
+`tests/arranging.rs` and `tests/safety.rs` drive each one (the recovery test autosaves, drops
+the session as a kill would, and starts again). Not yet: Ogg and M4A, auto-warp markers for
+long imports, the Add audio dialog off Windows (a status says to drop the files), Pd patches
+played by this UI (the isolation setting is sent; the bridge doesn't play Pd yet).
+
 ## Run, test, bench
 
 ```sh

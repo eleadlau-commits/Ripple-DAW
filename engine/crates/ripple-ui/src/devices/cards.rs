@@ -113,6 +113,11 @@ pub struct DeviceUi {
     pub(crate) owners: model::OwnersCache,
     /// The last pad that sounded (its note is let go of the next frame).
     pub(crate) sounding: Option<(usize, u8)>,
+    /// N7a: the plug-ins marked stable on this computer while "stable plug-ins in the app" is
+    /// on (None: off; the cards show no Stable switch), set by the Workspace each frame; and
+    /// the marks a card's Stable switch asked for (plug-in id, on), taken by the Workspace.
+    pub stable_marks: Option<Vec<String>>,
+    pub stable_asked: Vec<(String, bool)>,
 }
 
 /// A device inside a chain, laid out at `rect` (clipped to `clip`) for the panel's card.

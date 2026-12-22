@@ -270,6 +270,9 @@ pub struct SongSync {
     master_fx: Option<String>,
     auto_placed: HashMap<(usize, usize), Vec<[f64; 3]>>,
     plugins_placed: HashMap<(usize, i32), String>,
+    /// The plug-ins marked stable that run in the app (sandbox mode "stable"), by class id or
+    /// path; None: only a plug-in's own "In app" does.
+    pub stable_in_app: Option<HashSet<String>>,
     return_sent: Vec<ReturnView>,
     lanes_synced: usize,
     master_gain: Option<f32>,
@@ -2808,11 +2811,16 @@ impl SongSync {
         keys.sort_unstable();
         for key in keys {
             let p = want[&key];
+            let in_app = p.in_app
+                || self
+                    .stable_in_app
+                    .as_ref()
+                    .is_some_and(|s| s.contains(p.cid.as_deref().unwrap_or(&p.path)));
             let id = format!(
                 "{}|{}{}",
                 p.path,
                 p.cid.as_deref().unwrap_or(""),
-                if p.in_app { "|app" } else { "" }
+                if in_app { "|app" } else { "" }
             );
             if self.plugins_placed.get(&key) == Some(&id) {
                 continue;
@@ -2824,7 +2832,7 @@ impl SongSync {
                 path: Some(p.path.clone()),
                 cid: p.cid.clone(),
                 state: p.state.clone(),
-                in_app: p.in_app,
+                in_app,
             });
         }
         let gone: Vec<_> = self
@@ -2892,6 +2900,17 @@ impl SongSync {
     }
 
     /// The loop and the tempo are sent again at the next sync (after a live preview).
+    /// The plug-in in `which` (or every one) counts as not loaded: the next sync loads it
+    /// again (a crashed plug-in's Restart, a sandbox setting changed).
+    pub fn forget_plugins(&mut self, which: Option<(usize, i32)>) {
+        match which {
+            Some(k) => {
+                self.plugins_placed.remove(&k);
+            }
+            None => self.plugins_placed.clear(),
+        }
+    }
+
     pub fn forget_transport(&mut self) {
         self.resend_transport = true;
     }

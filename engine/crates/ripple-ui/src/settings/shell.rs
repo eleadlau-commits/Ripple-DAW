@@ -236,6 +236,7 @@ impl Workspace {
         }
         let web = self.web_audio.is_some();
         self.shell.settings.sync = self.link.state.clone().map(|st| (self.link.now(), st));
+        self.shell.settings.safety = (!web).then(|| self.safety_rows());
         for a in self
             .shell
             .settings
@@ -252,6 +253,7 @@ impl Workspace {
                 }
                 SettingsAct::Scale(s) => self.prefs.set(SCALE, Some(Value::Num(s as f64))),
                 SettingsAct::Sync(s) => self.set_sync(s),
+                SettingsAct::Safety(a) => self.safety_row_act(a),
             }
         }
         self.shell.keys.ui(ctx, &self.commands.list);

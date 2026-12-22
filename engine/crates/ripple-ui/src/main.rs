@@ -65,12 +65,19 @@ fn main() -> Result<(), String> {
     let buffer = value("--buffer")
         .and_then(|b| b.parse().ok())
         .unwrap_or(ripple_ui::bridge::BUFFER);
+    // N7a: a panic's text kept beside the autosaves (the window's catch keeps the song).
+    let autosave = ripple_ui::safety::store::default_root();
+    ripple_ui::safety::install_panic_hook(autosave.clone());
     let (engine, note) = ripple_ui::bridge::desktop(device.as_deref(), buffer);
     let mut ws = ripple_ui::Workspace::demo_on(engine);
     ws.shell.start_wanted = song.is_none();
     if let Some(p) = song {
         ws.open_path(std::path::Path::new(p))?;
     }
+    // Autosave, and what a crashed (or killed) session left: restored when no song was given,
+    // else offered.
+    ws.use_autosave(&autosave);
+    ws.start_recovery(song.is_some());
     if let Some(n) = note {
         ws.set_status(n);
     }

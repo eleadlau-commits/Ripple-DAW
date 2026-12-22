@@ -309,12 +309,19 @@ fn load_bytes(
         .and_then(|s| s.to_str())
         .unwrap_or(name)
         .to_string();
-    if !is_wav(bytes) {
-        cx.push(Act::Do(crate::arrange::Action::Status(format!(
-            "{name} isn't a WAV file: a pad takes WAV"
-        ))));
-        return;
-    }
+    // WAV, AIFF, FLAC or MP3, converted to the project's 48 kHz float WAV (N7a).
+    let file = path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or(&name)
+        .to_string();
+    let wav = match crate::import::convert(bytes, &file) {
+        Ok(c) => c.wav,
+        Err(e) => {
+            cx.push(Act::Do(crate::arrange::Action::Status(e)));
+            return;
+        }
+    };
     cx.state.pad.insert((cx.lane, rack.to_string()), note);
     cx.apply(load_sample(
         cx.lane,
@@ -322,7 +329,7 @@ fn load_bytes(
         note,
         &media_id(time),
         &name,
-        bytes,
+        &wav,
     ));
 }
 

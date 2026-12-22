@@ -559,6 +559,21 @@ pub trait EngineBridge {
     fn plugin_state(&mut self, _lane: usize, _slot: i32) -> Option<Vec<u8>> {
         None
     }
+    /// Whether plug-ins loaded from now on run in sandboxes of their own (crash isolation; the
+    /// page's `plugin-sandbox`). Loaded ones move when [`EngineBridge::reload_plugins`] runs.
+    fn set_plugin_sandbox(&mut self, _on: bool) {}
+    /// The plug-ins marked stable on this computer (class id, or path for one without), which
+    /// run in the app while sandboxes are on (the page's `plugin-stable-in-app`); None: every
+    /// plug-in sandboxed unless its own "In app" says otherwise.
+    fn set_stable_plugins(&mut self, _ids: Option<Vec<String>>) {}
+    /// Loads the song's plug-ins again (one slot, or all): a crashed one's Restart, or after
+    /// the sandbox settings changed. Their settings are the song's (`setPluginState` first).
+    fn reload_plugins(&mut self, _song: &Song, _which: Option<(usize, i32)>) {}
+    /// Pure Data patches in processes of their own (`pd-isolate`): the patches that couldn't
+    /// move (they play on where they were).
+    fn set_patch_isolation(&mut self, _on: bool) -> Vec<String> {
+        Vec::new()
+    }
 
     // ---- Export ----
 

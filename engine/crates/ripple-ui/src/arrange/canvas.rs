@@ -633,6 +633,7 @@ pub fn show(
         heads.y_range(),
         Stroke::new(1.0, t::LINE),
     );
+    track_drag_ui(ui, a, heads, lanes, scroll_y, tracks.len(), &mut out);
 
     // ---- The return tracks and the master ----
     if strip.height() > 0.0 {
@@ -1094,8 +1095,12 @@ fn head_ui(
     let resp = ui.interact(
         rect.intersect(heads),
         Id::unique(("arrange-head", lane)),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
+    // N7a: a head dragged up or down moves its tracks (`track_drag_ui`).
+    if enabled && resp.drag_started() && a.drag.is_none() {
+        a.drag = Some(Drag::Tracks { lane, to: None });
+    }
     let mut label = tr.name.clone();
     if tr.group {
         label.push_str(if tr.folded {
@@ -1717,4 +1722,52 @@ fn colours_ui(ui: &mut Ui, a: &mut Arrange, heads: Rect, scroll_y: f32, out: &mu
     {
         a.colours = None;
     }
+}
+
+/// N7a (tracks-ui.js dragHead): while a head is dragged a line shows where its tracks go (the
+/// row boundary nearest the pointer); let go, they move there (`moveTracks`, one undo step).
+fn track_drag_ui(
+    ui: &mut Ui,
+    a: &mut Arrange,
+    heads: Rect,
+    lanes: Rect,
+    scroll_y: f32,
+    n: usize,
+    out: &mut Vec<Action>,
+) {
+    let Some(Drag::Tracks { lane, to }) = a.drag.clone() else {
+        return;
+    };
+    let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+    if !down {
+        a.drag = None;
+        if let Some(to) = to {
+            let picked: Vec<usize> = if a.sel.lanes.contains(&lane) {
+                a.sel.lanes.iter().copied().collect()
+            } else {
+                vec![lane]
+            };
+            out.push(Action::Apply(super::arranging::move_command(&picked, to)));
+        }
+        return;
+    }
+    let (Some(p), false) = (pos, a.rows.is_empty()) else {
+        return;
+    };
+    let y = (p.y - heads.min.y + scroll_y).clamp(0.0, (a.rows.total() - 0.01).max(0.0));
+    let r = a.rows.at(y).unwrap_or(a.rows.len() - 1);
+    let (top, bottom) = a.rows.span(r);
+    let (to, line) = if y < (top + bottom) / 2.0 {
+        (a.rows.lanes[r], top)
+    } else {
+        (a.rows.lanes.get(r + 1).copied().unwrap_or(n), bottom)
+    };
+    a.drag = Some(Drag::Tracks { lane, to: Some(to) });
+    let yy = heads.min.y + line - scroll_y;
+    ui.painter().with_clip_rect(heads.union(lanes)).hline(
+        heads.min.x..=lanes.max.x,
+        yy,
+        Stroke::new(2.0, t::ACCENT),
+    );
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
 }

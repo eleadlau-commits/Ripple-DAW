@@ -639,3 +639,12 @@ the page's to the last bit. Licence:
 - **resvg** (`@resvg/resvg-js`, MPL-2.0) draws the icon's sizes in `scripts/make-icon.mjs`, a
   tool run by hand; only its output, `app/web/brand/ripple-workspace.ico`, is in the repo.
 - **winresource** (MIT) embeds the icon in `ripple-workspace.exe` and `ripple-workspace-native.exe`.
+
+## Audio import in the native UI (`engine/crates/ripple-ui/src/import.rs`)
+
+| What | Source |
+|---|---|
+| FLAC decoding | The `claxon` crate (Ruud van Asseldonk, Apache-2.0), used as a dependency |
+| MP3 decoding | The `nanomp3` and `nanomp3-core` crates (Robert B. Langer, MIT OR Apache-2.0), a Rust port of minimp3 by lieff (CC0) |
+| AIFF and AIFF-C reading, including the 80-bit extended sample rate | Our own, from Apple's "Audio Interchange File Format" specification (1989) and the AIFF-C draft (1991) |
+| Conversion to 48 kHz | Ripple's own resampler (`ripple_bridge::media::resample`) |

@@ -26,6 +26,10 @@ asio = ["ripple-native/asio"]
 ripple-song = { path = "../ripple-song" }
 ripple-bridge = { path = "../ripple-bridge" }
 egui = "0.38"
+# Importing audio (N7a, src/import.rs): FLAC (Apache-2.0) and MP3 (MIT OR Apache-2.0, a port of
+# minimp3, CC0), converted to the project's 48 kHz float WAV on the way in.
+claxon = "0.4"
+nanomp3 = { version = "0.2", default-features = false, features = ["alloc", "layer12"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "clipboard", "x11", "wayland", "web_screen_reader"] }
 
 [target.'cfg(windows)'.dependencies]
