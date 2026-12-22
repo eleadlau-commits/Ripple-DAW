@@ -151,6 +151,12 @@ pub struct Workspace {
     /// Settings, the first run, Help, the Info View, Export and the song's files (N5,
     /// `src/settings/shell.rs`).
     pub shell: crate::settings::Shell,
+    /// Ableton Link and MIDI clock out (N6, `src/link/`).
+    pub link: crate::link::Link,
+    /// MIDI map mode (N6, `src/midimap/`).
+    pub midimap: crate::midimap::MidiMap,
+    /// The grid controller and the Control Surface panel (N6, `src/surfaces/`).
+    pub surface: crate::surfaces::Surface,
 }
 
 impl Workspace {
@@ -186,6 +192,9 @@ impl Workspace {
             mixer: crate::mixer::Mixer::default(),
             browser: crate::browser::Browser::default(),
             shell: Default::default(),
+            link: Default::default(),
+            midimap: Default::default(),
+            surface: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -318,6 +327,9 @@ impl Workspace {
             || session::USABLE.contains(&id)
             || crate::mixer::USABLE.contains(&id)
             || crate::browser::USABLE.contains(&id)
+            || crate::link::USABLE.contains(&id)
+            || crate::midimap::USABLE.contains(&id)
+            || crate::surfaces::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -383,7 +395,7 @@ impl Workspace {
 
     /// The song's ops since last asked: to the engine, then replayed on the mirror (made anew if
     /// it ever lost step).
-    fn follow(&mut self) {
+    pub(crate) fn follow(&mut self) {
         let change = SongChange::ops(self.song.take_log());
         self.follow_change(change);
     }
@@ -419,6 +431,15 @@ impl Workspace {
         }
         if self.shell_run(id).is_some() {
             return true;
+        }
+        // N6: Link and clock out (and Play held while the session leads), MIDI map mode, the
+        // grid controller and the Control Surface panel.
+        if let Some(r) = self
+            .link_run(id)
+            .or_else(|| self.midimap_run(id))
+            .or_else(|| self.surfaces_run(id))
+        {
+            return r;
         }
         if self
             .with_session(|s, cx, prefs| s.run(id, cx, prefs))
@@ -667,7 +688,7 @@ impl Workspace {
 
     /// Arms a track for recording or not: the engine listens to the interface's input 1, mono,
     /// as the page's listenToInput (a frozen track records nothing, so it isn't armed: Live's).
-    fn arm(&mut self, lane: usize, on: bool) {
+    pub(crate) fn arm(&mut self, lane: usize, on: bool) {
         let frozen = self.mirror.tracks().get(lane).is_some_and(|r| r.frozen);
         if on && frozen {
             self.view.arrange.armed.remove(&lane);
@@ -1048,6 +1069,11 @@ impl Workspace {
             };
         }
         self.dropped(&ctx);
+        // N6: Link's news, the Control Surface panel's keys, map mode's keys and the
+        // controllers' messages, before the Workspace's own keys.
+        self.link_frame();
+        self.surfaces_keys(&ctx);
+        self.midimap_begin(&ctx);
         self.shell_keys(&ctx);
         self.with_session(|s, cx, _| s.tick(cx));
         // The browser's list takes its keys first while it has the keyboard (not under a
@@ -1235,6 +1261,9 @@ impl Workspace {
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
         self.shell_ui(&ctx);
+        self.surfaces_frame();
+        self.surfaces_ui(&ctx);
+        self.midimap_end(&ctx);
         if self.bridge.transport().playing || self.master.moving() || self.mixer.moving() {
             ctx.request_repaint();
         }
@@ -1362,10 +1391,14 @@ impl Workspace {
             if icon_button(ui, Icon::Home, "Back to the start", false, true).clicked() {
                 self.run("home");
             }
-            if icon_button(ui, Icon::Play, "Play", tr.playing, true).clicked() && !tr.playing {
+            let r = icon_button(ui, Icon::Play, "Play", tr.playing, true);
+            crate::midimap::mark_resp(ui, &r, || "transport:play".into());
+            if r.clicked() && !tr.playing {
                 self.run("play");
             }
-            if icon_button(ui, Icon::Stop, "Stop", false, true).clicked() {
+            let r = icon_button(ui, Icon::Stop, "Stop", false, true);
+            crate::midimap::mark_resp(ui, &r, || "transport:stop".into());
+            if r.clicked() {
                 if tr.playing {
                     self.run("play");
                 } else {
@@ -1375,7 +1408,10 @@ impl Workspace {
             ui.add_space(t::GAP);
             readout(ui, "Position", &clock(tr.position / RATE), 110.0);
             readout(ui, "Tempo", &format!("{:.2}", self.mirror.bpm()), 70.0);
-            if icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true).clicked() {
+            self.link_button(ui);
+            let r = icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true);
+            crate::midimap::mark_resp(ui, &r, || "transport:metronome".into());
+            if r.clicked() {
                 self.run("metronome");
             }
             // Loop and its settings (Punch-In, Punch-Out).
@@ -1432,6 +1468,7 @@ impl Workspace {
                 if b.clicked() {
                     self.run("palette");
                 }
+                self.midimap_button(ui);
             });
         });
     }

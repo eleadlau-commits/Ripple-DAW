@@ -157,6 +157,8 @@ pub struct NullBridge {
     pub loads: Option<ripple_bridge::CpuLoads>,
     /// The browser's previews, in order: each one's frames and gain (None: stopped).
     pub previews: Vec<Option<(usize, f32)>>,
+    /// Simulated controllers, MIDI outputs and Link (N6 surfaces: `link::SimSync`).
+    pub sim: crate::link::SimSync,
     reads: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
@@ -389,6 +391,27 @@ impl EngineBridge for NullBridge {
     }
     fn render(&mut self, _: &Song, _: &RenderRequest) -> Result<Rendered, String> {
         Err("the null engine renders nothing".into())
+    }
+    fn take_controls(&mut self) -> Vec<ripple_bridge::ControlMsg> {
+        std::mem::take(&mut self.sim.controls)
+    }
+    fn set_mapped(&mut self, list: &[ripple_bridge::Mapped]) {
+        self.sim.mapped = list.to_vec();
+    }
+    fn midi_out(&mut self, device: &str, data: &[u8]) {
+        self.sim.sent.push((device.to_string(), data.to_vec()));
+    }
+    fn set_sync(&mut self, s: &ripple_bridge::SyncSettings) {
+        self.sim.set(s);
+    }
+    fn link_tempo(&mut self, bpm: f64) {
+        self.sim.tempos.push(bpm);
+    }
+    fn sync_status(&self) -> Option<ripple_bridge::SyncState> {
+        self.sim.status()
+    }
+    fn take_link_events(&mut self) -> Vec<ripple_bridge::LinkEvent> {
+        std::mem::take(&mut self.sim.events)
     }
     /// The playhead moves with the wall clock (a frame at 60 Hz a poll in the browser).
     fn poll(&mut self) {

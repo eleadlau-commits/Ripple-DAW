@@ -1602,6 +1602,10 @@ fn control(
             } else {
                 widgets::param_knob(ui, cell, id, &cellv)
             };
+            // MIDI map mode: a device's automatable knob is a target (not the master's).
+            if let Some(k) = key.as_deref().filter(|_| lane != automation::MASTER_LANE) {
+                crate::midimap::mark_resp(ui, &resp, || format!("track:{lane}:{k}"));
+            }
             // Inside a rack: right-click maps it to a macro; a click while a macro maps does.
             if c.inner.is_some()
                 && cx.enabled

@@ -595,6 +595,7 @@ pub fn loop_bar(ui: &mut Ui, a: &mut Arrange, mirror: &Mirror) -> Vec<Action> {
         i
     });
     let resp = resp.on_hover_text("Loop (Ctrl+L); drag in the ruler's top strip to set it");
+    crate::midimap::mark_resp(ui, &resp, || "transport:loop".into());
     paint_chip(ui, r, l.on, resp.hovered());
     // The loop arrows: a circle with an arrowhead.
     let fg = if l.on { t::ON_ACCENT } else { t::TEXT };
@@ -710,7 +711,7 @@ fn popover(ctx: &egui::Context, a: &mut Arrange, l: &LoopState, pos: Pos2, out: 
                         ("punchin", "Punch-In", l.punch_in, l.has()),
                         ("punchout", "Punch-Out", l.punch_out, l.has()),
                     ] {
-                        if toggle_row(ui, name, on, enabled) {
+                        if toggle_row(ui, name, on, enabled, &format!("transport:{cmd}")) {
                             out.push(Action::Run(cmd.into()));
                         }
                     }
@@ -736,7 +737,7 @@ fn popover(ctx: &egui::Context, a: &mut Arrange, l: &LoopState, pos: Pos2, out: 
 }
 
 /// A toggle as a row: a small switch and its name. Whether it was clicked.
-fn toggle_row(ui: &mut Ui, name: &str, on: bool, enabled: bool) -> bool {
+fn toggle_row(ui: &mut Ui, name: &str, on: bool, enabled: bool, map: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(
         vec2(ui.available_width(), 22.0),
         if enabled {
@@ -745,6 +746,7 @@ fn toggle_row(ui: &mut Ui, name: &str, on: bool, enabled: bool) -> bool {
             Sense::hover()
         },
     );
+    crate::midimap::mark_resp(ui, &resp, || map.to_string());
     resp.widget_info(|| {
         let mut i = WidgetInfo::labeled(Role::CheckBox, enabled, name);
         i.selected = Some(on);

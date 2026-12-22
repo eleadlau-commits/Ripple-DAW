@@ -206,6 +206,7 @@ pub fn show(
                     i.selected = Some(on);
                     i
                 });
+                crate::midimap::mark_resp(ui, &b, || format!("track:{}:{key}", r.lane));
                 let (fill, fg) = if on {
                     (col, t::ON_ACCENT)
                 } else {

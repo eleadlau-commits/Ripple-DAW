@@ -154,8 +154,21 @@ pub trait EngineBridge {
     fn render(&mut self, song: &Song, request: &RenderRequest) -> Result<Rendered, String>;
     // Every UI frame
     fn poll(&mut self);
+    // Controllers, MIDI out and Link (N6 surfaces; every one has a default: none, nothing)
+    fn take_controls(&mut self) -> Vec<ControlMsg>;     // CCs, notes, bends since the last call
+    fn set_mapped(&mut self, mapped: &[Mapped]);        // messages the mappings take (not played)
+    fn midi_out(&mut self, output: &str, bytes: &[u8]); // a grid's lights, SysEx
+    fn set_sync(&mut self, s: &SyncSettings);           // Link, Start Stop Sync, MIDI clock out
+    fn link_tempo(&mut self, bpm: f64);                 // the song's tempo to the Link session
+    fn sync_status(&mut self) -> Option<SyncState>;     // None: no sync side (the browser)
+    fn take_link_events(&mut self) -> Vec<LinkEvent>;   // the session's tempo, play, position
 }
 ```
+
+The controller types are in `src/control.rs`. On `NativeBridge` the sync side is
+ripple-native's `sync::Sync` (the page's `sync`, `linktempo` and `midiout` messages), started
+on first use; `poll` refreshes its outputs and passes its nudges on. MIDI inputs hand their
+controller messages to `NativeBridge::push_control` (the record work opens the inputs).
 
 Frames are at 48 kHz throughout; lanes are the song's (a track, a return at `0x1000 + r`).
 Every call returns at once; nothing waits for the audio thread, and nothing on the audio thread

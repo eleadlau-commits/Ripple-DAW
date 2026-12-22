@@ -366,6 +366,23 @@ impl Session {
         self.launch(cx, &m, list);
     }
 
+    /// Launches the scene with id `id` (a mapped controller, a grid controller's scene button).
+    pub fn launch_scene_of(&mut self, cx: &mut Cx<'_>, id: &str) {
+        let m = self.model(cx.mirror);
+        if let Some(i) = m.scene_index(id) {
+            self.launch_scene(cx, &m, i, None);
+        }
+    }
+
+    /// Launches the slot of track `lane` in the scene with id `scene` (an empty one stops its
+    /// track), as a click on it does (a mapped controller, a grid controller's pad).
+    pub fn launch_cell_of(&mut self, cx: &mut Cx<'_>, lane: usize, scene: &str) {
+        let m = self.model(cx.mirror);
+        if m.scene_index(scene).is_some() {
+            self.launch(cx, &m, vec![Req::new(lane, Some(scene.to_string()))]);
+        }
+    }
+
     /// session.js launch: launches (or stops) a set of lanes together.
     fn launch(&mut self, cx: &mut Cx<'_>, m: &Model, list: Vec<Req>) {
         let playing = cx.tr.playing;

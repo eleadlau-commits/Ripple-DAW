@@ -1252,6 +1252,7 @@ fn head_ui(
             i.selected = Some(on);
             i
         });
+        crate::midimap::mark_resp(c, &r, || format!("track:{lane}:{}", name.to_lowercase()));
         let (fill, stroke, fg) = if on {
             (col, col, t::ON_ACCENT)
         } else if r.hovered() {

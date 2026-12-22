@@ -586,13 +586,14 @@ pub(crate) fn strip(
                 automated: !sh.points.is_empty(),
                 overridden: sh.overridden,
             };
-            let (_, turn) = fader::value_box(
+            let (pr, turn) = fader::value_box(
                 ui,
                 r.intersect(clip),
                 Id::unique(("mixer-pan", lane)),
                 &b,
                 enabled,
             );
+            crate::midimap::mark_resp(ui, &pr, || format!("track:{lane}:pan"));
             let (u, done) = match turn {
                 Turn::None => (None, false),
                 Turn::Moved(v) => (Some(v), false),
@@ -638,7 +639,7 @@ pub(crate) fn strip(
     };
     let mut gain_turn = Turn::None;
     if fr.intersects(clip) {
-        let (_, t1) = fader::fader(
+        let (fresp, t1) = fader::fader(
             ui,
             fr,
             Id::unique(("mixer-fader", lane)),
@@ -649,6 +650,13 @@ pub(crate) fn strip(
             sh.overridden,
             enabled,
         );
+        crate::midimap::mark_resp(ui, &fresp, || {
+            if s.kind == Kind::Master {
+                "master:gain".into()
+            } else {
+                format!("track:{lane}:gain")
+            }
+        });
         gain_turn = t1;
     }
     // The meter for AccessKit: the louder channel, dB.
@@ -1055,13 +1063,14 @@ fn send(
             overridden: sh.overridden,
         }
     };
-    let (_, turn) = fader::value_box(
+    let (sr, turn) = fader::value_box(
         ui,
         br.intersect(clip),
         Id::unique(("mixer-send", lane, r)),
         &b,
         cx.enabled,
     );
+    crate::midimap::mark_resp(ui, &sr, || format!("track:{lane}:{key}"));
     let (v, done) = match turn {
         Turn::None => (None, false),
         Turn::Moved(v) => (Some(v), false),
@@ -1176,6 +1185,7 @@ fn buttons(ui: &mut Ui, cx: &mut Cx<'_>, s: &Strip, r: Rect, clip: Rect) {
         t::ACTIVATOR,
         en,
     );
+    crate::midimap::mark_resp(ui, &b, || format!("track:{lane}:mute"));
     let b = b.on_hover_text("Track on or off (mute)");
     if en && b.clicked() {
         let label = match (ret, s.mute) {
@@ -1201,6 +1211,7 @@ fn buttons(ui: &mut Ui, cx: &mut Cx<'_>, s: &Strip, r: Rect, clip: Rect) {
         t::MUTE,
         en,
     );
+    crate::midimap::mark_resp(ui, &b, || format!("track:{lane}:solo"));
     if en && b.clicked() {
         let label = match (ret, s.solo) {
             (true, false) => "Solo return",
@@ -1227,6 +1238,7 @@ fn buttons(ui: &mut Ui, cx: &mut Cx<'_>, s: &Strip, r: Rect, clip: Rect) {
             t::RECORD,
             en,
         );
+        crate::midimap::mark_resp(ui, &b, || format!("track:{lane}:arm"));
         let b = b.on_hover_text("Arm for recording");
         if en && b.clicked() {
             if on {
@@ -1268,13 +1280,14 @@ fn xfade(ui: &mut Ui, cx: &mut Cx<'_>, st: &mut State, s: &Strip, r: Rect, clip:
             automated: false,
             overridden: false,
         };
-        let (_, turn) = fader::value_box(
+        let (xr, turn) = fader::value_box(
             ui,
             r.intersect(clip),
             Id::unique("mixer-crossfader"),
             &b,
             cx.enabled,
         );
+        crate::midimap::mark_resp(ui, &xr, || "master:crossfader".into());
         match turn {
             Turn::None => {}
             Turn::Moved(v) => {
