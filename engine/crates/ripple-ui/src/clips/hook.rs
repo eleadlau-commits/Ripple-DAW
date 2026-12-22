@@ -11,7 +11,7 @@ use ripple_song::{Song, Value};
 
 use super::geom::TimeX;
 use super::model::ClipIx;
-use super::paint::{paint_crossfade, ClipLook, ClipPainter, LaneLook};
+use super::paint::{paint_crossfade, paint_midi, ClipLook, ClipPainter, LaneLook};
 use super::peaks::wav_f32;
 use super::store::{MediaData, MediaSource, PeaksStore};
 use crate::arrange::{self, ClipFrame, ClipView};
@@ -94,13 +94,17 @@ impl arrange::ClipPainter for ClipPainter {
     }
 
     fn paint(&mut self, painter: &Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>) {
-        let Some(ix) = self.clips().find(clip.lane, clip.at, clip.id) else {
+        // Found where it starts, else (moved or trimmed while dragged) along its lane.
+        let found = self
+            .clips()
+            .find(clip.lane, clip.at, clip.id)
+            .or_else(|| self.clips().find_on_lane(clip.lane, clip.id));
+        let Some(ix) = found else {
             // Not read yet (the painter began on another song): the canvas's plain block.
             arrange::clips::paint_block(painter, clip, frame);
             return;
         };
         let row = row_of(frame);
-        let tx = TimeX::new(frame.rect.left(), clip.at, frame.pps);
         let mut look = ClipLook::of(LaneLook {
             color: clip.color,
             audible: !clip.muted,
@@ -109,12 +113,63 @@ impl arrange::ClipPainter for ClipPainter {
         });
         // A folded group's row shows its tracks' clips see-through.
         look.ghost = clip.folded;
-        self.paint_clip(painter, row, tx, ix, look);
-        if let ClipIx::Audio(_) = ix {
-            // Its crossfade with the clip before it, over both (drawn after that one).
-            for x in self.clips().crossfades_of(clip.lane) {
-                if x.id == clip.id {
-                    paint_crossfade(painter, row, tx, x);
+        look.selected = clip.selected;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        match ix {
+            ClipIx::Audio(i) => {
+                let c = &self.clips().audio[i];
+                // Shaped while dragged (an edge, a fade): drawn as it would be.
+                let shaped = !(close(c.len, clip.len)
+                    && close(c.offset, clip.offset)
+                    && close(c.fade_in, clip.fade_in)
+                    && close(c.fade_out, clip.fade_out));
+                if shaped {
+                    let mut c = c.clone();
+                    c.at = clip.at;
+                    c.len = clip.len;
+                    c.offset = clip.offset;
+                    c.fade_in = clip.fade_in;
+                    c.fade_out = clip.fade_out;
+                    let tx = TimeX::new(frame.rect.left(), clip.at, frame.pps);
+                    self.paint_audio(painter, row, tx, &c, look);
+                    return;
+                }
+                // Where the canvas puts it (moved, or where it is): its own start at the
+                // rect's left.
+                let c_at = c.at;
+                let tx = TimeX::new(frame.rect.left(), c_at, frame.pps);
+                self.paint_clip(painter, row, tx, ix, look);
+                if close(c_at, clip.at) {
+                    // Its crossfade with the clip before it, over both (drawn after that one).
+                    for x in self.clips().crossfades_of(clip.lane) {
+                        if x.id == clip.id {
+                            paint_crossfade(painter, row, tx, x);
+                        }
+                    }
+                }
+            }
+            ClipIx::Midi(i) => {
+                let c = &self.clips().midi[i];
+                if close(c.len, clip.len) {
+                    // Where it is, or moved: the same clip at the rect.
+                    let tx = TimeX::new(frame.rect.left(), c.at, frame.pps);
+                    self.paint_clip(painter, row, tx, ix, look);
+                } else {
+                    // An edge dragged: its notes where they'd show.
+                    let mut m = c.clone();
+                    let shift = (clip.at - c.at) as f32;
+                    m.notes.retain_mut(|n| {
+                        n.t -= shift;
+                        n.t >= -1e-6 && (n.t as f64) < clip.len
+                    });
+                    for n in &mut m.notes {
+                        n.d = n.d.min(clip.len as f32 - n.t);
+                    }
+                    m.at = clip.at;
+                    m.len = clip.len;
+                    let drum = self.clips().is_drum_lane(clip.lane);
+                    let tx = TimeX::new(frame.rect.left(), clip.at, frame.pps);
+                    paint_midi(painter, row, tx, &m, look, drum);
                 }
             }
         }

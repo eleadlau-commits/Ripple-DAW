@@ -1,4 +1,5 @@
-//! What is selected on the arrangement: tracks (a click picks one, Shift a run of them from the
+//! What is selected on the arrangement: clips (by id: a click, Shift or Ctrl one more or
+//! fewer, a box dragged over empty space), tracks (a click picks one, Shift a run of them from the
 //! last picked, Ctrl one more or one fewer) and a time range across some of them (a drag over
 //! the lanes, Live's time selection). Lanes are the song's; when a command renumbers them
 //! (ripple-song's `relanes` answer) the selection follows.
@@ -48,6 +49,8 @@ pub struct Selection {
     /// Where a Shift run starts.
     pub anchor: usize,
     pub time: Option<TimeSel>,
+    /// The selected clips (ids: audio items' and MIDI clips').
+    pub clips: BTreeSet<String>,
 }
 
 impl Selection {
@@ -85,6 +88,25 @@ impl Selection {
             }
         }
         lane
+    }
+
+    /// Lets go of the clips and the time selected (the tracks stay: one is always focused).
+    pub fn clear(&mut self) {
+        self.clips.clear();
+        self.time = None;
+    }
+
+    /// Only this clip.
+    pub fn only(&mut self, id: &str) {
+        self.clips.clear();
+        self.clips.insert(id.to_string());
+    }
+
+    /// This clip in or out (Shift or Ctrl).
+    pub fn toggle(&mut self, id: &str) {
+        if !self.clips.remove(id) {
+            self.clips.insert(id.to_string());
+        }
     }
 
     /// The selected lanes, or `focus` alone when none are (sorted).

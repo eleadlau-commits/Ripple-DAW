@@ -92,6 +92,17 @@ pub const RADIUS_CHIP: u8 = 3;
 pub const GAP: f32 = 12.0;
 pub const PAD: f32 = 14.0;
 
+/// The selection box dragged over empty lanes (timeline.js C.box, C.boxLine).
+pub const BOX: Color32 = Color32::from_rgba_unmultiplied_const(0x46, 0xd1, 0xe0, 31);
+pub const BOX_LINE: Color32 = Color32::from_rgba_unmultiplied_const(0x46, 0xd1, 0xe0, 204);
+/// A crossfade being dragged (its span).
+pub const XFADE_DRAG: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 46);
+/// Ripple's own menus and popovers (lite.css .br-menu, .loop-pop).
+pub const MENU_LINE: Color32 = Color32::from_rgb(0x33, 0x39, 0x49);
+pub const MENU_W: f32 = 190.0;
+pub const MENU_ITEM_H: f32 = 24.0;
+pub const RADIUS_MENU: u8 = 8;
+
 /// The body text (13 px system UI), the readouts (15 px monospace) and small labels (11 px).
 pub fn body() -> FontId {
     FontId::new(13.0, FontFamily::Proportional)
