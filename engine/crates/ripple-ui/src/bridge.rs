@@ -159,6 +159,13 @@ pub struct NullBridge {
     pub previews: Vec<Option<(usize, f32)>>,
     /// Simulated controllers, MIDI outputs and Link (N6 surfaces: `link::SimSync`).
     pub sim: crate::link::SimSync,
+    /// Recording (N6, tests): the instrument tracks armed for notes, the MIDI targets last
+    /// set, the count-in's frames, takes handed out once recording is off, MIDI played.
+    pub armed_notes: std::collections::BTreeSet<usize>,
+    pub midi_targets: Vec<usize>,
+    pub count_in: u64,
+    pub takes: Vec<Take>,
+    pub midi_in: Vec<ripple_bridge::MidiIn>,
     reads: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
@@ -258,7 +265,9 @@ impl EngineBridge for NullBridge {
     fn set_metronome(&mut self, on: bool) {
         self.metronome = on;
     }
-    fn set_count_in(&mut self, _: u64) {}
+    fn set_count_in(&mut self, frames: u64) {
+        self.count_in = frames;
+    }
     fn transport(&self) -> Transport {
         self.transport
     }
@@ -339,7 +348,23 @@ impl EngineBridge for NullBridge {
         self.transport.recording = on;
     }
     fn take_recordings(&mut self) -> Vec<Take> {
-        Vec::new()
+        if self.transport.recording {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.takes)
+    }
+    fn arm_notes(&mut self, lane: usize, on: bool) {
+        if on {
+            self.armed_notes.insert(lane);
+        } else {
+            self.armed_notes.remove(&lane);
+        }
+    }
+    fn set_midi_targets(&mut self, lanes: &[usize]) {
+        self.midi_targets = lanes.to_vec();
+    }
+    fn take_midi(&mut self) -> Vec<ripple_bridge::MidiIn> {
+        std::mem::take(&mut self.midi_in)
     }
     unsafe fn open_plugin_window(
         &mut self,

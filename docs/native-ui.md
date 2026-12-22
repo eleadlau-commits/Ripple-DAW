@@ -448,8 +448,8 @@ page's keys; `src/settings/shell.rs` (`Shell`) holds them and wires them into th
 
 `tests/settings.rs` drives each action through the AccessKit tree.
 
-Not yet: MIDI inputs and outputs in the setup (the bridge has no MIDI input yet), rebinding
-keys, the lessons, the render matrix and the tempo `.mid` export, stems without the returns and
+Not yet: switching a MIDI input off from the setup (the bridge takes `set_midi_off`; no toggle
+yet), rebinding keys, the lessons, the render matrix and the tempo `.mid` export, stems without the returns and
 the master (a stem is always its track soloed through them), Export, Report a problem and Save As in the
 browser build, sync itself (a note says where it lives), and a session template's first scene
 playing on Play.
@@ -572,7 +572,8 @@ what plays goes to the engine through `launch_slot`, `launch_slot_from`, `stop_s
 `repeat_slot` and `back_to_arrangement`. `tests/session.rs` drives each action (and plays on
 the simulated interface); `tests/session_bench.rs` is the frame gate: 64 tracks by 64 scenes, a
 clip in three slots of four, 20 playing (`session::bench`).
-Not yet: recording into slots (audio and MIDI), Capture MIDI, takes and comping in a slot,
+Not yet: Fixed Length and the Takes option for slot recording, a recording slot's own glow,
+takes and comping in a slot,
 clip envelopes, the groove menu, an audio slot's editor, clip colours (the format has none: a
 slot takes its track's colour), velocity-sensitive launches, a scene's tempo landing to the
 sample (the UI applies it on the frame it reaches the launch), a queued launch requantised on a
@@ -615,11 +616,46 @@ one `endFollow` step; Follow Only holds the song's own Play. In the browser ther
 side: the button is hidden and the commands say so.
 
 `tests/surfaces.rs` drives each action on the null bridge's simulated controllers, outputs and
-Link session (`link::SimSync`). Not yet: Push 2/3 (User mode, encoders, the display, touch strip,
+Link session (`link::SimSync`); `tests/surfaces_sim.rs` plays a controller through the desktop's
+own MIDI input on the simulated interface (`NativeBridge::feed_midi`): a mapped knob moves its
+fader, a Launchpad's pad launches its slot on the engine, and neither (nor a mapped note) is
+written down as a note while a keyboard's note is. Not yet: Push 2/3 (User mode, encoders, the display, touch strip,
 Repeat), Steps mode, RGB lights (the palette's nearest colours are used), the session box
 outline on the Session View, MIDI clock in, Link Audio, the Tempo Follower, a clip's own scale in
 Note mode, recording into an empty slot from a pad and a computer-key map mode (the page has
 none).
+
+## Recording (N6, `src/record/`)
+
+Recording as the page's (app.js `record`/`endRecording`, takes.js, session.js, capture.js,
+midi-input.js, autocap.js), every song change a ripple-song command:
+
+- Record (the transport's red dot, R or F9) arms the selected track when nothing is armed (and
+  Automation Arm is off), counts in when Count-in is on (`set_count_in`), punches in and out at
+  the loop's popover range, and on stop lands each take: an audio pass is kept as a 32-bit float
+  WAV (`setFile`, painted at once through `ClipPainter::add_recording`, sent with `add_media`)
+  and placed as a clip (`addClip`); several loop passes become a take group (`addTakeGroup`,
+  the track's `takeLanes` on, Ctrl+Alt+U toggles them). A take the engine missed is said in the
+  status (`take_note`). One undo step per recording.
+- An armed instrument track plays live notes (`arm_notes`) from the MIDI inputs (ripple-bridge
+  `midi_in`: ripple-native's `MidiInputs`, class-compliant ports, polled every 3 s) or the
+  computer keyboard (Ctrl+Shift+K; A..L white keys, W E T Y U O P black, Z/X octave, C/V
+  velocity) and records them (`recordMidi`, CC lanes too; MIDI Arrangement Overdub merges,
+  Record quantisation snaps).
+- Capture MIDI (Ctrl+Shift+C) keeps what was played without recording: playing, as a clip
+  (`recordMidi`) or, in Session, slots (`captureSlots`); stopped, the tempo detected and the
+  loop set (`captureLoop`, `setTempo`).
+- Capture Automation (Ctrl+Alt+A) writes the last passes of mixer and device moves
+  (`setAutomation` per lane, one undo step); Automation Arm records them while recording.
+- An empty slot on an armed track records into the slot (audio: `setSlot` with the cut take;
+  MIDI: `recordSlot`), launched at the session quantisation and played from where it ended.
+- Audio and MIDI setup lists the MIDI inputs and outputs (`midi_ports`).
+
+`tests/record.rs` drives each action on the null engine; `tests/record_sim.rs` records on the
+simulated interface (two takes in a row, a seek after recording, a MIDI take, a slot).
+Not yet: take lanes drawn under the track and comping (the takes land as a take group with
+`takeLanes` on; the arrangement shows the active take), MPE expression recording, tempo lock
+while recording audio.
 
 ## Run, test, bench
 

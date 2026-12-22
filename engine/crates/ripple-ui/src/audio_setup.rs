@@ -207,6 +207,7 @@ impl AudioSetupState {
                 self.note = Some(("Stopped all sound".into(), false));
             }
         });
+        crate::record::midi_setup::section(ui, bridge);
         ui.label(
             egui::RichText::new(
                 "48 kHz, always (the standard setup). A smaller buffer answers sooner; a larger one plays more tracks without dropouts. ASIO plays through the interface's own outputs, not the PC's speakers.",

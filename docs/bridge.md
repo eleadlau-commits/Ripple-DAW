@@ -143,6 +143,12 @@ pub trait EngineBridge {
     fn audio_inputs(&self) -> u32;
     fn record(&mut self, on: bool);
     fn take_recordings(&mut self) -> Vec<Take>;
+    fn take_note(&mut self) -> Option<String>;        // a take the engine missed, in a sentence
+    fn arm_notes(&mut self, lane: usize, on: bool);   // live notes into an instrument track
+    fn set_midi_targets(&mut self, lanes: &[usize]);  // the armed lanes MIDI input plays
+    fn take_midi(&mut self) -> Vec<MidiIn>;           // notes and controls since the last call
+    fn midi_ports(&self) -> MidiPorts;                // MIDI inputs, outputs, the ones off
+    fn set_midi_off(&mut self, off: Vec<String>);
     // Plug-in windows
     unsafe fn open_plugin_window(&mut self, lane: usize, slot: i32, parent: WindowParent)
         -> Result<PluginWindow, String>;
@@ -167,8 +173,13 @@ pub trait EngineBridge {
 
 The controller types are in `src/control.rs`. On `NativeBridge` the sync side is
 ripple-native's `sync::Sync` (the page's `sync`, `linktempo` and `midiout` messages), started
-on first use; `poll` refreshes its outputs and passes its nudges on. MIDI inputs hand their
-controller messages to `NativeBridge::push_control` (the record work opens the inputs).
+on first use; `poll` refreshes its outputs and passes its nudges on. The desktop's MIDI inputs
+(`midi_in.rs`) reach the UI as `take_midi` events; the UI offers each to its controllers as a
+`ControlMsg` (`ControlMsg::of_midi`: the grid controller first, then MIDI mapping, as the page's
+midi-input.js offers each message to `onMessage`) and records only those neither takes. What
+mappings and the grid controller take is told with `set_mapped`, so the input doesn't also play
+it on the armed tracks. `take_controls` / `NativeBridge::push_control` carry messages that come
+another way (tests).
 
 Frames are at 48 kHz throughout; lanes are the song's (a track, a return at `0x1000 + r`).
 Every call returns at once; nothing waits for the audio thread, and nothing on the audio thread

@@ -510,6 +510,11 @@ impl Session {
         let lanes = m.lanes_of(lane);
         let slots: Vec<&model::Slot> = lanes.iter().filter_map(|l| m.slot(*l, scene)).collect();
         let Some(first) = slots.first() else {
+            // An armed track's empty slot records (Live's slot record button).
+            if cx.view.arrange.armed.contains(&lane) && lanes == [lane] {
+                cx.out.push(Action::RecordSlot(lane, scene));
+                return;
+            }
             self.stop_track(cx, m, lane);
             return;
         };

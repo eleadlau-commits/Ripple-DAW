@@ -36,6 +36,12 @@ fn harness() -> Harness<'static, Workspace> {
         .with_step_dt(0.05)
         .with_context_setup(tokens::apply)
         .build_ui_state(|ui, ws: &mut Workspace| ws.ui(ui), workspace());
+    // The clips' overviews, made on background threads, settled first (their late
+    // repaints would land mid-`run` on a slow machine).
+    h.step();
+    assert!(h
+        .state_mut()
+        .settle_peaks(std::time::Duration::from_secs(30)));
     h.run();
     h
 }

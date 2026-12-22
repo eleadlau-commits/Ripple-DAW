@@ -93,6 +93,17 @@ impl arrange::ClipPainter for ClipPainter {
         self.sync(song, version);
     }
 
+    fn add_recording(&mut self, media: &str, left: &[f32], right: &[f32]) {
+        let key = super::peaks::SourceKey::of_bytes(media.as_bytes());
+        let p = super::peaks::Peaks::of_planar(ripple_bridge::RATE as u32, &[left, right], key);
+        self.peaks.insert(media, Arc::new(p));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settle(&mut self, timeout: std::time::Duration) -> bool {
+        self.peaks.wait(timeout)
+    }
+
     fn paint(&mut self, painter: &Painter, clip: &ClipView<'_>, frame: &ClipFrame<'_>) {
         // Found where it starts, else (moved or trimmed while dragged) along its lane.
         let found = self

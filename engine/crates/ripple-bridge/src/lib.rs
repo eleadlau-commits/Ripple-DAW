@@ -35,6 +35,8 @@ pub mod devices;
 pub mod encode;
 pub mod instruments;
 pub mod media;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod midi_in;
 pub mod msg;
 pub mod registry;
 pub mod status;
@@ -205,6 +207,43 @@ pub struct Take {
     /// Where it starts on the timeline, frames (latency compensated).
     pub start: u64,
     pub audio: Audio,
+}
+
+/// A MIDI message played on an input (a keyboard, pads), as a UI records it (N6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MidiIn {
+    /// The input's name.
+    pub device: String,
+    /// Its channel, 0..15.
+    pub channel: u8,
+    pub kind: MidiInKind,
+    /// Where on the timeline it landed, seconds (as recording writes it down; NaN for a
+    /// controller, which is written where the playhead is).
+    pub t: f64,
+    /// When it was played, seconds on a steady clock (Capture MIDI's own timing while stopped).
+    pub wall: f64,
+}
+
+/// What a [`MidiIn`] is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidiInKind {
+    /// A note-on, or an off (velocity 0).
+    Note { pitch: u8, velocity: u8 },
+    /// A controller: `kind` 0 a CC (`number`), 1 pitch bend (-1..1), 2 channel pressure; a
+    /// note's own 3 bend, 4 slide, 5 pressure (`number` its pitch). Values in the kind's range.
+    Control { kind: u8, number: u8, value: f32 },
+}
+
+/// The MIDI ports there are (Settings' Audio and MIDI setup).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MidiPorts {
+    /// Every input there is, open or not.
+    pub inputs: Vec<String>,
+    /// The inputs switched off.
+    pub off: Vec<String>,
+    pub outputs: Vec<String>,
+    /// Why there is no MIDI (off Windows: "native MIDI is Windows only").
+    pub error: Option<String>,
 }
 
 /// The audio interface as it runs.
@@ -457,6 +496,33 @@ pub trait EngineBridge {
     fn record(&mut self, on: bool);
     /// The recordings finished since the last call (the UI adds them to the song).
     fn take_recordings(&mut self) -> Vec<Take>;
+
+    /// Why the recording just handed out lost audio, in words (an armed track's input isn't
+    /// on the interface, blocks dropped), or None when nothing was lost (gaps-found 5 and 7).
+    fn take_note(&mut self) -> Option<String> {
+        None
+    }
+
+    // ---- MIDI input (N6) ----
+
+    /// Arms an instrument track or not: it hears the MIDI keyboards (and live notes) and
+    /// records no audio (no interface input).
+    fn arm_notes(&mut self, _lane: usize, _on: bool) {}
+    /// The tracks the MIDI keyboards play (the armed instrument tracks).
+    fn set_midi_targets(&mut self, _lanes: &[usize]) {}
+    /// The MIDI notes and controllers played since the last call (the desktop's own inputs).
+    fn take_midi(&mut self) -> Vec<MidiIn> {
+        Vec::new()
+    }
+    /// The MIDI inputs and outputs there are.
+    fn midi_ports(&mut self) -> MidiPorts {
+        MidiPorts {
+            error: Some("no MIDI here".into()),
+            ..MidiPorts::default()
+        }
+    }
+    /// Switches the inputs named in `off` off (every other on).
+    fn set_midi_off(&mut self, _off: Vec<String>) {}
 
     // ---- Plug-in windows ----
 

@@ -131,6 +131,8 @@ pub struct NativeBridge {
     controls: Vec<crate::ControlMsg>,
     /// Polls since the MIDI outputs were last looked for.
     polls: u32,
+    /// The MIDI keyboards (N6: `midi_in`), once started.
+    midi: Option<crate::midi_in::NativeMidi>,
 }
 
 impl NativeBridge {
@@ -151,6 +153,29 @@ impl NativeBridge {
             link_events: Vec::new(),
             controls: Vec::new(),
             polls: 0,
+            midi: None,
+        }
+        .with_midi()
+    }
+
+    /// Starts the MIDI inputs, timed against the interface's callbacks (a manual engine: a
+    /// clock that never moves).
+    fn with_midi(mut self) -> Self {
+        let clock = match &self.output {
+            Output::Device(a) => a.shared.clone(),
+            #[cfg(feature = "sim")]
+            Output::Sim(l) => l.shared.clone(),
+            _ => Arc::new(audio::Shared::default()),
+        };
+        self.midi = crate::midi_in::NativeMidi::start(&mut self.backend, clock);
+        self
+    }
+
+    /// Plays one MIDI message as the input named `device` would (the simulated keyboard:
+    /// what a port's callback does with it).
+    pub fn feed_midi(&mut self, device: &str, msg: &[u8]) {
+        if let Some(m) = &mut self.midi {
+            m.feed(device, msg);
         }
     }
 
@@ -562,6 +587,48 @@ impl EngineBridge for NativeBridge {
         self.unfinished |= on;
         self.send(EngineMsg::Record { on });
     }
+    fn take_note(&mut self) -> Option<String> {
+        let report = self.backend.take_report();
+        let device = self.audio_setup().map(|s| s.device).unwrap_or_default();
+        let inputs = self.audio_inputs() as usize;
+        ripple_native::recording::take_note(
+            report,
+            &device,
+            inputs,
+            &self.backend.armed_inputs(),
+            &[],
+        )
+    }
+    fn arm_notes(&mut self, lane: usize, on: bool) {
+        self.send(EngineMsg::Input {
+            track: lane,
+            channel: None,
+            stereo: false,
+        });
+        self.send(EngineMsg::Arm { track: lane, on });
+    }
+    fn set_midi_targets(&mut self, lanes: &[usize]) {
+        self.backend.handle(Msg::Miditargets {
+            tracks: lanes.to_vec(),
+        });
+    }
+    fn take_midi(&mut self) -> Vec<crate::MidiIn> {
+        self.midi.as_mut().map_or(Vec::new(), |m| m.take())
+    }
+    fn midi_ports(&mut self) -> crate::MidiPorts {
+        match &mut self.midi {
+            Some(m) => m.ports(),
+            None => crate::MidiPorts {
+                error: Some("the MIDI input is taken".into()),
+                ..Default::default()
+            },
+        }
+    }
+    fn set_midi_off(&mut self, off: Vec<String>) {
+        if let Some(m) = &mut self.midi {
+            m.set_off(off);
+        }
+    }
     fn take_recordings(&mut self) -> Vec<Take> {
         // While recording plays, the takes are still being written: handing them out now
         // would cut them into pieces.
@@ -711,6 +778,9 @@ impl EngineBridge for NativeBridge {
 
     fn poll(&mut self) {
         self.backend.collect();
+        if let Some(m) = &mut self.midi {
+            m.poll();
+        }
         if let Output::Device(a) = &mut self.output {
             let _ = a.poll();
             self.backend.set_record_offset(a.shared.record_offset());

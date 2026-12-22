@@ -650,17 +650,17 @@ impl Workspace {
             }
         }
         for m in self.bridge.take_controls() {
-            if !self.surface_message(&m) {
-                self.map_message(&m);
-            }
+            self.controller_message(&m);
         }
         let dt = ctx.input(|i| i.stable_dt) as f64;
         self.map_glide(dt);
         if !self.midimap.glides.is_empty() || self.midimap.step {
             ctx.request_repaint();
         }
-        // The messages mappings take, told whenever the list changes.
-        let mapped: Vec<Mapped> = self
+        // The messages mappings take, told whenever the list changes; the grid controller's
+        // pads and buttons too (the surface plays or launches them itself: surface-app.js's
+        // `surfacepads`, so the input doesn't also play them on the armed tracks).
+        let mut mapped: Vec<Mapped> = self
             .mappings()
             .iter()
             .map(|m| Mapped {
@@ -670,10 +670,31 @@ impl Workspace {
                 device: m.device.clone(),
             })
             .collect();
+        if let Some(dev) = self.surface.device.as_ref().filter(|_| self.surface.on) {
+            for kind in [ControlKind::Note, ControlKind::Cc] {
+                for number in 0..128u8 {
+                    if crate::surfaces::grid::press_of(kind, number).is_some() {
+                        mapped.push(Mapped {
+                            kind,
+                            channel: -1,
+                            number,
+                            device: Some(dev.clone()),
+                        });
+                    }
+                }
+            }
+        }
         if self.midimap.told.as_ref() != Some(&mapped) {
             self.bridge.set_mapped(&mapped);
             self.midimap.told = Some(mapped);
         }
+    }
+
+    /// One message from a controller, offered as the page's midi-input.js offers it to
+    /// `onMessage` (app.js: the grid controller first, then MIDI mapping). Whether one of them
+    /// took it: then it is not recorded (and the input didn't play it: `set_mapped`).
+    pub fn controller_message(&mut self, m: &ControlMsg) -> bool {
+        self.surface_message(m) || self.map_message(m)
     }
 
     /// The transport bar's MIDI button (the page's `#midimap-btn`).

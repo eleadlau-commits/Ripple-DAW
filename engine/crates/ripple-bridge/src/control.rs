@@ -6,9 +6,11 @@
 //! The [`crate::EngineBridge`] methods that carry these have defaults that do nothing, so a
 //! bridge without them (the browser's, today) simply has no controllers or Link.
 //!
-//! MIDI input itself (opening the devices, the notes to tracks) is the recording work's
-//! (`claude/ui-record`); until it lands, [`crate::EngineBridge::take_controls`] is the one hook a
-//! controller's messages reach the UI by, and the tests feed it by hand.
+//! MIDI input itself (opening the devices, the notes to tracks) is [`crate::midi_in`]'s: a UI
+//! offers each [`crate::MidiIn`] it takes to its controllers as a [`ControlMsg`]
+//! ([`ControlMsg::of_midi`]) before recording it, as the page's midi-input.js offers each
+//! message to `onMessage`. [`crate::EngineBridge::take_controls`] carries messages that come
+//! another way (tests, a bridge with no MIDI input of its own).
 
 /// What kind of controller message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,6 +73,32 @@ impl ControlMsg {
             value: velocity.min(127) as f64 / 127.0,
             device: None,
         }
+    }
+    /// A message from a MIDI input as the controllers see it (midi-input.js `message`): a
+    /// note (its velocity 0..1), a CC (0..1) or pitch bend (-1..1); None for channel pressure
+    /// and a note's own expression, which only recording takes.
+    pub fn of_midi(m: &crate::MidiIn) -> Option<ControlMsg> {
+        let (kind, number, value) = match m.kind {
+            crate::MidiInKind::Note { pitch, velocity } => {
+                (ControlKind::Note, pitch, velocity.min(127) as f64 / 127.0)
+            }
+            crate::MidiInKind::Control {
+                kind: 0,
+                number,
+                value,
+            } => (ControlKind::Cc, number, value.clamp(0.0, 1.0) as f64),
+            crate::MidiInKind::Control { kind: 1, value, .. } => {
+                (ControlKind::Bend, 0, value.clamp(-1.0, 1.0) as f64)
+            }
+            crate::MidiInKind::Control { .. } => return None,
+        };
+        Some(ControlMsg {
+            kind,
+            channel: m.channel.min(15),
+            number,
+            value,
+            device: Some(m.device.clone()),
+        })
     }
     /// From `device`.
     pub fn from(mut self, device: &str) -> ControlMsg {
@@ -190,5 +218,45 @@ mod tests {
         assert_eq!(ControlMsg::note(1, 60, 0).value, 0.0);
         assert_eq!(ControlKind::of_name("bend"), Some(ControlKind::Bend));
         assert_eq!(ControlKind::Cc.name(), "cc");
+    }
+
+    #[test]
+    fn midi_input_reaches_the_controllers_as_the_page_offers_it() {
+        use crate::{MidiIn, MidiInKind};
+        let m = |kind| MidiIn {
+            device: "Launchpad X".into(),
+            channel: 2,
+            kind,
+            t: 0.0,
+            wall: 0.0,
+        };
+        let note = ControlMsg::of_midi(&m(MidiInKind::Note {
+            pitch: 81,
+            velocity: 127,
+        }))
+        .unwrap();
+        assert_eq!(note, ControlMsg::note(2, 81, 127).from("Launchpad X"));
+        let cc = ControlMsg::of_midi(&m(MidiInKind::Control {
+            kind: 0,
+            number: 21,
+            value: 1.0,
+        }))
+        .unwrap();
+        assert_eq!((cc.kind, cc.number, cc.value), (ControlKind::Cc, 21, 1.0));
+        let bend = ControlMsg::of_midi(&m(MidiInKind::Control {
+            kind: 1,
+            number: 0,
+            value: -0.5,
+        }))
+        .unwrap();
+        assert_eq!((bend.kind, bend.value), (ControlKind::Bend, -0.5));
+        for kind in 2..6 {
+            assert!(ControlMsg::of_midi(&m(MidiInKind::Control {
+                kind,
+                number: 60,
+                value: 0.5,
+            }))
+            .is_none());
+        }
     }
 }
