@@ -16,6 +16,7 @@ use crate::bridge::{self, Bridge, NullBridge, SongChange, RATE};
 use crate::clips;
 use crate::commands::{Commands, Place};
 use crate::devices::{self, Panel};
+use crate::editors;
 use crate::editors::midi::{self as roll, Roll};
 use crate::meter::{self, Stereo};
 use crate::mirror::{Mirror, TrackRow};
@@ -134,10 +135,17 @@ pub struct Workspace {
     /// What this computer remembers (the panel's height...): in memory until
     /// [`Workspace::use_saved_prefs`].
     pub prefs: Prefs,
+    /// The audio clip view (N3, `editors::audio`): in the device panel's place while open.
+    pub clip_view: editors::audio::ClipView,
+    /// How many files the song keeps, as the clip painters last read them (a new one, such as
+    /// a reversed recording, makes them read the song again).
+    files_seen: usize,
     /// The MIDI clip editor (the piano roll): in the bottom panel while a clip is open.
     pub roll: Roll,
     /// The Session View (Tab): the clip-launch grid in the arrangement's place, or above it.
     pub session: Session,
+    /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
+    pub mixer: crate::mixer::Mixer,
 }
 
 impl Workspace {
@@ -166,9 +174,13 @@ impl Workspace {
             inputs_seen: None,
             devices: Panel::default(),
             prefs: Prefs::memory(),
+            clip_view: Default::default(),
+            files_seen: 0,
             roll: Roll::default(),
             session: Session::default(),
+            mixer: crate::mixer::Mixer::default(),
         };
+        w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
         ripple_bridge::registry::install();
         w.commands.list.extend(arrange::extra_commands());
@@ -184,6 +196,7 @@ impl Workspace {
     pub fn use_saved_prefs(&mut self) {
         self.prefs = Prefs::load();
         self.devices = Panel::from_prefs(&self.prefs);
+        self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
     }
 
     /// The demo song on `bridge`.
@@ -225,7 +238,10 @@ impl Workspace {
         self.devices.forget();
         self.roll.close();
         self.session.forget();
+        self.mixer.forget();
         self.clip_painter = Box::new(clips::ClipPainter::for_song(&self.song, None));
+        self.clip_view = Default::default();
+        self.files_seen = self.files_count();
         self.status = format!("Opened {}", self.mirror.title());
         self.note_skipped();
     }
@@ -292,8 +308,52 @@ impl Workspace {
         USABLE.contains(&id)
             || arrange::USABLE.contains(&id)
             || devices::USABLE.contains(&id)
+            || editors::audio::USABLE.contains(&id)
             || roll::USABLE.contains(&id)
             || session::USABLE.contains(&id)
+            || crate::mixer::USABLE.contains(&id)
+    }
+
+    /// How many files the song keeps.
+    fn files_count(&self) -> usize {
+        self.song.files().as_obj().map_or(0, |o| o.len())
+    }
+
+    /// The song's own folder (desktop: where its recordings are), if it has one.
+    fn song_folder(&self) -> Option<std::path::PathBuf> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Hands the clip view a recording's overview (the bench, tests: no file to read).
+    pub fn clip_view_peaks(&mut self, media: &str, peaks: std::sync::Arc<clips::Peaks>) {
+        self.clip_view.insert_peaks(&self.mirror, media, peaks);
+    }
+
+    /// Opens clip `id` in its editor in the bottom panel (a MIDI clip: the piano roll; an
+    /// audio clip: the clip view). One editor is open at a time.
+    pub fn open_clip(&mut self, id: &str) {
+        // The editor takes the keys from the grid (the page's openRoll: session.blur()).
+        if self.roll.open(id, &mut self.mirror) {
+            self.session.focused = false;
+            self.clip_view.close();
+            self.view.arrange.sel.only(id);
+        } else if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
+            self.roll.close();
+            let folder = self.song_folder();
+            self.session.focused = false;
+            self.clip_view.open(id, folder);
+            self.view.arrange.sel.only(id);
+        }
     }
 
     /// The places whose keys work now (only the arrangement's, until the editors come).
@@ -352,9 +412,33 @@ impl Workspace {
             .with_session(|s, cx, prefs| s.run(id, cx, prefs))
             .is_some()
         {
+            // The grid opened takes the keys from the piano roll (the page's toggleSession).
+            if self.session.open && self.session.focused {
+                self.roll.focus = false;
+            }
             return true;
         }
         if let Some(acts) = roll::run(id, &mut self.roll, &mut self.view, &mut self.mirror) {
+            // One editor at a time: the roll opened from the selection closes the clip view.
+            if self.roll.is_open() {
+                self.clip_view.close();
+            }
+            self.act(acts);
+            return true;
+        }
+        let folder = self.song_folder();
+        if let Some(acts) = editors::audio::run(
+            id,
+            &mut self.clip_view,
+            &mut self.view,
+            &self.mirror,
+            self.bridge.transport(),
+            folder,
+        ) {
+            self.act(acts);
+            return true;
+        }
+        if let Some(acts) = crate::mixer::run(id, &mut self.mixer, &self.mirror) {
             self.act(acts);
             return true;
         }
@@ -570,13 +654,6 @@ impl Workspace {
         let out = cx.out;
         self.act(out);
         r
-    }
-
-    /// Opens a clip's editor in the bottom panel (a MIDI clip: the piano roll).
-    pub fn open_clip(&mut self, id: &str) {
-        if self.roll.open(id, &mut self.mirror) {
-            self.view.arrange.sel.clips = [id.to_string()].into();
-        }
     }
 
     /// Arms a track for recording or not: the engine listens to the interface's input 1, mono,
@@ -849,15 +926,24 @@ impl Workspace {
         // A clicked knob or slider (or the panel's edge) has the arrows, and only them; a
         // picked device takes its own keys first (Ctrl+D, Delete: `device-*`).
         let knob_keys = crate::knob::has_keys(ctx);
-        let typing = (ctx.egui_wants_keyboard_input() && !knob_keys) || self.devices.typing();
+        let typing = (ctx.egui_wants_keyboard_input() && !knob_keys)
+            || self.devices.typing()
+            || self.mixer.typing();
         let palette_open = self.palette.open || self.audio.open;
         let picked = self.devices.picked.is_some();
+        let marker = self.clip_view.marker_selected();
+        let point = self.clip_view.point_selected();
+        let clip_view = self.clip_view.showing() && self.clip_view.menu.is_none();
+        // Shift+Tab switches the clip view and the devices even when the last one moved the
+        // keyboard's focus to a control (egui's Tab), as long as nothing is being typed.
+        let clip_open = self.clip_view.open.is_some() && !palette_open && !self.devices.typing();
         let roll_keys = self.roll.has_keys();
         // Shift+Tab also moves egui's focus (to whatever is focusable): only a text field
         // focused keeps it from switching the panel.
         let text_field = ctx.text_edit_focused();
-        // The Session View's own keys first, while it has the keyboard.
-        if !palette_open {
+        // The Session View's own keys first, while it has the keyboard (not while the mixer
+        // stands in its place: the page's mixer covers the grid too).
+        if !palette_open && !self.mixer.inline() {
             self.with_session(|s, cx, _| s.keys(ctx, cx));
         }
 
@@ -881,12 +967,41 @@ impl Workspace {
                 {
                     return true;
                 }
+                // The clip view's own keys: Esc closes it, Delete takes the envelope point
+                // selected, Alt+Left and Alt+Right pick a warp marker.
+                if clip_open && *key == Key::Tab && modifiers.shift && !modifiers.command {
+                    run.push(("devices".to_string(), *modifiers));
+                    return false;
+                }
+                if clip_view && !typing && !palette_open {
+                    let own = match key {
+                        Key::Escape if modifiers.is_none() => Some("clip-view-close"),
+                        Key::Delete | Key::Backspace if point && !modifiers.command => {
+                            Some("env-point-delete")
+                        }
+                        Key::ArrowLeft if modifiers.alt && !marker => Some("warp-prev"),
+                        Key::ArrowRight if modifiers.alt && !marker => Some("warp-next"),
+                        _ => None,
+                    };
+                    if let Some(id) = own {
+                        run.push((id.to_string(), *modifiers));
+                        return false;
+                    }
+                }
                 let device = picked
                     .then(|| {
                         self.commands
                             .for_key(*key, *modifiers, |p| p == Place::Device)
                     })
                     .flatten();
+                let device = device.or_else(|| {
+                    marker
+                        .then(|| {
+                            self.commands
+                                .for_key(*key, *modifiers, |p| p == Place::WarpMarker)
+                        })
+                        .flatten()
+                });
                 // The piano roll's keys stay in the roll while it has the keyboard.
                 let device = roll_keys
                     .then(|| {
@@ -895,8 +1010,17 @@ impl Workspace {
                     })
                     .flatten()
                     .or(device);
-                let Some(c) =
-                    device.or_else(|| self.commands.for_key(*key, *modifiers, Workspace::active))
+                let Some(c) = device
+                    .or_else(|| {
+                        // Two commands on one key (the list has Ctrl+Alt+Shift+M twice):
+                        // the one this build runs.
+                        self.commands.list.iter().find(|c| {
+                            Workspace::active(c.place)
+                                && self.usable(&c.id)
+                                && c.chords.iter().any(|ch| ch.matches(*key, *modifiers))
+                        })
+                    })
+                    .or_else(|| self.commands.for_key(*key, *modifiers, Workspace::active))
                 else {
                     return true;
                 };
@@ -921,8 +1045,34 @@ impl Workspace {
             });
         }
         for (id, m) in run {
+            // Escape closes the mixer's open menu first.
+            if id == "deselect" && self.mixer.escape() {
+                continue;
+            }
             self.view.arrange.mods = m;
-            self.run(&id);
+            match id.as_str() {
+                "clip-view-close" => {
+                    self.clip_view.close();
+                    self.status = "Clip view closed".into();
+                }
+                "env-point-delete" => {
+                    let folder = self.song_folder();
+                    let tr = self.bridge.transport();
+                    if let Some(acts) = editors::audio::run(
+                        &id,
+                        &mut self.clip_view,
+                        &mut self.view,
+                        &self.mirror,
+                        tr,
+                        folder,
+                    ) {
+                        self.act(acts);
+                    }
+                }
+                _ => {
+                    self.run(&id);
+                }
+            }
         }
         self.view.arrange.mods = Modifiers::NONE;
     }
@@ -935,6 +1085,15 @@ impl Workspace {
         self.bridge.poll();
         let m = self.bridge.meters();
         self.master.feed(m.master, ctx.input(|i| i.stable_dt));
+        if self.mixer.open {
+            self.mixer.feed(&m, ctx.input(|i| i.stable_dt));
+            // Performance Impact, while its section shows.
+            self.mixer.loads = if self.mixer.view.shows("impact") {
+                self.bridge.cpu()
+            } else {
+                None
+            };
+        }
         self.dropped(&ctx);
         self.with_session(|s, cx, _| s.tick(cx));
         self.keys(&ctx);
@@ -982,6 +1141,15 @@ impl Workspace {
                     });
                 });
             });
+        // A new file in the song (a reversed recording): the clip painters read it again.
+        let files = self.files_count();
+        if files != self.files_seen {
+            self.files_seen = files;
+            let folder = self.song_folder();
+            self.clip_painter =
+                Box::new(clips::ClipPainter::for_song(&self.song, folder.as_deref()));
+        }
+        // The bottom panel: the piano roll, the clip view or the devices.
         if self.roll.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
@@ -996,6 +1164,17 @@ impl Workspace {
             );
             self.act(acts);
         } else {
+            let tr = self.bridge.transport();
+            let enabled = !self.palette.open && !self.prompt_open();
+            if let Some(lane) = self.clip_view.refresh(&self.mirror).map(|c| c.lane) {
+                if let Some(r) = self.mirror.tracks().get(lane) {
+                    self.clip_view.color = r.color;
+                }
+            }
+            let acts = editors::audio::show(ui, &mut self.clip_view, &self.mirror, tr, enabled);
+            self.act(acts);
+        }
+        if !self.roll.showing() && !self.clip_view.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             let acts = devices::show(
@@ -1016,6 +1195,10 @@ impl Workspace {
                 self.refresh_inputs();
                 let tr = self.bridge.transport();
                 let enabled = !self.palette.open && !self.prompt_open();
+                if self.mixer.inline() {
+                    self.mixer_ui(ui, enabled);
+                    return;
+                }
                 // The Session View: the grid in the arrangement's place, or above it (split).
                 if self.session.open {
                     let all = ui.max_rect();
@@ -1062,12 +1245,78 @@ impl Workspace {
                 let lanes = self.view.arrange.lanes;
                 playhead(ui, lanes, self.view.arrange.screen_x(seconds), seconds);
             });
+        if self.mixer.open && self.mixer.detached {
+            self.mixer_window(&ctx);
+        }
+        self.mixer.keep(&mut self.prefs);
         self.palette_ui(&ctx);
         self.audio.ui(&ctx, self.bridge.as_mut(), self.web_audio);
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
-        if self.bridge.transport().playing || self.master.moving() {
+        if self.bridge.transport().playing || self.master.moving() || self.mixer.moving() {
             ctx.request_repaint();
+        }
+    }
+
+    /// The mixer in `ui` (the arrangement's place, or its own window), and what it asked.
+    fn mixer_ui(&mut self, ui: &mut Ui, enabled: bool) {
+        let tr = self.bridge.transport();
+        let acts = crate::mixer::show(
+            ui,
+            &mut self.mixer,
+            &mut self.view,
+            &self.mirror,
+            self.bridge.as_ref(),
+            tr,
+            enabled,
+        );
+        self.act(acts);
+    }
+
+    /// The mixer in a window of its own (a second native window on the desktop; a window
+    /// inside this one where there is only one, as in the browser).
+    fn mixer_window(&mut self, ctx: &egui::Context) {
+        let enabled = !self.palette.open && !self.prompt_open();
+        let id = egui::ViewportId::from_hash_of("ripple-mixer");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Mixer")
+            .with_inner_size([1280.0, 640.0]);
+        let closed = ctx.show_viewport_immediate(id, builder, |ui, class| {
+            let closed = ui.input(|i| i.viewport().close_requested());
+            egui::CentralPanel::no_frame()
+                .frame(egui::Frame::new().fill(t::BG))
+                .show(ui, |ui| {
+                    // Its keys work in its own window too (Q, Ctrl+Alt+Shift+M, undo...); an
+                    // embedded one shares the main window's.
+                    if class != egui::ViewportClass::EmbeddedWindow {
+                        self.keys(&ui.ctx().clone());
+                    }
+                    ui.horizontal(|ui| {
+                        if crate::widgets::button(
+                            ui,
+                            "Back into the main window",
+                            "Back into the main window",
+                            enabled,
+                        )
+                        .clicked()
+                        {
+                            self.run("window-mixer");
+                        }
+                    });
+                    // The strips under the button row (their area takes clicks of its own).
+                    let rest = egui::Rect::from_min_max(
+                        egui::pos2(ui.max_rect().min.x, ui.cursor().min.y + 4.0),
+                        ui.max_rect().max,
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                        self.mixer_ui(ui, enabled)
+                    });
+                });
+            closed
+        });
+        if closed {
+            self.mixer.open = false;
+            self.mixer.detached = false;
         }
     }
 

@@ -1,5 +1,6 @@
 //! The bridge against today's page: for the demo, the templates and the oracle songs
-//! (tests/songs), what the page's sync sends a fresh desktop engine (scripts/bridge-oracle.mjs:
+//! (scripts/bridge-songs.mjs; among them the demo's recordings warped in every mode, with warp
+//! markers, clip envelopes, a groove and a tempo change), what the page's sync sends a fresh desktop engine (scripts/bridge-oracle.mjs:
 //! app/web/lite/song.js on native.js's message list, with the audio it hands over) is played
 //! on one engine, the bridge's own sync of the same song on another, and both must come out
 //! bit for bit the same.
@@ -166,6 +167,14 @@ fn the_bridge_plays_songs_as_the_page_does() {
     let mut failed = Vec::new();
     for d in &names {
         let name = d.file_name().unwrap().to_string_lossy().to_string();
+        if name.starts_with("warp") {
+            // The warped songs (scripts/bridge-songs.mjs) are compared warped.
+            let text = std::fs::read_to_string(d.join("messages.json")).unwrap();
+            assert!(
+                text.contains("\"warp\":{"),
+                "{name}: the page sent no warped clip"
+            );
+        }
         let (pl, pr, refused) = page_render(d, frames);
         let (bl, br, skipped) = bridge_render(d, frames);
         let same = pl.iter().zip(&bl).all(|(a, b)| a.to_bits() == b.to_bits())

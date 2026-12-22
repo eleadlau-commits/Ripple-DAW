@@ -294,6 +294,59 @@ range and velocity fields, drawing a note's own expression (Alt+X), every CC in 
 (the common lanes and those the clip uses are listed), triplet grids, the roll's height kept
 between visits.
 
+## The mixer (N4, `src/mixer/`)
+
+Every track, group, return and the master as a channel strip, as the page's mixer (mixer.js,
+mixview.js, fader.js). Q, Alt+M or Ctrl+Alt+M (`mixer`) puts it in the arrangement's place
+(between the transport and the bottom panel, which still shows the devices); again, back.
+Ctrl+Alt+Shift+M (`window-mixer`) puts it in a window of its own (egui's immediate viewport: a
+second native window on the desktop, whose keys work there too; a floating window inside the page
+in the browser and in the tests) with "Back into the main window"; closing it closes the mixer.
+
+- `model.rs` the strips, read from the mirror through ripple-song (track_field: normTrackFields;
+  `lite::Lanes`: groups, what a folded group hides; `devices::song_returns`; the master), once per
+  mirror version; the route menus' choices with the changes each makes, filtered by
+  `Lanes::fits` (routeReach: no menu offers a loop).
+- `fader.rs` the fader's law (fader.js: 0 dB about 84% up, the bottom silence) and the fader
+  with its meter; the meters' ballistics (the peak rises at once and falls 24 dB/s, its tick holds
+  1.5 s; under it the average power over 300 ms, drawn as Live draws RMS); the value boxes (the
+  page's text knobs); Performance Impact's five bars (cpumeter.js).
+- `view.rs` this computer's look (Prefs: Configure Mixer's hidden sections, sends as dials or
+  sliders, the strips' width, Track Delay in ms or samples), Track Delay typed in (parseDelay),
+  Unsolo all (one `batch`).
+- `strip.rs` a strip, top to bottom: its name (click: its devices show below: a track is
+  focused, a return's or the master's chain shows; the colour of the group it plays into along
+  its top), Performance Impact (ripple-bridge `cpu`: the engine's per-lane loads), In/Out (Audio
+  From: the interface's inputs by name, the tracks that fit, the returns, Resampling, Link Audio
+  on the desktop; its tap, Pre FX, Post FX, Post Mixer; MIDI From and MIDI To on an instrument
+  track; Audio To: the master, the groups that fit, the interface's other pairs; Live's monitor
+  switch; Track Delay: typed, Enter or leaving sets it, Escape puts it back, Up/Down step it),
+  the sends (a row per return so they line up; dials, or sliders across their width; P: before
+  the fader), pan, the fader and its meter (the master's stereo), the volume, the track
+  activator (its number, lit while it plays), Solo and Arm (the master's Unsolo, lit while
+  anything is soloed), the crossfader's A and B (the master's crossfader).
+- `mod.rs` the strips side by side (only those on screen are drawn: 500 tracks cost a
+  screenful), the returns after a rule (hidden with the song, `setReturnsHidden`: a button that
+  shows them again; "+" adds one, `addReturn`), the master pinned at the right; the wheel or a
+  trackpad and the scroll bar scroll them; the edge right of the first strip drags every strip's
+  width (double-click: 88); a right-click opens Configure Mixer (Hide Section on a section, the
+  sends' look on a send; Show All), as does the palette's `configure-mixer`;
+  `mixer-sends-sliders` and `unsolo-all` run from the palette.
+
+Every edit is a ripple-song command, one undo step: `setTrack` (gain, pan, mute, solo, sends,
+sendsPre, output and extOut, input with its tap, midiFrom, midiTo, monitor, xfade), `setReturn`,
+`setMaster` (gain, crossfader), `setTrackDelay`, `addReturn`, `batch` (Unsolo all). A fader, the
+volume, pan, a send and the crossfader are heard while they move (ripple-bridge `live`: `Gain`,
+`Pan`, `Send`, `MasterGain`, `Crossfader`) and are one step when let go; automated ones follow
+their envelope as the song plays, moving one overrides it, and with the Automation Arm on while
+recording it is written (the heads' rules). A route or monitor change has the track listen to
+its input again. `tests/mixer.rs` drives each action; `tests/mixer_bench.rs` is the frame gate:
+200 strips, every meter moving each frame, scrolled end to end while playing.
+
+Not yet: Device Slots (Live 13's chain list on each strip; not offered in Configure Mixer), Cue Out on the master (a per-computer engine setting the bridge doesn't take
+yet), a plug-in's other outputs in the tap menu, a true RMS meter (the engines report block
+peaks; the body is their average power), resizing the strips' height, renaming from a strip.
+
 ### Drawing clips: `ClipPainter`
 
 ```rust
@@ -317,6 +370,50 @@ the id, kind (audio or MIDI), lane, `at`, `len`, `offset` (audio: seconds into t
 recording, ripple-song `clip_of`; MIDI: beats into its notes), name, track colour, muted, frozen, and
 `folded` (drawn on a folded group's row); `source` is the clip as saved (the item, or the
 `room.midi` entry) and `frame.song` the mirror, both read only.
+
+## The audio clip view (N3, `src/editors/audio/`)
+
+A double-click on an audio clip in the arrangement opens it in the bottom panel, in the device
+panel's place (as the page's piano roll and envelope editor take it); Shift+Tab switches
+between it and the devices, Esc or its × closes it. It is the page's audio clip editing in one
+view (devices.js clipDevice: the Clip card; clipenv.js: clip envelopes; app.js: warp markers),
+laid out as Live's Clip View.
+
+- `controls.rs` the column: Warp, the warp mode (Beats, Tones, Complex, Re-Pitch, Complex Pro,
+  Texture: Ripple's menu) and its own knobs (Beats' transient envelope, Texture's grain and
+  flux, Complex Pro's formants), Seg. BPM, Detect and Auto-warp (desktop:
+  `ripple_engine::stretch::detect_tempo`, `autowarp::markers`, off the UI thread), Song tempo,
+  Transpose and Detune (whole semitones and cents of the warp's `transpose`, kept to the
+  hundredth; the modes that shift pitch), Gain (the item's `gain`), Fade in and out, Reverse (a
+  reversed copy of the recording kept with the song: `setFile` + `reverseAudio`, off the UI
+  thread; Ctrl+Alt+R from the arrangement), Clear markers, the envelopes (Volume, Pan; Linked
+  or Unlinked with its length in beats; Clear) and the recording's length, rate, channels,
+  takes and media.
+- `wave.rs` the waveform: the whole recording (its rendered audio, through the warp map) on
+  the song's bars and beats, painted by the clip painters (`ClipPainter::paint_wave`, its mesh
+  cached); the Start and End markers on the ruler drag the clip's trim (`resizeClip`, the audio
+  staying where it is in the song); warp markers in the strip (a double-click on the waveform
+  adds one, `addWarpMarker`; a handle drags, the audio round it stretching as it goes, snapped
+  to the grid, Alt free, `moveWarpMarker`; a click selects it, a double-click or Delete deletes
+  it, the arrows move it a grid step, Shift a bar, Alt+Left/Right pick the one before or after,
+  Alt+I adds one at the playhead); the fades; the envelope shown (a click adds a point, a point
+  drags, a double-click deletes it, Delete the one selected: `setClipEnvelope`); the playhead
+  (a click moves it). Ctrl+wheel or a pinch zooms round the pointer, the wheel scrolls.
+- `model.rs` the clip as the view reads it (ripple-song `clip_of`, `warp_of`), and its
+  arithmetic: rendered and recording seconds, a marker's beat limits and the map while one is
+  dragged, Transpose and Detune, the envelopes' scales and readouts (tested).
+- `jobs.rs` Reverse, Detect and Auto-warp, on a thread (the browser: at once; no Detect or
+  Auto-warp there, as the browser build links no engine).
+
+Every edit is one ripple-song command, one undo step; knobs commit when let go, as the page's
+card does. Ctrl+Alt+W (`warp`), `warp-mode`, Alt+I, Alt+E (the clip view on the selected
+clip's envelopes) and Ctrl+Alt+R work from the arrangement. `tests/clipview.rs` drives each;
+`tests/clipview_bench.rs` is the frame gate with a 10-minute recording warped by 200 markers
+open on the 500-track song. Not yet: Live's clip loop (the song format has no loop on an
+arrangement audio clip), a transposition envelope (the page's clips have volume and pan),
+transients shown to snap to (the page's hit ticks), the groove (the page's Groove menu and
+Commit). Warped clips play in the native app as on the page (ripple-bridge hands the engine
+each clip's warp, `msg.rs`).
 
 ## The Session View (N4, `src/session/`)
 
@@ -347,6 +444,13 @@ clicked selects its track and the device panel shows its devices.
   after so many loops, linked, jump targets); a scene's tempo and meter (applied when it
   launches, on the quantisation while playing) and follow action.
 
+With the editors and the mixer: the grid and the bottom panel's editors are open together; a
+slot's MIDI clip edited (double-click, its menu's Edit clip) opens in the piano roll, closing
+the clip view (one editor at a time), and the roll takes the keys from the grid (the page's
+openRoll); Shift+Tab switches that editor and the devices; Tab opening the grid takes the keys
+from the roll. Q (the mixer) stands in the grid's place, as in the arrangement's, and the
+grid's keys rest until it closes.
+
 Keys while the grid has the keyboard: arrows move the selection, Enter launches (Shift+Enter
 the scene), 0 stops the track, Delete clears, Ctrl+D duplicates, Ctrl+I inserts a scene, F2 or
 Ctrl+R renames, Ctrl+C/V copy and paste, Escape closes a menu. Commands: `session`,
@@ -365,7 +469,8 @@ Not yet: recording into slots (audio and MIDI), Capture MIDI, takes and comping 
 clip envelopes, the groove menu, an audio slot's editor, clip colours (the format has none: a
 slot takes its track's colour), velocity-sensitive launches, a scene's tempo landing to the
 sample (the UI applies it on the frame it reaches the launch), a queued launch requantised on a
-seek, the session mixer (the mixer's own work), grid controllers and MIDI mapping.
+seek, a session mixer under the grid (Live's; the page has none: its mixer, Q, covers the grid
+as it covers the arrangement, and so does this one), grid controllers and MIDI mapping.
 
 ## Run, test, bench
 

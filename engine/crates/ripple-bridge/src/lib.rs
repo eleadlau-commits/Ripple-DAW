@@ -152,6 +152,17 @@ pub struct Meters {
     pub loudness: [f32; 3],
 }
 
+/// The CPU meters (cpumeter.js `status.cpu`): shares of the audio deadline, 1 = all of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CpuLoads {
+    pub load: f32,
+    /// Per track lane.
+    pub tracks: Vec<f32>,
+    /// Per return.
+    pub returns: Vec<f32>,
+    pub master: f32,
+}
+
 /// What a live change moves (a knob or fader dragged, not yet committed as a command). Lanes as
 /// the song numbers them: a track, a return at `sync::RETURN_LANE + r`.
 #[derive(Clone, Debug, PartialEq)]
@@ -359,6 +370,11 @@ pub trait EngineBridge {
     fn transport(&self) -> Transport;
     /// The meters since the last read (peaks are held until read).
     fn meters(&mut self) -> Meters;
+    /// The CPU meters (shares of the audio deadline: the engine's, and each track's, return's
+    /// and the master's Performance Impact), where the engine measures them. Default: none.
+    fn cpu(&mut self) -> Option<CpuLoads> {
+        None
+    }
 
     // ---- Live changes ----
 

@@ -72,7 +72,7 @@ pub enum Action {
     Listen(usize),
     /// Run a command of the list by id (a menu's item, the loop popover's toggles).
     Run(String),
-    /// Open a clip's editor (a double-click on the clip: its id).
+    /// Open a clip in its editor (a double-click on it).
     OpenClip(String),
 }
 

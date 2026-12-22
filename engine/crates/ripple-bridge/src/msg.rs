@@ -27,6 +27,71 @@ pub struct Synth {
     pub gain: f64,
 }
 
+/// A warped clip's warp as the engine takes it (song.js warpOf, engine.js addClip's `warp`):
+/// warped by the engine as it plays, from the recording, placed by beats.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipWarp {
+    /// 0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch, 6 Complex Pro, 7 Texture.
+    pub mode: u32,
+    /// The song beat of the recording's first frame.
+    pub beat0: f64,
+    /// Where the clip plays, song beats.
+    pub from: f64,
+    pub to: f64,
+    /// Its warp markers: (beat of the recording, frame of the recording).
+    pub points: Vec<(f64, f64)>,
+    /// The spectral modes' (all but Tones and Re-Pitch) hits and sound.
+    pub sound: Option<WarpSound>,
+}
+
+/// song.js warpSound, and the hits (frames of the recording) Beats cuts and Complex starts
+/// its phases afresh at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarpSound {
+    pub marks: Vec<f64>,
+    pub envelope: f64,
+    pub transpose: f64,
+    pub formants: f64,
+}
+
+impl ClipWarp {
+    /// As engine.js addClip's `warp`.
+    pub fn to_json(&self) -> Value {
+        let mut m = json!({ "mode": self.mode, "beat0": self.beat0, "from": self.from, "to": self.to,
+            "points": self.points.iter().map(|&(b, f)| json!([b, f])).collect::<Vec<_>>() });
+        if let Some(s) = &self.sound {
+            m["marks"] = json!(s.marks);
+            m["envelope"] = json!(s.envelope);
+            m["transpose"] = json!(s.transpose);
+            m["formants"] = json!(s.formants);
+        }
+        m
+    }
+
+    /// song.js sameWarp: whether two warps play the same in the engine (the same markers,
+    /// mode, hits and sound; places within a thousandth of a beat).
+    pub fn same(&self, o: &ClipWarp) -> bool {
+        if self.mode != o.mode || self.points != o.points {
+            return false;
+        }
+        let sound = |w: &ClipWarp| {
+            w.sound
+                .as_ref()
+                .map(|s| (s.envelope, s.transpose, s.formants))
+        };
+        if sound(self) != sound(o) {
+            return false;
+        }
+        fn marks(w: &ClipWarp) -> &[f64] {
+            w.sound.as_ref().map_or(&[], |s| &s.marks)
+        }
+        marks(self) == marks(o)
+            && (self.beat0 - o.beat0).abs() < 1e-3
+            && (self.from - o.from).abs() < 1e-3
+            && (self.to - o.to).abs() < 1e-3
+    }
+}
+
 /// One engine message. Frames are at 48 kHz; lanes as the page numbers them (a track, a return
 /// at `RETURN_LANE + r`, the master at `MASTER_TRACK`).
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +112,9 @@ pub enum EngineMsg {
         /// Clip envelopes: (frame from where the engine's clip starts, value).
         gain_env: Vec<(u64, f32)>,
         pan_env: Vec<(u64, f32)>,
+        /// A warped clip: how the engine warps it as it plays (song.js warpOf); None plays
+        /// the sample as it is.
+        warp: Option<ClipWarp>,
     },
     Remove {
         track: usize,
@@ -335,6 +403,7 @@ impl EngineMsg {
                 power_out,
                 gain_env,
                 pan_env,
+                warp,
             } => {
                 let mut m = json!({ "type": "clip", "track": track, "clip": clip, "sample": sample,
                     "start": start, "offset": offset, "len": len, "gain": gain, "fadeIn": fade_in, "fadeOut": fade_out });
@@ -350,6 +419,9 @@ impl EngineMsg {
                 }
                 if !pan_env.is_empty() {
                     m["panEnv"] = env_json(pan_env);
+                }
+                if let Some(w) = warp {
+                    m["warp"] = w.to_json();
                 }
                 m
             }
@@ -554,6 +626,7 @@ mod native {
                     power_out,
                     gain_env,
                     pan_env,
+                    warp,
                 } => Msg::Clip {
                     track,
                     clip,
@@ -568,7 +641,8 @@ mod native {
                     power_out,
                     gain_env: env(&gain_env),
                     pan_env: env(&pan_env),
-                    warp: None,
+                    // The backend's warp reads the page's message (one form for both).
+                    warp: warp.and_then(|w| serde_json::from_value(w.to_json()).ok()),
                 },
                 Remove { track, clip } => Msg::Remove { track, clip },
                 Move { track, clip, start } => Msg::Move {

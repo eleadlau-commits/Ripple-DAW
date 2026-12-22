@@ -874,3 +874,55 @@ fn a_launched_slot_plays_on_the_engines_clock() {
         .is_some_and(|v| v.playing.is_none()));
     let _ = h.state_mut().bridge_mut().transport();
 }
+
+#[test]
+fn tab_q_and_shift_tab_work_together_with_the_editors() {
+    // The demo song: its Kick an audio clip on track 1 (the clip view's).
+    let mut h = harness_with(workspace());
+    let ids = scene_ids(h.state());
+    // An audio clip opened in the clip view, then Tab: the grid; the clip view stays below.
+    h.state_mut().open_clip("i-m-kick");
+    h.run_steps(2);
+    assert!(h.state().clip_view.showing());
+    key(&mut h, Modifiers::NONE, Key::Tab);
+    assert!(h.state().session.open && h.state().session.focused);
+    assert!(h.state().clip_view.showing());
+    // A slot's MIDI clip edited from the grid: the piano roll takes the clip view's place
+    // (one editor at a time) and the keys (the grid lets them go, as the page's openRoll).
+    right_click(&mut h, "Slot Keys 1");
+    click(&mut h, "Edit clip");
+    assert!(h.state().roll.showing(), "{}", h.state().status());
+    assert!(h.state().clip_view.open.is_none());
+    assert!(!h.state().session.focused);
+    assert_eq!(
+        h.state().roll.id.as_deref(),
+        Some(format!("slot:0:{}", ids[0]).as_str())
+    );
+    // Shift+Tab: the devices, again: the roll; the grid stays open.
+    key(&mut h, Modifiers::SHIFT, Key::Tab);
+    assert!(!h.state().roll.showing());
+    assert!(h.query_by_label("Analog device").is_some());
+    key(&mut h, Modifiers::SHIFT, Key::Tab);
+    assert!(h.state().roll.showing());
+    assert!(h.state().session.open);
+    // Q: the mixer in the grid's place (the page's mixer covers the grid); the grid's keys
+    // rest under it.
+    click(&mut h, "Slot Keys 1");
+    assert!(h.state().session.focused);
+    key(&mut h, Modifiers::NONE, Key::Q);
+    assert!(h.state().mixer.inline());
+    assert!(h.query_by_label("Mixer").is_some());
+    assert!(h.query_by_label("Slot Keys 1").is_none());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(plays(&h, 0), None, "Enter doesn't launch under the mixer");
+    // Q again: the grid is back with its keys.
+    key(&mut h, Modifiers::NONE, Key::Q);
+    assert!(!h.state().mixer.open);
+    assert!(h.query_by_label("Slot Keys 1").is_some());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(plays(&h, 0).as_deref(), Some(ids[0].as_str()));
+    // Tab: back to the arrangement; the roll stays open.
+    key(&mut h, Modifiers::NONE, Key::Tab);
+    assert!(!h.state().session.open);
+    assert!(h.state().roll.showing());
+}

@@ -200,6 +200,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-devices.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Clip view frame-time gate (500 tracks, a 10-minute clip with 200 warp markers open, release, llvmpipe)
+        run: |
+          RIPPLE_UI_CLIPVIEW_BENCH_OUT=bench-clipview.json cargo test --release --test clipview_bench -- --nocapture
+          echo '## Native UI frame time with the clip view open (500 tracks, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-clipview.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Piano roll frame-time gate (500 tracks, a 5,000-note clip open, release, llvmpipe)
         run: |
           RIPPLE_UI_ROLL_BENCH_OUT=bench-roll.json cargo test --release --test pianoroll_bench -- --nocapture
@@ -213,6 +220,13 @@ jobs:
           echo '## Native UI frame time with the Session View open (64 x 64, 20 clips playing, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-session.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Mixer frame-time gate (200 strips, live meters, release, llvmpipe)
+        run: |
+          RIPPLE_UI_MIXER_BENCH_OUT=bench-mixer.json cargo test --release --test mixer_bench -- --nocapture
+          echo '## Native UI frame time with the mixer open (200 strips, live meters, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-mixer.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture

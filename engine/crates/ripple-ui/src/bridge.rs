@@ -15,7 +15,8 @@ use ripple_bridge::{
     Audio, PluginWindow, RenderRequest, Rendered, Song, Take, TrackInput, WindowParent,
 };
 pub use ripple_bridge::{
-    AudioRequest, AudioSetup, EngineBridge, LiveTarget, Meters, SongChange, Transport, RATE,
+    AudioRequest, AudioSetup, CpuLoads, EngineBridge, LiveTarget, Meters, SongChange, Transport,
+    RATE,
 };
 use std::any::Any;
 
@@ -148,6 +149,13 @@ pub struct NullBridge {
     pub session: Vec<String>,
     /// Simulated VST3 plug-ins (tests of the plug-in cards off Windows): `None` has none.
     pub plugins: Option<SimPlugins>,
+    /// The meters it reports (tests and the mixer's frame gate): as set, or, with `wobble`,
+    /// each read moved along a little (every strip's meter moves every frame).
+    pub levels: Meters,
+    pub wobble: bool,
+    /// The CPU meters it reports (none: it measures nothing).
+    pub loads: Option<ripple_bridge::CpuLoads>,
+    reads: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
 }
@@ -248,7 +256,24 @@ impl EngineBridge for NullBridge {
         self.transport
     }
     fn meters(&mut self) -> Meters {
-        Meters::default()
+        if !self.wobble {
+            return self.levels.clone();
+        }
+        self.reads += 1;
+        let k = self.reads;
+        let mut m = self.levels.clone();
+        let w = |i: usize| (((k as usize + i * 7) % 23) as f32 / 23.0) * 0.9 + 0.05;
+        for (i, x) in m.tracks.iter_mut().enumerate() {
+            *x *= w(i);
+        }
+        for (i, x) in m.returns.iter_mut().enumerate() {
+            *x *= w(i + 3);
+        }
+        m.master = [m.master[0] * w(1), m.master[1] * w(2)];
+        m
+    }
+    fn cpu(&mut self) -> Option<ripple_bridge::CpuLoads> {
+        self.loads.clone()
     }
     fn live(&mut self, target: &LiveTarget, v: f64) -> bool {
         self.lives.push((target.clone(), v));
