@@ -14,10 +14,10 @@ use ripple_song::time::loop_of;
 use ripple_song::Song;
 
 use super::clips::{self, ClipFrame, ClipPainter, ClipView};
-use super::grid::GRID_PX;
 use super::layout::TimeView;
+use super::menus::{self, LoopState, MenuKind};
 use super::select::{Pick, TimeSel};
-use super::{num, obj, sections_of, Action, Arrange, Drag, Editing, LoopDrag};
+use super::{edit, num, obj, sections_of, Action, Arrange, Drag, Editing, LoopDrag};
 use crate::app::View;
 use crate::bridge::{Transport, RATE};
 use crate::mirror::{Mirror, TrackRow};
@@ -38,7 +38,7 @@ fn mark_selected(resp: &Response, selected: bool) {
 
 /// The modifiers held for this frame's click: the release's own (a click's modifiers travel with
 /// it), else those held now.
-fn click_modifiers(ui: &Ui) -> Modifiers {
+pub(super) fn click_modifiers(ui: &Ui) -> Modifiers {
     ui.input(|i| {
         i.events
             .iter()
@@ -74,6 +74,8 @@ pub fn show(
 ) -> Vec<Action> {
     let mut out = Vec::new();
     let a = &mut view.arrange;
+    a.select_made = false;
+    a.playhead = tr.position / RATE;
     a.refresh(mirror);
     let version = mirror.version;
     let (tracks, song) = mirror.view();
@@ -201,9 +203,6 @@ pub fn show(
     }
 
     let free = ui.input(|i| i.modifiers.alt);
-    let pointer = ui.input(|i| i.pointer.interact_pos());
-    let time_at = |a: &Arrange, x: f32| a.time.time((x - lanes.min.x) as f64);
-
     // ---- The lanes: a click moves the playhead and picks the track, a drag selects time ----
     let lanes_resp = ui.interact(lanes, Id::unique("arrange-lanes"), Sense::click_and_drag());
     info(
@@ -212,69 +211,18 @@ pub fn show(
         "Arrangement",
         Some(describe_sel(a, song)),
     );
-    let row_at = |a: &Arrange, y: f32| a.rows.at(y - lanes.min.y + scroll_y);
+    let geo = edit::Geo { lanes, scroll_y };
     if enabled {
-        if lanes_resp.drag_started() {
-            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-                let row = row_at(a, p.y).unwrap_or(a.rows.len().saturating_sub(1));
-                let t0 = a.snap(time_at(a, p.x), free);
-                a.drag = Some(Drag::Time { t0, row0: row });
-            }
-        }
-        if let (Some(Drag::Time { t0, row0 }), Some(p)) = (a.drag.clone(), pointer) {
-            if lanes_resp.dragged() && !a.rows.is_empty() {
-                let t1 = a.snap(time_at(a, p.x), free);
-                let row1 = row_at(a, p.y.clamp(lanes.min.y, lanes.max.y - 1.0))
-                    .unwrap_or(a.rows.len() - 1);
-                let (r0, r1) = (row0.min(row1), row0.max(row1));
-                let lanes_in = a.rows.lanes_between(r0, r1);
-                a.sel.time = Some(TimeSel {
-                    start: t0.min(t1),
-                    end: t0.max(t1),
-                    first: a.rows.lanes[r0],
-                    last: a.rows.lanes[r1],
-                });
-                a.sel.lanes = lanes_in.into_iter().collect();
-                a.sel.anchor = a.rows.lanes[row0];
-                view.selected = a.rows.lanes[row0];
-            }
-        }
-        if lanes_resp.drag_stopped() {
-            a.drag = None;
-        }
-        if lanes_resp.clicked() {
-            if let Some(p) = lanes_resp.interact_pointer_pos() {
-                let mods = click_modifiers(ui);
-                let t1 = a.snap(time_at(a, p.x), free);
-                match (mods.shift, a.sel.time) {
-                    // Shift extends the time selection to here.
-                    (true, Some(s)) => {
-                        let lane = row_at(a, p.y).map(|r| a.rows.lanes[r]).unwrap_or(s.last);
-                        a.sel.time = Some(TimeSel {
-                            start: s.start.min(t1),
-                            end: s.end.max(t1),
-                            first: s.first.min(lane),
-                            last: s.last.max(lane),
-                        });
-                    }
-                    _ => {
-                        a.sel.time = None;
-                        if let Some(r) = row_at(a, p.y) {
-                            let how = if mods.command {
-                                Pick::Toggle
-                            } else if mods.shift {
-                                Pick::Run
-                            } else {
-                                Pick::Only
-                            };
-                            let lane = a.rows.lanes[r];
-                            a.pick(&mut view.selected, lane, how);
-                        }
-                        out.push(Action::Seek(t1));
-                    }
-                }
-            }
-        }
+        edit::pointer(
+            ui,
+            a,
+            &mut view.selected,
+            &lanes_resp,
+            geo,
+            n,
+            free,
+            &mut out,
+        );
     }
 
     // ---- Drawing the lanes ----
@@ -312,7 +260,7 @@ pub fn show(
     // The grid.
     let meter = a.meter.clone().expect("refreshed");
     let mut lines = std::mem::take(&mut a.lines);
-    meter.lines_into(t0, t1, a.time.pps, GRID_PX, &mut lines);
+    meter.lines_into(t0, t1, a.time.pps, a.grid_px, &mut lines);
     for l in &lines {
         let x = lanes.min.x + a.time.x(l.t) as f32;
         p.vline(
@@ -373,22 +321,30 @@ pub fn show(
             let folded = l != lane;
             let tr_ = &tracks[l];
             for e in index.in_window(l, t0, t1) {
+                let k = match edit::shown(&a.drag, e) {
+                    edit::Shown::Hidden => continue,
+                    edit::Shown::Shaped(k) => k,
+                    edit::Shown::Normal => edit::Shape::of(e),
+                };
                 let rect = Rect::from_min_max(
-                    pos2(xs(e.at), rr.min.y),
-                    pos2(xs(e.at + e.len), rr.max.y - 1.0),
+                    pos2(xs(k.at), rr.min.y),
+                    pos2(xs(k.at + k.len), rr.max.y - 1.0),
                 );
                 let cv = ClipView {
                     id: &e.id,
                     kind: e.kind,
                     lane: l,
-                    at: e.at,
-                    len: e.len,
-                    offset: e.offset,
+                    at: k.at,
+                    len: k.len,
+                    offset: k.offset,
                     name: &e.name,
                     color: tr_.color,
                     muted: tr_.mute,
                     frozen: tr_.frozen,
                     folded,
+                    selected: !folded && a.sel.clips.contains(&e.id),
+                    fade_in: k.fade_in,
+                    fade_out: k.fade_out,
                     source: clips::source(song, e.src),
                 };
                 let frame = ClipFrame {
@@ -409,6 +365,9 @@ pub fn show(
             }
         }
     }
+    // The clips being moved, where they'd land; the box or crossfade being dragged.
+    edit::paint_moving(a, &p, painter, tracks, song, geo, vis.clone(), (t0, t1));
+    edit::paint_overlay(a, &p, geo, ui.input(|i| i.pointer.interact_pos()));
     // The time selection's edges over the clips.
     if let Some(s) = a.sel.time {
         for r in vis.clone() {
@@ -462,6 +421,11 @@ pub fn show(
     }
 
     // ---- The heads ----
+    // A click on the heads' empty space lets the clips and time selected go.
+    let bg = ui.interact(heads, Id::unique("arrange-heads"), Sense::click());
+    if enabled && bg.clicked() {
+        a.sel.clear();
+    }
     let hp = ui.painter_at(heads);
     hp.rect_filled(heads, CornerRadius::ZERO, t::PANEL);
     for r in vis {
@@ -497,6 +461,15 @@ pub fn show(
     // ---- Names being typed, the colour menu ----
     editing_ui(ui, a, song, tracks, lanes, heads, scroll_y, &mut out);
     colours_ui(ui, a, heads, scroll_y, &mut out);
+
+    // ---- Ripple's own right-click menu ----
+    if let Some(mut m) = a.menu.take() {
+        match menus::show(ui.ctx(), &mut m) {
+            menus::Answer::Open => a.menu = Some(m),
+            menus::Answer::Closed => {}
+            menus::Answer::Picked(id) => out.extend(menus::act(a, m.kind, id, song)),
+        }
+    }
     out
 }
 
@@ -537,9 +510,13 @@ fn ruler_ui(
         pos2(ruler.max.x, ruler.min.y + t::SECTION_Y),
     );
     let secs_r = Rect::from_min_max(pos2(ruler.min.x, bars.max.y), ruler.max);
+    // The brace shows (and takes presses) when the loop is on or a punch locator is; off and
+    // unused, the strip is the ruler's (a click moves the playhead, a drag sets a loop).
+    let loop_state = LoopState::of_room(song.room());
+    let shown = matches!(a.drag, Some(Drag::Loop { .. })) || menus::loop_shown(&loop_state);
 
     // The loop strip: drag a new brace, its body to move it, an end to resize; click it to
-    // switch it on or off.
+    // switch it on or off; right-click: the loop's menu.
     let lr = ui.interact(strip, Id::unique("arrange-loop"), Sense::click_and_drag());
     info(
         &lr,
@@ -561,7 +538,9 @@ fn ruler_ui(
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
                 let (bx0, bx1) = (xs(a, ls), xs(a, le));
                 let t = time_at(a, p.x);
-                let how = if le > ls && (p.x - bx0).abs() <= 5.0 {
+                let how = if !shown {
+                    LoopDrag::New(a.snap(t, free))
+                } else if le > ls && (p.x - bx0).abs() <= 5.0 {
                     LoopDrag::Start
                 } else if le > ls && (p.x - bx1).abs() <= 5.0 {
                     LoopDrag::End
@@ -623,7 +602,9 @@ fn ruler_ui(
         if lr.clicked() {
             if let Some(p) = lr.interact_pointer_pos() {
                 let t = time_at(a, p.x);
-                if le > ls && t >= ls && t <= le {
+                if !shown {
+                    out.push(Action::Seek(a.snap(t, free)));
+                } else if le > ls && t >= ls && t <= le {
                     out.push(Action::Apply(obj(&[
                         ("cmd", "setLoop".into()),
                         ("changes", obj(&[("on", Value::Bool(!lon))])),
@@ -672,6 +653,17 @@ fn ruler_ui(
                 out.push(Action::Seek(a.snap(time_at(a, p.x), free)));
             }
         }
+        // Right-click on the loop bar or the bar numbers: the loop's menu.
+        for r in [&lr, &br] {
+            if r.secondary_clicked() {
+                if let Some(p) = r.interact_pointer_pos() {
+                    let at = a.snap(time_at(a, p.x), free);
+                    let sel = edit::selection_span(a);
+                    let items = menus::loop_items(at, a.playhead, &loop_state, sel);
+                    menus::open(a, MenuKind::Loop { at }, items, p);
+                }
+            }
+        }
     }
 
     // Sections: a band each from its mark to the next. Click one to go there, drag it to move
@@ -684,6 +676,21 @@ fn ruler_ui(
         "Sections",
         Some(format!("{} sections", sections.len())),
     );
+    if enabled && sr.secondary_clicked() {
+        if let Some(p) = sr.interact_pointer_pos() {
+            let at = a.snap(time_at(a, p.x), free);
+            menus::open(
+                a,
+                MenuKind::Marker {
+                    at,
+                    mark: None,
+                    next: sections.first().map(|s| s.1),
+                },
+                menus::marker_items(None, None),
+                p,
+            );
+        }
+    }
     if enabled && sr.double_clicked() {
         if let Some(p) = sr.interact_pointer_pos() {
             let t = a.snap(time_at(a, p.x), free);
@@ -710,7 +717,7 @@ fn ruler_ui(
         secs_r.min.y + 0.5,
         Stroke::new(1.0, t::RULER_LINE),
     );
-    if le > ls {
+    if le > ls && shown {
         p.rect_filled(
             Rect::from_x_y_ranges(xs(a, ls)..=xs(a, le), strip.min.y + 2.0..=strip.max.y - 2.0),
             CornerRadius::same(2),
@@ -855,25 +862,26 @@ fn ruler_ui(
             });
             a.focus_edit = true;
         }
-        r.context_menu(|ui| {
-            if ui.button("Rename").clicked() {
-                a.editing = Some(Editing::Section {
-                    id: id.clone(),
-                    text: name.clone(),
-                });
-                a.focus_edit = true;
-                ui.close();
+        if r.secondary_clicked() {
+            if let Some(p) = r.interact_pointer_pos() {
+                // The section whose mark or name is under the pointer (its first 90 points).
+                let near = p.x - bx0 < 90.0;
+                let next = sections.get(i + 1).map(|s| s.1);
+                let at_t = a.snap(time_at(a, p.x), free);
+                let mark = near.then(|| (id.clone(), at, name.clone()));
+                let items = menus::marker_items(near.then_some((name.as_str(), at)), next);
+                menus::open(
+                    a,
+                    MenuKind::Marker {
+                        at: at_t,
+                        mark,
+                        next,
+                    },
+                    items,
+                    p,
+                );
             }
-            if ui.button("Delete").clicked() {
-                out.push(Action::Apply(obj(&[
-                    ("cmd", "renameSection".into()),
-                    ("id", id.clone()),
-                    ("name", "".into()),
-                    ("label", "Delete section".into()),
-                ])));
-                ui.close();
-            }
-        });
+        }
     }
 }
 
@@ -919,6 +927,10 @@ fn head_ui(
     mark_selected(&resp, is_sel);
     if enabled && resp.clicked() {
         let mods = click_modifiers(ui);
+        // A plain click on a head picks the track alone: the clips and time selected let go.
+        if !(mods.shift || mods.command) {
+            a.sel.clear();
+        }
         let how = if mods.command {
             Pick::Toggle
         } else if mods.shift {
@@ -1311,6 +1323,24 @@ fn editing_ui(
                 text.clone(),
             )
         }
+        Editing::Clip { id, text, .. } => {
+            let Some(e) = a.index.as_ref().and_then(|ix| ix.by_id(id)) else {
+                a.editing = None;
+                return;
+            };
+            let Some(r) = a.rows.row(e.lane) else {
+                a.editing = None;
+                return;
+            };
+            let x = (lanes.min.x + a.time.x(e.at) as f32).clamp(lanes.min.x, lanes.max.x - 200.0);
+            let top = lanes.min.y + a.rows.span(r).0 - scroll_y;
+            (
+                pos2(x, top.clamp(lanes.min.y, lanes.max.y - 24.0)),
+                200.0,
+                "Clip name",
+                text.clone(),
+            )
+        }
         Editing::Track { lane, text } => {
             let Some(r) = a.rows.row(*lane).filter(|_| *lane < tracks.len()) else {
                 a.editing = None;
@@ -1382,6 +1412,31 @@ fn editing_ui(
                         ])));
                     }
                 }
+                Editing::Clip { id, midi, .. } => {
+                    let text = text.trim().to_string();
+                    let name = a
+                        .index
+                        .as_ref()
+                        .and_then(|ix| ix.by_id(&id))
+                        .map(|e| e.name.clone());
+                    if !text.is_empty() && name.is_some_and(|n| n != text) {
+                        out.push(Action::Apply(if midi {
+                            obj(&[
+                                ("cmd", "updateMidi".into()),
+                                ("id", id.into()),
+                                ("changes", obj(&[("name", text.into())])),
+                                ("label", "Rename clip".into()),
+                            ])
+                        } else {
+                            obj(&[
+                                ("cmd", "updateItem".into()),
+                                ("id", id.into()),
+                                ("changes", obj(&[("text", text.into())])),
+                                ("label", "Rename clip".into()),
+                            ])
+                        }));
+                    }
+                }
                 Editing::Track { lane, .. } => {
                     let text = text.trim().to_string();
                     if !text.is_empty() && tracks.get(lane).is_some_and(|t| t.name != text) {
@@ -1400,6 +1455,7 @@ fn editing_ui(
             a.editing = Some(match ed {
                 Editing::Section { id, .. } => Editing::Section { id, text },
                 Editing::Track { lane, .. } => Editing::Track { lane, text },
+                Editing::Clip { id, midi, .. } => Editing::Clip { id, midi, text },
             })
         }
     }

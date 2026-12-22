@@ -485,6 +485,9 @@ impl Workspace {
                 }
                 Action::Status(s) => self.status = s,
                 Action::Arm(lane, on) => self.arm(lane, on),
+                Action::Run(id) => {
+                    self.run(&id);
+                }
             }
         }
     }
@@ -778,6 +781,9 @@ impl Workspace {
             if icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true).clicked() {
                 self.run("metronome");
             }
+            // Loop and its settings (Punch-In, Punch-Out).
+            let acts = arrange::menus::loop_bar(ui, &mut self.view.arrange, &self.mirror);
+            self.act(acts);
             ui.add_space(t::GAP);
             meter::stereo_meter(ui, "Master level", &self.master, Vec2::new(72.0, 8.0));
             ui.add_space(t::GAP);
