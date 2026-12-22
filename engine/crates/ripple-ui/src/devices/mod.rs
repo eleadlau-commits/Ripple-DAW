@@ -354,6 +354,21 @@ pub struct Panel {
     start_h: f32,
     /// The rack and plug-in cards' state.
     pub cards: DeviceUi,
+    /// A card's ⇄ was pressed: hot-swap it from the browser (the Workspace takes it).
+    pub hot_swap: Option<HotSwap>,
+    /// The device the browser is hot-swapping (lane, id): its ⇄ is lit.
+    pub hot_on: Option<(usize, String)>,
+}
+
+/// A device to hot-swap from the browser.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HotSwap {
+    pub lane: usize,
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    /// The track's own instrument.
+    pub inst: bool,
 }
 
 impl Default for Panel {
@@ -374,6 +389,8 @@ impl Default for Panel {
             prefs_changed: false,
             start_h: DEFAULT_H,
             cards: DeviceUi::default(),
+            hot_swap: None,
+            hot_on: None,
         }
     }
 }
@@ -1174,6 +1191,30 @@ fn card(
         "device-fold",
     ) {
         p.folded.insert(c.id.clone());
+    }
+    // Hot-swap from the browser (chainnav.js ⇄): lit while the browser swaps it.
+    let hot = p
+        .hot_on
+        .as_ref()
+        .is_some_and(|(l, i)| *l == lane && *i == c.id);
+    if c.kind != "plugin"
+        && button(
+            ui,
+            &mut right,
+            format!("Hot-Swap {}", c.title),
+            "⇄",
+            hot,
+            "device-hotswap",
+        )
+        && enabled
+    {
+        p.hot_swap = Some(HotSwap {
+            lane,
+            id: c.id.clone(),
+            kind: c.kind.clone(),
+            title: c.title.clone(),
+            inst: top_inst,
+        });
     }
     let body_h = rect.height() - HEAD - 4.0;
     let (rows, _) = grid(sp.controls.len().max(1), body_h);

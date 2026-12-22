@@ -461,6 +461,13 @@ pub fn head_button(ui: &mut Ui, rect: Rect, id: Id, name: &str, glyph: &str, on:
                 p.line_segment([m + vec2(-5.0, 0.0), m + vec2(5.0, 0.0)], st);
                 p.line_segment([m + vec2(0.0, -5.0), m + vec2(0.0, 5.0)], st);
             }
+            "⇄" => {
+                // Two arrows, one each way (hot-swap).
+                p.line_segment([m + vec2(-5.0, -2.5), m + vec2(5.0, -2.5)], st);
+                p.line_segment([m + vec2(5.0, -2.5), m + vec2(2.5, -5.0)], st);
+                p.line_segment([m + vec2(-5.0, 2.5), m + vec2(5.0, 2.5)], st);
+                p.line_segment([m + vec2(-5.0, 2.5), m + vec2(-2.5, 5.0)], st);
+            }
             "‹" | "›" => {
                 let d = if glyph == "‹" { 1.0 } else { -1.0 };
                 p.add(egui::Shape::line(

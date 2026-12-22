@@ -120,6 +120,9 @@ pub struct NativeBridge {
     plugin_errors: HashMap<(usize, i32), String>,
     /// The CPU meters, made at the first read (they allocate once).
     cpu: Option<ripple_engine::cpu::Meters>,
+    /// The browser's preview playing on the cue bus (its sample, freed when the next one
+    /// comes).
+    cue: Option<u32>,
 }
 
 impl NativeBridge {
@@ -135,6 +138,7 @@ impl NativeBridge {
             unfinished: false,
             plugin_errors: HashMap::new(),
             cpu: None,
+            cue: None,
         }
     }
 
@@ -299,6 +303,16 @@ impl EngineBridge for NativeBridge {
         let m = self.sync.preview_timing(bpm);
         self.send(m);
         self.sync.forget_transport();
+    }
+    fn preview(&mut self, audio: Option<Audio>, gain: f32) {
+        let id = audio.map(|a| self.backend.add_sample(a.left, a.right));
+        self.backend.handle(Msg::Cue {
+            sample: id.map_or(-1, i64::from),
+            gain,
+        });
+        if let Some(old) = std::mem::replace(&mut self.cue, id) {
+            self.backend.handle(Msg::Free { sample: old });
+        }
     }
     fn end_preview(&mut self, song: &Song) {
         self.sync.forget_transport();

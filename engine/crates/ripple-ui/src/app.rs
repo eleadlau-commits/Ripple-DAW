@@ -143,6 +143,8 @@ pub struct Workspace {
     pub roll: Roll,
     /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
     pub mixer: crate::mixer::Mixer,
+    /// The browser (Ctrl+Alt+B): a sidebar on the left.
+    pub browser: crate::browser::Browser,
 }
 
 impl Workspace {
@@ -175,6 +177,7 @@ impl Workspace {
             files_seen: 0,
             roll: Roll::default(),
             mixer: crate::mixer::Mixer::default(),
+            browser: crate::browser::Browser::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -193,6 +196,7 @@ impl Workspace {
         self.prefs = Prefs::load();
         self.devices = Panel::from_prefs(&self.prefs);
         self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
+        self.browser = crate::browser::Browser::from_prefs(&self.prefs);
     }
 
     /// The demo song on `bridge`.
@@ -226,6 +230,7 @@ impl Workspace {
         let _ = song.take_log();
         self.song = song;
         self.mirror = Mirror::of(&self.song);
+        self.browser.song_loaded();
         self.bridge.stop();
         self.bridge.locate(0);
         self.bridge.open_song(&self.song);
@@ -306,6 +311,7 @@ impl Workspace {
             || editors::audio::USABLE.contains(&id)
             || roll::USABLE.contains(&id)
             || crate::mixer::USABLE.contains(&id)
+            || crate::browser::USABLE.contains(&id)
     }
 
     /// How many files the song keeps.
@@ -417,6 +423,10 @@ impl Workspace {
             folder,
         ) {
             self.act(acts);
+            return true;
+        }
+        if let Some(acts) = crate::browser::run(id, &mut self.browser) {
+            self.browser_acts(acts);
             return true;
         }
         if let Some(acts) = crate::mixer::run(id, &mut self.mixer, &self.mirror) {
@@ -1049,6 +1059,9 @@ impl Workspace {
             };
         }
         self.dropped(&ctx);
+        // The browser's list takes its keys first while it has the keyboard.
+        let acts = crate::browser::view::keys(&ctx, &mut self.browser);
+        self.browser_acts(acts);
         self.keys(&ctx);
         egui::Panel::top("transport")
             .exact_size(t::BAR_H)
@@ -1094,6 +1107,7 @@ impl Workspace {
                     });
                 });
             });
+        self.browser_ui(ui);
         // A new file in the song (a reversed recording): the clip painters read it again.
         let files = self.files_count();
         if files != self.files_seen {
@@ -1141,6 +1155,9 @@ impl Workspace {
             );
             self.device_acts(acts);
             self.devices.keep(&mut self.prefs);
+            if let Some(h) = self.devices.hot_swap.take() {
+                self.hot_swap(h);
+            }
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(t::BG))
@@ -1244,6 +1261,13 @@ impl Workspace {
     /// as the browser hands them over (a frame or two later).
     fn dropped(&mut self, ctx: &egui::Context) {
         let files = ctx.input(|i| i.raw.dropped_files.clone());
+        // Audio dropped on the browser is browsed there.
+        let at = ctx.input(|i| i.pointer.latest_pos());
+        #[cfg(not(target_arch = "wasm32"))]
+        if !files.is_empty() && self.browser_dropped(&files, at) {
+            return;
+        }
+        let _ = at;
         // Audio files are for the devices (a Drum Rack's pads), not songs.
         let files = files
             .into_iter()
@@ -1860,6 +1884,9 @@ impl eframe::App for App {
         self.ws.ui(ui);
     }
 }
+
+#[path = "browser/work.rs"]
+mod browser_work;
 
 #[cfg(test)]
 mod tests {

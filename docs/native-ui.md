@@ -294,6 +294,72 @@ range and velocity fields, drawing a note's own expression (Alt+X), every CC in 
 (the common lanes and those the clip uses are listed), triplet grids, the roll's height kept
 between visits.
 
+## The browser (N5, `src/browser/`)
+
+The sidebar on the left, as the page's (browser.js, browser-index.js, contextual.js, tags.js,
+kit.js). Ctrl+Alt+B shows or hides it (`browser`), Ctrl+F shows it with the keyboard in its
+search (`browser-search`); the transport bar, the arrangement and the bottom panel move over.
+Its right edge drags its width (240 to 900, the window beside it keeps 560; double-click: 344),
+remembered with whether it shows (`Prefs`: `browser.*`).
+
+- `index.rs` the rules: the tree (20,000 entries fill in linear time), the rows that show
+  (open folders, depth first), the arrow keys (Ableton's: → opens a folder or steps in, ← closes
+  or steps out), search (every word in the name, its tags or its folders; a name that starts
+  with the query, then a word of it that does, then the query anywhere in the name, then a
+  folder's; shorter names, then by name: the page's `score`), accents folded, the virtual
+  list's window. A longer query scans only the last one's hits.
+- `content.rs` what it holds, in the page's order and ids (so collections and tags carry over):
+  Instruments (every registry instrument, the Sampler, the Drum Rack, the Instrument Rack,
+  VST3 Instruments), Audio Effects (every audio kind and the Audio Effect Rack, each with its
+  factory presets), MIDI Effects (and the MIDI Effect Rack), Plug-ins (desktop: ripple-bridge
+  `plugin_list`; the browser build says where they play), Clips (This Song: the song's clips),
+  Samples (the factory drum hits and the Ripple Beat, `kit.rs`); Places: folders of this computer
+  (desktop: + Add Folder… on Windows, right-click or Delete takes one away; read when opened, all
+  of them up to 20,000 entries for search), Recordings (the song's recordings not on the time
+  scale), Dropped Files (audio dropped on the browser); Collections. The Contextual Browsing
+  rules (what fits a device's place, its own kind first, ← → by kind).
+- `load.rs` what a row does where, as one ripple-song command (a `batch`: one undo step): a
+  device or preset `insertDevice` (a preset's settings over the kind's defaults; into a rack's
+  chain with `into`), a MIDI effect `addMidiFx` (an audio track made an instrument track first),
+  an instrument `setInstrument`, a plug-in `setPlugin` (the first free of four slots; an
+  instrument in slot -1), a sample `setFile` (the project's WAV; a factory sound under its fixed
+  `m-ripple-<key>` id, kept once) and `addClip` at the time it was dropped at (Enter: the
+  playhead), on an instrument track into its Drum Rack's selected pad (`setDrumPad`) or its
+  Sampler (`setInstrument` + `setTrackInstrument`), a Recording placed (`moveClip`), a song's
+  clip `copyClip`, a Session slot `setSlot`; the empty space under the tracks makes the track
+  in the same step (`insertTrack`). Hot-swap: the same kind `setDevice` (a preset's settings,
+  its on/off kept), another kind `deleteDevice` + `insertDevice` at its index. What doesn't fit
+  says why (a group, a return's instrument, the slots full, VST3 in the browser build).
+- `tags.rs` Collections (keys 1 to 7 on the selected row, 0 out of all) and tags (T, `#tag` in
+  the search, the tag bar), remembered on this computer.
+- `view.rs` the panel: search, the tag bar, the hot-swap bar, the categories' column, the list
+  (only the rows on screen are drawn; a row's collections and first tag at its right, a hit's
+  folders as its hint), the foot (Preview, its volume, what plays). The list has the keyboard
+  after a press in it (a press elsewhere takes it back): ↑ ↓ ← → Home End, Enter loads (or
+  opens), Esc ends hot-swap or lets the keyboard go, 1 to 7 and 0, T, Delete. A row's
+  right-click menu: the collections, Add Tag…, Remove #tag, Remove from Places.
+- `work.rs` (a child of `app`) where a load goes: Enter or a double-click loads onto the
+  selected track at the playhead, a device, preset or plug-in into the chain the panel shows,
+  the hot-swapped place while hot-swapping; a row dragged out and let go on a track's head or
+  lane (on the beat), on the empty space under the tracks, on the device panel (a rack's chain
+  under the pointer, a Drum Rack's pad: `DeviceUi::pad_zones`). The preview: a sample or an
+  audio clip selected is heard through ripple-bridge's `preview` (the native engine's cue bus,
+  `Command::SetCue`, after the master; the null engine counts them).
+
+A device card's ⇄ (`devices::HotSwap`) opens the browser on what fits its place, the device's own
+kind first; Enter puts the row in its place (the next ⇄ press or Esc ends it). `tests/browser.rs`
+drives each action; `tests/browser_bench.rs` is the frame gate: 20,000 samples listed and
+scrolled, then searched as someone types, on the 500-track song.
+
+Not yet: Show Similar and Swap to similar (the page's sound analysis), the tag filters (Live
+12's sound types: they come from that analysis), Sync on the preview (loops at the song's
+tempo), Packs and the User Library (saving presets and clips: the page keeps them in the
+browser's own store), Grooves and Templates (the page's browser has neither), Places and drops
+in the browser build (no folders there; dropped audio is listed on the desktop only), decoding
+AIFF, FLAC, MP3 (WAV only: the bridge reads WAV), audio clips into a Session slot by the
+browser (the Session View's own drag does it), the browser in its own window
+(Ctrl+Alt+Shift+B), Contextual Browsing from a track's header and the mixer's slots.
+
 ## The mixer (N4, `src/mixer/`)
 
 Every track, group, return and the master as a channel strip, as the page's mixer (mixer.js,
