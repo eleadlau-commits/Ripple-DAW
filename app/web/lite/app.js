@@ -2518,9 +2518,14 @@ async function openText(text, name = '') {
 async function openSong() {
   if (!engine.native) return $('open-file').click();
   if (song.dirty && !confirm('Open another song? Unsaved changes to this one will be lost.')) return;
-  const m = await engine.openSong();
+  await openedSong(await engine.openSong());
+}
+
+// A song the desktop app read (its Open window, or a .ripple opened from Explorer): opened, and
+// kept as the saved song when it is in a project folder, so Save writes back there.
+async function openedSong(m) {
   if (m.cancelled) return;
-  if (m.error) return toast(`Couldn't open the song: ${m.error}`);
+  if (m.error) return toast(`Couldn't open the song${m.name ? ` ${m.name}` : ''}: ${m.error}`);
   if (!(await openText(m.text, m.name))) return;
   if (m.project) song.file = { path: m.path, name: m.name };
   autosave.saved();
@@ -3212,7 +3217,7 @@ async function offerRecovery() {
   recoveryAsked = true;
   const plan = recoveryPlan({
     pending: r ? [r] : [],
-    opening: startQuery.has('demo') || startQuery.get('from') === 'flowstate',
+    opening: startQuery.has('demo') || startQuery.get('from') === 'flowstate' || !!engine.launchPath,
     untouched: first && !song.dirty && !song.undos.length && !song.clips().length,
   });
   if (plan === 'none') { box.hidden = true; return; }
@@ -3405,6 +3410,8 @@ if (new URLSearchParams(location.search).has('demo')) {
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
+// A .ripple file opened from Explorer (the desktop app's command line): opened at once.
+engine.launchSong?.().then((m) => m && openedSong(m));
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
 window.ripple = { testEdit: (label, fn) => jsEdit(song, label, fn), song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, autokeys, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test

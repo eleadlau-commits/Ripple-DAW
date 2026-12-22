@@ -1216,7 +1216,8 @@ pub fn native_options_with(vsync: bool) -> eframe::NativeOptions {
             .with_title("Ripple Workspace")
             .with_inner_size([1600.0, 900.0])
             .with_min_inner_size([960.0, 540.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(crate::icon::icon()),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
         ..Default::default()

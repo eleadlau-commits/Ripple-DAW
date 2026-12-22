@@ -410,7 +410,14 @@ fn open_song(files: &Mutex<SongFiles>, owner: isize, log: &Log) -> Value {
     let Some(chosen) = file_dialog(owner, false, &start, "") else {
         return json!({ "type": "opensong", "cancelled": true });
     };
-    match project::open(&chosen) {
+    open_file(files, &chosen, log)
+}
+
+/// A song file read for the page (the Open window's choice, or a .ripple opened from Explorer):
+/// its project's media put back from its Media folder ([`project::open`]), the text kept for
+/// GET /song, and its project remembered so Save writes back there once the page has it open.
+fn open_file(files: &Mutex<SongFiles>, chosen: &Path, log: &Log) -> Value {
+    match project::open(chosen) {
         Ok(o) => {
             log.add(format!(
                 "song: opened {}{}",
@@ -827,7 +834,7 @@ pub fn run() -> Result<(), String> {
     };
     let sync_ipc = sync.clone();
     let mut ticks: u64 = 0;
-    let window = WindowBuilder::new()
+    let window = crate::icon::with_icon(WindowBuilder::new())
         .with_title("Ripple Workspace")
         .with_inner_size(tao::dpi::LogicalSize::new(1600.0, 960.0))
         .with_maximized(true)
@@ -869,6 +876,14 @@ pub fn run() -> Result<(), String> {
     // Separate to Stems: Demucs through ONNX Runtime on this machine, a job per recording.
     let stem_jobs = Arc::new(ripple_plugin_stems::jobs::Jobs::default());
     let log_proto = log.clone();
+    // A .ripple file opened from Explorer: the page asks for it at start (GET /launch, once).
+    let launch_path = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::launch::song_arg(std::env::args_os().skip(1), &cwd));
+    if let Some(p) = &launch_path {
+        log.add(format!("song: opening {} (given at start)", p.display()));
+    }
+    let launch_proto = Mutex::new(launch_path.clone());
     let open_now = {
         let a = audio.lock().unwrap();
         (a.device_name(), a.route())
@@ -893,11 +908,24 @@ pub fn run() -> Result<(), String> {
                 // line says so when another is in use.
                 "wanted": saved_device,
                 "openErrors": open_errors,
+                // The song given on the command line (a .ripple file opened from Explorer).
+                "openPath": launch_path.as_ref().map(|p| p.to_string_lossy()),
             })
         ))
         .with_custom_protocol("ripple".into(), move |_id, req: Request<Vec<u8>>| {
             let path = req.uri().path().to_string();
             match (req.method().as_str(), path.as_str()) {
+                ("GET", "/launch") => match launch_proto.lock().unwrap().take() {
+                    // The song given on the command line, opened once as the Open window opens
+                    // one (its media from its project's Media folder): the answer is the Open
+                    // window's, and the text follows from GET /song.
+                    Some(p) => respond(
+                        StatusCode::OK,
+                        "application/json",
+                        open_file(&files_proto, &p, &log_proto).to_string().into_bytes(),
+                    ),
+                    None => respond(StatusCode::NOT_FOUND, "text/plain", b"no song was given".to_vec()),
+                },
                 ("POST", "/sample") => match read_sample(req.body()) {
                     Some((l, r)) => {
                         let id = b_proto.lock().unwrap().add_sample(l, r);
@@ -1387,7 +1415,7 @@ pub fn run() -> Result<(), String> {
                     e.window.set_focus();
                     return;
                 }
-                let made = WindowBuilder::new()
+                let made = crate::icon::with_icon(WindowBuilder::new())
                     .with_title("Plug-in")
                     .with_resizable(false)
                     .with_owner_window(main_hwnd)

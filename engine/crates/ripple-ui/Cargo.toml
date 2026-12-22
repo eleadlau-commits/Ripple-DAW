@@ -46,6 +46,9 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement", "EventTarget", "Event", "AudioContext", "AudioContextOptions", "AudioContextState", "BaseAudioContext", "AudioDestinationNode", "AudioNode", "AudioWorklet", "Worklet", "AudioWorkletNode", "AudioWorkletNodeOptions", "MessagePort", "Response", "console"] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 ripple-bridge = { path = "../ripple-bridge", features = ["sim"] }
 ripple-engine = { path = "../ripple-engine" }

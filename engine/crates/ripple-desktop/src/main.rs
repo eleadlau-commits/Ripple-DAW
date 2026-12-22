@@ -10,6 +10,11 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod icon;
+// A song given on the command line (a .ripple file opened from Explorer).
+#[cfg(any(windows, test))]
+mod launch;
 // A problem report's native part (the log, the measured buffer, where it is saved).
 #[cfg(any(windows, test))]
 mod report;

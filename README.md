@@ -19,8 +19,13 @@ Every action has a key and is in the command palette (Ctrl+K).
 **Downloads:** every merge to `main` publishes `ripple-host.exe` and the browser app to
 [the latest release](https://github.com/eleadlau-commits/Ripple-DAW/releases/latest).
 
-**Ripple Workspace for Windows:** download `ripple-workspace-windows.zip` from the latest release, unzip it
-anywhere and run `ripple-workspace.exe`. It is the same app as the browser's, playing through your
+**Ripple Workspace for Windows:** download `RippleWorkspaceSetup.exe` from the latest release and run
+it: it installs for you alone (no administrator) in `%LOCALAPPDATA%\Programs\Ripple Workspace`, adds a
+Start menu shortcut (and a desktop one if ticked), opens `.ripple` files in the app, installs
+WebView2 if Windows lacks it, and is removed from Settings > Apps. It isn't signed yet, so
+SmartScreen says "Windows protected your PC": **More info**, then **Run anyway**. Or download
+`ripple-workspace-windows.zip`, unzip it anywhere and run `ripple-workspace.exe`
+(`installer/ripple-workspace.nsi`, `scripts/build-installer.sh`). It is the same app as the browser's, playing through your
 audio interface (ASIO, 128-frame buffer) with its inputs for recording, or through Windows audio
 (WASAPI: any device, the PC's speakers too, playback only) where there is no ASIO driver; Audio
 and MIDI setup says where the sound goes. It can host VST3

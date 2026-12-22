@@ -5,6 +5,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 
 ## M30 · December 2026
 
+- Ripple Workspace for Windows has an installer (RippleWorkspaceSetup.exe): no administrator needed, a Start menu shortcut, .ripple files open in the app, and its own icon.
 - A track's own instrument in Rust: switching instruments, pads, Slice to Drum Rack, MIDI effects, presets, kits and modulator maps are each one quick step.
 - Returns and the master in Rust: their faders, sends, envelopes, adding and removing returns, and Track Delay on a return.
 - Freeze, Flatten and Bounce in Place run in Rust; Bounce in Place keeps the track's effects, switched off.

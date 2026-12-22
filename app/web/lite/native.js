@@ -212,8 +212,9 @@ export class NativeLink extends EngineLink {
   }
   // The Open window: { path, name, project, missing, text } (the song with its media), or
   // { cancelled } / { error }.
-  async openSong() {
-    const m = await this.ask({ type: 'opensong' });
+  async openSong() { return this.songText(await this.ask({ type: 'opensong' })); }
+  // The text of the song the app just read (GET /song), with its answer.
+  async songText(m) {
     if (m.cancelled || m.error) return m;
     const r = await fetch('/song');
     if (!r.ok) return { error: await r.text() };
@@ -229,6 +230,18 @@ export class NativeLink extends EngineLink {
   }
   // Closes the app (after saving on the way out).
   closeApp() { this.send({ type: 'close' }); }
+
+  // A .ripple file opened from Explorer (the app's command line): its path, and once the same
+  // answer as openSong's (GET /launch opens it as the Open window does: a project's media from
+  // its Media folder); null when the app started without one.
+  get launchPath() { return window.__RIPPLE_NATIVE__?.openPath || null; }
+  async launchSong() {
+    if (!this.launchPath) return null;
+    const name = this.launchPath.split(/[\\/]/).pop();
+    const r = await fetch('/launch');
+    if (!r.ok) return { error: await r.text(), name };
+    return this.songText({ name, ...(await r.json()) });
+  }
 
   // Sends a message and waits for the answer of type `type`.
   ask(m, type = m.type) {
