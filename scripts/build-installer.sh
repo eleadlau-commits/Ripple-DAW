@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds RippleWorkspaceSetup.exe (installer/ripple-workspace.nsi, NSIS) from the desktop app's
-# folder (ripple-workspace.exe, ripple-stems.exe, ONNX Runtime and web/, as the release's zip).
+# folder (ripple-workspace.exe, ripple-stems.exe, ONNX Runtime and web/, as the release's zip;
+# ripple-workspace-native.exe, the native UI's preview, gets its own Start menu shortcut when there).
 # Runs on Linux (apt install nsis) or Windows (makensis on PATH).
 #
 #   scripts/build-installer.sh <app folder> <build number> <out .exe>

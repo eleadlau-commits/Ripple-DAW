@@ -304,6 +304,9 @@ jobs:
           # The same for its bindings (shell-split: forward slashes); and the runner's LLVM is older than its MSVC STL expects.
           "BINDGEN_EXTRA_CLANG_ARGS=-I$($root -replace '\\','/') -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-workspace-native.exe (release, ASIO)
+        env:
+          # --version prints it (the installer test's check).
+          RIPPLE_BUILD: ${{ github.run_number }}
         run: cargo build --release --bin ripple-workspace-native --features asio
       - name: Frame-time bench, offscreen on DX12 (WARP on the runner; a report, not a gate)
         shell: bash
@@ -322,6 +325,11 @@ jobs:
           path: |
             engine/target/release/ripple-workspace-native.exe
             engine/crates/ripple-ui/bench-windows.json
+      - uses: actions/upload-artifact@v4
+        with:
+          # The exe alone, for the installer and the release (the preview beside today's app).
+          name: ripple-workspace-native-exe
+          path: engine/target/release/ripple-workspace-native.exe
 
   plugins:
     # Ripple's plug-ins (docs/plugin.md): built and bundled as .vst3 and .clap, and the .clap
@@ -477,10 +485,11 @@ jobs:
 
   installer:
     # The desktop app's installer, RippleWorkspaceSetup.exe (installer/ripple-workspace.nsi, NSIS):
-    # the zip's files (the app, Separate to Stems' offline pass, ONNX Runtime, web/) for this user
-    # in %LOCALAPPDATA%\Programs, a Start menu shortcut, .ripple files, an uninstaller in Apps.
+    # the zip's files (the app, Separate to Stems' offline pass, ONNX Runtime, web/, the native
+    # UI's preview) for this user in %LOCALAPPDATA%\Programs, Start menu shortcuts (the app and the
+    # preview), .ripple files (the app), an uninstaller in Apps.
     name: Windows installer (NSIS)
-    needs: [web, windows]
+    needs: [web, windows, native-ui-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -492,12 +501,17 @@ jobs:
         with:
           name: ripple-host-windows
           path: dist/ripple-host-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: ripple-workspace-native-exe
+          path: dist/ripple-workspace-native-exe
       - name: NSIS
         run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
       - name: Build RippleWorkspaceSetup.exe
         run: |
           mkdir -p dist/app/web
           cp dist/ripple-host-windows/ripple-workspace.exe dist/ripple-host-windows/ripple-stems.exe dist/ripple-host-windows/onnxruntime* dist/app/
+          cp dist/ripple-workspace-native-exe/ripple-workspace-native.exe dist/app/
           cp -r dist/ripple-workspace-web/. dist/app/web/
           scripts/build-installer.sh dist/app "${{ github.run_number }}" dist/setup/RippleWorkspaceSetup.exe
       - uses: actions/upload-artifact@v4
@@ -524,11 +538,31 @@ jobs:
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\Ripple Workspace'
           $p = Start-Process -FilePath setup\RippleWorkspaceSetup.exe -ArgumentList '/S' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "setup exited with $($p.ExitCode)" }
-          foreach ($f in 'ripple-workspace.exe', 'ripple-stems.exe', 'onnxruntime.dll', 'uninstall.exe', 'web\app\web\index.html', 'web\core') {
+          foreach ($f in 'ripple-workspace.exe', 'ripple-workspace-native.exe', 'ripple-stems.exe', 'onnxruntime.dll', 'uninstall.exe', 'web\app\web\index.html', 'web\core') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "missing after install: $f" }
           }
           $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Ripple Workspace.lnk'
           if (-not (Test-Path $lnk)) { throw 'no Start menu shortcut' }
+          # The native UI's preview: its own shortcut, to its own exe, with the icon.
+          $nlnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Ripple Workspace (new native UI, preview).lnk'
+          if (-not (Test-Path $nlnk)) { throw 'no Start menu shortcut for the native UI preview' }
+          $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($nlnk)
+          Write-Host "preview shortcut: $($sc.TargetPath), icon $($sc.IconLocation)"
+          if ($sc.TargetPath -ne (Join-Path $dir 'ripple-workspace-native.exe')) { throw "the preview shortcut opens $($sc.TargetPath)" }
+          if ((New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath -ne (Join-Path $dir 'ripple-workspace.exe')) { throw 'the app shortcut no longer opens ripple-workspace.exe' }
+          # It starts from the install folder (run from elsewhere, so nothing comes from the
+          # working folder): --version, then the 500-track script offscreen without drawing (the
+          # engine, the song, the UI's frame; the runner has no audio interface or GPU to speak of).
+          $native = Join-Path $dir 'ripple-workspace-native.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'native-version.txt'
+          $v = Start-Process -FilePath $native -ArgumentList '--version' -WorkingDirectory $env:RUNNER_TEMP -RedirectStandardOutput $out -Wait -PassThru
+          $said = (Get-Content $out -Raw)
+          Write-Host "--version: $said"
+          if ($v.ExitCode -ne 0 -or $said -notlike 'Ripple Workspace (native UI)*') { throw "ripple-workspace-native.exe --version exited with $($v.ExitCode)" }
+          $bench = Join-Path $env:RUNNER_TEMP 'native-bench.json'
+          $b = Start-Process -FilePath $native -ArgumentList '--bench-headless', '--no-render', '--out', "`"$bench`"" -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+          if ($b.ExitCode -ne 0 -or -not (Test-Path $bench)) { throw "ripple-workspace-native.exe --bench-headless --no-render exited with $($b.ExitCode)" }
+          Get-Content $bench
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RippleWorkspace'
           $app = Get-ItemProperty $key
           Write-Host "Apps entry: $($app.DisplayName) $($app.DisplayVersion), $($app.UninstallString)"
@@ -541,13 +575,16 @@ jobs:
           $icon = [System.Drawing.Icon]::ExtractIcon((Join-Path $dir 'ripple-workspace.exe'), 0, 256)
           if (-not $icon -or $icon.Width -ne 256) { throw 'no 256 px icon in ripple-workspace.exe' }
           Write-Host "icon: $($icon.Width)x$($icon.Height)"
+          $nicon = [System.Drawing.Icon]::ExtractIcon((Join-Path $dir 'ripple-workspace-native.exe'), 0, 256)
+          if (-not $nicon -or $nicon.Width -ne 256) { throw 'no 256 px icon in ripple-workspace-native.exe' }
           # In place (_?=), so the wait covers the uninstall itself.
           $u = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "uninstall exited with $($u.ExitCode)" }
-          foreach ($f in 'ripple-workspace.exe', 'web') {
+          foreach ($f in 'ripple-workspace.exe', 'ripple-workspace-native.exe', 'web') {
             if (Test-Path (Join-Path $dir $f)) { throw "left after uninstall: $f" }
           }
           if (Test-Path $lnk) { throw 'the shortcut is left' }
+          if (Test-Path $nlnk) { throw 'the preview shortcut is left' }
           if (Test-Path $key) { throw 'the Apps entry is left' }
           if (Test-Path 'HKCU:\Software\Classes\RippleWorkspace.Song') { throw 'the .ripple file type is left' }
           Write-Host 'installed and removed cleanly'
@@ -557,7 +594,7 @@ jobs:
     # https://github.com/eleadlau-commits/Ripple-DAW/releases/latest
     name: Publish the latest build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [engine, web, windows, installer, installer-test]
+    needs: [engine, web, windows, native-ui-windows, installer, installer-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -575,6 +612,8 @@ jobs:
           cp ripple-host-windows/ripple-workspace.exe ripple-workspace-windows/
           # Separate to Stems runs in the app: ONNX Runtime beside it, and the offline pass.
           cp ripple-host-windows/ripple-stems.exe ripple-host-windows/onnxruntime* ripple-workspace-windows/
+          # The native UI's preview beside it (everything it needs is built into the exe).
+          cp ripple-workspace-native-exe/ripple-workspace-native.exe ripple-workspace-windows/
           cp -r ripple-workspace-web/. ripple-workspace-windows/web/
           (cd ripple-workspace-windows && zip -qr ../ripple-workspace-windows.zip .)
           # Ripple's plug-ins for Windows: the .vst3 bundles and .clap files (docs/plugin.md).
@@ -590,7 +629,7 @@ jobs:
           gh release create "$tag" dist/ripple-workspace-setup/RippleWorkspaceSetup.exe dist/ripple-workspace-windows.zip dist/ripple-host.exe dist/ripple-workspace-web.zip dist/ripple-plugins-windows.zip \
             --repo "${{ github.repository }}" --target "$sha" --latest \
             --title "Ripple Workspace build ${{ github.run_number }}" \
-            --notes "Built from ${sha:0:7}. RippleWorkspaceSetup.exe: installs Ripple Workspace for Windows for you (no administrator; Start menu, .ripple files, uninstall in Settings > Apps; unsigned, so SmartScreen asks: More info, Run anyway). ripple-workspace-windows.zip: the same app to unzip and run (ripple-workspace.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-workspace-web.zip: the browser app; serve the folder and open app/web/. ripple-plugins-windows.zip: Ripple Spectral as VST3 and CLAP. SHA-256 of ripple-host.exe: $hash"
+            --notes "Built from ${sha:0:7}. RippleWorkspaceSetup.exe: installs Ripple Workspace for Windows for you (no administrator; Start menu, .ripple files, uninstall in Settings > Apps; unsigned, so SmartScreen asks: More info, Run anyway). ripple-workspace-windows.zip: the same app to unzip and run (ripple-workspace.exe; ASIO, VST3). Preview: the new native UI (egui on DX12, the same engine) is in both, as ripple-workspace-native.exe beside the app and as Start menu > Ripple Workspace (new native UI, preview); it is a preview, so keep using Ripple Workspace for your songs (.ripple files still open there). ripple-host.exe: the Windows engine host (ASIO). ripple-workspace-web.zip: the browser app; serve the folder and open app/web/. ripple-plugins-windows.zip: Ripple Spectral as VST3 and CLAP. SHA-256 of ripple-host.exe: $hash"
 
   pages:
     # The browser app, live at https://eleadlau-commits.github.io/Ripple-DAW/ on every merge to
