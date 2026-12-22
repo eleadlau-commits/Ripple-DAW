@@ -16,6 +16,7 @@ pub mod bridge;
 pub mod clips;
 pub mod commands;
 pub mod devices;
+pub mod editors;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;
 pub mod knob;

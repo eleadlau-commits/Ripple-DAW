@@ -121,6 +121,22 @@ pub const MENU_W: f32 = 190.0;
 pub const MENU_ITEM_H: f32 = 24.0;
 pub const RADIUS_MENU: u8 = 8;
 
+/// The piano roll (pianoroll.js): rows (white and black keys, in and out of the scale, its
+/// root), the folded rows' lines, the keys, its finest grid lines, the shade outside the
+/// clip's markers, and the slide and pressure lines drawn on notes.
+pub const ROLL_ROW: Color32 = Color32::from_rgb(0x12, 0x14, 0x1a);
+pub const ROLL_ROW_BLACK: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x10);
+pub const ROLL_ROW_SCALE: Color32 = Color32::from_rgb(0x15, 0x19, 0x22);
+pub const ROLL_ROW_OUT: Color32 = Color32::from_rgb(0x0a, 0x0b, 0x0e);
+pub const ROLL_ROOT: Color32 = Color32::from_rgba_unmultiplied_const(0x46, 0xd1, 0xe0, 18);
+pub const ROLL_FOLD_LINE: Color32 = Color32::from_rgb(0x1a, 0x1d, 0x25);
+pub const ROLL_KEY_WHITE: Color32 = Color32::from_rgb(0xd8, 0xdb, 0xe3);
+pub const ROLL_KEY_BLACK: Color32 = Color32::from_rgb(0x1d, 0x21, 0x2b);
+pub const ROLL_GRID: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 8);
+pub const ROLL_OUTSIDE: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 115);
+pub const ROLL_SLIDE: Color32 = Color32::from_rgb(0x7c, 0xf2, 0xff);
+pub const ROLL_PRESSURE: Color32 = Color32::from_rgb(0xff, 0xd3, 0x6b);
+
 /// The body text (13 px system UI), the readouts (15 px monospace) and small labels (11 px).
 pub fn body() -> FontId {
     FontId::new(13.0, FontFamily::Proportional)
