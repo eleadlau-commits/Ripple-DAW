@@ -207,6 +207,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat bench-roll.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Mixer frame-time gate (200 strips, live meters, release, llvmpipe)
+        run: |
+          RIPPLE_UI_MIXER_BENCH_OUT=bench-mixer.json cargo test --release --test mixer_bench -- --nocapture
+          echo '## Native UI frame time with the mixer open (200 strips, live meters, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-mixer.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Clip painting gate (500 tracks x 24 clips, release)
         run: cargo test --release --test clips -- --nocapture
       - name: Clip editing gate (500 clips dragged at once, release)
