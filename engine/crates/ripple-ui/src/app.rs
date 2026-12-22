@@ -356,6 +356,8 @@ impl Workspace {
             || self.arranging_usable(id)
             || crate::make::USABLE.contains(&id)
             || arrange::tempo::USABLE.contains(&id)
+            || crate::freeze::USABLE.contains(&id)
+            || crate::freeze::comp::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -410,7 +412,12 @@ impl Workspace {
 
     /// Runs a ripple-song command as one undo step, then lets the engine and the mirror follow.
     pub fn apply(&mut self, cmd: Value) -> Result<Value, Error> {
-        let r = self.song.apply(&cmd);
+        // A frozen track's clips, instrument and devices can't be edited (N7b: song.js
+        // refuseFrozen).
+        let r = match self.apply_guarded(&cmd) {
+            Some(r) => r,
+            None => self.song.apply(&cmd),
+        };
         let mut change = SongChange::ops(self.song.take_log());
         if let Ok(answer) = &r {
             change.note_answer(answer);
@@ -460,6 +467,10 @@ impl Workspace {
             return true;
         }
         if self.shell_run(id).is_some() {
+            return true;
+        }
+        // N7b: freeze, flatten, the bounce family, Deactivate; comping on the take lanes.
+        if self.freeze_run(id).or_else(|| self.takes_run(id)).is_some() {
             return true;
         }
         // N7a: safety (versions, isolation) and arranging (tracks, time, crop, crossfade, add).
@@ -974,6 +985,9 @@ impl Workspace {
         // keyboard's focus to a control (egui's Tab), as long as nothing is being typed.
         let clip_open = self.clip_view.open.is_some() && !palette_open && !self.devices.typing();
         let roll_keys = self.roll.has_keys();
+        // N7b: Enter and the arrows are the take lanes' while a take range or a comp's segment
+        // is selected.
+        let take_keys = self.takes_have_keys();
         // Shift+Tab also moves egui's focus (to whatever is focusable): only a text field
         // focused keeps it from switching the panel.
         let text_field = ctx.text_edit_focused();
@@ -1046,6 +1060,14 @@ impl Workspace {
                         })
                         .flatten()
                         .filter(|c| arrange::tempo::key_works(&self.view.arrange, &c.id))
+                });
+                let device = device.or_else(|| {
+                    (take_keys && !roll_keys)
+                        .then(|| {
+                            self.commands
+                                .for_key(*key, *modifiers, |p| p == Place::Take)
+                        })
+                        .flatten()
                 });
                 // The piano roll's keys stay in the roll while it has the keyboard.
                 let device = roll_keys

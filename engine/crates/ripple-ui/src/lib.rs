@@ -21,6 +21,7 @@ pub mod devices;
 pub mod editors;
 pub mod export;
 pub mod firstrun;
+pub mod freeze;
 pub mod help;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;

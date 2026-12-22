@@ -31,6 +31,7 @@ pub mod lite;
 pub mod model;
 pub mod session;
 pub mod song;
+pub mod takes;
 pub mod tempo;
 pub mod time;
 pub mod tracks;

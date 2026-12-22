@@ -27,6 +27,7 @@ pub mod layout;
 pub mod menus;
 pub mod returns;
 pub mod select;
+pub mod takes;
 pub mod tempo;
 
 use std::collections::{BTreeSet, HashMap};
@@ -280,6 +281,8 @@ pub struct Arrange {
     env_press: bool,
     /// The tempo lane under the ruler (N7a, `tempo.rs`).
     pub tempo: tempo::TempoLane,
+    /// Take lanes under the tracks and the take range selected (N7b comping, `takes.rs`).
+    pub takes: takes::Takes,
 }
 
 /// An input of the audio interface a track can record: each alone and each pair.
@@ -336,6 +339,7 @@ impl Default for Arrange {
             playhead: 0.0,
             env_press: false,
             tempo: tempo::TempoLane::default(),
+            takes: takes::Takes::default(),
         }
     }
 }
@@ -606,6 +610,7 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
         }
         "deselect" => {
             a.sel.clear();
+            a.takes.sel = None;
             a.tempo.sel = None;
             a.colours = None;
             a.menu = None;

@@ -290,6 +290,17 @@ pub const MAP_MAPPED: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c
 pub const MAP_SELECTED: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 128);
 pub const MAP_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 191);
 
+/// A frozen track (lite.css .head.frozen, .frozen-tag): its head's edge and its ❄ tag.
+pub const FROZEN_EDGE: Color32 = Color32::from_rgb(0x6f, 0xb6, 0xe0);
+pub const FROZEN: Color32 = Color32::from_rgb(0x8f, 0xd0, 0xff);
+/// Take lanes under a track (timeline.js takeLane, takeLaneAlt, takeSel, takeSelLine).
+pub const TAKE_LANE: Color32 = Color32::from_rgb(0x0a, 0x0b, 0x0f);
+pub const TAKE_LANE_ALT: Color32 = Color32::from_rgb(0x0c, 0x0d, 0x12);
+pub const TAKE_SEL: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 41);
+pub const TAKE_SEL_LINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 217);
+/// A take lane's height (view.js TAKE_H).
+pub const TAKE_H: f32 = 30.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -354,3 +354,41 @@ fn a_preview_is_heard_on_the_cue_bus_and_stops() {
     let peak = out.left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(peak < 1e-4, "and stops: {peak}");
 }
+
+#[test]
+fn a_track_renders_at_unity_as_a_freeze_hears_it() {
+    let mut song = demo();
+    // Its fader, pan and mute stay out of a freeze's render; the others' solo too.
+    for c in [
+        r#"{"cmd":"setTrack","lane":0,"changes":{"gain":0.2,"pan":-1,"mute":true}}"#,
+        r#"{"cmd":"setTrack","lane":1,"changes":{"solo":true}}"#,
+    ] {
+        song.apply(&ripple_song::json::parse(c).unwrap()).unwrap();
+    }
+    let mut b = NativeBridge::manual_with(config());
+    b.open_song(&song);
+    let req = RenderRequest {
+        start: 0,
+        frames: 48_000 * 2,
+    };
+    let kick = b.render_track(&song, &req, 0).expect("it renders");
+    assert_eq!(kick.audio.frames(), 48_000 * 2);
+    let (l, r) = (rms(&kick.audio.left), rms(&kick.audio.right));
+    assert!(
+        l > 0.01 && (l - r).abs() < 1e-3 * l,
+        "centred and heard: {l} {r}"
+    );
+    // An empty track renders silence.
+    let none = b.render_track(&song, &req, 6).expect("it renders");
+    assert!(rms(&none.audio.left) == 0.0);
+    // Unmuted at full level: louder than the track's own fader would let it be.
+    let mut plain = demo();
+    plain
+        .apply(
+            &ripple_song::json::parse(r#"{"cmd":"setTrack","lane":0,"changes":{"gain":1}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+    let same = b.render_track(&plain, &req, 0).expect("it renders");
+    assert_eq!(rms(&same.audio.left), l, "the fader isn't in the render");
+}

@@ -88,6 +88,8 @@ pub struct Rows {
     pub tops: Vec<f32>,
     /// Every lane's row (a hidden lane: its folded group's row).
     pub row_of: Vec<usize>,
+    /// Each row's take lanes' height under the track (N7b comping; empty: none anywhere).
+    pub takes: Vec<f32>,
 }
 
 impl Rows {
@@ -100,19 +102,38 @@ impl Rows {
 
     /// [`Rows::build`] in place (reusing the lists).
     pub fn rebuild(&mut self, tracks: &[TrackRow], height: impl Fn(usize) -> f32) {
+        self.rebuild_with_takes(tracks, height, |_| 0.0);
+    }
+
+    /// [`Rows::rebuild`] with `takes(lane)` points of take lanes under each track (view.js
+    /// takesOf × TAKE_H): the row is the track's height and its take lanes together.
+    pub fn rebuild_with_takes(
+        &mut self,
+        tracks: &[TrackRow],
+        height: impl Fn(usize) -> f32,
+        takes: impl Fn(usize) -> f32,
+    ) {
         self.lanes.clear();
         self.tops.clear();
         self.row_of.clear();
+        self.takes.clear();
         let mut y = 0.0;
+        let mut any = false;
         for t in tracks {
             if !t.hidden {
+                let k = takes(t.lane).max(0.0);
+                any |= k > 0.0;
                 self.lanes.push(t.lane);
                 self.tops.push(y);
-                y += height(t.lane);
+                self.takes.push(k);
+                y += height(t.lane) + k;
             }
             self.row_of.push(self.lanes.len().saturating_sub(1));
         }
         self.tops.push(y);
+        if !any {
+            self.takes.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -125,9 +146,24 @@ impl Rows {
     pub fn total(&self) -> f32 {
         self.tops.last().copied().unwrap_or(0.0)
     }
-    /// Row `i`'s top and bottom.
+    /// Row `i`'s track: its top and bottom (its take lanes, if any, below that).
     pub fn span(&self, i: usize) -> (f32, f32) {
+        (self.tops[i], self.tops[i + 1] - self.takes_h(i))
+    }
+    /// Row `i`'s top and bottom with its take lanes.
+    pub fn full(&self, i: usize) -> (f32, f32) {
         (self.tops[i], self.tops[i + 1])
+    }
+    /// The height of row `i`'s take lanes.
+    pub fn takes_h(&self, i: usize) -> f32 {
+        self.takes.get(i).copied().unwrap_or(0.0)
+    }
+    /// The take lane at `y` (from the first row's top): its row and how far into the take
+    /// lanes (points), or None on a track or past the last row.
+    pub fn take_at(&self, y: f32) -> Option<(usize, f32)> {
+        let r = self.at(y)?;
+        let own = self.span(r).1;
+        (y >= own && self.takes_h(r) > 0.0).then_some((r, y - own))
     }
     /// The row a lane is shown on.
     pub fn row(&self, lane: usize) -> Option<usize> {
@@ -237,6 +273,24 @@ mod tests {
         assert_eq!(r.visible(60.0, 160.0), 1..3);
         assert_eq!(r.visible(0.0, 1e9), 0..4);
         assert_eq!(r.lanes_between(3, 1), vec![1, 4, 5]);
+        assert_eq!(r.take_at(10.0), None);
+    }
+
+    #[test]
+    fn take_lanes_sit_under_their_track() {
+        let tracks = rows(3, &[]);
+        let mut r = Rows::default();
+        r.rebuild_with_takes(&tracks, |_| 50.0, |l| if l == 1 { 60.0 } else { 0.0 });
+        assert_eq!(r.tops, vec![0.0, 50.0, 160.0, 210.0]);
+        assert_eq!(r.span(1), (50.0, 100.0));
+        assert_eq!(r.full(1), (50.0, 160.0));
+        assert_eq!(r.take_at(99.0), None);
+        assert_eq!(r.take_at(130.0), Some((1, 30.0)));
+        assert_eq!(r.at(130.0), Some(1));
+        assert_eq!(r.take_at(170.0), None);
+        r.rebuild(&tracks, |_| 50.0);
+        assert!(r.takes.is_empty());
+        assert_eq!(r.span(1), (50.0, 100.0));
     }
 
     #[test]

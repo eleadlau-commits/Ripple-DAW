@@ -581,6 +581,19 @@ pub trait EngineBridge {
     /// thread: the master at 48 kHz.
     fn render(&mut self, song: &Song, request: &RenderRequest) -> Result<Rendered, String>;
 
+    /// Renders track `lane` as a freeze or bounce hears it (freeze.js renderSpan): the song
+    /// offline with the track at unity, nothing soloed (a group's tracks playing for it), tapped
+    /// after its fader. `song` may be a copy edited for the render (a bounce of some clips).
+    /// None where there is no offline engine (the browser).
+    fn render_track(
+        &mut self,
+        _song: &Song,
+        _request: &RenderRequest,
+        _lane: usize,
+    ) -> Result<Rendered, String> {
+        Err("rendering a track needs the desktop app".into())
+    }
+
     /// Call every UI frame: frees what the engine let go of, reads its status.
     fn poll(&mut self);
 

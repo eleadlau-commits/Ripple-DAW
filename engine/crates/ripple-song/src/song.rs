@@ -390,6 +390,11 @@ impl Song {
         }
     }
 
+    /// Whether a step [`Song::begin_step`] started is open (a gesture under way).
+    pub fn step_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// Where the open step is now (how many edits it holds): [`Song::rollback_step`] takes back
     /// what it made after. 0 with no open step.
     pub fn step_mark(&self) -> usize {

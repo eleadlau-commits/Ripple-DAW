@@ -39,6 +39,13 @@ pub struct TrackRow {
     pub input: Option<(u16, bool)>,
     /// An instrument track (MIDI in: no audio input).
     pub instrument: bool,
+    /// Switched off (Deactivate, Ctrl+Alt+0): no sound, no cost.
+    pub inactive: bool,
+    /// Skipped by the engine: switched off, or inside a group switched off or frozen
+    /// (ripple-song `frozen::resting_lanes`): drawn dimmed.
+    pub resting: bool,
+    /// The frozen group it is inside (its recording plays for it), if any.
+    pub in_frozen: Option<usize>,
 }
 
 /// The mirror.
@@ -156,6 +163,8 @@ fn rows_of(song: &Song) -> Vec<TrackRow> {
     let lanes = Lanes::of_song(song);
     let hidden = lanes.hidden();
     let saved = saved_tracks(song.room());
+    let resting = ripple_song::frozen::resting_lanes(song.room(), &lanes, None);
+    let frozen = ripple_song::frozen::frozen_lanes_of(song.room());
     (0..lanes.len())
         .map(|lane| {
             let s = saved.get(&lane).copied();
@@ -177,7 +186,7 @@ fn rows_of(song: &Song) -> Vec<TrackRow> {
                 color,
                 group: route.group,
                 folded: route.folded,
-                frozen: route.frozen,
+                frozen: frozen.contains_key(&lane),
                 mute: flag("mute"),
                 solo: flag("solo"),
                 depth: lanes.groups_of(lane).len(),
@@ -187,6 +196,12 @@ fn rows_of(song: &Song) -> Vec<TrackRow> {
                 monitor: field("monitor").as_str().unwrap_or("auto").to_string(),
                 input: ripple_song::tracks::interface_input(s.and_then(|t| t.get("input"))),
                 instrument: ripple_song::js::truthy(s.and_then(|t| t.get("instrument"))),
+                inactive: matches!(field("active"), Value::Bool(false)),
+                resting: resting[lane],
+                in_frozen: lanes
+                    .groups_of(lane)
+                    .into_iter()
+                    .rfind(|g| frozen.contains_key(g)),
             }
         })
         .collect()

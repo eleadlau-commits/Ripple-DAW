@@ -88,6 +88,31 @@ pub fn row_of(frame: &ClipFrame<'_>) -> Rect {
 }
 
 impl arrange::ClipPainter for ClipPainter {
+    fn paint_takes(
+        &mut self,
+        painter: &Painter,
+        groups: &[ripple_song::takes::TakeGroup],
+        rows: &[egui::Rect],
+        f: arrange::clips::TakeFrame,
+    ) {
+        let Some(lane) = groups.first().map(|g| g.lane) else {
+            return;
+        };
+        if self.clips().takes_of(lane).next().is_none() {
+            // Not read yet: the plain blocks.
+            arrange::clips::paint_plain_takes(painter, groups, rows, f);
+            return;
+        }
+        let tx = TimeX::new(f.left, f.scroll_x, f.pps);
+        let look = LaneLook {
+            color: f.color,
+            audible: f.audible,
+            frozen: false,
+            warp: false,
+        };
+        self.paint_takes(painter, lane, rows, tx, look);
+    }
+
     fn begin(&mut self, ctx: &egui::Context, song: &Song, version: u64) {
         self.peaks.repaint_on_arrival(ctx);
         self.sync(song, version);

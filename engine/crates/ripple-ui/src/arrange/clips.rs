@@ -78,8 +78,67 @@ pub struct ClipFrame<'a> {
     pub song: &'a Song,
 }
 
+/// Where a track's take lanes are drawn (N7b comping).
+#[derive(Clone, Copy, Debug)]
+pub struct TakeFrame {
+    /// The lanes' left edge (time `scroll_x` there), points a second.
+    pub left: f32,
+    pub scroll_x: f64,
+    pub pps: f64,
+    pub color: egui::Color32,
+    pub audible: bool,
+}
+
+impl TakeFrame {
+    /// Where time `t` (s) is.
+    pub fn x(&self, t: f64) -> f32 {
+        self.left + ((t - self.scroll_x) * self.pps) as f32
+    }
+}
+
+/// The plain take lanes: each take a dim block, what the comp plays from it bright
+/// (timeline.js drawTakes without waveforms).
+pub fn paint_plain_takes(
+    painter: &Painter,
+    groups: &[ripple_song::takes::TakeGroup],
+    rows: &[Rect],
+    f: TakeFrame,
+) {
+    for (k, r) in rows.iter().enumerate() {
+        for g in groups {
+            let Some(take) = g.takes.get(k) else { continue };
+            let (x0, x1) = (f.x(g.origin), f.x(g.origin + g.length));
+            let top = r.min.y + 2.0;
+            let bottom = r.max.y - 2.0;
+            let dim = if f.audible { 0.32 } else { 0.15 };
+            painter.rect_filled(
+                Rect::from_min_max(egui::pos2(x0, top), egui::pos2(x1.max(x0 + 1.0), bottom)),
+                CornerRadius::ZERO,
+                f.color.gamma_multiply(dim),
+            );
+            for c in g.ranges.iter().filter(|c| c.take == take.id) {
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(f.x(c.from), top), egui::pos2(f.x(c.to), bottom)),
+                    CornerRadius::ZERO,
+                    f.color.gamma_multiply(if f.audible { 1.0 } else { 0.4 }),
+                );
+            }
+        }
+    }
+}
+
 /// Draws clips.
 pub trait ClipPainter {
+    /// A track's take lanes: take `k` of each group in `rows[k]` (N7b comping).
+    fn paint_takes(
+        &mut self,
+        painter: &Painter,
+        groups: &[ripple_song::takes::TakeGroup],
+        rows: &[Rect],
+        frame: TakeFrame,
+    ) {
+        paint_plain_takes(painter, groups, rows, frame);
+    }
     /// Once a frame, before any clip: the mirror's song and its version (which moves with every
     /// change replayed on it), for a painter that keeps what it read of the clips.
     fn begin(&mut self, _ctx: &egui::Context, _song: &Song, _version: u64) {}
