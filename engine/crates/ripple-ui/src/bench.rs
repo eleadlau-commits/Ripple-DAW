@@ -423,7 +423,47 @@ pub fn run_headless(render: bool) -> Result<Report, String> {
 /// [`run_headless`] for the first `frames` steps of the script (the debug build's smoke test).
 pub fn run_headless_frames(render: bool, frames: usize) -> Result<Report, String> {
     let t0 = Instant::now();
-    let mut ws = workspace();
+    let ws = workspace();
+    run_headless_on(ws, t0, render, frames)
+}
+
+/// The 500-track song with an envelope on every track (volume: a point every two seconds over
+/// the song), in automation mode: each track's lane open, as the automation frame gate plays it.
+pub fn automation_workspace() -> Workspace {
+    let mut song = song();
+    let mut cmds = Vec::with_capacity(TRACKS);
+    for lane in 0..TRACKS {
+        let points: Vec<Value> = (0..(SONG_SECONDS / 2.0) as usize)
+            .map(|i| {
+                let v = 0.25 + 0.75 * ((i + lane) % 5) as f64 / 4.0;
+                Value::Arr(vec![num(i as f64 * 2.0), num(v)])
+            })
+            .collect();
+        let mut c = Obj::new();
+        c.insert("cmd", "setAutomation");
+        c.insert("lane", num(lane as f64));
+        c.insert("key", "gain");
+        c.insert("points", Value::Arr(points));
+        cmds.push(Value::Obj(c));
+    }
+    let mut batch = Obj::new();
+    batch.insert("cmd", "batch");
+    batch.insert("cmds", Value::Arr(cmds));
+    song.apply(&Value::Obj(batch))
+        .expect("every track's envelope");
+    song.clear_history();
+    let mut ws = Workspace::new(song, Box::new(NullBridge::default()));
+    ws.run("automation");
+    ws
+}
+
+/// [`run_headless_frames`] on a Workspace made since `t0` (its making is the report's build).
+pub fn run_headless_on(
+    mut ws: Workspace,
+    t0: Instant,
+    render: bool,
+    frames: usize,
+) -> Result<Report, String> {
     let rows = shown_rows(&mut ws);
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     let mut gpu = if render { Some(Gpu::new()?) } else { None };

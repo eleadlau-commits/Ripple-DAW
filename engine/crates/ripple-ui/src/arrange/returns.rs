@@ -1,0 +1,343 @@
+//! The return tracks and the master under the arrangement (the page's createReturnRows): a row
+//! each with its colour, letter and name, mute and solo, volume and pan; in automation mode a
+//! lane on the song's time scale with the envelope its picker shows (retlanes.js), edited as a
+//! track's. Hidden (`setReturnsHidden`, saved with the song: E's ask, Ctrl+Alt+Shift+H), a foot
+//! says so and shows them again.
+
+use egui::WidgetInfo;
+use egui::{pos2, vec2, Align2, CornerRadius, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui};
+use ripple_song::json::Value;
+
+use super::envelope::{self, Lane};
+use super::head::{self, HeadCtx, Which};
+use super::{obj, Action, Arrange, Drag};
+use crate::automation::{self, env::Band, LanePaint, MASTER_LANE, RETURN_LANE};
+use crate::tokens as t;
+
+/// A row's height, and in automation mode (its lane under the head's first line).
+pub const ROW_H: f32 = 28.0;
+pub const AUTO_ROW_H: f32 = 64.0;
+/// The foot that shows hidden returns again.
+pub const FOOT_H: f32 = 22.0;
+
+/// One row: a return or the master, as ripple-song reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetRow {
+    pub lane: usize,
+    pub letter: String,
+    pub name: String,
+    pub color: egui::Color32,
+    pub gain: f64,
+    pub pan: f64,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+/// The rows of a song: its returns (ripple-song `song_returns`, as lite.js returnsOf) and the
+/// master.
+pub fn rows_of(song: &ripple_song::Song) -> Vec<RetRow> {
+    let mut out: Vec<RetRow> = ripple_song::devices::song_returns(song)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let f = &r.fields;
+            let n = |k: &str, d: f64| f.get(k).and_then(Value::as_f64).unwrap_or(d);
+            let b = |k: &str| f.get(k) == Some(&Value::Bool(true));
+            RetRow {
+                lane: RETURN_LANE + i,
+                letter: ((b'A' + i as u8) as char).to_string(),
+                name: f
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Return")
+                    .to_string(),
+                color: f
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .and_then(t::parse_hex)
+                    .unwrap_or(t::ACCENT),
+                gain: n("gain", 1.0),
+                pan: n("pan", 0.0),
+                mute: b("mute"),
+                solo: b("solo"),
+            }
+        })
+        .collect();
+    let master = song.room().get("master");
+    out.push(RetRow {
+        lane: MASTER_LANE,
+        letter: String::new(),
+        name: "Master".into(),
+        color: t::TEXT,
+        gain: master
+            .and_then(|m| m.get("gain"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0),
+        pan: 0.0,
+        mute: false,
+        solo: false,
+    });
+    out
+}
+
+/// The strip's height for a song (0 when it has no returns and isn't in automation mode).
+pub fn height(a: &Arrange, rows: usize, hidden: bool, max: f32) -> f32 {
+    if hidden {
+        return FOOT_H;
+    }
+    let h = if a.auto.on { AUTO_ROW_H } else { ROW_H };
+    (rows as f32 * h).min(max)
+}
+
+/// The strip in `area` (the heads' column to `head_r`, the lanes to its right).
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ui: &mut Ui,
+    a: &mut Arrange,
+    rows: &[RetRow],
+    hidden: bool,
+    area: Rect,
+    head_r: f32,
+    ctx: &HeadCtx<'_>,
+    out: &mut Vec<Action>,
+) {
+    let p = ui.painter_at(area);
+    p.rect_filled(area, CornerRadius::ZERO, t::PANEL);
+    p.hline(
+        area.x_range(),
+        area.min.y + 0.5,
+        Stroke::new(1.0, t::RULER_LINE),
+    );
+    if hidden {
+        let r = Rect::from_min_size(area.min + vec2(t::PAD, 3.0), vec2(220.0, FOOT_H - 6.0));
+        let resp = ui.interact(r, Id::unique("returns-show"), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Show return tracks"));
+        p.text(
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            "Return tracks hidden · Show",
+            t::small(),
+            if resp.hovered() { t::TEXT } else { t::MUTED },
+        );
+        if ctx.enabled && resp.clicked() {
+            out.push(Action::Apply(obj(&[
+                ("cmd", "setReturnsHidden".into()),
+                ("hidden", Value::Bool(false)),
+                ("label", "Show return tracks".into()),
+            ])));
+        }
+        return;
+    }
+    let row_h = if a.auto.on { AUTO_ROW_H } else { ROW_H };
+    let time = a.time;
+    let xs = move |t: f64| head_r + time.x(t) as f32;
+    for (i, r) in rows.iter().enumerate() {
+        let top = area.min.y + i as f32 * row_h;
+        if top >= area.max.y {
+            break;
+        }
+        let row = Rect::from_min_max(pos2(area.min.x, top), pos2(area.max.x, top + row_h));
+        let head_rect = Rect::from_min_max(row.min, pos2(head_r, row.max.y));
+        let lane_rect = Rect::from_min_max(pos2(head_r, row.min.y), row.max);
+        let clip = row.intersect(area);
+        p.hline(row.x_range(), row.max.y - 0.5, Stroke::new(1.0, t::LINE));
+        p.vline(head_r - 0.5, row.y_range(), Stroke::new(1.0, t::LINE));
+        let rr = ui.interact(
+            head_rect.intersect(area),
+            Id::unique(("ret-row", r.lane)),
+            Sense::hover(),
+        );
+        rr.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Row,
+                true,
+                if r.lane == MASTER_LANE {
+                    "Master".to_string()
+                } else {
+                    format!("Return {} {}", r.letter, r.name)
+                },
+            )
+        });
+        p.rect_filled(
+            Rect::from_min_size(row.min, vec2(t::STRIP_W, row_h - 1.0)),
+            CornerRadius::ZERO,
+            r.color,
+        );
+        let y = top + 14.0;
+        let label = if r.letter.is_empty() {
+            r.name.clone()
+        } else {
+            format!("{} {}", r.letter, r.name)
+        };
+        p.with_clip_rect(Rect::from_min_max(row.min, pos2(head_r - 120.0, row.max.y)))
+            .text(
+                pos2(row.min.x + t::STRIP_W + 8.0, y),
+                Align2::LEFT_CENTER,
+                &label,
+                t::body(),
+                t::TEXT,
+            );
+        // Volume and pan, then mute and solo (a return's), at the right of the head.
+        let mut x = head_r - 8.0;
+        if r.lane != MASTER_LANE {
+            for (name, on, col, glyph, key) in [
+                ("Solo", r.solo, t::SOLO, "S", "solo"),
+                ("Mute", r.mute, t::MUTE, "M", "mute"),
+            ] {
+                let br = Rect::from_min_max(pos2(x - 20.0, y - 8.0), pos2(x, y + 8.0));
+                let b = ui.interact(
+                    br.intersect(clip),
+                    Id::unique(("ret-btn", name, r.lane)),
+                    Sense::click(),
+                );
+                b.widget_info(|| {
+                    let mut i = WidgetInfo::labeled(Role::Button, true, name);
+                    i.selected = Some(on);
+                    i
+                });
+                let (fill, fg) = if on {
+                    (col, t::ON_ACCENT)
+                } else {
+                    (t::PANEL_2, t::MUTED)
+                };
+                p.rect(
+                    br,
+                    CornerRadius::same(t::RADIUS_CHIP),
+                    fill,
+                    Stroke::new(1.0, t::LINE),
+                    StrokeKind::Inside,
+                );
+                p.text(br.center(), Align2::CENTER_CENTER, glyph, t::small(), fg);
+                if ctx.enabled && b.clicked() {
+                    let label = match (key, on) {
+                        ("mute", false) => "Mute return",
+                        ("mute", true) => "Unmute return",
+                        (_, false) => "Solo return",
+                        _ => "Unsolo return",
+                    };
+                    out.push(Action::Apply(head::set_mixer(
+                        r.lane,
+                        key,
+                        Value::Bool(!on),
+                        label,
+                    )));
+                }
+                x -= 24.0;
+            }
+            head::mixer_knob(
+                ui,
+                a,
+                r.lane,
+                Which::Pan,
+                r.pan,
+                pos2(x - 10.0, y),
+                clip,
+                ctx,
+                out,
+            );
+            x -= 26.0;
+        }
+        head::mixer_knob(
+            ui,
+            a,
+            r.lane,
+            Which::Volume,
+            r.gain,
+            pos2(x - 10.0, y),
+            clip,
+            ctx,
+            out,
+        );
+        if !a.auto.on {
+            continue;
+        }
+        // Automation mode: the picker under the name, the lane to the right.
+        let saved = a.auto.saved(ctx.song, ctx.version, r.lane);
+        let pr = Rect::from_min_max(
+            pos2(row.min.x + t::STRIP_W + 8.0, top + 32.0),
+            pos2(head_r - 8.0, top + 48.0),
+        );
+        head::picker_button(ui, a, r.lane, saved, pr, clip, ctx.enabled);
+        let key = a.auto.key(r.lane).to_string();
+        let stored = a.auto.points(ctx.song, ctx.version, r.lane, &key);
+        let points = match &a.auto.drag {
+            Some(d) if d.lane == r.lane && d.key == key => d.points.clone(),
+            _ => stored.to_vec(),
+        };
+        let band = Band::of_row(lane_rect.min.y, lane_rect.max.y);
+        let lr = ui.interact(
+            lane_rect.intersect(area),
+            Id::unique(("ret-lane", r.lane)),
+            Sense::click_and_drag(),
+        );
+        lr.widget_info(|| {
+            let mut i = WidgetInfo::labeled(Role::Canvas, true, "Automation lane");
+            i.current_text_value = Some(format!("{}: {} points", label, points.len()));
+            i
+        });
+        let l = Lane {
+            lane: r.lane,
+            key: &key,
+            band,
+            points: &stored,
+        };
+        let time_at = move |x: f32| time.time((x - lane_rect.min.x) as f64);
+        let (alt, shift, now) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift, i.time));
+        if ctx.enabled {
+            if lr.drag_started() {
+                if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+                    let tt = a.snap(time_at(o.x), alt);
+                    envelope::press(a, &l, &xs, o, tt, alt);
+                }
+            }
+            if lr.dragged() && a.drag == Some(Drag::Envelope) {
+                if let Some(q) = ui.input(|i| i.pointer.interact_pos()) {
+                    let tt = a.snap(time_at(q.x), alt);
+                    envelope::drag_to(a, &band, tt, q.y, shift);
+                }
+            }
+            if lr.drag_stopped() {
+                envelope::release(a, out);
+            }
+            if lr.clicked() {
+                if let Some(q) = lr.interact_pointer_pos() {
+                    let tt = a.snap(time_at(q.x), alt);
+                    envelope::click(a, &l, &xs, q, tt, now, out);
+                }
+            }
+            if lr.double_clicked() {
+                if let Some(q) = lr.interact_pointer_pos() {
+                    envelope::double_click(a, &l, &xs, q, now, out);
+                }
+            }
+        }
+        let saved = a.auto.saved(ctx.song, ctx.version, r.lane);
+        let name = automation::auto_name(saved, &key);
+        let hot = match (a.auto.hot, &a.auto.drag) {
+            (_, Some(d)) if d.lane == r.lane => match d.how {
+                automation::DragHow::Point(i) => Some(i),
+                _ => None,
+            },
+            (Some((l, i)), _) if l == r.lane => Some(i),
+            _ => None,
+        };
+        let static_v = automation::static_value(saved, &key, r.gain, r.pan);
+        automation::paint_lane(
+            &ui.painter_at(lane_rect.intersect(area)),
+            lane_rect,
+            xs,
+            time_at,
+            &LanePaint {
+                key: &key,
+                band,
+                points: &points,
+                static_value: static_v,
+                overridden: a.auto.overridden(r.lane, &key),
+                hot,
+                name: &name,
+                playhead: ctx.playhead,
+            },
+        );
+    }
+}

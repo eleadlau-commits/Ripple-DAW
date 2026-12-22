@@ -10,7 +10,7 @@ use ripple_ui::{tokens, Workspace};
 
 fn harness(ws: Workspace) -> Harness<'static, Workspace> {
     let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 800.0))
+        .with_size(egui::vec2(1400.0, 900.0))
         .with_context_setup(tokens::apply)
         .build_ui_state(|ui, ws: &mut Workspace| ws.ui(ui), ws);
     h.run();
@@ -110,7 +110,14 @@ fn ctrl_z_undoes_a_command_and_ctrl_shift_z_redoes_it() {
 fn groups_fold_and_hide_their_tracks() {
     let mut h = demo();
     // Select the second track, group it (Ctrl+G), fold the group (Alt+Enter).
-    h.get_by_label_contains("Track 2").click();
+    // On its name (its knobs and switches are under it).
+    let r = h.get_by_label_contains("Track 2").rect();
+    let p = egui::pos2(r.left() + 60.0, r.top() + 12.0);
+    h.hover_at(p);
+    h.run_steps(1);
+    h.drag_at(p);
+    h.run_steps(1);
+    h.drop_at(p);
     h.run_steps(2);
     assert_eq!(h.state().view.selected, 1);
     h.key_press_modifiers(Modifiers::COMMAND, Key::G);

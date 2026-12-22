@@ -58,6 +58,13 @@ Rules for a UI:
   master, the crossfader, plug-in parameters, device parameters: `LiveTarget::Device` sends
   the owner's chain with the parameter moved); `end_live(song, target)` after the drag (after
   `song_changed` if the drag committed a command) puts the song's value back.
+- `override_automation(song, lane, Some(key), true)` stops the engine playing a mixer envelope
+  (`gain`, `pan`, `sendA`..`sendH`) of a track, return or the master: moved by hand, it is
+  overridden (Live's; the page's autorec.js silence) and the fader's own value plays;
+  `override_automation(song, _, None, false)` plays every one again (Re-enable Automation).
+  The sync keeps the set (`SongSync::set_overridden`, `clear_overridden`).
+- `listen(lane, input)` has a track hear the interface's input without arming it (Monitor
+  In); `audio_inputs()` is how many inputs the interface has open (the heads' input menu).
 - Session view: the sync keeps each track's slot table in the engine (`session.js` syncSlots);
   `launch_slot(lane, row, at)`, `stop_slot(lane, at)` and `back_to_arrangement()` play it
   (rows are `SongSync::scene_rows`; the engine runs follow actions and Repeat on its own
@@ -107,6 +114,7 @@ pub trait EngineBridge {
     // Live changes
     fn live(&mut self, target: &LiveTarget, value: f64) -> bool;
     fn end_live(&mut self, song: &Song, target: &LiveTarget);
+    fn override_automation(&mut self, song: &Song, lane: usize, key: Option<&str>, on: bool);
     fn note(&mut self, lane: usize, pitch: u8, velocity: f32, audition: bool);
     // The audio interface
     fn audio_devices(&self) -> Vec<String>;          // keys: an ASIO driver's name, `WASAPI: <name>`
@@ -117,6 +125,8 @@ pub trait EngineBridge {
     fn stop_all_sound(&mut self);                      // panic: stop, notes off, tails cleared
     // Recording
     fn arm(&mut self, lane: usize, input: Option<TrackInput>);
+    fn listen(&mut self, lane: usize, input: Option<TrackInput>);
+    fn audio_inputs(&self) -> u32;
     fn record(&mut self, on: bool);
     fn take_recordings(&mut self) -> Vec<Take>;
     // Plug-in windows

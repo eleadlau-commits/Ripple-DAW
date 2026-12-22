@@ -14,11 +14,15 @@ use ripple_song::time::loop_of;
 use ripple_song::Song;
 
 use super::clips::{self, ClipFrame, ClipPainter, ClipView};
+use super::envelope::{self, Lane};
 use super::grid::GRID_PX;
+use super::head::{self, HeadCtx};
 use super::layout::TimeView;
+use super::returns;
 use super::select::{Pick, TimeSel};
 use super::{num, obj, sections_of, Action, Arrange, Drag, Editing, LoopDrag};
 use crate::app::View;
+use crate::automation::{self, env::Band, LanePaint};
 use crate::bridge::{Transport, RATE};
 use crate::mirror::{Mirror, TrackRow};
 use crate::tokens as t;
@@ -108,7 +112,16 @@ pub fn show(
     }
 
     // ---- Layout ----
-    let full = ui.max_rect();
+    // The return tracks and the master at the foot (hidden: a foot that shows them again).
+    let all = ui.max_rect();
+    if a.ret_rows.as_ref().is_none_or(|r| r.0 != version) {
+        a.ret_rows = Some((version, returns::rows_of(song)));
+    }
+    let ret_rows = a.ret_rows.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+    let ret_hidden = ripple_song::cmd::view::returns_hidden(song.room()) && ret_rows.len() > 1;
+    let strip_h = returns::height(a, ret_rows.len(), ret_hidden, all.height() * 0.4);
+    let full = Rect::from_min_max(all.min, pos2(all.max.x, all.max.y - strip_h));
+    let strip = Rect::from_min_max(pos2(all.min.x, full.max.y), all.max);
     let left = full.min.x;
     let head_r = left + t::HEAD_W.min(full.width() * 0.5);
     let right = full.max.x - t::SCROLLBAR;
@@ -213,8 +226,95 @@ pub fn show(
         Some(describe_sel(a, song)),
     );
     let row_at = |a: &Arrange, y: f32| a.rows.at(y - lanes.min.y + scroll_y);
+    // Automation mode: where a press edits a lane's envelope (below a clip's header band, or on
+    // the envelope's points and line inside it: app.js autoLane).
+    let time_now = a.time;
+    let xs_now = move |t: f64| lanes.min.x + time_now.x(t) as f32;
+    let band_of = |a: &Arrange, lane: usize| {
+        let r = a.rows.row(lane)?;
+        let (top, bottom) = a.rows.span(r);
+        Some(Band::of_row(
+            lanes.min.y + top - scroll_y,
+            lanes.min.y + bottom - scroll_y,
+        ))
+    };
+    let env_at = |a: &mut Arrange, p: egui::Pos2| {
+        if !a.auto.on || !lanes.contains(p) {
+            return None;
+        }
+        let r = a.rows.at(p.y - lanes.min.y + scroll_y)?;
+        let lane = a.rows.lanes[r];
+        let top = lanes.min.y + a.rows.span(r).0 - scroll_y;
+        let band = band_of(a, lane)?;
+        let key = a.auto.key(lane).to_string();
+        let pts = a.auto.points(song, version, lane, &key);
+        let on = p.y - top >= automation::CLIP_BAND
+            || automation::env::grab(&pts, &band, &key, xs_now, p.x, p.y).is_some();
+        on.then_some((lane, key, band, pts))
+    };
+    if enabled && a.auto.on && a.auto.drag.is_none() {
+        a.auto.hot = hover.and_then(|p| {
+            let (lane, key, band, pts) = env_at(a, p)?;
+            match automation::env::grab(&pts, &band, &key, xs_now, p.x, p.y)? {
+                automation::env::Grab::Point(i) => Some((lane, i)),
+                _ => None,
+            }
+        });
+    }
+    let (shift_now, now) = ui.input(|i| (i.modifiers.shift, i.time));
+    let mut env_click = false;
     if enabled {
         if lanes_resp.drag_started() {
+            if let Some((p, (lane, key, band, pts))) = ui
+                .input(|i| i.pointer.press_origin())
+                .and_then(|p| Some((p, env_at(a, p)?)))
+            {
+                a.pick(&mut view.selected, lane, Pick::Only);
+                let t = a.snap(time_at(a, p.x), free);
+                let l = Lane {
+                    lane,
+                    key: &key,
+                    band,
+                    points: &pts,
+                };
+                envelope::press(a, &l, &xs_now, p, t, free);
+            }
+        }
+        if lanes_resp.dragged() && a.drag == Some(Drag::Envelope) {
+            let band = a.auto.drag.as_ref().and_then(|d| band_of(a, d.lane));
+            if let (Some(band), Some(p)) = (band, pointer) {
+                let t = a.snap(time_at(a, p.x), free);
+                envelope::drag_to(a, &band, t, p.y, shift_now);
+            }
+        }
+        if lanes_resp.drag_stopped() && a.drag == Some(Drag::Envelope) {
+            envelope::release(a, &mut out);
+        }
+        if lanes_resp.clicked() || lanes_resp.double_clicked() {
+            if let Some((p, (lane, key, band, pts))) = lanes_resp
+                .interact_pointer_pos()
+                .and_then(|p| Some((p, env_at(a, p)?)))
+            {
+                env_click = true;
+                let l = Lane {
+                    lane,
+                    key: &key,
+                    band,
+                    points: &pts,
+                };
+                if lanes_resp.double_clicked() {
+                    envelope::double_click(a, &l, &xs_now, p, now, &mut out);
+                } else {
+                    a.pick(&mut view.selected, lane, Pick::Only);
+                    a.sel.time = None;
+                    let t = a.snap(time_at(a, p.x), free);
+                    envelope::click(a, &l, &xs_now, p, t, now, &mut out);
+                }
+            }
+        }
+    }
+    if enabled {
+        if lanes_resp.drag_started() && a.drag != Some(Drag::Envelope) {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
                 let row = row_at(a, p.y).unwrap_or(a.rows.len().saturating_sub(1));
                 let t0 = a.snap(time_at(a, p.x), free);
@@ -239,10 +339,10 @@ pub fn show(
                 view.selected = a.rows.lanes[row0];
             }
         }
-        if lanes_resp.drag_stopped() {
+        if lanes_resp.drag_stopped() && a.drag != Some(Drag::Envelope) {
             a.drag = None;
         }
-        if lanes_resp.clicked() {
+        if lanes_resp.clicked() && !env_click {
             if let Some(p) = lanes_resp.interact_pointer_pos() {
                 let mods = click_modifiers(ui);
                 let t1 = a.snap(time_at(a, p.x), free);
@@ -425,6 +525,56 @@ pub fn show(
         }
     }
 
+    // ---- Automation mode: the clips step back, each lane's envelope over them ----
+    if a.auto.on {
+        let playhead = tr.position / RATE;
+        for r in vis.clone() {
+            let lane = a.rows.lanes[r];
+            let rr = row_rect(a, r);
+            let area = rr.intersect(lanes);
+            if area.height() <= 0.0 {
+                continue;
+            }
+            automation::shade(&p, area);
+            let key = a.auto.key(lane).to_string();
+            let stored = a.auto.points(song, version, lane, &key);
+            let dragged = a
+                .auto
+                .drag
+                .as_ref()
+                .filter(|d| d.lane == lane && d.key == key)
+                .cloned();
+            let points: &[automation::env::Point] = match &dragged {
+                Some(d) => &d.points,
+                None => &stored,
+            };
+            let hot = match dragged.as_ref().map(|d| d.how) {
+                Some(automation::DragHow::Point(i)) => Some(i),
+                Some(_) => None,
+                None => a.auto.hot.filter(|h| h.0 == lane).map(|h| h.1),
+            };
+            let saved = a.auto.saved(song, version, lane);
+            let tr_ = &tracks[lane];
+            let lp = LanePaint {
+                key: &key,
+                band: Band::of_row(rr.min.y, rr.max.y),
+                points,
+                static_value: automation::static_value(saved, &key, tr_.gain, tr_.pan),
+                overridden: a.auto.overridden(lane, &key),
+                hot,
+                name: &automation::auto_name(saved, &key),
+                playhead,
+            };
+            automation::paint_lane(
+                &p.with_clip_rect(area),
+                rr,
+                xs,
+                |x| time.time((x - lanes.min.x) as f64),
+                &lp,
+            );
+        }
+    }
+
     // ---- The ruler ----
     ruler_ui(
         ui,
@@ -462,6 +612,14 @@ pub fn show(
     }
 
     // ---- The heads ----
+    let hctx = HeadCtx {
+        song,
+        version,
+        playhead: tr.position / RATE,
+        recording: tr.recording,
+        enabled,
+        returns: ret_rows.len().saturating_sub(1),
+    };
     let hp = ui.painter_at(heads);
     hp.rect_filled(heads, CornerRadius::ZERO, t::PANEL);
     for r in vis {
@@ -478,7 +636,7 @@ pub fn show(
             &tracks[lane],
             rr,
             heads,
-            enabled,
+            &hctx,
             &mut out,
         );
     }
@@ -487,6 +645,11 @@ pub fn show(
         heads.y_range(),
         Stroke::new(1.0, t::LINE),
     );
+
+    // ---- The return tracks and the master ----
+    if strip.height() > 0.0 {
+        returns::show(ui, a, &ret_rows, ret_hidden, strip, head_r, &hctx, &mut out);
+    }
 
     // ---- The corner: Follow ----
     corner_ui(ui, a, corner);
@@ -497,6 +660,8 @@ pub fn show(
     // ---- Names being typed, the colour menu ----
     editing_ui(ui, a, song, tracks, lanes, heads, scroll_y, &mut out);
     colours_ui(ui, a, heads, scroll_y, &mut out);
+    head::picker_ui(ui, a, &hctx);
+    head::input_menu_ui(ui, a, tracks, &mut out);
     out
 }
 
@@ -887,9 +1052,10 @@ fn head_ui(
     tr: &TrackRow,
     rect: Rect,
     heads: Rect,
-    enabled: bool,
+    ctx: &HeadCtx<'_>,
     out: &mut Vec<Action>,
 ) {
+    let enabled = ctx.enabled;
     let lane = tr.lane;
     let is_sel = a.sel.lanes.contains(&lane);
     let armed = a.armed.contains(&lane);
@@ -1111,6 +1277,17 @@ fn head_ui(
         } else {
             t::TEXT.gamma_multiply(0.92)
         },
+    );
+    // The knobs, monitor, input and (automation mode) the lane's parameter.
+    head::controls(
+        c,
+        a,
+        tr,
+        rect,
+        heads,
+        rect.min.x + indent + t::STRIP_W + 8.0,
+        ctx,
+        out,
     );
     // The foot: drag the height; double-click: back to the rest's.
     let foot = Rect::from_min_max(pos2(rect.min.x, rect.max.y - GRIP), rect.max).intersect(heads);

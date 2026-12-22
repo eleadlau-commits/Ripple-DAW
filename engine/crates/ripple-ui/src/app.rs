@@ -122,6 +122,8 @@ pub struct Workspace {
     /// Files dropped on the page, as the browser read them.
     #[cfg(target_arch = "wasm32")]
     dropped: Dropped,
+    /// The interface's input count and name when its inputs were last read.
+    inputs_seen: Option<(u32, String)>,
 }
 
 impl Workspace {
@@ -147,7 +149,10 @@ impl Workspace {
             prompt: None,
             #[cfg(target_arch = "wasm32")]
             dropped: Default::default(),
+            inputs_seen: None,
         };
+        // ripple-song asks the device registry when it reads returns and devices.
+        ripple_bridge::registry::install();
         w.commands.list.extend(arrange::extra_commands());
         w.song.set_logging(true);
         let _ = w.song.take_log();
@@ -485,6 +490,15 @@ impl Workspace {
                 }
                 Action::Status(s) => self.status = s,
                 Action::Arm(lane, on) => self.arm(lane, on),
+                Action::Live(target, v) => {
+                    self.bridge.live(&target, v);
+                }
+                Action::EndLive(target) => self.bridge.end_live(&self.song, &target),
+                Action::Override(lane, key, on) => {
+                    self.bridge
+                        .override_automation(&self.song, lane, key.as_deref(), on)
+                }
+                Action::Listen(lane) => self.listen(lane),
             }
         }
     }
@@ -498,11 +512,63 @@ impl Workspace {
             self.status = "A frozen track records nothing: unfreeze it to arm it".into();
             return;
         }
-        let input = on.then_some(TrackInput {
-            channel: 0,
-            stereo: false,
-        });
+        let input = on.then(|| self.track_input(lane));
         self.bridge.arm(lane, input);
+    }
+
+    /// The interface input a track records (input 1, mono, when it hears another source).
+    fn track_input(&mut self, lane: usize) -> TrackInput {
+        let (channel, stereo) = self
+            .mirror
+            .tracks()
+            .get(lane)
+            .and_then(|r| r.input)
+            .unwrap_or((0, false));
+        TrackInput { channel, stereo }
+    }
+
+    /// A track's input or monitor changed: an armed track listens to its input again, one
+    /// monitoring In (an audio track) hears its input, any other none (the page's
+    /// listenToInput).
+    fn listen(&mut self, lane: usize) {
+        if self.view.arrange.armed.contains(&lane) {
+            self.arm(lane, true);
+            return;
+        }
+        let Some(r) = self.mirror.tracks().get(lane).cloned() else {
+            return;
+        };
+        let input =
+            (r.monitor == "in" && !r.instrument && !r.group).then(|| self.track_input(lane));
+        self.bridge.listen(lane, input);
+    }
+
+    /// The interface's inputs by name for the heads' menus, read again when the interface
+    /// changes (gaps-found 7: "Focusrite In 1", "Focusrite In 1+2").
+    fn refresh_inputs(&mut self) {
+        let count = self.bridge.audio_inputs();
+        let device = self
+            .bridge
+            .audio_setup()
+            .map(|s| s.device)
+            .unwrap_or_default();
+        if self.inputs_seen.as_ref() == Some(&(count, device.clone())) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let list: Vec<arrange::InputChoice> =
+            ripple_native::recording::input_choices(&device, &[], count as usize)
+                .into_iter()
+                .map(|c| arrange::InputChoice {
+                    channel: c.channel as u16,
+                    stereo: c.stereo,
+                    name: c.name,
+                })
+                .collect();
+        #[cfg(target_arch = "wasm32")]
+        let list: Vec<arrange::InputChoice> = Vec::new();
+        self.view.arrange.inputs = list;
+        self.inputs_seen = Some((count, device));
     }
 
     /// Moves the selection to the next shown track up or down.
@@ -688,6 +754,7 @@ impl Workspace {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(t::BG))
             .show(ui, |ui| {
+                self.refresh_inputs();
                 let tr = self.bridge.transport();
                 let enabled = !self.palette.open && !self.prompt_open();
                 let acts = arrange::show(

@@ -81,6 +81,38 @@ are the view's, not saved. Arming goes to the engine as `Action::Arm`: ripple-br
 `arm(lane, input)` with the interface's input 1, mono (the page's `listenToInput`); a frozen
 track isn't armed.
 
+### Track heads, return tracks, automation (N1 round 2)
+
+A head's rows (`arrange/head.rs`, the page's fillHead): colour, name (double-click: rename),
+fold, Mute, Solo, Arm; then the volume and pan knobs (`src/knob.rs`: drag, Shift finer,
+double-click resets; the engine hears a turn live through `live`, the command at the let-go),
+Live's monitor switch (In, Auto, Off: `setTrack monitor`) and the interface input the track
+records, by name ("Focusrite In 1+2", from ripple-native's `recording::input_choices`; picked
+from a menu: `setTrack input`, heard at once if armed or monitoring In); the foot drags the
+height. Arm records the track's own input.
+
+The return tracks and the master sit at the arrangement's foot (`arrange/returns.rs`): name,
+mute, solo, volume, pan (`setReturn`, `setMaster`). Hide or show them with
+Ctrl+Alt+Shift+H (`returns-shown`: `setReturnsHidden`, saved with the song); hidden, a foot
+says so and shows them again.
+
+Automation (`src/automation/`, the page's automation mode): Shift+A shows each lane's envelope
+over its clips (they step back), for the parameter its head's picker chose: the mixer's
+(volume, pan, sends), each device's (names, ranges and scales generated from core/lite.js into
+`automation/params.rs` by `scripts/gen-ui-params.mjs`; `app/web/lite/uiparams.test.mjs` fails
+when stale), removed devices' and plug-in parameters that are automated. A click adds a point
+(on the grid; Alt off it), a drag moves a point (Shift: only its value) or the line between two,
+Alt-drag bends the line into a curve, a double-click deletes a point: each one `setAutomation`
+step. Returns and the master have lanes in their rows. The knobs follow their envelopes as the
+song plays and the lane reads out the value at the playhead; turning an automated knob
+overrides its envelope (greyed; ripple-bridge `override_automation`) until Re-enable
+Automation (Alt+Shift+A). With the Automation Arm on (Alt+A) and the song recording, a knob's
+moves are written as automation (Live's touch mode, thinned as lite.js writeAutomation).
+`tests/automation.rs` drives each action; `tests/automation_bench.rs` is the frame gate with
+all 500 tracks' lanes open. Not yet: Latch mode, Draw Mode (B), Insert Shape, the keyboard's
+breakpoint editing (the page's autokeys.js), Simplify and Capture Automation, device knobs
+(no device view yet), a lane's height of its own.
+
 ### Drawing clips: `ClipPainter`
 
 ```rust

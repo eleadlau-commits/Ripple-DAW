@@ -9,6 +9,7 @@
 pub mod app;
 pub mod arrange;
 pub mod audio_setup;
+pub mod automation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 pub mod bridge;
@@ -16,6 +17,7 @@ pub mod clips;
 pub mod commands;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon;
+pub mod knob;
 pub mod meter;
 pub mod mirror;
 pub mod open;

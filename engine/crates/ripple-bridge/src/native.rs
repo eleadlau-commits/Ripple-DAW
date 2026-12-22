@@ -321,6 +321,15 @@ impl EngineBridge for NativeBridge {
         self.send(m);
         true
     }
+    fn override_automation(&mut self, song: &Song, lane: usize, key: Option<&str>, on: bool) {
+        let changed = match key {
+            Some(k) => self.sync.set_overridden(lane, k, on),
+            None => self.sync.clear_overridden(),
+        };
+        if changed {
+            self.run(|s, h| s.sync_all(song, h));
+        }
+    }
     fn end_live(&mut self, song: &Song, target: &LiveTarget) {
         self.sync.forget_live(target);
         self.run(|s, h| s.sync_all(song, h));
@@ -399,6 +408,17 @@ impl EngineBridge for NativeBridge {
         Ok(())
     }
 
+    fn listen(&mut self, lane: usize, input: Option<TrackInput>) {
+        self.send(EngineMsg::Input {
+            track: lane,
+            channel: input.map(|i| i.channel as i32),
+            stereo: input.is_some_and(|i| i.stereo),
+        });
+    }
+    fn audio_inputs(&self) -> u32 {
+        self.shared()
+            .map_or(0, |sh| sh.in_channels.load(Ordering::Relaxed))
+    }
     fn arm(&mut self, lane: usize, input: Option<TrackInput>) {
         self.send(EngineMsg::Input {
             track: lane,

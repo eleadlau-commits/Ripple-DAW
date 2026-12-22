@@ -267,6 +267,9 @@ pub struct SongSync {
     lanes_synced: usize,
     master_gain: Option<f32>,
     crossfader: Option<f32>,
+    /// Mixer envelopes overridden by hand, (lane, engine param): not played until re-enabled
+    /// (Live's override; the page's autorec.js silence).
+    overridden: HashSet<(usize, usize)>,
     timing: Option<Timing>,
     timing_room: Option<Value>,
     loop_sent: Option<(u64, u64)>,
@@ -344,6 +347,29 @@ const MIXER_PARAMS: [(&str, usize); 10] = [
     ("sendG", 132),
     ("sendH", 133),
 ];
+
+impl SongSync {
+    /// A mixer envelope (`gain`, `pan`, `sendA`..`sendH`) of a track, return or the master
+    /// overridden by hand (`on`) or played again: whether that changed anything (the next
+    /// [`SongSync::sync_all`] sends it).
+    pub fn set_overridden(&mut self, lane: usize, key: &str, on: bool) -> bool {
+        let Some((_, param)) = MIXER_PARAMS.iter().find(|(k, _)| *k == key) else {
+            return false;
+        };
+        if on {
+            self.overridden.insert((lane, *param))
+        } else {
+            self.overridden.remove(&(lane, *param))
+        }
+    }
+
+    /// Every overridden envelope played again (Re-enable Automation): whether any was.
+    pub fn clear_overridden(&mut self) -> bool {
+        let any = !self.overridden.is_empty();
+        self.overridden.clear();
+        any
+    }
+}
 
 /// An owner's mixer automation as the engine takes it: (param, [frame, value, curve]).
 fn mixer_automation(saved: Option<&Value>, master: bool) -> Vec<(usize, Vec<[f64; 3]>)> {
@@ -1693,6 +1719,18 @@ impl SongSync {
         lane: usize,
         auto: &[(usize, Vec<[f64; 3]>)],
     ) {
+        // An envelope overridden by hand isn't played (taken off, its fader's own value back).
+        let kept: Vec<(usize, Vec<[f64; 3]>)>;
+        let auto = if self.overridden.iter().any(|(l, _)| *l == lane) {
+            kept = auto
+                .iter()
+                .filter(|(p, _)| !self.overridden.contains(&(lane, *p)))
+                .cloned()
+                .collect();
+            &kept[..]
+        } else {
+            auto
+        };
         // Mixer envelopes and devices' are brought in line apart (devices' after the devices).
         let _ = self.send_envelopes(sink, lane, auto, false);
     }
@@ -2912,6 +2950,66 @@ fn items_only(song: &Song, ops: &[Op]) -> Option<HashSet<String>> {
 mod tests {
     use super::*;
     use ripple_song::json::parse;
+
+    /// Collects what a sync sends.
+    #[derive(Default)]
+    struct Collect(Vec<EngineMsg>);
+    impl Sink for Collect {
+        fn send(&mut self, m: EngineMsg) {
+            self.0.push(m);
+        }
+        fn add_sample(&mut self, _: Audio) -> SampleId {
+            0
+        }
+        fn relane(&mut self, _: &[u32]) -> bool {
+            false
+        }
+        fn native(&self) -> bool {
+            false
+        }
+    }
+
+    /// The gain envelopes of lane 0 a sync sent: their point counts.
+    fn gain_sent(c: &Collect) -> Vec<usize> {
+        c.0.iter()
+            .filter_map(|m| match m {
+                EngineMsg::Automation {
+                    track: 0,
+                    param: 0,
+                    points,
+                } => Some(points.len()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_overridden_envelope_is_taken_off_until_re_enabled() {
+        crate::registry::install();
+        let mut song = Song::new_song("Override", 1.0, 3);
+        song.apply(
+            &parse(r#"{"cmd":"setAutomation","lane":0,"key":"gain","points":[[0,1],[2,0.5]]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut sync = SongSync::default();
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(gain_sent(&c), vec![2]);
+        assert!(sync.set_overridden(0, "gain", true));
+        assert!(!sync.set_overridden(0, "gain", true), "already");
+        assert!(!sync.set_overridden(0, "nope", true));
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(gain_sent(&c), vec![0], "taken off");
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert!(gain_sent(&c).is_empty(), "and left off");
+        assert!(sync.clear_overridden());
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(gain_sent(&c), vec![2], "played again");
+    }
 
     #[test]
     fn renumberings_make_one_table() {

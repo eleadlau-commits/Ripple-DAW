@@ -66,6 +66,17 @@ pub const CLIP_NAME: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 21
 /// An armed track's lane.
 pub const ARMED_LANE: Color32 = Color32::from_rgba_unmultiplied_const(0xff, 0x4d, 0x5e, 13);
 /// The ruler's height, its loop strip and where its sections strip starts (view.js).
+/// An automation envelope (timeline.js drawAutomation), one overridden by hand (greyed, as
+/// Live's), the lane's name, and the clips stepped back behind it.
+pub const AUTO_LINE: Color32 = Color32::from_rgb(0xff, 0x5c, 0x6c);
+pub const AUTO_OVERRIDDEN: Color32 = Color32::from_rgb(0x6b, 0x70, 0x7c);
+pub const AUTO_LABEL: Color32 = Color32::from_rgba_unmultiplied_const(255, 140, 150, 204);
+pub const AUTO_SHADE: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 102);
+/// A knob's arc, and its ring when automation moves it.
+pub const KNOB: Color32 = Color32::from_rgb(0x8a, 0x90, 0xa0);
+/// The monitor switch's lit mode.
+pub const MONITOR: Color32 = Color32::from_rgb(0xff, 0xb5, 0x47);
+
 pub const RULER_H: f32 = 50.0;
 pub const LOOP_H: f32 = 12.0;
 pub const SECTION_Y: f32 = 32.0;
