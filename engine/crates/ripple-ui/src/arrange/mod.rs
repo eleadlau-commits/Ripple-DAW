@@ -26,6 +26,7 @@ pub mod layout;
 pub mod menus;
 pub mod returns;
 pub mod select;
+pub mod tempo;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -77,6 +78,9 @@ pub enum Action {
     /// Record into a Session slot (track, scene row): an empty slot's button pressed on an
     /// armed track, or again while it records (it ends).
     RecordSlot(usize, usize),
+    /// A double-click on an empty spot of a lane (track, seconds): an instrument track gets a
+    /// new MIDI clip there (N7a, `src/make.rs`).
+    NewMidiClip(usize, f64),
 }
 
 /// The commands the arrangement runs (the Workspace's list adds them to its usable ones).
@@ -270,6 +274,8 @@ pub struct Arrange {
     pub playhead: f64,
     /// The press under way began on an automation envelope (it, not a clip, has the gesture).
     env_press: bool,
+    /// The tempo lane under the ruler (N7a, `tempo.rs`).
+    pub tempo: tempo::TempoLane,
 }
 
 /// An input of the audio interface a track can record: each alone and each pair.
@@ -325,6 +331,7 @@ impl Default for Arrange {
             select_made: false,
             playhead: 0.0,
             env_press: false,
+            tempo: tempo::TempoLane::default(),
         }
     }
 }
@@ -448,7 +455,7 @@ impl Arrange {
 
     /// Whether a name is being typed (the canvas's keys wait).
     pub fn typing(&self) -> bool {
-        self.editing.is_some()
+        self.editing.is_some() || self.tempo.typing()
     }
 
     /// Snaps a time to the grid at this zoom (`free`: Alt held, no snapping).
@@ -457,6 +464,11 @@ impl Arrange {
             (Some(m), false) if self.snap_on => m.snap(t, self.time.pps, self.grid_px),
             _ => t.max(0.0),
         }
+    }
+
+    /// Snaps a time to the grid as a click there would (Snap on or off).
+    pub fn snap_time(&self, t: f64) -> f64 {
+        self.snap(t, false)
     }
 
     /// Where the song ends: its last clip, section or loop end.
@@ -533,6 +545,9 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
         let dir = if id == "up" { -1 } else { 1 };
         return edit::shift_lane(&mut view.arrange, &mut view.selected, dir, n);
     }
+    if let Some(out) = tempo::run(id, &mut view.arrange, mirror, tr) {
+        return Some(out);
+    }
     if !USABLE.contains(&id) {
         return None;
     }
@@ -587,6 +602,7 @@ pub fn run(id: &str, view: &mut View, mirror: &mut Mirror, tr: Transport) -> Opt
         }
         "deselect" => {
             a.sel.clear();
+            a.tempo.sel = None;
             a.colours = None;
             a.menu = None;
             a.loop_pop = false;

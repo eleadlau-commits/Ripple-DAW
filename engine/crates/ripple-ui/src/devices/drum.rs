@@ -128,9 +128,14 @@ pub fn body(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
 /// The 4 × 4 pads from `first`.
 fn pads(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, first: u8, sel: u8) {
     let chains = list(r, "chains");
-    let size = 46.0;
-    let (area, _) =
-        ui.allocate_exact_size(vec2(size * 4.0 + 6.0, size * 4.0 + 6.0), Sense::hover());
+    // As tall as the panel lets the four rows be (the bank's row under them), never clipped;
+    // wide enough for a pad's name ("Tom High", "Hat Open") on two lines.
+    // What shows of the card below here (its body may be laid out taller than it is drawn).
+    let room = ui
+        .available_height()
+        .min(ui.clip_rect().max.y - ui.cursor().min.y);
+    let (w, size) = pad_size(room);
+    let (area, _) = ui.allocate_exact_size(vec2(w * 4.0 + 6.0, size * 4.0 + 6.0), Sense::hover());
     let key = (cx.lane, rack.to_string());
     let dropped = ui.input(|i| i.raw.dropped_files.clone());
     let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -143,10 +148,10 @@ fn pads(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, first: u8, sel: u8)
             let note = note as u8;
             let rect = Rect::from_min_size(
                 pos2(
-                    area.min.x + col as f32 * (size + 2.0),
+                    area.min.x + col as f32 * (w + 2.0),
                     area.max.y - (row as f32 + 1.0) * (size + 2.0),
                 ),
-                vec2(size, size),
+                vec2(w, size),
             );
             let c = chains.iter().find(|c| num(c, "note", -1.0) == note as f64);
             let label = c.map_or(String::new(), |c| text(c, "name").to_string());
@@ -262,23 +267,49 @@ fn pads(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, first: u8, sel: u8)
                     StrokeKind::Inside,
                 );
                 let muted = c.is_some_and(|c| model::flag(c, "mute"));
-                p.with_clip_rect(rect.shrink(2.0)).text(
-                    pos2(rect.min.x + 4.0, rect.min.y + 9.0),
-                    Align2::LEFT_CENTER,
-                    &label,
-                    t::small(),
-                    if muted { t::QUIET } else { t::TEXT },
-                );
-                p.text(
-                    pos2(rect.min.x + 4.0, rect.max.y - 8.0),
-                    Align2::LEFT_CENTER,
-                    model::note_name(note),
-                    t::small(),
-                    t::QUIET,
-                );
+                let tall = size >= 40.0;
+                let galley = pad_label(ui, &label, w - 8.0, if tall { 2 } else { 1 }, muted);
+                p.galley(pos2(rect.min.x + 4.0, rect.min.y + 3.0), galley, t::TEXT);
+                if tall || label.is_empty() {
+                    p.text(
+                        pos2(rect.min.x + 4.0, rect.max.y - 7.0),
+                        Align2::LEFT_CENTER,
+                        model::note_name(note),
+                        t::small(),
+                        t::QUIET,
+                    );
+                }
             }
         }
     }
+}
+
+/// A pad's width and height for `avail` points of height (the bank's row under the pads).
+pub fn pad_size(avail: f32) -> (f32, f32) {
+    // The bank's row under the pads, and the card's margin below it.
+    let h = ((avail - 30.0 - 6.0 - 16.0) / 4.0 - 2.0)
+        .clamp(22.0, 46.0)
+        .floor();
+    (if h >= 40.0 { 58.0 } else { 66.0 }, h)
+}
+
+/// A pad's name, wrapped to `rows` lines of `width` (an ellipsis past them).
+fn pad_label(
+    ui: &Ui,
+    text: &str,
+    width: f32,
+    rows: usize,
+    muted: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let color = if muted { t::QUIET } else { t::TEXT };
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), t::small(), color, width);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: rows,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
 }
 
 /// A dropped file's bytes, read from its path (the desktop; the browser reads them later).
