@@ -687,11 +687,7 @@ impl Workspace {
 
     /// Draws a track's Plug-ins card (its VST3 slots) and runs what it asked.
     pub fn plugins_card(&mut self, ui: &mut Ui, lane: usize) {
-        self.with_devices(
-            lane,
-            crate::devices::plugin::plugins_card,
-            ui,
-        );
+        self.with_devices(lane, crate::devices::plugin::plugins_card, ui);
     }
 
     fn with_devices<R>(
