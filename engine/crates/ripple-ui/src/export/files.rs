@@ -44,6 +44,9 @@ pub struct Files {
     title_sent: String,
     /// The window may close (the question was answered).
     closing: bool,
+    /// The system's Open and Save windows (the app on Windows; off in the tests, where a
+    /// path is typed instead).
+    pub dialogs: bool,
 }
 
 /// Where songs keep their files on this computer: Documents\Ripple Workspace (the desktop app's
@@ -186,7 +189,7 @@ impl Workspace {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn ask_open_file(&mut self) {
         #[cfg(windows)]
-        {
+        if self.shell.files.dialogs {
             let mut d = rfd::FileDialog::new().add_filter("Song", &["ripple", "briktion"]);
             if let Some(dir) = self.start_dir() {
                 d = d.set_directory(dir);
@@ -196,14 +199,12 @@ impl Workspace {
                     self.status = e;
                 }
             }
+            return;
         }
-        #[cfg(not(windows))]
-        {
-            self.prompt = Some(crate::app::PathPrompt {
-                save: false,
-                text: String::new(),
-            });
-        }
+        self.prompt = Some(crate::app::PathPrompt {
+            save: false,
+            text: String::new(),
+        });
     }
 
     /// Where the Save and Open windows start: the song's project folder's parent, else the
@@ -229,30 +230,27 @@ impl Workspace {
         }
         let name = ripple_native::project::suggested_name(&self.mirror.title());
         #[cfg(windows)]
-        {
+        if self.shell.files.dialogs {
             let mut d = rfd::FileDialog::new()
                 .add_filter("Song", &["ripple"])
                 .set_file_name(format!("{name}.ripple"));
             if let Some(dir) = self.start_dir() {
                 d = d.set_directory(dir);
             }
-            match d.save_file() {
+            return match d.save_file() {
                 Some(p) => self.save_to(&p),
                 None => {
                     self.shell.files.after_save = None;
                     Ok(())
                 }
-            }
+            };
         }
-        #[cfg(not(windows))]
-        {
-            let dir = self.start_dir().unwrap_or_default();
-            self.prompt = Some(crate::app::PathPrompt {
-                save: true,
-                text: dir.join(format!("{name}.ripple")).display().to_string(),
-            });
-            Ok(())
-        }
+        let dir = self.start_dir().unwrap_or_default();
+        self.prompt = Some(crate::app::PathPrompt {
+            save: true,
+            text: dir.join(format!("{name}.ripple")).display().to_string(),
+        });
+        Ok(())
     }
 
     /// Saves where the Save window (or the path typed) chose: a new project folder there, or

@@ -1802,6 +1802,8 @@ impl App {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut ws = ws;
         ws.use_saved_prefs();
+        // The system's Open and Save windows (the tests type a path instead).
+        ws.shell.files.dialogs = true;
         // The first run, once prefs are read (not when the app opened a song it was given).
         if ws.shell.start_wanted {
             ws.start_first_run();

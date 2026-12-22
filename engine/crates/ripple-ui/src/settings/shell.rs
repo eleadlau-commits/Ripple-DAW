@@ -153,7 +153,7 @@ impl Workspace {
                         p.display()
                     );
                     #[cfg(windows)]
-                    {
+                    if self.shell.files.dialogs {
                         use std::os::windows::process::CommandExt;
                         let _ = std::process::Command::new("explorer")
                             .raw_arg(format!("/select,\"{}\"", p.display()))
