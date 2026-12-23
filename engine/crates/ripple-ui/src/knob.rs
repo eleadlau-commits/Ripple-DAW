@@ -43,6 +43,55 @@ pub enum Turn {
 
 /// Draws a knob in `rect` and reads the pointer on it.
 pub fn knob(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Response, Turn) {
+    let (resp, turn) = control(ui, rect, id, k, enabled);
+    paint_knob(ui, rect, &resp, k);
+    (resp, turn)
+}
+
+/// A knob drawn as the page's value box (N7e: the track heads' volume and pan, `.knob` in
+/// lite.css): its value as text in a sunken chip, turned the same way (drag up or down, or
+/// sideways for pan; Shift finer; double-click resets; the arrows once clicked).
+pub fn field(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Response, Turn) {
+    let (resp, turn) = control(ui, rect, id, k, enabled);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(if k.sideways {
+            egui::CursorIcon::ResizeHorizontal
+        } else {
+            egui::CursorIcon::ResizeVertical
+        });
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let hot = resp.hovered() || resp.dragged() || resp.has_focus();
+        let edge = if k.overridden {
+            t::AUTO_OVERRIDDEN
+        } else if k.automated {
+            t::AUTO_LINE
+        } else if hot {
+            t::LINE_HOVER
+        } else {
+            t::LINE
+        };
+        p.rect(
+            rect.shrink(0.5),
+            egui::CornerRadius::same(t::RADIUS_CHIP),
+            t::SUNKEN,
+            Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            &k.text,
+            t::mono_small(),
+            if hot { t::TEXT } else { t::MUTED },
+        );
+    }
+    (resp, turn)
+}
+
+/// A knob's response and what the pointer and keys did to it (drawn by the caller).
+fn control(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Response, Turn) {
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     resp.widget_info(|| {
         let mut i = WidgetInfo::labeled(Role::Slider, enabled, k.name);
@@ -100,6 +149,10 @@ pub fn knob(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Re
             turn = Turn::Done(k.reset);
         }
     }
+    (resp, turn)
+}
+
+fn paint_knob(ui: &mut Ui, rect: Rect, resp: &Response, k: &Knob<'_>) {
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let c = rect.center();
@@ -137,7 +190,6 @@ pub fn knob(ui: &mut Ui, rect: Rect, id: Id, k: &Knob<'_>, enabled: bool) -> (Re
             Stroke::new(1.5, t::TEXT),
         );
     }
-    (resp, turn)
 }
 
 /// Where the context remembers which widget's arrows these are (a focused knob or slider).

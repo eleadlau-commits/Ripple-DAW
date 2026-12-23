@@ -253,6 +253,19 @@ pub struct MidiPorts {
     pub error: Option<String>,
 }
 
+/// A MIDI clock message from an input (ticks, Start, Continue, Stop, the Song Position
+/// Pointer), to follow (N7e: the page's `midiclock` messages, midiclock.js).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MidiClock {
+    /// The input's name.
+    pub device: String,
+    pub data: Vec<u8>,
+    /// When it was played, seconds on the steady clock MIDI is stamped against.
+    pub t: f64,
+    /// The beat the engine was heard on at `t`, while the transport rolls.
+    pub beat: Option<f64>,
+}
+
 /// The audio interface as it runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSetup {
@@ -455,6 +468,11 @@ pub trait EngineBridge {
     fn device_spectrum(&mut self, _device: &str) -> Option<Vec<f32>> {
         None
     }
+    /// The pitch Tuner device `device` hears now (Hz, and how sure: 0..1; N7e: the page's
+    /// probe `pitch`), or None (silence, or no probe). Default: none.
+    fn device_pitch(&mut self, _device: &str) -> Option<(f32, f32)> {
+        None
+    }
     /// The CPU meters (shares of the audio deadline: the engine's, and each track's, return's
     /// and the master's Performance Impact), where the engine measures them. Default: none.
     fn cpu(&mut self) -> Option<CpuLoads> {
@@ -565,6 +583,21 @@ pub trait EngineBridge {
     }
     /// Switches the inputs named in `off` off (every other on).
     fn set_midi_off(&mut self, _off: Vec<String>) {}
+    /// MPE input on or off for every MIDI input (the page's `midimpe`): a member channel's
+    /// bend, slide and pressure are its note's own (a controller that sends its MPE
+    /// Configuration Message is MPE either way).
+    fn set_mpe(&mut self, _on: bool) {}
+    /// Whether an input plays MPE now: the setting, or a controller that configured itself.
+    fn mpe(&self) -> bool {
+        false
+    }
+    /// The MIDI clock messages heard since the last call (to follow: midiclock.js).
+    fn take_midi_clock(&mut self) -> Vec<MidiClock> {
+        Vec::new()
+    }
+    /// Moves the playing transport by `frames` (MIDI clock in's phase lock; the engine's
+    /// `NudgePhase`).
+    fn nudge_phase(&mut self, _frames: i64) {}
 
     // ---- Plug-in windows ----
 

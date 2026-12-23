@@ -233,6 +233,7 @@ pub fn width(kind: &str) -> f32 {
         "saturator" | "drift" | "fm" => 110.0,
         "utility" => 96.0,
         "spectrum" => 260.0,
+        "tuner" => 200.0,
         "synth" => 170.0,
         "wavetable" => 230.0,
         "sampler" | "drumSampler" => 260.0,
@@ -332,6 +333,7 @@ pub fn show(ui: &mut Ui, r: Rect, f: &mut Faces, x: &In<'_>, bridge: &mut dyn Br
         "eq" => "EQ curve",
         "comp" | "gate" | "glue" | "limiter" => "Transfer curve and gain reduction",
         "spectrum" => "Spectrum",
+        "tuner" => "Tuner",
         "utility" => "Level and width",
         "saturator" => "Saturation curve",
         "autoFilter" => "Filter response",
@@ -354,6 +356,14 @@ pub fn show(ui: &mut Ui, r: Rect, f: &mut Faces, x: &In<'_>, bridge: &mut dyn Br
                     spectrum_line(&p, r, b, t::FACE_CYAN, true);
                 }
             }
+        }
+        "tuner" => {
+            let pitch = if x.on {
+                bridge.device_pitch(x.id)
+            } else {
+                None
+            };
+            tuner(&p, r, pitch);
         }
         "utility" => utility(&p, r, f, x),
         "saturator" => saturator(&p, r, x),
@@ -388,6 +398,70 @@ pub fn show(ui: &mut Ui, r: Rect, f: &mut Faces, x: &In<'_>, bridge: &mut dyn Br
         egui::StrokeKind::Inside,
     );
     out
+}
+
+/// A heard pitch (Hz, and how sure) as the Tuner reads it (sound4.js pitchNote): the note
+/// (MIDI), its name and how many cents off; None when unsure (0.5 or less) or silent.
+pub fn tuner_note(pitch: Option<(f32, f32)>) -> Option<(u8, String, i32)> {
+    let (hz, sure) = pitch?;
+    if hz.is_nan() || hz <= 0.0 || sure <= 0.5 {
+        return None;
+    }
+    let n = 69.0 + 12.0 * (hz as f64 / 440.0).log2();
+    let note = n.round().clamp(0.0, 127.0);
+    Some((
+        note as u8,
+        crate::devices::model::note_name(note as u8),
+        ((n - note) * 100.0).round() as i32,
+    ))
+}
+
+/// The Tuner's readout (devices4.js tuner): "A3 +4c · 441.0 Hz", or "–".
+pub fn tuner_text(pitch: Option<(f32, f32)>) -> String {
+    match (tuner_note(pitch), pitch) {
+        (Some((_, name, cents)), Some((hz, _))) => format!(
+            "{name} {}{cents}c \u{b7} {hz:.1} Hz",
+            if cents > 0 { "+" } else { "" }
+        ),
+        _ => "\u{2013}".into(),
+    }
+}
+
+/// The Tuner: a needle for how many cents off (green within 3 cents), the note under it.
+fn tuner(p: &egui::Painter, r: Rect, pitch: Option<(f32, f32)>) {
+    let bar = Rect::from_min_max(r.min, pos2(r.max.x, r.max.y - 18.0));
+    grid(p, bar, false);
+    p.line_segment(
+        [
+            pos2(bar.center().x, bar.min.y + 2.0),
+            pos2(bar.center().x, bar.max.y - 2.0),
+        ],
+        Stroke::new(1.0, t::FACE_GRID),
+    );
+    if let Some((_, _, cents)) = tuner_note(pitch) {
+        let half = bar.width() / 2.0 - 4.0;
+        let x = bar.center().x + cents as f32 / 50.0 * half;
+        let c = if cents.abs() <= 3 {
+            t::FACE_GREEN
+        } else {
+            t::FACE_AMBER
+        };
+        p.rect_filled(
+            Rect::from_min_max(
+                pos2(x - 1.5, bar.min.y + 4.0),
+                pos2(x + 1.5, bar.max.y - 4.0),
+            ),
+            CornerRadius::ZERO,
+            c,
+        );
+    }
+    p.text(
+        pos2(r.center().x, r.max.y - 9.0),
+        Align2::CENTER_CENTER,
+        tuner_text(pitch),
+        t::mono_small(),
+        t::TEXT,
+    );
 }
 
 // ---- Drawing helpers ----

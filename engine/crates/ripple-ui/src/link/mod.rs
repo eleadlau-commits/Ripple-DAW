@@ -18,9 +18,13 @@
 //!   while others are in the session takes the session's tempo (Link's test plan, TEMPO-3); with
 //!   Follow Only the song keeps the session's tempo whatever is edited, and Play waits.
 //!
-//! Not here (the page's, still to port): MIDI clock in (it needs the MIDI inputs: the
-//! recording work's), Link Audio and the Tempo Follower.
+//! - N7e: MIDI clock in (`midi-clock-in`, [`clockin`]): the tempo, phase and transport follow
+//!   the clock coming in on the desktop's MIDI inputs (the tempo quietly, as Link's; one
+//!   `endFollow` step when following ends). Not kept between launches, as the page's.
+//!
+//! Not here (the page's, still to port): Link Audio and the Tempo Follower.
 
+pub mod clockin;
 pub mod sim;
 
 pub use sim::SimSync;
@@ -34,7 +38,12 @@ use crate::bridge::RATE;
 use crate::tokens as t;
 
 /// The commands this module runs.
-pub const USABLE: [&str; 3] = ["link", "link-follow-only", "midi-clock-out"];
+pub const USABLE: [&str; 4] = [
+    "link",
+    "link-follow-only",
+    "midi-clock-out",
+    "midi-clock-in",
+];
 /// The quanta offered.
 pub const QUANTA: [f64; 4] = [1.0, 2.0, 4.0, 8.0];
 /// The Prefs key (the page's localStorage `ripple.sync`).
@@ -121,6 +130,8 @@ pub struct Link {
     session_bpm: Option<f64>,
     /// The song the session's tempo was last taken for (TEMPO-3).
     room: Option<String>,
+    /// Following MIDI clock (N7e): its follower while on.
+    pub clock_in: Option<clockin::ClockIn>,
 }
 
 impl Link {
@@ -269,7 +280,7 @@ impl Workspace {
             self.link.room = self.room_id();
             self.bridge.link_tempo(bpm);
         }
-        if !s.link && was.link {
+        if !s.link && was.link && self.link.clock_in.is_none() {
             self.end_follow();
         }
         self.link.settings = Some(s.clone());
@@ -321,7 +332,72 @@ impl Workspace {
                 self.set_sync(s);
                 Some(true)
             }
+            "midi-clock-in" => {
+                if self.link.clock_in.take().is_some() {
+                    if !self.link.on() {
+                        self.end_follow();
+                    }
+                    self.status = "Not following MIDI clock".into();
+                } else {
+                    self.link.clock_in = Some(clockin::ClockIn::new(0.02, RATE));
+                    self.status = "Following MIDI clock: the tempo, phase and transport follow the clock coming in".into();
+                }
+                Some(true)
+            }
             _ => None,
+        }
+    }
+
+    /// MIDI clock in (sync.js feed and createClockIn's callbacks): what the clock heard since
+    /// the last frame asks of the transport.
+    pub(crate) fn clock_frame(&mut self) {
+        let heard = self.bridge.take_midi_clock();
+        let Some(c) = self.link.clock_in.as_mut() else {
+            return;
+        };
+        let mut acts = Vec::new();
+        for m in heard {
+            acts.extend(c.feed(&m.data, m.t, m.beat));
+        }
+        for a in acts {
+            self.clock_act(a);
+        }
+    }
+
+    /// One thing the clock asks.
+    pub fn clock_act(&mut self, a: clockin::Act) {
+        use clockin::Act;
+        let playing = self.bridge.transport().playing;
+        match a {
+            Act::Tempo(bpm) => {
+                self.follow_tempo(bpm, "Tempo (MIDI clock)");
+            }
+            Act::Start => {
+                self.bridge.locate(0);
+                if !playing {
+                    self.run("play");
+                }
+            }
+            Act::Continue => {
+                if !playing {
+                    self.run("play");
+                }
+            }
+            Act::Stop => {
+                if playing {
+                    self.run("play");
+                }
+            }
+            Act::Position(beat) => {
+                if !playing {
+                    let empty = Obj::new();
+                    let room = self.song.room();
+                    let tm = ripple_song::tempo::TempoMap::of_room(room.as_obj().unwrap_or(&empty));
+                    let at = tm.time_at(beat).max(0.0);
+                    self.bridge.locate((at * RATE).round() as u64);
+                }
+            }
+            Act::Nudge(frames) => self.bridge.nudge_phase(frames),
         }
     }
 
@@ -373,6 +449,7 @@ impl Workspace {
 
     /// Every frame (sync.js frame and link): Link's news in, the song's tempo out.
     pub(crate) fn link_frame(&mut self) {
+        self.clock_frame();
         self.link.state = self.bridge.sync_status();
         if self.link.state.is_none() {
             return;

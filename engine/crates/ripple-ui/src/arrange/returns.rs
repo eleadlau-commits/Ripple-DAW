@@ -209,7 +209,7 @@ pub fn show(
         } else {
             format!("{} {}", r.letter, r.name)
         };
-        p.with_clip_rect(Rect::from_min_max(row.min, pos2(head_r - 120.0, row.max.y)))
+        p.with_clip_rect(Rect::from_min_max(row.min, pos2(head_r - 160.0, row.max.y)))
             .text(
                 pos2(row.min.x + t::STRIP_W + 8.0, y),
                 Align2::LEFT_CENTER,
@@ -271,12 +271,12 @@ pub fn show(
                 r.lane,
                 Which::Pan,
                 r.pan,
-                pos2(x - 10.0, y),
+                pos2(x - t::HEAD_PAN_W / 2.0, y),
                 clip,
                 ctx,
                 out,
             );
-            x -= 26.0;
+            x -= t::HEAD_PAN_W + 6.0;
         }
         head::mixer_knob(
             ui,
@@ -284,7 +284,7 @@ pub fn show(
             r.lane,
             Which::Volume,
             r.gain,
-            pos2(x - 10.0, y),
+            pos2(x - t::HEAD_VOL_W / 2.0, y),
             clip,
             ctx,
             out,
