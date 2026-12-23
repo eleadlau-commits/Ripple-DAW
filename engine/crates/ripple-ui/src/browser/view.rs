@@ -46,6 +46,7 @@ pub fn show(ui: &mut Ui, b: &mut Browser, cx: ViewCx<'_>) -> Vec<Act> {
     let ui = &mut ui;
     search(ui, b, &mut out);
     tag_bar(ui, b);
+    sound_bar(ui, b);
     if let Some(text) = b.hot_text(cx.track) {
         ui.add_space(4.0);
         let r = ui.label(egui::RichText::new(text).font(t::small()).color(t::ACCENT));
@@ -192,6 +193,62 @@ fn tag_bar(ui: &mut Ui, b: &mut Browser) {
             ));
             if r.clicked() {
                 b.tag_filter = if on { None } else { Some(tag.clone()) };
+                b.sel = 0;
+                b.dirty();
+            }
+        }
+    });
+}
+
+/// N7d: the sound types and forms the browser hears in its sounds (similar.js soundTags; the
+/// page's Type and Form tag groups), and Show Similar's rows with a way out.
+fn sound_bar(ui: &mut Ui, b: &mut Browser) {
+    if !b.native {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if let Some((name, _)) = b.similar.clone() {
+            let r = crate::widgets::toggle(
+                ui,
+                "End Show Similar",
+                &format!("Like {name} ×"),
+                true,
+                t::ACCENT,
+            );
+            if r.clicked() {
+                b.similar = None;
+                b.sel = 0;
+                b.dirty();
+            }
+        }
+        // The types fold away behind one chip (a picked one keeps them shown).
+        let open = b.sounds_open || b.sound_filter.is_some();
+        let r = crate::widgets::toggle(ui, "Sound types", "Sounds…", open, t::ACCENT);
+        let r = crate::widgets::hover_text(r, || {
+            "The sound types and forms the browser hears in its sounds".to_string()
+        });
+        if r.clicked() {
+            b.sounds_open = !open;
+            if !b.sounds_open && b.sound_filter.take().is_some() {
+                b.dirty();
+            }
+        }
+        if !b.sounds_open && b.sound_filter.is_none() {
+            return;
+        }
+        for tag in super::similar::FORMS
+            .iter()
+            .chain(super::similar::SOUND_TYPES.iter())
+        {
+            let on = b.sound_filter.as_deref() == Some(*tag);
+            let r = crate::widgets::toggle(ui, &format!("Sound {tag}"), tag, on, t::ACCENT);
+            let r = crate::widgets::hover_text(r, || {
+                format!("Only the sounds that sound like a {tag} (heard by the browser)")
+            });
+            if r.clicked() {
+                b.sound_filter = if on { None } else { Some(tag.to_string()) };
+                b.analyse_wanted = !on;
                 b.sel = 0;
                 b.dirty();
             }
@@ -595,7 +652,7 @@ fn badge(p: &egui::Painter, item: &Item, c: egui::Pos2) {
         Item::Preset(..) | Item::UserPreset(_) => t::MUTED,
         Item::Plugin(_) => Color32::from_rgb(0xff, 0x9f, 0x43),
         Item::Sample(_) => Color32::from_rgb(0x5e, 0xe3, 0xa1),
-        Item::Clip { midi: true, .. } => Color32::from_rgb(0xf5, 0xe6, 0x63),
+        Item::Clip { midi: true, .. } | Item::UserClip(_) => Color32::from_rgb(0xf5, 0xe6, 0x63),
         Item::Clip { .. } => Color32::from_rgb(0x5e, 0xe3, 0xa1),
         _ => return,
     };
@@ -606,7 +663,7 @@ fn badge(p: &egui::Painter, item: &Item, c: egui::Pos2) {
         Item::UserPreset(_) => {
             p.circle_filled(c, 2.5, col);
         }
-        Item::Sample(_) | Item::Clip { .. } => {
+        Item::Sample(_) | Item::Clip { .. } | Item::UserClip(_) => {
             p.rect_filled(
                 Rect::from_center_size(c, vec2(7.0, 5.0)),
                 CornerRadius::same(1),
@@ -673,6 +730,10 @@ fn open_row_menu(b: &mut Browser, pos: egui::Pos2) {
             format!("Remove #{tg}"),
         ));
     }
+    if super::sounds::similarable(&n.item) {
+        items.push(MenuItem::Sep);
+        items.push(MenuItem::new("show-similar", "Show Similar"));
+    }
     if matches!(n.item, Item::Place(Some(_))) && n.parent.is_none() {
         items.push(MenuItem::Sep);
         items.push(MenuItem::new("remove-place", "Remove from Places"));
@@ -705,6 +766,8 @@ fn row_menu(ctx: &egui::Context, b: &mut Browser, out: &mut Vec<Act>) {
         Answer::Picked(p) => {
             if let Some(c) = COL_IDS.iter().position(|x| *x == p) {
                 b.collect(&id, c as u8);
+            } else if p == "show-similar" {
+                out.push(Act::Similar(id.clone()));
             } else if p == "tag" {
                 b.tagging = Some((id, String::new()));
             } else if p == "remove-place" {
@@ -771,6 +834,17 @@ fn footer(ui: &mut Ui, b: &mut Browser, r: Rect, now: Option<&str>, out: &mut Ve
         if !b.preview_on && b.previewing.is_some() {
             out.push(Act::Preview(None));
         }
+    }
+    // N7d: Sync (preview.js): loops at the song's tempo, on the next beat while it plays.
+    let sy = crate::widgets::toggle(ui, "Sync", "Sync", b.sync, t::ACCENT);
+    let sy = crate::widgets::hover_text(sy, || {
+        "Sync: loops preview at the song's tempo (pitch kept), on the next beat while it plays"
+            .to_string()
+    });
+    if sy.clicked() {
+        b.sync = !b.sync;
+        b.prefs_changed = true;
+        b.synced = None;
     }
     // The preview's volume: a small bar to drag.
     let (vr, vresp) = ui.allocate_exact_size(vec2(64.0, 14.0), Sense::click_and_drag());

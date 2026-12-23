@@ -640,6 +640,20 @@ pub trait EngineBridge {
         Err("rendering a track needs the desktop app".into())
     }
 
+    /// Renders the song offline as [`EngineBridge::render`] does, with the stems of `lanes`
+    /// (tracks, groups, returns as `RETURN_LANE + r`) tapped after their faders in the same
+    /// pass (N7d: stems without the return and master effects, exporter.js nativeStems): the
+    /// master's render and each stem's, in `lanes`' order. Err where there is no offline
+    /// engine (the browser).
+    fn render_stems(
+        &mut self,
+        _song: &Song,
+        _request: &RenderRequest,
+        _lanes: &[usize],
+    ) -> Result<(Rendered, Vec<Rendered>), String> {
+        Err("rendering stems needs the desktop app".into())
+    }
+
     /// Call every UI frame: frees what the engine let go of, reads its status.
     fn poll(&mut self);
 

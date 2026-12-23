@@ -314,7 +314,11 @@ fn p99(o: &[f32]) -> f32 {
 /// tomidi.js pickPeaks (delta 0.2, gap 10, span 24): [(frame, strength / the 99th
 /// percentile)].
 pub fn pick_peaks(o: &[f32]) -> Vec<(usize, f32)> {
-    let (delta, gap, span) = (0.2f32, 10i64, 24usize);
+    pick_peaks_with(o, 0.2, 10, 24)
+}
+
+/// tomidi.js pickPeaks with its options (similar.js counts onsets with delta 0.25, gap 12).
+pub fn pick_peaks_with(o: &[f32], delta: f32, gap: i64, span: usize) -> Vec<(usize, f32)> {
     let top = p99(o);
     if top.is_nan() || top <= 0.0 {
         return Vec::new();

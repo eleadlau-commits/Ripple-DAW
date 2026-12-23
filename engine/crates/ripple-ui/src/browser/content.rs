@@ -42,6 +42,8 @@ pub enum Item {
     Sample(Src),
     /// One of this song's clips.
     Clip { id: String, midi: bool },
+    /// N7d: a MIDI clip of the person's own (User Clips; an audio one is a `Sample`).
+    UserClip(Rc<super::userclips::UserClip>),
 }
 
 /// Where a sample's audio is.
@@ -70,6 +72,7 @@ impl Item {
                 | Item::Plugin(_)
                 | Item::Sample(_)
                 | Item::Clip { .. }
+                | Item::UserClip(_)
         )
     }
     /// Whether it is heard when selected (with Preview on).
@@ -279,6 +282,7 @@ pub fn build(t: &mut Tree, native: bool) {
             .unsearchable(),
     );
     t.add(Node::new("clips-song", "This Song", Item::Folder, Some("clips")).folder());
+    t.add(Node::new("clips-user", "User Clips", Item::Folder, Some("clips")).folder());
 
     t.add(
         Node::new("samples", "Samples", Item::Cat, None)
@@ -441,6 +445,29 @@ pub fn fill_user_presets(t: &mut Tree, list: &[Rc<crate::devices::presets::UserP
         t.add(
             Node::new(&id, &p.name, Item::UserPreset(p.clone()), Some(&parent))
                 .tags(&format!("{} preset user", spec::kind_name(&p.kind))),
+        );
+    }
+}
+
+/// The person's clips (N7d: browser.js fillUserClips) under Clips › User Clips, by name; a
+/// note when there are none.
+pub fn fill_user_clips(t: &mut Tree, list: &[super::userclips::Saved]) {
+    use super::userclips::Saved;
+    t.clear("clips-user");
+    for c in list {
+        let id = super::userclips::row_id(c.path());
+        let (item, tags) = match c {
+            Saved::Midi(m) => (Item::UserClip(m.clone()), "midi clip user"),
+            Saved::Audio { path, .. } => (Item::Sample(Src::File(path.clone())), "audio clip user"),
+        };
+        t.add(Node::new(&id, c.name(), item, Some("clips-user")).tags(tags));
+    }
+    if list.is_empty() {
+        note(
+            t,
+            "clips-user",
+            "uc-note",
+            "Save a clip here from the palette (Ctrl+K)",
         );
     }
 }

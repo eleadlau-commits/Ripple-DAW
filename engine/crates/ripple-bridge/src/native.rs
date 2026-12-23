@@ -897,6 +897,47 @@ impl EngineBridge for NativeBridge {
         })
     }
 
+    fn render_stems(
+        &mut self,
+        song: &Song,
+        request: &RenderRequest,
+        lanes: &[usize],
+    ) -> Result<(Rendered, Vec<Rendered>), String> {
+        let mut fresh = SongSync::new();
+        fresh.share_media(&self.sync);
+        let mut rec = Recorder {
+            backend: &mut self.backend,
+            messages: vec![Msg::Arrangement],
+        };
+        fresh.open(song, &mut rec);
+        let messages = rec.messages;
+        let (offline, mut engine) = ripple_native::export::OfflineBuild::new(
+            self.backend.offline_parts(),
+            messages,
+            request.start,
+        )
+        .with_stems(lanes.to_vec())
+        .finish();
+        let (master, stems) =
+            ripple_native::export::render_export_stems(&mut engine, request.frames, |_| {});
+        drop(engine);
+        drop(offline);
+        let audio = |r: &ripple_native::export::Rendered| {
+            let n = r.frames();
+            let (mut left, mut right) = (vec![0.0; n], vec![0.0; n]);
+            r.read(0, 0, &mut left);
+            r.read(1, 0, &mut right);
+            Rendered {
+                audio: Audio { left, right },
+            }
+        };
+        let out = stems.iter().map(audio).collect::<Vec<_>>();
+        if out.len() != lanes.len() {
+            return Err("the stems weren't all tapped".into());
+        }
+        Ok((audio(&master), out))
+    }
+
     fn poll(&mut self) {
         self.backend.collect();
         if let Some(m) = &mut self.midi {

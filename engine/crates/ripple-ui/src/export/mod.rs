@@ -11,12 +11,19 @@
 //!   Rendered by ripple-bridge's `render` (the engine you hear, offline) and encoded by its
 //!   `encode`; every file goes into the song's Exports folder. Desktop only (the browser build
 //!   has no offline render yet).
+//! - N7d: stems with or without the return and master effects ("Include return and master
+//!   effects": each stem soloed through them, one render each; without, every stem tapped
+//!   after its fader in one pass, ripple-bridge `render_stems`), Normalize, the returns and
+//!   groups as stems, and the render matrix (`stems.rs`): ticked ranges (the song, the loop,
+//!   the selection, each section) × ticked tracks (the master, all stems, any track, group or
+//!   return), every file in one go, what was ticked kept with the song (`setRenderMatrix`).
 //! - `files.rs`: Save, Save As and Open on ripple-native's project folders, the title bar with
 //!   its unsaved mark, and the prompt before unsaved changes are lost.
 
 pub mod files;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loudness;
+pub mod stems;
 
 use crate::tokens as t;
 use egui::{Id, Role, Stroke, WidgetInfo};
@@ -65,6 +72,7 @@ pub enum Source {
     All,
     /// The selected tracks, each its own file.
     Selected,
+    /// A track, group or return (`RETURN_LANE + r`).
     Track(usize),
 }
 
@@ -95,6 +103,14 @@ pub struct Job {
     pub loudness: String,
     pub pattern: String,
     pub draft: bool,
+    /// Stems soloed through the returns and the master (else tapped after their faders).
+    pub with_fx: bool,
+    /// Each stem (and the master without a loudness target) peaked at -0.3 dB.
+    pub normalise: bool,
+    /// The render matrix: its ticked range keys and track keys (`stems.rs`).
+    pub matrix: bool,
+    pub ranges: Vec<String>,
+    pub sources: Vec<String>,
 }
 
 /// A stem's file name from the pattern (stems.js stemName): `{song}`, `{track}`, `{n}` (two
@@ -154,11 +170,19 @@ impl Default for ExportDialog {
                 loudness: "none".into(),
                 pattern: "{song} {track}".into(),
                 draft: false,
+                with_fx: false,
+                normalise: false,
+                matrix: false,
+                ranges: vec!["song".into()],
+                sources: vec!["master".into()],
             },
             note: None,
         }
     }
 }
+
+/// How many files the matrix's ticks make: (whether it can export, the count).
+pub type MatrixCount = Box<dyn Fn(&[String]) -> (bool, usize)>;
 
 /// What the dialog shows of the song: its tracks (lane, name), whether there is a loop and a
 /// time selection.
@@ -166,6 +190,39 @@ pub struct Choices {
     pub tracks: Vec<(usize, String)>,
     pub has_loop: bool,
     pub has_selection: bool,
+    /// The matrix's ranges (key, name) and tracks (key, name).
+    pub ranges: Vec<(String, String)>,
+    pub sources: Vec<(String, String)>,
+    /// How many tracks the ticked sources make: (master ticked, stems).
+    pub matrix_count: MatrixCount,
+}
+
+impl ExportDialog {
+    /// Opens it with the song's kept matrix (lite.js renderMatrixOf).
+    pub fn open_with(&mut self, matrix: &ripple_song::json::Obj) {
+        use ripple_song::json::Value;
+        self.open = true;
+        self.note = None;
+        let list = |k: &str| -> Vec<String> {
+            matrix
+                .get(k)
+                .and_then(Value::as_arr)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.job.matrix = matches!(matrix.get("on"), Some(Value::Bool(true)));
+        self.job.ranges = list("ranges");
+        self.job.sources = list("sources");
+        if self.job.matrix {
+            if let Some(p) = matrix.get("pattern").and_then(Value::as_str) {
+                self.job.pattern = p.to_string();
+            }
+        }
+    }
 }
 
 impl ExportDialog {
@@ -198,6 +255,26 @@ impl ExportDialog {
                     .show(ui, |ui| {
                         combo(ui, "Format", &mut j.format, &FORMATS);
                         ui.end_row();
+                    });
+                let was = j.matrix;
+                let r = ui
+                    .checkbox(&mut j.matrix, "Render matrix: ranges × tracks in one go")
+                    .on_hover_text("Several ranges (the song, the loop, the selection, each section) times several tracks (the master, every track, groups, returns), every file in one go; kept with the song");
+                r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, j.matrix, "Render matrix"));
+                if j.matrix != was {
+                    j.pattern = if j.matrix { "{song} {range} {track}".into() } else { "{song} {track}".into() };
+                }
+                if j.matrix {
+                    matrix_ui(ui, j, c);
+                }
+                egui::Grid::new("export-grid-2")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        if j.matrix {
+                            matrix_rest(ui, j);
+                            return;
+                        }
                         let mut sources: Vec<(Source, String)> = vec![
                             (Source::Master, "Master".into()),
                             (Source::All, "All individual tracks".into()),
@@ -262,8 +339,11 @@ impl ExportDialog {
                             i
                         });
                         ui.end_row();
-                        combo(ui, "Loudness", &mut j.loudness, &LOUDNESS);
-                        ui.end_row();
+                        // Stems have no loudness target (their sum is the mix); the master has.
+                        if j.source == Source::Master {
+                            combo(ui, "Loudness", &mut j.loudness, &LOUDNESS);
+                            ui.end_row();
+                        }
                         if j.source != Source::Master {
                             let l = ui.label(egui::RichText::new("File names").color(t::MUTED));
                             let r = ui
@@ -274,14 +354,22 @@ impl ExportDialog {
                             ui.end_row();
                         }
                     });
-                if j.source == Source::Master {
+                if j.matrix || j.source != Source::Master {
+                    let r = ui.checkbox(&mut j.with_fx, "Include return and master effects (each stem soloed through them)");
+                    r.widget_info(|| {
+                        WidgetInfo::selected(Role::CheckBox, true, j.with_fx, "Include return and master effects")
+                    });
+                }
+                let r = ui.checkbox(&mut j.normalise, "Normalize (peak at -0.3 dB)");
+                r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, j.normalise, "Normalize"));
+                if !j.matrix && j.source == Source::Master {
                     let r = ui.checkbox(&mut j.draft, "Make it the song's draft (Flowstate plays it on Home)");
                     r.widget_info(|| {
                         WidgetInfo::selected(Role::CheckBox, true, j.draft, "Make it the song's draft")
                     });
-                } else {
+                } else if !j.with_fx {
                     ui.label(
-                        egui::RichText::new("Each track is rendered soloed through the returns and the master.")
+                        egui::RichText::new("Every stem from one render, tapped after its fader: the stems of the tracks that reach the master and of the returns add up to the master before its chain.")
                             .font(t::small())
                             .color(t::QUIET),
                     );
@@ -321,6 +409,58 @@ impl ExportDialog {
         }
         go
     }
+}
+
+/// The matrix's ticks: its ranges and its tracks, and how many files they make.
+fn matrix_ui(ui: &mut egui::Ui, j: &mut Job, c: &Choices) {
+    fn ticks(ui: &mut egui::Ui, title: &str, items: &[(String, String)], on: &mut Vec<String>) {
+        ui.label(egui::RichText::new(title).color(t::MUTED));
+        egui::ScrollArea::vertical()
+            .id_salt(("export-mx", title))
+            .max_height(120.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (k, n) in items {
+                        let mut v = on.contains(k);
+                        let r = ui.checkbox(&mut v, n.as_str());
+                        let name = format!("{title}: {n}");
+                        r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, v, &name));
+                        if r.changed() {
+                            on.retain(|x| x != k);
+                            if v {
+                                on.push(k.clone());
+                            }
+                        }
+                    }
+                });
+            });
+    }
+    ticks(ui, "Ranges", &c.ranges, &mut j.ranges);
+    ticks(ui, "Tracks", &c.sources, &mut j.sources);
+    let ranges = j
+        .ranges
+        .iter()
+        .filter(|k| c.ranges.iter().any(|r| &r.0 == *k))
+        .count();
+    let (master, stems) = (c.matrix_count)(&j.sources);
+    let text = stems::matrix_count(ranges, master, stems);
+    let r = ui.label(egui::RichText::new(&text).font(t::small()).color(t::MUTED));
+    r.widget_info(|| {
+        let mut i = WidgetInfo::labeled(Role::Status, true, "Render matrix count");
+        i.current_text_value = Some(text.clone());
+        i
+    });
+}
+
+/// The matrix's loudness and file names.
+fn matrix_rest(ui: &mut egui::Ui, j: &mut Job) {
+    combo(ui, "Loudness", &mut j.loudness, &LOUDNESS);
+    ui.end_row();
+    let l = ui.label(egui::RichText::new("File names").color(t::MUTED));
+    ui.add(egui::TextEdit::singleline(&mut j.pattern).desired_width(320.0))
+        .labelled_by(l.id)
+        .on_hover_text("{song}, {track}, {n} (its number), {range} (Song, Loop, Selection or the section's name), {date}");
+    ui.end_row();
 }
 
 /// A labelled menu of (key, name) choices.

@@ -23,9 +23,12 @@
 //!
 //! Renders go through ripple-bridge's `render_track` (the desktop's offline engine, the track
 //! at unity, tapped after its fader); the browser build says it needs the desktop app. A track
-//! with Session clips isn't frozen here yet (the page renders its slots; not this build).
+//! with Session clips freezes its slots too (`slots`: each slot that fits rendered looping,
+//! kept as `frozen.slots[scene]`); a track with only Session clips freezes its slots alone.
 
 pub mod comp;
+pub mod consolidate;
+pub mod slots;
 
 use egui::{pos2, vec2, Id, Pos2, Rect, Role, Sense, Ui, WidgetInfo};
 use ripple_song::frozen::{self as fz};
@@ -331,7 +334,7 @@ pub struct Frozen {
     pub frozen: Obj,
     /// A group's tracks frozen with it for their sends: lane → recording.
     pub members: Obj,
-    /// The arrangement's render.
+    /// The arrangement's render (empty when only Session slots were frozen).
     pub render: Audio,
     /// The `setFile` commands keeping the recordings with the song.
     pub files: Vec<Value>,
@@ -600,12 +603,6 @@ impl Workspace {
         if let Some(why) = fz::group_freeze_block(&self.song, lane) {
             return Err(why);
         }
-        if ripple_song::lite::session_lanes(self.song.room()).contains(&lane) {
-            return Err(format!(
-                "{} has Session clips: freeze it in the web app for now (this build freezes the arrangement only)",
-                name_of(&self.song, lane)
-            ));
-        }
         let lanes = Lanes::of_song(&self.song);
         let saved = saved_tracks(self.song.room());
         let senders: Vec<usize> = if lanes.t.get(lane).is_some_and(|t| t.group) {
@@ -625,10 +622,25 @@ impl Workspace {
                 members.insert(l.to_string(), f);
             }
         }
-        let Some(r) = self.render_freeze(lane)?.filter(|r| !r.left.is_empty()) else {
+        // The arrangement, then the Session slots (a track with only Session clips freezes
+        // too).
+        let r = self
+            .render_freeze(lane)?
+            .filter(|r| !r.left.is_empty())
+            .unwrap_or_default();
+        let slots = self.render_slots(lane)?;
+        if r.left.is_empty() && slots.is_empty() {
             return Ok(None);
+        }
+        let mut frozen = if r.left.is_empty() {
+            Obj::new()
+        } else {
+            self.keep_recording(lane, r.clone(), &mut files)
         };
-        let frozen = self.keep_recording(lane, r.clone(), &mut files);
+        if !slots.is_empty() {
+            let kept = self.keep_slots(slots, &mut files);
+            frozen.insert("slots", Value::Obj(kept));
+        }
         Ok(Some(Frozen {
             frozen,
             members,
@@ -774,7 +786,10 @@ impl Workspace {
                 if let Some(why) = fz::group_freeze_block(&self.song, lane) {
                     return Err(why.replace("freeze the group", "bounce the group"));
                 }
-                let Some(made) = self.render_frozen(lane)? else {
+                let Some(made) = self
+                    .render_frozen(lane)?
+                    .filter(|m| !m.render.left.is_empty())
+                else {
                     return Ok(format!("{} has nothing to bounce", tr.name));
                 };
                 let segments = layout_segments(&spans, 0.0, &made.render);

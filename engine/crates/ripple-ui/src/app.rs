@@ -393,6 +393,7 @@ impl Workspace {
             || session::USABLE.contains(&id)
             || crate::mixer::USABLE.contains(&id)
             || crate::browser::USABLE.contains(&id)
+            || crate::browser::save::USABLE.contains(&id)
             || crate::link::USABLE.contains(&id)
             || crate::midimap::USABLE.contains(&id)
             || crate::surfaces::USABLE.contains(&id)
@@ -547,6 +548,13 @@ impl Workspace {
         if self.tools_run(id).is_some() {
             return true;
         }
+        // N7d: Consolidate renders the audio clips it takes (MIDI alone: the arrangement's).
+        if id == "consolidate" {
+            if let Some(note) = self.consolidate_audio() {
+                self.status = note;
+                return true;
+            }
+        }
         // N7b: freeze, flatten, the bounce family, Deactivate; comping on the take lanes.
         if self.freeze_run(id).or_else(|| self.takes_run(id)).is_some() {
             return true;
@@ -621,6 +629,11 @@ impl Workspace {
             folder,
         ) {
             self.act(acts);
+            return true;
+        }
+        // N7d: the User Library's Save from the palette.
+        if let Some(note) = self.save_run(id) {
+            self.status = note;
             return true;
         }
         if let Some(acts) = crate::browser::run(id, &mut self.browser) {

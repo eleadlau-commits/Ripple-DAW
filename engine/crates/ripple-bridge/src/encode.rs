@@ -344,20 +344,24 @@ fn subframe(w: &mut Bits, x: &[i64], n: usize, bps: u32, r: &mut [i64], u: &mut 
     }
 }
 
+/// FLAC's UTF-8-style coded number (a frame's number): 7 bits in one byte, then a lead byte
+/// with n + 1 high bits set and 6 - n bits of the number, and n bytes of 6 bits.
 fn utf8_number(w: &mut Bits, mut v: u64) {
     if v < 0x80 {
         w.put(v, 8);
         return;
     }
     let mut bytes = Vec::new();
-    let (mut lead, mut max) = (0xc0u64, 0x1fu64);
-    while v > max {
+    let mut n = 0u32;
+    loop {
         bytes.insert(0, 0x80 | (v & 0x3f));
         v >>= 6;
-        lead = (lead >> 1) | 0x80;
-        max >>= 1;
+        n += 1;
+        if v <= 0x3f >> n {
+            break;
+        }
     }
-    w.put(lead | v, 8);
+    w.put(((0xffu64 << (7 - n)) & 0xff) | v, 8);
     for b in bytes {
         w.put(b, 8);
     }
@@ -463,6 +467,26 @@ pub fn flac(left: &[i32], right: &[i32], bits: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_numbers_are_coded_as_utf8_is() {
+        for v in [
+            0u64, 0x7f, 0x80, 0x17f, 0x7ff, 0x800, 0xffff, 0x10000, 0x1f_ffff, 0x20_0000,
+        ] {
+            let mut w = Bits {
+                buf: Vec::new(),
+                acc: 0,
+                n: 0,
+            };
+            utf8_number(&mut w, v);
+            let want: Vec<u8> = match v {
+                0x1f_ffff => vec![0xf7, 0xbf, 0xbf, 0xbf],
+                0x20_0000 => vec![0xf8, 0x88, 0x80, 0x80, 0x80],
+                _ => char::from_u32(v as u32).unwrap().to_string().into_bytes(),
+            };
+            assert_eq!(w.buf, want, "{v:#x}");
+        }
+    }
 
     #[test]
     fn integers_round_half_up_and_clamp() {

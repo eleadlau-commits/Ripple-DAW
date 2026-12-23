@@ -536,7 +536,10 @@ fn export_stems_as_flac_and_mp3_named_by_the_pattern() {
     // (A track's name is also its head's in the arrangement: picked here as the menu would.)
     let lane = h.state_mut().tracks()[0].lane;
     h.state_mut().shell.export.job.source = ripple_ui::export::Source::Track(lane);
-    pick(&mut h, "Loudness", "Peak at -0.3 dB (normalize)");
+    // (A track's file has no loudness target, as the page's: Normalize peaks it.)
+    assert!(h.query_by_label("Loudness").is_none());
+    click(&mut h, "Normalize");
+    assert!(h.state().shell.export.job.normalise);
     click(&mut h, "Export");
     let files = exported(&h);
     assert_eq!(files.len(), 1);
