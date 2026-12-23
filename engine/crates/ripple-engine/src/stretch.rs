@@ -20,9 +20,14 @@ const SEEK: usize = 384;
 /// Line-up is judged on every this-many-th frame (speed; the result barely changes).
 const STEP: usize = 4;
 
+/// The Hann window, the same bits on every target ([`crate::dsp::portable_cos`]): a page's
+/// stretch (wasm) and the desktop's (ripple-bridge) of one recording come out identical.
 fn hann(n: usize) -> Vec<f32> {
     (0..n)
-        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
+        .map(|i| {
+            let x = std::f32::consts::TAU * i as f32 / n as f32;
+            (0.5 - 0.5 * crate::dsp::portable_cos(x as f64)) as f32
+        })
         .collect()
 }
 

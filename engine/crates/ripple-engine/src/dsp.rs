@@ -1294,8 +1294,52 @@ pub fn tempo_of_onsets(o: &[f32], hop_s: f64) -> Option<(f64, f64)> {
     Some((bpm, (acf(best) / energy.max(1e-12)).clamp(0.0, 1.0)))
 }
 
+/// cos(x) from additions and multiplications only, so it gives the same bits on every target
+/// (the system's libm on the desktop and Rust's own in the browser's wasm differ by an ulp now
+/// and then): a quarter-turn reduction, then the Taylor series to x^22 on [-pi/4, pi/4] (within
+/// 2e-16 of the true value there). For the offline windows a page and the desktop each work
+/// out ([`crate::stretch`]), not the audio thread's oscillators.
+pub fn portable_cos(x: f64) -> f64 {
+    use std::f64::consts::FRAC_PI_2;
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    let q = (x / FRAC_PI_2).round();
+    // The reduction in two parts (pi/2's high and low halves) keeps it exact for small q.
+    const P1: f64 = 1.570_796_326_734_125_6;
+    const P2: f64 = 6.077_100_506_506_192e-11;
+    let r = (x - q * P1) - q * P2;
+    let r2 = r * r;
+    let series = |odd: bool| {
+        let (mut term, mut sum, mut k) =
+            (if odd { r } else { 1.0 }, 0.0, if odd { 1.0 } else { 0.0 });
+        for _ in 0..12 {
+            sum += term;
+            term *= -r2 / ((k + 1.0) * (k + 2.0));
+            k += 2.0;
+        }
+        sum
+    };
+    match (q as i64).rem_euclid(4) {
+        0 => series(false),
+        1 => -series(true),
+        2 => -series(false),
+        _ => series(true),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portable_cos_is_cos() {
+        for i in -4000..4000 {
+            let x = i as f64 * 0.0123;
+            assert!((super::portable_cos(x) - x.cos()).abs() < 1e-14, "{x}");
+        }
+        assert_eq!(super::portable_cos(0.0), 1.0);
+        assert!(super::portable_cos(f64::NAN).is_nan());
+    }
+
     use super::{curve_shape, envelope_at, envelope_curve_at};
 
     #[test]

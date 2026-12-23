@@ -35,6 +35,7 @@ pub mod control;
 pub mod decode;
 pub mod devices;
 pub mod encode;
+pub mod external;
 pub mod instruments;
 pub mod media;
 #[cfg(not(target_arch = "wasm32"))]

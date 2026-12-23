@@ -20,6 +20,8 @@ import { resample } from '../app/web/lite/spectral.js';
 import { renderWith, transientsWith, stretchWith } from '../app/web/lite/warp.js';
 import { WASM_ENV } from '../app/web/lite/wasmenv.js';
 import { buildTemplate, TEMPLATES } from '../app/web/lite/templates/index.js';
+import { slotInfo } from '../app/web/lite/session.js';
+import * as L from '../core/lite.js';
 import { extraSongs } from './bridge-songs.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -60,12 +62,28 @@ export class Oracle extends NativeLink {
   async stretch(l, r, factor) { return stretchWith(warpWasm, l, r, factor); }
 }
 
-// What the page sends a fresh engine for the song `text`.
-export async function oracle(text) {
+// What the page sends a fresh engine for the song `text`. `launch`: then, as session.js
+// syncSlots and launch do, each lane's first scene's slot put in its table's first row and
+// launched at frame 0 (the songs named slots*; tests/oracle.rs launches the same on its side).
+export async function oracle(text, { launch = false } = {}) {
   const engine = new Oracle();
   const song = new Song(engine);
   await song.open(text);
   await song.sync();
+  if (launch) {
+    const ses = L.sessionOf(song.room);
+    const ids = ses.scenes.map((x) => x.id);
+    const owners = [...song.tracks(), ...L.returnsOf(song.room)];
+    const lanes = Object.keys(ses.slots).map(Number).sort((a, b) => a - b);
+    for (const lane of lanes) {
+      const slot = ses.slots[lane]?.[ids[0]];
+      const t = owners.find((o) => o.lane === lane);
+      if (!slot || !t || t.group || !L.fitsTrack(t, slot)) continue;
+      const c = await song.sessionClip(slot, { lane });
+      if (c) engine.slot(lane, 0, c, slotInfo(slot, ids));
+    }
+    for (const lane of lanes) if (ses.slots[lane]?.[ids[0]]) engine.launchSlot(lane, 0, 0);
+  }
   return { messages: engine.messages, samples: engine.samples };
 }
 
@@ -96,7 +114,7 @@ async function main() {
     songs.push(...(await extraSongs(Oracle)));
   }
   for (const [name, text] of songs) {
-    const { messages, samples } = await oracle(text);
+    const { messages, samples } = await oracle(text, { launch: name.startsWith('slots') });
     const d = join(out, name);
     mkdirSync(d, { recursive: true });
     writeFileSync(join(d, 'song.ripple'), text);

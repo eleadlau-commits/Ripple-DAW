@@ -202,5 +202,86 @@ export async function extraSongs(Engine) {
     const c = song.midiClips().find((x) => x.lane === t.lane);
     if (c) await run(song, { cmd: 'setClipEnvelope', id: c.id, key: 'plug:0:4', points: [[0, 1], [1, 0]] });
   })]);
+  // Session slots (N7e): clip envelopes on audio and MIDI slots (clip volume and pan, the
+  // track's volume and pan, a device parameter by instance and under its old key, unlinked
+  // too), audio slots warped to another tempo than the song's (stretched), and a return's
+  // envelope clip moving its device and its volume. The oracle launches each lane's first
+  // scene at frame 0 (tests/oracle.rs).
+  songs.push(['slots', await made(Engine, 'demo', (song) => slotsSong(song))]);
+  songs.push(['slots-warped', await made(Engine, 'demo', (song) => slotsSong(song, { warped: true }))]);
+  songs.push(['slots-midi', await made(Engine, 'song', (song) => slotsSong(song))]);
+  // The CV devices, External Audio Effect and Instrument and MIDI Monitor (N7e): their board
+  // slots and keys as the page numbers them; CV Instrument and External Instrument as tracks'
+  // instruments.
+  songs.push(['cv-external', await made(Engine, 'song', async (song, n) => {
+    const fx = ['cvLfo', 'cvShaper', 'cvUtility', 'cvIn', 'cvClockOut', 'cvEnvFollower', 'externalFx', 'cvClockIn'];
+    let inst = 0;
+    for (let l = 0; l < n; l++) {
+      const t = song.tracks()[l];
+      await run(song, { cmd: 'insertDevice', lane: l, kind: fx[l % fx.length] });
+      await run(song, { cmd: 'insertDevice', lane: l, kind: fx[(l + 3) % fx.length] });
+      if (t.instrument) {
+        await run(song, { cmd: 'insertDevice', lane: l, kind: 'midiMonitor' });
+        const kind = ['externalInstrument', 'cvInstrument', null][inst++ % 3];
+        if (kind) await run(song, { cmd: 'setInstrument', lane: l, kind });
+        if (kind === 'externalInstrument') await run(song, { cmd: 'setTrackInstrument', lane: l, changes: { externalInstrument: { midiTo: 'Hardware Synth', channel: 3, audioFrom: '3/4', latency: 120 } } });
+      }
+    }
+    const ext = song.tracks().find((t) => t.devices.some((d) => d.kind === 'externalFx'));
+    if (ext) await run(song, { cmd: 'setDevice', lane: ext.lane, id: ext.devices.find((d) => d.kind === 'externalFx').id, changes: { audioTo: '3/4', audioFrom: '5', mix: 0.5, latency: 64 } });
+    await run(song, { cmd: 'insertDevice', lane: 4096, kind: 'cvLfo' });
+  })]);
+  // Hybrid Reverbs playing an impulse response of the song's own (space User; N7e): on
+  // tracks, inside a rack's chain, on a return and on the master.
+  songs.push(['hybrid-ir', await made(Engine, 'demo', async (song) => {
+    const ir = Object.keys(song.files || {}).sort()[0];
+    const user = (lane, id) => run(song, { cmd: 'setDevice', lane, id, changes: { space: 'user', ir, irName: 'Own IR', mix: 0.6 } });
+    for (const lane of [0, 2]) {
+      await run(song, { cmd: 'insertDevice', lane, kind: 'hybrid' });
+      await user(lane, song.tracks()[lane].devices.find((d) => d.kind === 'hybrid')?.id);
+    }
+    await run(song, { cmd: 'insertDevice', lane: 1, kind: 'rack' });
+    await run(song, { cmd: 'insertDevice', lane: 1, kind: 'hybrid', into: { rack: 'rack', chain: 0 } });
+    const inner = L.flatDevices(song.tracks()[1].devices).find((d) => d.kind === 'hybrid');
+    if (inner) await user(1, inner.id);
+    for (const lane of [4096, 65535]) {
+      await run(song, { cmd: 'insertDevice', lane, kind: 'hybrid' });
+      const o = lane === 4096 ? L.returnsOf(song.room)[0] : L.masterOf(song.room);
+      const d = L.flatDevices(lane === 4096 ? o.devices : L.masterDevices(o)).find((x) => x.kind === 'hybrid');
+      if (d) await user(lane, d.id);
+    }
+    for (const t of song.tracks()) if (!t.group) await run(song, { cmd: 'setTrack', lane: t.lane, changes: { sends: [0.5] } });
+  })]);
   return songs;
+}
+
+async function slotsSong(song, { warped = false } = {}) {
+  const scene = L.sessionOf(song.room).scenes[0].id;
+  const media = Object.keys(song.files || {}).filter((id) => /^audio\//.test(song.files[id]?.mime || '')).sort();
+  for (const t of song.tracks()) {
+    if (t.group || (!t.instrument && !media.length)) continue;
+    await run(song, { cmd: 'insertDevice', lane: t.lane, kind: 'saturator' });
+    const sat = song.tracks()[t.lane].devices.find((d) => d.kind === 'saturator');
+    const l = t.lane;
+    const env = {
+      ...(l % 2 ? { gain: [[0, 1], [0.5, 0.2], [1.5, 0.9]] } : { pan: [[0, -0.8], [1, 0.7, 0.4]] }),
+      ...(sat ? { [`dev:${sat.id}:drive`]: [[0, 2], [1, 24], [2.5, 6, -0.5]] } : {}),
+      ...(l % 3 === 2 ? { saturatorMix: [[0, 0.1], [2, 1]] } : {}),
+    };
+    const slot = t.instrument
+      ? { kind: 'midi', name: `M${l}`, loop: 4, notes: [{ p: 60 + l, t: 0, d: 0.5, v: 100 }, { p: 64, t: 1, d: 1, v: 90 }, { p: 67, t: 2.5, d: 1, v: 80 }] }
+      : {
+        kind: 'audio', name: `A${l}`, media: media[l % media.length], offset: 0.1, len: 2, seconds: 4, loop: 4, gain: 0.9,
+        warp: { on: warped || l % 2 === 0, bpm: warped ? 96 + 7 * l : song.tempo().bpm },
+        ...(l % 2 ? { envelopes: { gain: [[0.1, 1], [0.8, 0.3], [1.6, 1]] } } : {}),
+      };
+    // Audio slots' points are at seconds of the recording; MIDI's at beats.
+    const envelopes = slot.kind === 'audio' ? { ...(slot.envelopes || {}), ...(sat ? { [`dev:${sat.id}:drive`]: [[0.1, 3], [1.2, 20]] } : {}), ...(l % 3 === 0 ? { pan: [[0.2, 0.9], [1.5, -0.9]] } : {}) } : env;
+    await run(song, { cmd: 'setSlot', lane: l, scene, slot: { ...slot, envelopes, ...(l % 4 === 1 ? { envLoop: 1.5 } : {}) } });
+  }
+  // A return's envelope clip: its Saturator's drive and its volume, looping on their own.
+  await run(song, { cmd: 'insertDevice', lane: 4096, kind: 'saturator' });
+  const rsat = L.returnsOf(song.room)[0]?.devices.find((d) => d.kind === 'saturator');
+  for (const t of song.tracks()) if (!t.group) await run(song, { cmd: 'setTrack', lane: t.lane, changes: { sends: [0.8] } });
+  await run(song, { cmd: 'setSlot', lane: 4096, scene, slot: { kind: 'env', name: 'Env', loop: 2, envLoop: 1, envelopes: { gain: [[0, 0.2], [0.5, 1.2]], ...(rsat ? { [`dev:${rsat.id}:drive`]: [[0, 0], [1.5, 30]] } : {}) } } });
 }
