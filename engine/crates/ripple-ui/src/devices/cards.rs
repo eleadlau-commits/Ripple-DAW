@@ -46,6 +46,25 @@ pub enum Act {
     },
     /// Open the plug-in's own window (slot -1: the instrument).
     OpenEditor { lane: usize, slot: i32 },
+    /// N7c: a plug-in parameter's knob turned to `value` (let go when `done`; `shown` its value
+    /// before): heard, written as automation while recording, an automated one overridden.
+    PlugTurn {
+        lane: usize,
+        slot: i32,
+        id: u32,
+        name: String,
+        value: f64,
+        shown: f64,
+        done: bool,
+    },
+    /// N7c: Show automation on a plug-in parameter (its name kept with the song for its lane).
+    PlugShowAuto {
+        lane: usize,
+        slot: i32,
+        id: u32,
+        name: String,
+        value: f64,
+    },
 }
 
 impl Act {
@@ -120,6 +139,28 @@ pub struct DeviceUi {
     pub stable_asked: Vec<(String, bool)>,
     /// N7b: a macro being renamed: (lane, rack, macro, the name as typed).
     pub renaming: Option<(usize, String, usize, String)>,
+    /// N7c: automation as the plug-in knobs show it, copied from the arrangement's each frame
+    /// ([`DeviceUi::see_auto`]): the playhead (s), the envelopes overridden by hand and the
+    /// values passes are writing, by (lane, key).
+    pub auto_playhead: f64,
+    pub auto_overrides: std::collections::BTreeSet<(usize, String)>,
+    pub auto_written: HashMap<(usize, String), f64>,
+}
+
+impl DeviceUi {
+    /// Takes in what the plug-in knobs show of automation this frame.
+    pub fn see_auto(&mut self, auto: &crate::automation::Auto, playhead: f64) {
+        self.auto_playhead = playhead;
+        if self.auto_overrides != auto.overrides {
+            self.auto_overrides = auto.overrides.clone();
+        }
+        self.auto_written.clear();
+        for p in &auto.passes {
+            if let Some(w) = p.written.last() {
+                self.auto_written.insert((p.lane, p.key.clone()), w.1);
+            }
+        }
+    }
 }
 
 /// A device inside a chain, laid out at `rect` (clipped to `clip`) for the panel's card.

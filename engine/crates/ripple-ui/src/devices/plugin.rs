@@ -16,7 +16,7 @@
 //!   `setPluginState`, not an undo step, as the page's keepPluginStates).
 
 use egui::{Id, Ui};
-use ripple_bridge::{LiveTarget, PluginStatus, WindowParent};
+use ripple_bridge::{PluginStatus, WindowParent};
 use ripple_song::{Song, Value};
 
 use super::model::{self, command, list, n, num, obj, s, text, INSERTS};
@@ -327,33 +327,69 @@ fn param_knobs(ui: &mut Ui, cx: &mut Cx<'_>, slot: i32) {
         );
         return;
     }
+    // The owner's saved automation (plug:<slot>:<id> envelopes), for the knobs to show.
+    let saved = ripple_song::lite::saved_tracks(cx.song.room())
+        .get(&lane)
+        .and_then(|t| t.get("automation"))
+        .cloned();
+    let playhead = cx.state.auto_playhead;
     ui.horizontal_wrapped(|ui| {
         for (i, q) in params.iter().take(16).enumerate() {
+            let key = crate::automation::env::plug_key(slot, q.id);
+            let points =
+                crate::automation::env::points_from(saved.as_ref().and_then(|a| a.get(&key)));
+            let overridden = cx.state.auto_overrides.contains(&(lane, key.clone()));
+            let written = cx.state.auto_written.get(&(lane, key.clone())).copied();
+            // As shown: a pass's value, else the envelope's where the song plays, else as set.
+            let shown = match written {
+                Some(v) => v,
+                None if !points.is_empty() && !overridden => {
+                    crate::automation::env::value_at(&points, playhead).unwrap_or(q.value)
+                }
+                None => q.value,
+            };
             let label: String = q.name.chars().take(12).collect();
-            let mut k = KnobSpec::new(&label, q.name.clone(), q.value, (0.0, 1.0));
+            let mut k = KnobSpec::new(&label, q.name.clone(), shown, (0.0, 1.0));
             k.reset = q.default;
-            k.text = if q.text.is_empty() {
-                format!("{}%", (q.value * 100.0).round())
+            k.automated = !points.is_empty();
+            k.overridden = overridden;
+            k.text = if q.text.is_empty() || (shown - q.value).abs() > 1e-9 {
+                format!("{}%", (shown * 100.0).round())
             } else {
                 q.text.clone()
             };
-            let (_, turn) =
+            let (resp, turn) =
                 widgets::knob_cell(ui, Id::unique(("plug-param", lane, slot, q.id)), &k);
-            let target = LiveTarget::Plugin {
-                lane,
-                slot,
-                id: q.id,
-            };
-            let v = match turn {
+            crate::midimap::mark_resp(ui, &resp, || format!("track:{lane}:{key}"));
+            // Right-click: Show automation (the page's plugAuto).
+            if resp.secondary_clicked() {
+                cx.push(Act::PlugShowAuto {
+                    lane,
+                    slot,
+                    id: q.id,
+                    name: q.name.clone(),
+                    value: q.value,
+                });
+            }
+            let (v, done) = match turn {
                 Turn::None => continue,
-                Turn::Moved(v) | Turn::Done(v) => v,
+                Turn::Moved(v) => (v, false),
+                Turn::Done(v) => (v, true),
             };
             let v = if q.steps > 0 {
                 (v * q.steps as f64).round() / q.steps as f64
             } else {
                 v
             };
-            cx.push(Act::live(target, v));
+            cx.push(Act::PlugTurn {
+                lane,
+                slot,
+                id: q.id,
+                name: q.name.clone(),
+                value: v,
+                shown,
+                done,
+            });
             if let Some(list) = cx.state.params.get_mut(&(lane, slot)) {
                 list[i].value = v;
                 list[i].text.clear();

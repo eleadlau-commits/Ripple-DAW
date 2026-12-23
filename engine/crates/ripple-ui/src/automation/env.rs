@@ -49,6 +49,11 @@ pub fn plug_of(key: &str) -> Option<(i32, u32)> {
     Some((slot, id.parse().ok()?))
 }
 
+/// The key of a plug-in's parameter (lite.js plugKey): `plug:<slot>:<id>`.
+pub fn plug_key(slot: i32, id: u32) -> String {
+    format!("plug:{slot}:{id}")
+}
+
 /// `dev:<id>:<field>` (lite.js devOfKey): (device id, field).
 pub fn dev_of(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("dev:")?;
@@ -568,7 +573,7 @@ const PERCENT: [&str; 22] = [
 ];
 
 /// `+v.toFixed(d)`: at most `d` decimals, no trailing zeros.
-fn trim(v: f64, d: usize) -> String {
+pub fn trim(v: f64, d: usize) -> String {
     let s = format!("{v:.d$}");
     let s = if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.').to_string()

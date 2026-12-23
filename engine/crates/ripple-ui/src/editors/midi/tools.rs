@@ -500,7 +500,7 @@ pub fn bar(ui: &mut Ui, r: &mut Roll, view: &mut View, out: &mut Vec<Action>) {
     r.sync_fields();
     let avail = ui.available_width();
     // The fixed part: the name, Steps, Draw, the grid, Vel, and room for "⋯".
-    let fixed = 150.0 + 52.0 + 44.0 + 70.0 + 78.0 + 30.0;
+    let fixed = 150.0 + 52.0 + 40.0 + 44.0 + 70.0 + 78.0 + 30.0;
     let room = avail - fixed;
     let total: f32 = ORDER.iter().map(|g| r.group_w(*g) + 10.0).sum();
     let mut gone = Vec::new();
@@ -536,6 +536,14 @@ pub fn bar(ui: &mut Ui, r: &mut Roll, view: &mut View, out: &mut Vec<Action>) {
         };
         if resp.clicked() {
             out.push(Action::Run("roll-step-view".into()));
+        }
+        // N7c: the clip's envelopes (Alt+E).
+        if r.multi.is_none()
+            && widgets::button(ui, "Clip envelopes", "Env", true)
+                .on_hover_text("This clip's envelopes: device parameters, volume, pan (Alt+E)")
+                .clicked()
+        {
+            out.push(Action::Run("clip-envelopes".into()));
         }
         if r.steps_on {
             // The step view has its own bar under this one.

@@ -108,14 +108,12 @@ pub fn mixer_knob(
     let key = which.key();
     let points = a.auto.points(ctx.song, ctx.version, lane, key);
     let overridden = a.auto.overridden(lane, key);
-    let writing = a
-        .auto
-        .pass
-        .as_ref()
-        .is_some_and(|p| p.lane == lane && p.key == key);
-    // As shown: held by hand, else the envelope's value where the song plays, else as set.
+    let writing = a.auto.writing(lane, key);
+    // As shown: held by hand, else the value a pass writes (Latch), else the envelope's value
+    // where the song plays, else as set.
     let shown = match a.held {
         Some((l, k, v)) if l == lane && k == key => v,
+        _ if writing => a.auto.written_value(lane, key).unwrap_or(set),
         _ if !points.is_empty() && !overridden && !writing => {
             env::value_at(&points, ctx.playhead).unwrap_or(set)
         }
@@ -191,64 +189,31 @@ pub fn mixer_knob(
         Turn::Moved(v) => (to_song(v), false),
         Turn::Done(v) => (to_song(v), true),
     };
-    if ctx.recording && a.auto.armed {
-        // Written as automation while recording (Live's touch): the envelope stops playing
-        // while the hand writes it.
-        if !writing {
-            a.auto.pass = Some(automation::Pass {
-                lane,
-                key: key.to_string(),
-                before: shown,
-                t0: ctx.playhead,
-                written: Vec::new(),
-            });
-            if !points.is_empty() && !overridden {
-                out.push(Action::Override(lane, Some(key.into()), true));
-            }
-        }
-        if let Some(p) = a.auto.pass.as_mut() {
-            p.written.push((ctx.playhead, u));
-        }
-    } else if !points.is_empty() && !overridden {
-        // Moved by hand: its automation is overridden until Re-enable Automation.
-        a.auto.overrides.insert((lane, key.to_string()));
-        out.push(Action::Override(lane, Some(key.into()), true));
-        out.push(Action::Status(format!(
-            "{name} is automated: moving it overrides the automation (Re-enable Automation plays it again)"
-        )));
-    }
-    out.push(Action::Live(target.clone(), u));
-    if !done {
-        a.held = Some((lane, key, u));
-        return;
-    }
-    a.held = None;
-    match a.auto.pass.take() {
-        Some(p) if p.lane == lane && p.key == key => {
-            let written =
-                env::write_pass(&points, &p.written, key, p.t0, ctx.playhead, Some(p.before));
-            out.push(Action::Apply(automation::set_command(
-                lane,
-                key,
-                &written,
-                "Record automation",
-            )));
-            if !a.auto.overridden(lane, key) {
-                out.push(Action::Override(lane, Some(key.into()), false));
-            }
-            a.auto.set_key(lane, key);
-        }
-        other => {
-            a.auto.pass = other;
+    let c = automation::rec::Control {
+        lane,
+        key,
+        points: &points,
+        shown,
+        playhead: ctx.playhead,
+        recording: ctx.recording,
+        target: Some(target.clone()),
+        name,
+    };
+    let wall = ui.input(|i| i.time);
+    match a.auto.turned(&c, u, done, wall, out) {
+        automation::rec::Outcome::Held => a.held = Some((lane, key, u)),
+        automation::rec::Outcome::Written | automation::rec::Outcome::Latched => a.held = None,
+        automation::rec::Outcome::Commit => {
+            a.held = None;
             let label = match (lane, which) {
                 (automation::MASTER_LANE, _) => "Master volume".to_string(),
                 (l, w) if l >= automation::RETURN_LANE => format!("Return {}", w.key_name()),
                 _ => name.to_string(),
             };
             out.push(Action::Apply(set_mixer(lane, key, Value::Num(u), &label)));
+            out.push(Action::EndLive(target));
         }
     }
-    out.push(Action::EndLive(target));
 }
 
 /// A small text button (a monitor mode, the input, the picker): lit when `on`.

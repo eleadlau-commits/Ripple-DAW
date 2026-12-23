@@ -311,19 +311,15 @@ struct Shown {
     value: f64,
     points: std::rc::Rc<Vec<env::Point>>,
     overridden: bool,
-    writing: bool,
 }
 
 fn shown(cx: &mut Cx<'_>, st: &State, lane: usize, key: &'static str, set: f64) -> Shown {
     let points = cx.a.auto.points(cx.song, cx.version, lane, key);
     let overridden = cx.a.auto.overridden(lane, key);
-    let writing =
-        cx.a.auto
-            .pass
-            .as_ref()
-            .is_some_and(|p| p.lane == lane && p.key == key);
+    let writing = cx.a.auto.writing(lane, key);
     let value = match st.held {
         Some((l, k, v)) if l == lane && k == key => v,
+        _ if writing => cx.a.auto.written_value(lane, key).unwrap_or(set),
         _ if !points.is_empty() && !overridden && !writing => {
             env::value_at(&points, cx.playhead).unwrap_or(set)
         }
@@ -333,7 +329,6 @@ fn shown(cx: &mut Cx<'_>, st: &State, lane: usize, key: &'static str, set: f64) 
         value,
         points,
         overridden,
-        writing,
     }
 }
 
@@ -353,63 +348,25 @@ fn turned(
     name: &str,
     commit: impl FnOnce(f64) -> Value,
 ) {
-    let a = &mut *cx.a;
-    if cx.recording && a.auto.armed {
-        if !sh.writing {
-            a.auto.pass = Some(automation::Pass {
-                lane,
-                key: key.to_string(),
-                before: sh.value,
-                t0: cx.playhead,
-                written: Vec::new(),
-            });
-            if !sh.points.is_empty() && !sh.overridden {
-                cx.out.push(Action::Override(lane, Some(key.into()), true));
-            }
-        }
-        if let Some(p) = a.auto.pass.as_mut() {
-            p.written.push((cx.playhead, u));
-        }
-    } else if !sh.points.is_empty() && !sh.overridden {
-        a.auto.overrides.insert((lane, key.to_string()));
-        cx.out.push(Action::Override(lane, Some(key.into()), true));
-        cx.out.push(Action::Status(format!(
-            "{name} is automated: moving it overrides the automation (Re-enable Automation plays it again)"
-        )));
-    }
-    cx.out.push(Action::Live(target.clone(), u));
-    if !done {
-        st.held = Some((lane, key, u));
-        return;
-    }
-    st.held = None;
-    match a.auto.pass.take() {
-        Some(p) if p.lane == lane && p.key == key => {
-            let written = env::write_pass(
-                &sh.points,
-                &p.written,
-                key,
-                p.t0,
-                cx.playhead,
-                Some(p.before),
-            );
-            cx.out.push(Action::Apply(automation::set_command(
-                lane,
-                key,
-                &written,
-                "Record automation",
-            )));
-            if !a.auto.overridden(lane, key) {
-                cx.out.push(Action::Override(lane, Some(key.into()), false));
-            }
-            a.auto.set_key(lane, key);
-        }
-        other => {
-            a.auto.pass = other;
+    let c = automation::rec::Control {
+        lane,
+        key,
+        points: &sh.points,
+        shown: sh.value,
+        playhead: cx.playhead,
+        recording: cx.recording,
+        target: Some(target.clone()),
+        name,
+    };
+    match cx.a.auto.turned(&c, u, done, 0.0, &mut cx.out) {
+        automation::rec::Outcome::Held => st.held = Some((lane, key, u)),
+        automation::rec::Outcome::Written | automation::rec::Outcome::Latched => st.held = None,
+        automation::rec::Outcome::Commit => {
+            st.held = None;
             cx.out.push(Action::Apply(commit(u)));
+            cx.out.push(Action::EndLive(target));
         }
     }
-    cx.out.push(Action::EndLive(target));
 }
 
 /// Picks the strip: a track's devices show below (and it is the focused track); a return's

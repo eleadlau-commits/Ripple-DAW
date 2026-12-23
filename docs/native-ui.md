@@ -162,8 +162,32 @@ one on the line, and commits; Tab/Shift+Tab; Up/Down its value (Shift finer) or 
 above/below; Alt+Up/Down the track's next automated parameter (Shift+Alt any); a typed value in
 the readout's units (dB, 25L, per cent, 1.2k); Delete/Backspace; Escape cancels, then leaves;
 Ctrl+Z right after selects it again. The edit shows as it goes and is one `setAutomation` when
-committed. `tests/automation2.rs` drives each. Not yet: Latch mode (Touch only), plug-in
-parameter automation from a plug-in's card, a lane's height of its own.
+committed. `tests/automation2.rs` drives each. Not yet: a lane's height of its own.
+
+N7c (`automation/rec.rs`, `automation/work.rs`, a port of autorec.js): every control that
+records automation (the heads' knobs, the mixer's strips, the devices' knobs, plug-in
+parameters) goes through one set of rules. The transport has the write mode beside the
+Automation Arm (Touch or Latch; in the ⋯ menu when the bar is narrow): Touch writes while the
+control is held, then the envelope goes back to its line; Latch keeps writing a let-go
+control's last value (still heard) until playback or recording stops, the Arm goes off, the
+loop comes round or the mode goes back to Touch; each pass is one "Record automation" step.
+Plug-in parameters: a knob on the Plug-ins card shows its envelope where the song plays (ringed
+when automated, greyed when overridden), its right-click is Show automation (`nameParam` keeps
+its name with the song, then its lane in automation mode), and its turns are written while
+recording or override its envelope; a plug-in's own window is heard through ripple-bridge
+`take_plugin_edits` (beginEdit, performEdit, endEdit; a move with no gesture is let go after a
+pause), written or overriding as a knob is. ripple-bridge plays plug-in envelopes on the native
+engine (`plugauto.rs`: `pluginauto`, taken off while overridden or written over).
+
+A MIDI clip's envelopes (`editors/clipenv.rs`, the page's clipenv.js): Alt+E on a selected
+MIDI clip, or the piano roll's Env button, opens them in the roll's place: the envelope shown
+(the track's device parameters, its plug-ins' named parameters, the track's volume and pan;
+`•` marks those with points), Linked or Unlinked (its own length in beats, typed; its loop
+ends and repeats drawn greyed, points clicked past it go into it), Clear, Close; click to add a
+point, drag one, double-click one to delete it, Delete clears, Esc closes. Each edit is
+`setClipEnvelope` or `setClipEnvLoop`, one step. `tests/n7c_automation.rs` drives each. Not
+yet: a Session slot's envelopes in this editor; the x axis is the clip's beats (the page's is
+its seconds, the same unless the tempo changes inside the clip).
 
 ## The device panel (N2, `src/devices/`)
 

@@ -142,6 +142,8 @@ pub struct Workspace {
     files_seen: usize,
     /// The MIDI clip editor (the piano roll): in the bottom panel while a clip is open.
     pub roll: Roll,
+    /// N7c: a MIDI clip's envelopes (Alt+E), in the roll's place while open.
+    pub clip_env: editors::clipenv::ClipEnv,
     /// The Session View (Tab): the clip-launch grid in the arrangement's place, or above it.
     pub session: Session,
     /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
@@ -202,6 +204,7 @@ impl Workspace {
             clip_view: Default::default(),
             files_seen: 0,
             roll: Roll::default(),
+            clip_env: Default::default(),
             session: Session::default(),
             mixer: crate::mixer::Mixer::default(),
             browser: crate::browser::Browser::default(),
@@ -287,6 +290,7 @@ impl Workspace {
         self.view = View::default();
         self.devices.forget();
         self.roll.close();
+        self.clip_env.close();
         self.session.forget();
         self.mixer.forget();
         self.record.forget();
@@ -418,11 +422,13 @@ impl Workspace {
         if opened {
             self.session.focused = false;
             self.clip_view.close();
+            self.clip_env.close();
             if self.roll.multi.is_none() {
                 self.view.arrange.sel.only(id);
             }
         } else if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
             self.roll.close();
+            self.clip_env.close();
             let folder = self.song_folder();
             self.session.focused = false;
             self.clip_view.open(id, folder);
@@ -537,10 +543,27 @@ impl Workspace {
             }
             return true;
         }
+        // N7c: a MIDI clip's envelopes (Alt+E) in the roll's place.
+        let roll_clip = self.roll.clip.as_ref().map(|c| c.id.clone());
+        if let Some(acts) = editors::clipenv::run(
+            id,
+            &mut self.clip_env,
+            &self.view,
+            &self.mirror,
+            roll_clip.as_deref(),
+        ) {
+            if self.clip_env.showing() {
+                self.roll.close();
+                self.clip_view.close();
+            }
+            self.act(acts);
+            return true;
+        }
         if let Some(acts) = roll::run(id, &mut self.roll, &mut self.view, &mut self.mirror) {
             // One editor at a time: the roll opened from the selection closes the clip view.
             if self.roll.is_open() {
                 self.clip_view.close();
+                self.clip_env.close();
             }
             self.act(acts);
             return true;
@@ -730,7 +753,7 @@ impl Workspace {
     }
 
     /// Does what the arrangement asked.
-    fn act(&mut self, acts: Vec<Action>) {
+    pub(crate) fn act(&mut self, acts: Vec<Action>) {
         for a in acts {
             match a {
                 Action::Seek(t) => self.bridge.locate((t.max(0.0) * RATE).round() as u64),
@@ -933,6 +956,8 @@ impl Workspace {
     ) -> Option<R> {
         let version = self.mirror.version;
         let mut state = std::mem::take(&mut self.devices.cards);
+        let playhead = self.playhead();
+        state.see_auto(&self.view.arrange.auto, playhead);
         let owner = state
             .owners
             .owner(self.mirror.song(), version, lane)
@@ -984,6 +1009,22 @@ impl Workspace {
                         Err(e) => self.status = format!("No plug-in window: {e}"),
                     }
                 }
+                Act::PlugTurn {
+                    lane,
+                    slot,
+                    id,
+                    name,
+                    value,
+                    shown,
+                    done,
+                } => self.plug_turn(lane, slot, id, &name, value, shown, done),
+                Act::PlugShowAuto {
+                    lane,
+                    slot,
+                    id,
+                    name,
+                    value,
+                } => self.plug_show_auto(lane, slot, id, &name, value),
             }
         }
     }
@@ -1017,6 +1058,7 @@ impl Workspace {
         let tempo_sel = self.view.arrange.tempo.sel.is_some();
         let point = self.clip_view.point_selected();
         let clip_view = self.clip_view.showing() && self.clip_view.menu.is_none();
+        let clip_env = self.clip_env.showing();
         // Shift+Tab switches the clip view and the devices even when the last one moved the
         // keyboard's focus to a control (egui's Tab), as long as nothing is being typed.
         let clip_open = self.clip_view.open.is_some() && !palette_open && !self.devices.typing();
@@ -1071,6 +1113,18 @@ impl Workspace {
                 if clip_open && *key == Key::Tab && modifiers.shift && !modifiers.command {
                     run.push(("devices".to_string(), *modifiers));
                     return false;
+                }
+                // N7c: the clip envelopes' own keys: Esc closes, Delete clears.
+                if clip_env && !typing && !palette_open {
+                    let own = match key {
+                        Key::Escape if modifiers.is_none() => Some("clipenv-close"),
+                        Key::Delete | Key::Backspace if !modifiers.command => Some("clipenv-clear"),
+                        _ => None,
+                    };
+                    if let Some(id) = own {
+                        run.push((id.to_string(), *modifiers));
+                        return false;
+                    }
                 }
                 if clip_view && !typing && !palette_open {
                     let own = match key {
@@ -1203,6 +1257,18 @@ impl Workspace {
                     self.clip_view.close();
                     self.status = "Clip view closed".into();
                 }
+                "clipenv-close" | "clipenv-clear" => {
+                    let roll_clip = self.roll.clip.as_ref().map(|c| c.id.clone());
+                    if let Some(acts) = editors::clipenv::run(
+                        &id,
+                        &mut self.clip_env,
+                        &self.view,
+                        &self.mirror,
+                        roll_clip.as_deref(),
+                    ) {
+                        self.act(acts);
+                    }
+                }
                 "env-point-delete" => {
                     let folder = self.song_folder();
                     let tr = self.bridge.transport();
@@ -1325,8 +1391,15 @@ impl Workspace {
         }
         // N7b: an automation lane's keys and what it queued.
         self.auto_frame();
-        // The bottom panel: the piano roll, the clip view or the devices.
-        if self.roll.showing() {
+        // N7c: Latch's passes, the plug-in windows' edits.
+        self.auto_rec_frame(&ctx);
+        // The bottom panel: a MIDI clip's envelopes, the piano roll, the clip view or the
+        // devices.
+        if self.clip_env.showing() {
+            let enabled = !self.palette.open && !self.prompt_open();
+            let acts = editors::clipenv::show(ui, &mut self.clip_env, &self.mirror, enabled);
+            self.act(acts);
+        } else if self.roll.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             let acts = roll::show(
@@ -1351,7 +1424,7 @@ impl Workspace {
             let acts = editors::audio::show(ui, &mut self.clip_view, &self.mirror, tr, enabled);
             self.act(acts);
         }
-        if !self.roll.showing() && !self.clip_view.showing() {
+        if !self.roll.showing() && !self.clip_view.showing() && !self.clip_env.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             self.devices.faces.folder = self.song_folder();
@@ -1625,6 +1698,10 @@ impl Workspace {
             let (armed, overridden) = (auto.armed, !auto.overrides.is_empty());
             if icon_button(ui, Icon::AutoArm, "Automation Arm", armed, true).clicked() {
                 self.run("automation-arm");
+            }
+            // N7c: Touch or Latch (in the ⋯ menu when the bar is narrow).
+            if !self.transport.narrow {
+                self.write_mode_button(ui);
             }
             if icon_button(
                 ui,

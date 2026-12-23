@@ -133,6 +133,9 @@ pub struct KnobSpec<'a> {
     pub mapped: bool,
     /// Its value as read out while it is turned (else `text`).
     pub fmt: Option<&'a dyn Fn(f64) -> String>,
+    /// Automation moves it (and, overridden by hand, greyed until re-enabled).
+    pub automated: bool,
+    pub overridden: bool,
 }
 
 impl<'a> KnobSpec<'a> {
@@ -149,6 +152,8 @@ impl<'a> KnobSpec<'a> {
             centred: false,
             mapped: false,
             fmt: None,
+            automated: false,
+            overridden: false,
         }
     }
 }
@@ -176,8 +181,8 @@ pub fn knob_cell(ui: &mut Ui, id: Id, k: &KnobSpec<'_>) -> (Response, Turn) {
         sideways: k.sideways,
         centred: k.centred,
         text,
-        automated: false,
-        overridden: false,
+        automated: k.automated,
+        overridden: k.overridden,
     };
     let (resp, turn) = knob_in(ui, rect, id, k.label, &spec, true, k.mapped);
     match turn {
