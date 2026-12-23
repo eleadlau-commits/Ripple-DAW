@@ -34,6 +34,8 @@ pub enum Item {
     MidiFx(String),
     /// A factory preset of a device: its kind and its index in the kind's card's presets.
     Preset(String, usize),
+    /// A preset of the person's own (N7b: saved from a card, a file in the Presets folder).
+    UserPreset(Rc<crate::devices::presets::UserPreset>),
     /// A VST3 plug-in found on this computer.
     Plugin(Rc<PluginClass>),
     /// A sample.
@@ -64,6 +66,7 @@ impl Item {
                 | Item::Device(_)
                 | Item::MidiFx(_)
                 | Item::Preset(..)
+                | Item::UserPreset(_)
                 | Item::Plugin(_)
                 | Item::Sample(_)
                 | Item::Clip { .. }
@@ -415,6 +418,36 @@ pub fn list_dir(dir: &std::path::Path) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
+/// The person's own presets (N7b), each under its device's or instrument's row (browser.js
+/// fillPresets), by name; the ones listed before are taken out first.
+pub fn fill_user_presets(t: &mut Tree, list: &[Rc<crate::devices::presets::UserPreset>]) {
+    let old: Vec<String> = t
+        .all(None)
+        .iter()
+        .filter(|r| r.id.starts_with("up-"))
+        .map(|r| r.id.to_string())
+        .collect();
+    for id in old {
+        t.remove(&id);
+    }
+    for p in list {
+        let parent = crate::devices::presets::folder_of(&p.kind);
+        if t.get(&parent).is_none() {
+            continue;
+        }
+        let id = user_preset_id(&p.path);
+        t.add(
+            Node::new(&id, &p.name, Item::UserPreset(p.clone()), Some(&parent))
+                .tags(&format!("{} preset user", spec::kind_name(&p.kind))),
+        );
+    }
+}
+
+/// A user preset's row id (its file's).
+pub fn user_preset_id(path: &std::path::Path) -> String {
+    format!("up-{}", path.to_string_lossy())
+}
+
 /// The plug-ins found (desktop), under Plug-ins and in the VST3 folders of Instruments and
 /// Audio Effects.
 pub fn fill_plugins(t: &mut Tree, found: &[PluginClass]) {
@@ -615,6 +648,7 @@ pub fn side_of(kind: &str) -> Side {
 pub fn row_kind(item: &Item) -> Option<String> {
     Some(match item {
         Item::Preset(k, _) | Item::Instrument(k) | Item::Device(k) | Item::MidiFx(k) => k.clone(),
+        Item::UserPreset(p) => p.kind.clone(),
         Item::Plugin(_) => "plugin".into(),
         Item::Sample(_) => "sample".into(),
         _ => return None,

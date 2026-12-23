@@ -258,6 +258,9 @@ pub fn plan(
     cx: &Cx<'_>,
     sample: Option<&Sample>,
 ) -> Result<Plan, String> {
+    if let Item::UserPreset(p) = item {
+        return user_preset(p, target, cx);
+    }
     match target {
         Target::NewTrack { at } => {
             let lane = ripple_song::lite::track_count(cx.song);
@@ -317,6 +320,50 @@ pub fn plan(
         Target::Slot { lane, scene } => on_slot(item, name, *lane, scene, cx, sample),
         Target::Replace { lane, id, inst } => replace(item, name, *lane, id.as_deref(), *inst, cx),
     }
+}
+
+/// A preset of the person's own (N7b) loaded onto `target`: its samples and `applyPreset`
+/// (into a rack's chain: `insertDevice` with its settings), one step.
+fn user_preset(
+    p: &crate::devices::presets::UserPreset,
+    target: &Target,
+    cx: &Cx<'_>,
+) -> Result<Plan, String> {
+    use crate::devices::presets::load_command;
+    let status = format!("{} loaded", p.name);
+    let cmd = match target {
+        Target::NewTrack { .. } => {
+            let lane = ripple_song::lite::track_count(cx.song);
+            let midi = super::content::side_of(&p.kind) != super::content::Side::Audio;
+            let mut cmds = vec![obj(vec![
+                ("cmd", s("insertTrack")),
+                ("lane", num(lane as f64)),
+                ("name", s(&p.name)),
+                ("midi", Value::Bool(midi)),
+            ])];
+            let rest = load_command(p, cx.song, lane, None);
+            cmds.extend(
+                rest.get("cmds")
+                    .and_then(Value::as_arr)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            batch(&format!("Load {}", p.name), cmds)
+        }
+        Target::Track { lane, .. } | Target::Replace { lane, .. } => {
+            load_command(p, cx.song, *lane, None)
+        }
+        Target::Chain { lane, into, .. } => load_command(
+            p,
+            cx.song,
+            *lane,
+            into.as_ref().map(|(r, c)| (r.as_str(), *c)),
+        ),
+        Target::Pad { .. } | Target::Slot { .. } => {
+            return Err("A preset goes on a track or into a device chain".into())
+        }
+    };
+    Ok(Plan { cmd, status })
 }
 
 fn group_refused() -> String {

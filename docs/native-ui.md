@@ -218,9 +218,42 @@ device last clicked is picked: Ctrl+D duplicates it, Delete removes it (`device-
 `tests/panel_racks.rs` the racks, plug-ins, chains and returns in the panel;
 `tests/devices_bench.rs` is the frame gate with a 12-device chain open on the 500-track song.
 
-Not yet: the instrument picker on the track's box, a plug-in's parameters (its window: desktop), saving
-a preset (the page keeps them in the browser's own store, which ripple-song doesn't reach),
-the devices' own drawings (EQ curves, meters), Contextual Browsing on a title click.
+### Device faces, presets and the instrument picker (N7b)
+
+- `devices/faces/` each card's drawing beside its knobs, as the page's `core/devices/*.js`
+  cards draw them: EQ Eight's curve over the output's spectrum with a dot per band (drag:
+  frequency and gain, heard live, one `setDevice` when let go) and band tabs (click: show its
+  knobs, again: switch it off); EQ Three's curve; Compressor, Gate, Glue and Limiter a transfer
+  curve and a gain-reduction meter; Spectrum its own probe's spectrum; Utility level and width;
+  Saturator its curve; Auto Filter its response and LFO; Echo/Delay the taps; Hybrid/Reverb
+  the tail; Wavetable both tables (drag: position); Drift's oscillator, FM's algorithm,
+  Synth's envelope and filter; Sampler and Drum Sampler the sample with start, end and loop
+  markers (drag; kept inside their partners). `faces/curves.rs` is the arithmetic, tested.
+  The face is an AccessKit image named "{title}: {what}" whose value is its meter's reading
+  (reduction dB, Utility's level dBFS). Meters come from ripple-bridge `meters()` (fed once a
+  frame, `Faces::feed`; falling back as the page's), spectra from `spectrum()` and
+  `device_spectrum(id)` (NativeBridge: the master scope through the engine's analyser, a
+  Spectrum device's probe ring), read only while the song sounds.
+- `devices/presets.rs` Save on a card's head writes a user preset in the page's export format
+  (`{format: 'ripple-preset', v: 1, kind, name, settings, samples}`, its samples inline) to
+  the settings folder's `Presets` (`%APPDATA%\Ripple Workspace\Presets`); the browser lists
+  them under the kind's folder and loads one as one step (`applyPreset`, or `insertDevice`
+  `into` a chain; its samples written with `setFile` first).
+- `devices/picker.rs` the track's box lists what it plays (Audio, the instruments, Instrument
+  Rack, VST3 plug-in, the one playing checked): a pick is `setInstrument` (a VST3 instrument
+  removed first), VST3 opens the instrument slot's plug-in list.
+- An Instrument or Drum Rack's chain with no instrument offers the instruments first in its
+  "+" list. A switch or menu inside a rack maps to a macro as a knob does (right-click, or Map
+  then a click). A macro's right-click renames it; while Map is on each mapping shows Min and
+  Max knobs (`setMacroMap`).
+
+`tests/faces.rs` drives each; `tests/devices_bench.rs`'s chain is twelve devices with faces
+whose meters and spectra move every frame.
+
+Not yet: a plug-in's parameters (its window: desktop), Contextual Browsing on a title click,
+renaming or deleting a user preset, the Tuner's face, a user wavetable's drawing (flat), the
+gain reduction of a return's devices or a track's limiter (the engine reports neither), the
+browser build's spectra (WebBridge reports none).
 
 ### Racks and plug-ins (N2, `src/devices/`)
 
@@ -261,7 +294,7 @@ Knobs are heard live (`LiveTarget::Device` with a path into the rack: `macros.2.
 `chains.0.volume`, `chains.1.key.lo`, `returns.0.pan`) and committed when let go
 (`setMacro`, `setRackChain`, `setDrumReturn`, `setDevice`). `tests/racks.rs` drives each card;
 the plug-in cards run on the null engine's simulated plug-ins (`NullBridge::plugins`:
-`SimPlugins`, which counts the windows opened). Not yet: a macro's Min/Max/curve knobs and renaming,
+`SimPlugins`, which counts the windows opened). Not yet: a macro's curve knob,
 reordering macros, a chain's VST3 instrument (the bridge doesn't play one yet), a crashed
 plug-in's Restart, plug-in parameter automation from the card, Drum Rack kits.
 

@@ -592,7 +592,7 @@ fn badge(p: &egui::Painter, item: &Item, c: egui::Pos2) {
         Item::Instrument(_) => Color32::from_rgb(0xb7, 0x7d, 0xff),
         Item::Device(_) => Color32::from_rgb(0x5a, 0xa9, 0xff),
         Item::MidiFx(_) => Color32::from_rgb(0xf5, 0xe6, 0x63),
-        Item::Preset(..) => t::MUTED,
+        Item::Preset(..) | Item::UserPreset(_) => t::MUTED,
         Item::Plugin(_) => Color32::from_rgb(0xff, 0x9f, 0x43),
         Item::Sample(_) => Color32::from_rgb(0x5e, 0xe3, 0xa1),
         Item::Clip { midi: true, .. } => Color32::from_rgb(0xf5, 0xe6, 0x63),
@@ -602,6 +602,9 @@ fn badge(p: &egui::Painter, item: &Item, c: egui::Pos2) {
     match item {
         Item::Preset(..) => {
             p.circle_stroke(c, 2.5, Stroke::new(1.0, col));
+        }
+        Item::UserPreset(_) => {
+            p.circle_filled(c, 2.5, col);
         }
         Item::Sample(_) | Item::Clip { .. } => {
             p.rect_filled(

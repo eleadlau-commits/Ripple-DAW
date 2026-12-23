@@ -135,6 +135,31 @@ pub struct NativeBridge {
     polls: u32,
     /// The MIDI keyboards (N6: `midi_in`), once started.
     midi: Option<crate::midi_in::NativeMidi>,
+    /// The analyser the faces' spectra are read with (made at the first read), its frames
+    /// and its bands.
+    analyser: Option<Analyser>,
+}
+
+/// An FFT analyser with room to read the output or a probe (allocated once).
+struct Analyser {
+    spectrum: Box<ripple_engine::master::Spectrum>,
+    frames: Vec<f32>,
+    bands: Vec<f32>,
+}
+
+impl Analyser {
+    fn new() -> Self {
+        use ripple_engine::master::{Spectrum, BANDS, SCOPE};
+        Analyser {
+            spectrum: Box::new(Spectrum::new()),
+            frames: vec![0.0; SCOPE],
+            bands: vec![0.0; BANDS],
+        }
+    }
+    fn bands(&mut self) -> Vec<f32> {
+        self.spectrum.analyse(&self.frames, &mut self.bands);
+        self.bands.clone()
+    }
 }
 
 impl NativeBridge {
@@ -156,6 +181,7 @@ impl NativeBridge {
             controls: Vec::new(),
             polls: 0,
             midi: None,
+            analyser: None,
         }
         .with_midi()
     }
@@ -413,6 +439,18 @@ impl EngineBridge for NativeBridge {
             master_reductions: s.take_master_reduction(),
             loudness: s.loudness(),
         }
+    }
+
+    fn spectrum(&mut self) -> Option<Vec<f32>> {
+        let a = self.analyser.get_or_insert_with(Analyser::new);
+        self.status.scope(&mut a.frames);
+        Some(a.bands())
+    }
+    fn device_spectrum(&mut self, device: &str) -> Option<Vec<f32>> {
+        let p = self.sync.probe(device)? as usize;
+        let a = self.analyser.get_or_insert_with(Analyser::new);
+        ripple_engine::kinds::spectrum::read_probe(p.checked_sub(1)?, &mut a.frames);
+        Some(a.bands())
     }
 
     fn cpu(&mut self) -> Option<crate::CpuLoads> {

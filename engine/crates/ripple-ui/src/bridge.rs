@@ -169,6 +169,9 @@ pub struct NullBridge {
     /// Simulated MIDI inputs and the ones switched off (N7a: remembered between launches).
     pub midi_inputs: Vec<String>,
     pub midi_off: Vec<String>,
+    /// The output's spectrum it reports (N7b faces: tests and the devices' frame gate), and
+    /// every Spectrum device's (None: it measures nothing). Moved along with `wobble`.
+    pub spectrum: Option<Vec<f32>>,
     reads: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
@@ -294,6 +297,25 @@ impl EngineBridge for NullBridge {
     fn transport(&self) -> Transport {
         self.transport
     }
+    fn spectrum(&mut self) -> Option<Vec<f32>> {
+        let k = self.reads as usize;
+        let wobble = self.wobble;
+        self.spectrum.as_ref().map(|b| {
+            b.iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if wobble {
+                        v - ((k + i * 5) % 13) as f32
+                    } else {
+                        *v
+                    }
+                })
+                .collect()
+        })
+    }
+    fn device_spectrum(&mut self, _device: &str) -> Option<Vec<f32>> {
+        self.spectrum()
+    }
     fn meters(&mut self) -> Meters {
         if !self.wobble {
             return self.levels.clone();
@@ -309,6 +331,10 @@ impl EngineBridge for NullBridge {
             *x *= w(i + 3);
         }
         m.master = [m.master[0] * w(1), m.master[1] * w(2)];
+        for (i, x) in m.reductions.iter_mut().enumerate() {
+            *x *= w(i + 5);
+        }
+        m.master_reductions = [m.master_reductions[0] * w(4), m.master_reductions[1] * w(6)];
         m
     }
     fn cpu(&mut self) -> Option<ripple_bridge::CpuLoads> {
