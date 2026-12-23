@@ -8,7 +8,7 @@
 //! message through the very same path a port's callback takes (the simulated keyboard of the
 //! tests, ripple-native's `tests/sim_midi.rs`).
 
-use crate::{MidiIn, MidiInKind, MidiPorts};
+use crate::{MidiClock, MidiIn, MidiInKind, MidiPorts};
 use ripple_engine::EventKind;
 use ripple_native::audio::{self, Shared};
 use ripple_native::midi::{MidiInputs, StampMap};
@@ -22,6 +22,9 @@ type Events = Arc<Mutex<Vec<MidiIn>>>;
 
 /// Events kept at most between two takes.
 const KEEP: usize = 8192;
+
+/// The clock messages heard since the UI last took them (bounded as [`Events`]).
+type Clocks = Arc<Mutex<Vec<MidiClock>>>;
 
 /// A controller's kind as [`MidiInKind::Control`] numbers it (the page's: 0 a CC, 1 pitch
 /// bend, 2 channel pressure; a note's own 3 bend, 4 slide, 5 pressure).
@@ -54,6 +57,8 @@ pub fn wall_seconds() -> f64 {
 pub struct NativeMidi {
     inputs: MidiInputs,
     events: Events,
+    clocks: Clocks,
+    mapped: Arc<ripple_native::midi::Mapped>,
     /// Each fed device's timestamps ([`NativeMidi::feed`]).
     stamps: HashMap<String, StampMap>,
     /// The outputs there are, as last looked for.
@@ -68,6 +73,10 @@ impl NativeMidi {
     pub fn start(backend: &mut Backend, clock: Arc<Shared>) -> Option<NativeMidi> {
         let live = backend.live_input()?;
         let events: Events = Default::default();
+        let clocks: Clocks = Default::default();
+        let mapped = backend.midi_mapped();
+        let status = backend.engine_status();
+        let beat_clock = clock.clone();
         let (notes, controls) = (events.clone(), events.clone());
         let inputs = MidiInputs::new(
             live,
@@ -103,9 +112,34 @@ impl NativeMidi {
                 );
             }),
         );
+        // MIDI clock in (N7e): written down with the beat the engine was heard on at its
+        // stamp while it rolls, as the desktop app hands it to the page.
+        let heard = clocks.clone();
+        inputs.on_clock(Box::new(move |device, data, t| {
+            let beat = beat_clock.clock.read().and_then(|point| {
+                let late = beat_clock
+                    .out_latency_ns
+                    .load(std::sync::atomic::Ordering::Relaxed) as i64;
+                let (rolling, beat) = ripple_native::clock::beat_now(&status, &point, t, late);
+                rolling.then_some(beat)
+            });
+            if let Ok(mut v) = heard.lock() {
+                if v.len() >= KEEP {
+                    v.drain(..KEEP / 4);
+                }
+                v.push(MidiClock {
+                    device: device.to_string(),
+                    data: data.to_vec(),
+                    t: t as f64 / 1e9,
+                    beat,
+                });
+            }
+        }));
         let mut m = NativeMidi {
             inputs,
             events,
+            clocks,
+            mapped,
             stamps: HashMap::new(),
             outputs: Vec::new(),
             error: None,
@@ -139,6 +173,26 @@ impl NativeMidi {
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
+    }
+
+    /// The clock messages heard since the last call.
+    pub fn take_clock(&mut self) -> Vec<MidiClock> {
+        self.clocks
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
+    /// MPE input on or off for every input (a controller that configured itself stays MPE).
+    pub fn set_mpe(&mut self, on: bool) {
+        self.mapped
+            .mpe
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether an input plays MPE: the setting, or a controller that configured itself.
+    pub fn mpe(&self) -> bool {
+        self.inputs.mpe()
     }
 
     /// The ports there are.

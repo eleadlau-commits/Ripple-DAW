@@ -231,9 +231,36 @@ fn the_palette_lists_commands_this_build_cant_run_disabled() {
     h.run_steps(2);
     h.key_press_modifiers(Modifiers::COMMAND, Key::K);
     h.run_steps(2);
-    // (Show Similar and the Bin of Flowstate's recordings run since N7d.)
-    search(&h, "show or hide the bin");
-    h.run_steps(2);
-    let hit = h.get_by_label_contains("Show or hide the Bin");
-    assert!(!hit.accesskit_node().is_disabled());
+    // A command this build doesn't run yet (if any is left) is listed, disabled.
+    let missing = {
+        let ws = h.state();
+        ws.commands
+            .list
+            .iter()
+            .find(|c| !ws.usable(&c.id) && !c.id.ends_with("-time"))
+            .map(|c| c.name.clone())
+    };
+    if let Some(name) = missing {
+        search(&h, &name.to_lowercase());
+        h.run_steps(2);
+        let hit = h.get_by_label_contains(&name);
+        assert!(hit.accesskit_node().is_disabled());
+    }
+}
+
+/// N7e: every command of the page's list runs in this build (the desktop's; the browser build
+/// leaves out what needs the desktop).
+#[test]
+fn every_command_of_the_list_runs_in_this_build() {
+    let ws = ripple_ui::Workspace::demo();
+    let missing: Vec<&str> = ws
+        .commands
+        .list
+        .iter()
+        .map(|c| c.id.as_str())
+        .filter(|id| !ws.usable(id))
+        // These two run when there is something to run them on (a time selection, time cut).
+        .filter(|id| !matches!(*id, "insert-time" | "paste-time"))
+        .collect();
+    assert!(missing.is_empty(), "not yet: {missing:?}");
 }

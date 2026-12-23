@@ -605,63 +605,93 @@ pub fn show(
     tr: Transport,
     enabled: bool,
 ) -> Vec<Act> {
+    show_in(root, p, view, mirror, bridge, tr, enabled, false)
+}
+
+/// The panel at the bottom of `root`, or (`window`, N7e) filling it: the devices in a window
+/// of their own (`src/windows.rs`), with no splitter.
+#[allow(clippy::too_many_arguments)]
+pub fn show_in(
+    root: &mut Ui,
+    p: &mut Panel,
+    view: &mut View,
+    mirror: &mut Mirror,
+    bridge: &mut dyn Bridge,
+    tr: Transport,
+    enabled: bool,
+    window: bool,
+) -> Vec<Act> {
     let mut out = Vec::new();
     let mut acts = Vec::new();
-    if !p.shown {
+    if !p.shown && !window {
         p.rect = Rect::NOTHING;
         return acts;
     }
     let screen = root.ctx().content_rect().height();
-    let h = clamp_height(p.height, screen);
-    egui::Panel::bottom("devices")
-        .exact_size(h)
-        .frame(
-            egui::Frame::new()
-                .fill(t::PANEL)
-                .stroke(Stroke::new(1.0, t::LINE)),
-        )
-        .show(root, |ui| {
-            p.rect = ui.max_rect();
+    let h = if window {
+        root.max_rect().height()
+    } else {
+        clamp_height(p.height, screen)
+    };
+    let mut draw = |ui: &mut Ui, p: &mut Panel| {
+        p.rect = ui.max_rect();
+        if !window {
             splitter(ui, p, screen);
-            // A return's or the master's head clicked shows its chain; else the track's.
-            let lane = view.arrange.row.unwrap_or(view.selected);
-            if p.picked.as_ref().is_some_and(|(l, _)| *l != lane) {
-                p.forget();
-            }
-            let chain = p
-                .chain(mirror, lane)
-                .or_else(|| p.chain(mirror, view.selected));
-            let Some(chain) = chain else {
-                let r = ui.max_rect();
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    "No track selected",
-                    t::body(),
-                    t::QUIET,
-                );
-                return;
-            };
-            let cx = Ctx {
-                lane,
-                song: mirror.song(),
-                version: mirror.version,
-                playhead: tr.position / RATE,
-                recording: tr.recording,
-                enabled: enabled && !chain.frozen,
-                wall: ui.input(|i| i.time),
-            };
-            let mut kit = Kit {
-                state: std::mem::take(&mut p.cards),
-                bridge,
-                acts: Vec::new(),
-            };
-            kit.state.begin();
-            kit.state.see_auto(&view.arrange.auto, cx.playhead);
-            body(ui, p, view, &chain, &cx, &mut out, &mut kit);
-            p.cards = kit.state;
-            acts = kit.acts;
-        });
+        }
+        // A return's or the master's head clicked shows its chain; else the track's.
+        let lane = view.arrange.row.unwrap_or(view.selected);
+        if p.picked.as_ref().is_some_and(|(l, _)| *l != lane) {
+            p.forget();
+        }
+        let chain = p
+            .chain(mirror, lane)
+            .or_else(|| p.chain(mirror, view.selected));
+        let Some(chain) = chain else {
+            let r = ui.max_rect();
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "No track selected",
+                t::body(),
+                t::QUIET,
+            );
+            return;
+        };
+        let cx = Ctx {
+            lane,
+            song: mirror.song(),
+            version: mirror.version,
+            playhead: tr.position / RATE,
+            recording: tr.recording,
+            enabled: enabled && !chain.frozen,
+            wall: ui.input(|i| i.time),
+        };
+        let mut kit = Kit {
+            state: std::mem::take(&mut p.cards),
+            bridge: &mut *bridge,
+            acts: Vec::new(),
+        };
+        kit.state.begin();
+        kit.state.see_auto(&view.arrange.auto, cx.playhead);
+        body(ui, p, view, &chain, &cx, &mut out, &mut kit);
+        p.cards = kit.state;
+        acts = kit.acts;
+    };
+    if window {
+        let r = root.max_rect();
+        let mut ui = root.new_child(egui::UiBuilder::new().max_rect(r));
+        ui.set_clip_rect(r);
+        draw(&mut ui, p);
+    } else {
+        egui::Panel::bottom("devices")
+            .exact_size(h)
+            .frame(
+                egui::Frame::new()
+                    .fill(t::PANEL)
+                    .stroke(Stroke::new(1.0, t::LINE)),
+            )
+            .show(root, |ui| draw(ui, p));
+    }
     // A press outside the panel lets the picked device go.
     let pressed_outside = root.ctx().input(|i| {
         i.pointer.any_pressed()

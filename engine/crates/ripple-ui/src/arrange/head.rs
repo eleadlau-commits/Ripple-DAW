@@ -17,6 +17,7 @@ use crate::mirror::TrackRow;
 use crate::tokens as t;
 
 /// A knob's size.
+#[allow(dead_code)]
 pub const KNOB: f32 = 20.0;
 /// The second row's middle below a head's top, and the third's.
 pub const ROW2: f32 = 38.0;
@@ -148,7 +149,12 @@ pub fn mixer_knob(
             knob::pan_text(shown * 50.0),
         ),
     };
-    let rect = Rect::from_center_size(centre, vec2(KNOB, KNOB));
+    // N7e: value boxes, as the page's heads (`.knob.vol`, `.knob.pan`), centred on `centre`.
+    let w = match which {
+        Which::Volume => t::HEAD_VOL_W,
+        Which::Pan => t::HEAD_PAN_W,
+    };
+    let rect = Rect::from_center_size(centre, vec2(w, t::HEAD_FIELD_H));
     if !clip.intersects(rect) {
         return;
     }
@@ -165,7 +171,7 @@ pub fn mixer_knob(
         automated: !points.is_empty(),
         overridden,
     };
-    let (kr, turn) = knob::knob(
+    let (kr, turn) = knob::field(
         ui,
         rect.intersect(clip),
         Id::unique(("head-knob", lane, key)),
@@ -326,7 +332,7 @@ pub(super) fn controls(
     let h = rect.height();
     if h >= 50.0 {
         let y = rect.min.y + ROW2;
-        let mut x = x0 + KNOB / 2.0;
+        let mut x = x0 + t::HEAD_VOL_W / 2.0;
         mixer_knob(
             ui,
             a,
@@ -338,9 +344,9 @@ pub(super) fn controls(
             ctx,
             out,
         );
-        x += KNOB + 6.0;
+        x += (t::HEAD_VOL_W + t::HEAD_PAN_W) / 2.0 + 6.0;
         mixer_knob(ui, a, lane, Which::Pan, tr.pan, pos2(x, y), clip, ctx, out);
-        x += KNOB / 2.0 + 8.0;
+        x += t::HEAD_PAN_W / 2.0 + 8.0;
         // Live's monitor switch (not on a group).
         if !tr.group {
             for (mode, text) in [("in", "In"), ("auto", "Auto"), ("off", "Off")] {
@@ -373,8 +379,20 @@ pub(super) fn controls(
         // What an audio track records: the interface's input by name.
         if !tr.group && !tr.instrument {
             let w = (rect.max.x - 8.0 - x).max(0.0);
-            if w >= 28.0 {
-                let r = Rect::from_min_size(pos2(x, y - 8.0), vec2(w, 16.0));
+            // Beside the monitor switch where it fits, else under it (the third row, while
+            // automation mode doesn't take it for the parameter picker).
+            let place = if w >= 28.0 {
+                Some(Rect::from_min_size(pos2(x, y - 8.0), vec2(w, 16.0)))
+            } else if !a.auto.on && h >= 68.0 {
+                let w = (rect.max.x - 8.0 - x0).clamp(0.0, 128.0);
+                Some(Rect::from_min_size(
+                    pos2(x0, rect.min.y + ROW3 - 8.0),
+                    vec2(w, 16.0),
+                ))
+            } else {
+                None
+            };
+            if let Some(r) = place {
                 let (text, missing) = match tr.input {
                     Some((ch, st)) => {
                         let known = a.inputs.iter().find(|i| i.channel == ch && i.stereo == st);
