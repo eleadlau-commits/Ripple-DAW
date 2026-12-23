@@ -535,6 +535,9 @@ fn in_automation_mode_the_envelope_has_the_lane_and_a_clip_moves_by_its_header()
     let mut h = demo();
     let at0 = item(&h, "i-m-kick", "at");
     auto_mode(&mut h);
+    // Lock Envelopes on, so the envelope stays put when the clip moves (off, it goes with the
+    // clip: automation2.rs).
+    assert!(h.state_mut().run("lock-envelopes"));
     // A drag on the clip's body, below its header band, is the envelope's: a point added and
     // dragged; the clip stays where it is and isn't selected.
     let from = at(&h, 1.0, 0, 50.0);

@@ -305,7 +305,7 @@ pub fn show(
                 .and_then(|p| Some((p, env_at(a, p)?)))
             {
                 a.pick(&mut view.selected, lane, Pick::Only);
-                let t = a.snap(time_at(a, p.x), free);
+                let t = a.env_time(time_at(a, p.x), free);
                 let l = Lane {
                     lane,
                     key: &key,
@@ -318,7 +318,7 @@ pub fn show(
         if lanes_resp.dragged() && a.drag == Some(Drag::Envelope) {
             let band = a.auto.drag.as_ref().and_then(|d| band_of(a, d.lane));
             if let (Some(band), Some(p)) = (band, pointer) {
-                let t = a.snap(time_at(a, p.x), free);
+                let t = a.env_time(time_at(a, p.x), free);
                 envelope::drag_to(a, &band, t, p.y, shift_now);
             }
         }
@@ -341,13 +341,31 @@ pub fn show(
                 } else {
                     a.pick(&mut view.selected, lane, Pick::Only);
                     a.sel.time = None;
-                    let t = a.snap(time_at(a, p.x), free);
-                    envelope::click(a, &l, &xs_now, p, t, now, &mut out);
+                    let t = a.env_time(time_at(a, p.x), free);
+                    envelope::click(a, &l, &xs_now, p, t, free, now, &mut out);
                 }
             }
         }
     }
     let geo = edit::Geo { lanes, scroll_y };
+    // N7b: clips being moved, for Lock Envelopes off (their automation goes with them).
+    let moving = match &a.drag {
+        Some(Drag::Move { m, dt, dl }) if !a.auto.lock => Some((
+            m.clips
+                .iter()
+                .map(|c| automation::shapes::Moved {
+                    lane: c.lane,
+                    at: c.at,
+                    len: c.len,
+                })
+                .collect::<Vec<_>>(),
+            *dt,
+            *dl,
+            m.copy,
+        )),
+        _ => None,
+    };
+    let out_before = out.len();
     // ---- Take lanes (N7b comping): a drag selects a range of a take, a click the comp's
     // stretch under it (app.js startTakeSel) ----
     let take_at = |a: &Arrange, p: egui::Pos2| {
@@ -409,6 +427,52 @@ pub fn show(
         );
         if lanes_resp.drag_stopped() || lanes_resp.clicked() {
             a.env_press = false;
+        }
+    }
+    if let Some((moves, dt, dl, copy)) = moving.filter(|_| a.drag.is_none()) {
+        let n_tracks = tracks.len();
+        let env_of = |lane: usize| -> Option<Vec<(String, Vec<automation::env::Point>)>> {
+            if lane >= n_tracks {
+                return None;
+            }
+            let mut au = automation::Auto::default();
+            let saved = au.saved(song, version, lane);
+            Some(
+                automation::automated_keys(saved)
+                    .into_iter()
+                    .map(|k| {
+                        let p = automation::envelope(saved, &k);
+                        (k, p)
+                    })
+                    .collect(),
+            )
+        };
+        let sets = automation::shapes::moved_automation(&env_of, &moves, dt, dl, copy);
+        if !sets.is_empty() {
+            if let Some(Action::Apply(cmd)) = out.get_mut(out_before..).and_then(|o| o.last_mut()) {
+                let label = cmd
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Move clips")
+                    .to_string();
+                let mut cmds = match cmd.get("cmd").and_then(Value::as_str) {
+                    Some("batch") => cmd
+                        .get("cmds")
+                        .and_then(Value::as_arr)
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ => vec![cmd.clone()],
+                };
+                cmds.extend(
+                    sets.iter()
+                        .map(|(l, k, p)| automation::set_command(*l, k, p, &label)),
+                );
+                *cmd = obj(&[
+                    ("cmd", "batch".into()),
+                    ("cmds", Value::Arr(cmds)),
+                    ("label", label.as_str().into()),
+                ]);
+            }
         }
     }
 
@@ -672,6 +736,14 @@ pub fn show(
                 |x| time.time((x - lanes.min.x) as f64),
                 &lp,
             );
+            if let Some(f) = a
+                .auto
+                .focus
+                .as_ref()
+                .filter(|f| f.lane == lane && f.key == key)
+            {
+                automation::paint_focus(&p.with_clip_rect(area), rr, xs, &lp.band, f, points);
+            }
         }
     }
 

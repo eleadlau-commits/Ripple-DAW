@@ -34,7 +34,12 @@
 //! change: the roll draws the notes where they'd land and commits on the let-go.
 
 pub mod geo;
+pub mod groove;
+pub mod notegen;
 pub mod notes;
+pub mod steps;
+pub mod stepview;
+pub mod tools;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -51,11 +56,11 @@ use crate::bridge::{Bridge, Transport, RATE};
 use crate::mirror::Mirror;
 use crate::tokens as t;
 use crate::widgets;
-use geo::{grid_step, lane_info, snap_song_beat, LaneInfo, Span};
+use geo::{lane_info, snap_song_beat, LaneInfo, Span};
 use notes::{Fold, Note, Quant, Scale};
 
 /// The commands the roll runs (the Workspace adds them to its usable ones).
-pub const USABLE: [&str; 30] = [
+pub const USABLE: &[&str] = &[
     "piano-roll",
     "roll-up",
     "roll-down",
@@ -86,6 +91,47 @@ pub const USABLE: [&str; 30] = [
     "roll-grid-wide",
     "roll-close",
     "devices",
+    // N7b: the MIDI tools, the fields, expression, the step view.
+    "roll-vel-field",
+    "roll-expr-mode",
+    "roll-chance-field",
+    "roll-gen-euclid",
+    "roll-gen-seed",
+    "roll-gen-stacks",
+    "roll-gen-rhythm",
+    "roll-gen-shape",
+    "roll-connect",
+    "roll-recombine-pitch",
+    "roll-recombine-shuffle",
+    "roll-recombine-velocity",
+    "roll-span-legato",
+    "roll-span-tenuto",
+    "roll-span-staccato",
+    "roll-warp-slow",
+    "roll-warp-fast",
+    "roll-velshape-rise",
+    "roll-velshape-fall",
+    "roll-velshape-arch",
+    "roll-chop-2",
+    "roll-chop-4",
+    "roll-chop-gate",
+    "roll-glissando",
+    "roll-lfo-velocity",
+    "roll-lfo-pitch",
+    "roll-lfo-length",
+    "roll-lfo-chance",
+    "roll-ornament-grace",
+    "roll-ornament-mordent",
+    "roll-ornament-turn",
+    "roll-ornament-trill",
+    "roll-strum",
+    "roll-strum-down",
+    "roll-flam",
+    "roll-arp-up",
+    "roll-arp-updown",
+    "roll-step-view",
+    "roll-notes-to-steps",
+    "roll-steps-to-notes",
 ];
 
 const KEYS_NARROW: f32 = 52.0;
@@ -134,6 +180,8 @@ enum Kind {
     Start,
     End,
     Key,
+    /// Drawing a note's own expression (Alt+X).
+    Expr,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +204,9 @@ struct Drag {
     /// A marker's beat while dragged.
     at: f64,
     pitch: i32,
+    /// The expression drawn (Kind::Expr) and its points so far.
+    expr: &'static str,
+    pts: Vec<(f64, f64)>,
 }
 
 impl Drag {
@@ -178,6 +229,8 @@ impl Drag {
             cell: None,
             at: 0.0,
             pitch: -1,
+            expr: "bend",
+            pts: Vec::new(),
         }
     }
 }
@@ -187,6 +240,21 @@ enum Which {
     Root,
     Mode,
     Lane,
+    Grid,
+    /// Generate… and Transform…: the item is a command.
+    Run,
+    Expr,
+    Groove,
+    GrooveBase,
+    SeqMode,
+    SeqSteps,
+    SeqRate,
+    SeqParam,
+    SeqLaneSteps,
+    SeqLaneRate,
+    SeqLaneDir,
+    SeqLaneSwing,
+    SeqLanePitch,
 }
 
 /// The roll's geometry this frame (points on the screen).
@@ -315,7 +383,50 @@ pub struct Roll {
     home: bool,
     start_h: f32,
     was_playing: bool,
+    // ---- N7b ----
+    /// The roll's own grid (beats; the page's st.grid, triplets too).
+    pub grid: f64,
+    /// What drawing over a note writes (Alt+X): None notes, else `bend`, `slide`, `pressure`.
+    pub expr: Option<&'static str>,
+    /// Several clips open at once (multi-clip editing): their ids, `id` the one opened.
+    pub multi: Option<Vec<String>>,
+    /// The clips open together, in time order: (id, lane, origin, start, end) on song beats.
+    spans: Vec<(String, usize, f64, f64, f64)>,
+    /// Each open clip's track colour (by `spans`).
+    span_colors: Vec<Color32>,
+    /// Seed, Rhythm, Shape and Shuffle run again give another set.
+    counts: [u32; 4],
+    pub fields: tools::Fields,
+    /// The bar's groups in the "⋯" menu, their widths as drawn last, the menu.
+    gave_way: Vec<tools::Group>,
+    group_ws: std::collections::HashMap<tools::Group, f32>,
+    pub more_pop: bool,
+    more_at: Rect,
+    /// The room's groove pool and the clip's groove.
+    pool: Option<Value>,
+    groove: Option<String>,
+    pub groove_pop: bool,
+    groove_at: Rect,
+    groove_held: Option<(&'static str, f64)>,
+    groove_name: String,
+    groove_naming: bool,
+    groove_known: Option<BTreeSet<String>>,
+    groove_wait: u32,
+    /// The step sequencer view shows in the notes' place (Alt+S).
+    pub steps_on: bool,
+    pub steps: stepview::StepView,
+    /// The clip's step pattern (`seq`) as the song has it.
+    seq: Option<Value>,
+    /// The track plays drums (a new pattern starts in drum mode).
+    drums: bool,
+    /// Something to remember changed (the height, the lane, the quantise settings).
+    prefs_changed: bool,
 }
+
+/// Remembered between visits (the page's localStorage).
+const PREF_H: &str = "roll.height";
+const PREF_LANE: &str = "roll.lane";
+const PREF_Q: &str = "roll.quantize";
 
 impl Default for Roll {
     fn default() -> Roll {
@@ -349,6 +460,31 @@ impl Default for Roll {
             home: false,
             start_h: DEFAULT_H,
             was_playing: false,
+            grid: 0.25,
+            expr: None,
+            multi: None,
+            spans: Vec::new(),
+            span_colors: Vec::new(),
+            counts: [0; 4],
+            fields: tools::Fields::default(),
+            gave_way: Vec::new(),
+            group_ws: Default::default(),
+            more_pop: false,
+            more_at: Rect::NOTHING,
+            pool: None,
+            groove: None,
+            groove_pop: false,
+            groove_at: Rect::NOTHING,
+            groove_held: None,
+            groove_name: String::new(),
+            groove_naming: false,
+            groove_known: None,
+            groove_wait: 0,
+            steps_on: false,
+            steps: stepview::StepView::default(),
+            seq: None,
+            drums: false,
+            prefs_changed: false,
         }
     }
 }
@@ -463,11 +599,11 @@ impl Roll {
     }
     /// The roll's keys come first.
     pub fn has_keys(&self) -> bool {
-        self.showing() && self.focus && self.menu.is_none() && !self.q_pop
+        self.showing() && self.focus && self.menu.is_none() && !self.q_pop && !self.groove_pop
     }
     /// A menu or popover of the roll's is open.
     pub fn popup_open(&self) -> bool {
-        self.menu.is_some() || self.q_pop
+        self.menu.is_some() || self.q_pop || self.more_pop || self.groove_pop
     }
 
     /// Opens MIDI clip `id` (from its notes as the mirror has them).
@@ -476,9 +612,14 @@ impl Roll {
             return false;
         }
         self.id = Some(id.to_string());
+        self.multi = None;
+        self.spans.clear();
         self.shown = true;
         self.focus = true;
         self.sel.clear();
+        self.more_pop = false;
+        self.groove_pop = false;
+        self.steps = stepview::StepView::default();
         self.drag = None;
         self.menu = None;
         self.q_pop = false;
@@ -499,6 +640,36 @@ impl Roll {
         if self.lane.is_none() {
             self.lane = self.cc.keys().next().cloned();
         }
+        // A clip with a step pattern opens as steps (Live 13 keeps the clip's view).
+        self.steps_on = self.seq.is_some();
+        self.home = true;
+        true
+    }
+
+    /// Opens several MIDI clips at once (multi-clip editing): `id` and the others of `ids`
+    /// (arrangement clips only), on the song's beats from the first one's start to the last
+    /// one's end. With one clip, as [`Roll::open`].
+    pub fn open_multi(&mut self, id: &str, ids: &[String], mirror: &mut Mirror) -> bool {
+        let mut all: Vec<String> = vec![id.to_string()];
+        for x in ids {
+            if !all.contains(x)
+                && crate::session::parse_slot_clip_id(x).is_none()
+                && is_midi(mirror, x)
+            {
+                all.push(x.clone());
+            }
+        }
+        if all.len() < 2 || crate::session::parse_slot_clip_id(id).is_some() {
+            return self.open(id, mirror);
+        }
+        if !self.open(id, mirror) {
+            return false;
+        }
+        self.multi = Some(all);
+        self.steps_on = false;
+        self.version = u64::MAX;
+        self.sel.clear();
+        self.refresh(mirror);
         self.home = true;
         true
     }
@@ -508,8 +679,51 @@ impl Roll {
             height: self.height,
             lane: self.lane.take(),
             q: self.q,
+            grid: self.grid,
+            expr: self.expr,
+            group_ws: std::mem::take(&mut self.group_ws),
+            prefs_changed: self.prefs_changed,
             ..Roll::default()
         };
+    }
+
+    /// What was remembered from last time: the height, the lane, the quantise settings.
+    pub fn use_prefs(&mut self, p: &crate::prefs::Prefs) {
+        if let Some(h) = p.num(PREF_H) {
+            self.height = (h as f32).max(MIN_H);
+        }
+        if let Some(l) = p.text(PREF_LANE).filter(|l| lane_info(l).is_some()) {
+            self.lane = Some(l);
+        }
+        if let Some(q) = p.value(PREF_Q) {
+            let n = |k: &str| q.get(k).and_then(Value::as_f64);
+            let b = |k: &str| matches!(q.get(k), Some(Value::Bool(true)));
+            self.q = Quant {
+                amount: n("amount").unwrap_or(1.0).clamp(0.0, 1.0),
+                start: b("start"),
+                end: b("end"),
+            };
+            if !self.q.start && !self.q.end {
+                self.q.start = true;
+            }
+        }
+    }
+
+    /// Keeps what changed (the page's localStorage: the roll's height, lane and quantise).
+    pub fn keep(&mut self, p: &mut crate::prefs::Prefs) {
+        if !std::mem::take(&mut self.prefs_changed) {
+            return;
+        }
+        p.set(
+            PREF_H,
+            (self.height != DEFAULT_H).then_some(Value::Num(self.height as f64)),
+        );
+        p.set(PREF_LANE, self.lane.clone().map(Value::Str));
+        let mut q = Obj::new();
+        q.insert("amount", self.q.amount);
+        q.insert("start", self.q.start);
+        q.insert("end", self.q.end);
+        p.set(PREF_Q, Some(Value::Obj(q)));
     }
 
     /// Reads the clip again when the song changed (keeping the selection by what the notes
@@ -522,16 +736,76 @@ impl Roll {
         let colors: Vec<(usize, Color32)> =
             mirror.tracks().iter().map(|r| (r.lane, r.color)).collect();
         let room = mirror.song().room();
+        // Several clips: those still there (one left is edited alone).
+        if let Some(ids) = self.multi.clone() {
+            let left: Vec<String> = ids
+                .into_iter()
+                .filter(|x| clip_value(room, x).is_some())
+                .collect();
+            if left.len() < 2 {
+                self.multi = None;
+                self.spans.clear();
+                if let Some(first) = left.first() {
+                    self.id = Some(first.clone());
+                }
+            } else {
+                if !left.contains(&id) {
+                    self.id = Some(left[0].clone());
+                }
+                self.multi = Some(left);
+            }
+        }
+        let Some(id) = self.id.clone() else { return };
         let Some(c) = clip_value(room, &id) else {
             self.close();
             return;
         };
         let meter = Meter::of_room(room);
+        self.pool = room.get("groove").cloned();
+        self.groove = c
+            .get("groove")
+            .and_then(Value::as_str)
+            .filter(|g| !g.is_empty())
+            .map(String::from);
+        self.seq = c.get("seq").filter(|v| v.as_obj().is_some()).cloned();
         let num = |k: &str, d: f64| c.get(k).and_then(Value::as_f64).unwrap_or(d);
         let lane = num("lane", 0.0).max(0.0) as usize;
         let at = num("at", 0.0);
         let len = num("len", 2.0);
-        let span = Span::of(&meter.map, at, len, num("offset", 0.0));
+        let mut span = Span::of(&meter.map, at, len, num("offset", 0.0));
+        // Several clips: one span on the song's beats from the first start to the last end.
+        if let Some(ids) = &self.multi {
+            let mut spans: Vec<(String, usize, f64, f64, f64)> = ids
+                .iter()
+                .filter_map(|x| {
+                    let v = clip_value(room, x)?;
+                    let n = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
+                    let (a, l) = (n("at", 0.0), n("len", 2.0));
+                    let start = meter.map.beat_at(a);
+                    let end = meter.map.beat_at(a + l);
+                    let lane = n("lane", 0.0).max(0.0) as usize;
+                    Some((x.clone(), lane, start - n("offset", 0.0), start, end))
+                })
+                .collect();
+            spans.sort_by(|a, b| a.3.total_cmp(&b.3));
+            let from = spans.iter().map(|x| x.3).fold(f64::INFINITY, f64::min);
+            let to = spans.iter().map(|x| x.4).fold(f64::NEG_INFINITY, f64::max);
+            span = Span {
+                base: 0.0,
+                offset: from,
+                beats: (to - from).max(1.0 / 64.0),
+            };
+            self.span_colors = spans
+                .iter()
+                .map(|x| {
+                    colors
+                        .iter()
+                        .find(|(l, _)| *l == x.1)
+                        .map_or(t::ACCENT, |c| c.1)
+                })
+                .collect();
+            self.spans = spans;
+        }
         let color = colors
             .iter()
             .find(|(l, _)| *l == lane)
@@ -551,6 +825,13 @@ impl Roll {
             color,
             pads: drum_pads(room, lane),
         });
+        self.drums = self.clip.as_ref().is_some_and(|c| c.pads.is_some())
+            || saved_tracks(room)
+                .into_iter()
+                .find(|(l, _)| *l == lane)
+                .is_some_and(|(_, t)| {
+                    t.get("instrumentKind").and_then(Value::as_str) == Some("drums")
+                });
         if self.drag.is_none() {
             let picked: HashSet<(i32, i64)> = self
                 .sel
@@ -558,11 +839,30 @@ impl Roll {
                 .filter_map(|i| self.notes.get(*i))
                 .map(key_of)
                 .collect();
-            self.notes = c
-                .get("notes")
-                .and_then(Value::as_arr)
-                .map(|a| a.iter().map(Note::of).collect())
-                .unwrap_or_default();
+            self.notes = if self.multi.is_some() {
+                // Each note on the song's beats, with its clip's id (`_c`).
+                let mut all = Vec::new();
+                for (cid, _, origin, _, _) in &self.spans {
+                    if let Some(v) = clip_value(room, cid) {
+                        for n in v
+                            .get("notes")
+                            .and_then(Value::as_arr)
+                            .map_or(&[][..], |a| a)
+                        {
+                            let mut n = Note::of(n);
+                            n.t += origin;
+                            n.set_field("_c", Some(Value::Str(cid.clone())));
+                            all.push(n);
+                        }
+                    }
+                }
+                all
+            } else {
+                c.get("notes")
+                    .and_then(Value::as_arr)
+                    .map(|a| a.iter().map(Note::of).collect())
+                    .unwrap_or_default()
+            };
             self.sel = self
                 .notes
                 .iter()
@@ -621,6 +921,62 @@ impl Roll {
         pts_of(self.cc.get(k))
     }
 
+    /// The clip a note belongs to: its own, or (a new note) the one it lands in, else the
+    /// nearest.
+    fn owner_of(&self, n: &Note) -> usize {
+        if let Some(c) = n.field("_c").and_then(Value::as_str) {
+            if let Some(i) = self.spans.iter().position(|x| x.0 == c) {
+                return i;
+            }
+        }
+        if let Some(i) = self
+            .spans
+            .iter()
+            .position(|x| n.t >= x.3 - 1e-9 && n.t < x.4 - 1e-9)
+        {
+            return i;
+        }
+        let dist = |x: &(String, usize, f64, f64, f64)| (n.t - x.3).abs().min((n.t - x.4).abs());
+        (0..self.spans.len())
+            .min_by(|a, b| dist(&self.spans[*a]).total_cmp(&dist(&self.spans[*b])))
+            .unwrap_or(0)
+    }
+
+    /// Several clips' notes back into their clips: one `updateMidi` each, one undo step.
+    fn multi_commit(&self, label: &str) -> Value {
+        let mut by: Vec<Vec<Value>> = vec![Vec::new(); self.spans.len()];
+        for n in &self.notes {
+            let i = self.owner_of(n);
+            let mut m = n.clone();
+            m.set_field("_c", None);
+            m.t = (n.t - self.spans[i].2).max(0.0);
+            by[i].push(m.to_value());
+        }
+        let cmds = self
+            .spans
+            .iter()
+            .zip(by)
+            .map(|(x, notes)| {
+                let mut ch = Obj::new();
+                ch.insert("notes", Value::Arr(notes));
+                let mut o = Obj::new();
+                o.insert("cmd", "updateMidi");
+                o.insert("id", x.0.as_str());
+                o.insert("changes", Value::Obj(ch));
+                Value::Obj(o)
+            })
+            .collect();
+        crate::arrange::edit::batch(label, cmds)
+    }
+
+    /// The lane (track) each open clip plays on, by note (several clips: its clip's).
+    pub fn note_lane(&self, n: &Note) -> Option<usize> {
+        if self.multi.is_none() {
+            return self.clip.as_ref().map(|c| c.lane);
+        }
+        self.spans.get(self.owner_of(n)).map(|x| x.1)
+    }
+
     fn set_lane_pts(&mut self, pts: Vec<(f64, f64)>) {
         let Some(k) = self.lane.clone() else { return };
         let Some(info) = lane_info(&k) else { return };
@@ -644,6 +1000,9 @@ impl Roll {
         let Some(id) = &self.id else {
             return Vec::new();
         };
+        if self.multi.is_some() && !self.spans.is_empty() {
+            return vec![Action::Apply(self.multi_commit(label))];
+        }
         let mut changes = Obj::new();
         changes.insert(
             "notes",
@@ -813,7 +1172,7 @@ fn update(id: &str, changes: Obj, label: &str) -> Action {
     // properties, and slots have no scale of their own.
     if let Some((lane, scene)) = crate::session::parse_slot_clip_id(id) {
         let mut ch = Obj::new();
-        for k in ["notes", "cc"] {
+        for k in ["notes", "cc", "seq"] {
             if let Some(v) = changes.get(k) {
                 ch.insert(k, v.clone());
             }
@@ -843,16 +1202,18 @@ fn update(id: &str, changes: Obj, label: &str) -> Action {
 pub fn run(id: &str, r: &mut Roll, view: &mut View, mirror: &mut Mirror) -> Option<Vec<Action>> {
     match id {
         "piano-roll" => {
-            let first = view
+            let all: Vec<String> = view
                 .arrange
                 .sel
                 .clips
                 .iter()
-                .find(|c| is_midi(mirror, c))
-                .cloned();
-            return Some(match first {
+                .filter(|c| is_midi(mirror, c))
+                .cloned()
+                .collect();
+            return Some(match all.first() {
                 Some(c) => {
-                    r.open(&c, mirror);
+                    // Several selected: they open together (multi-clip editing).
+                    r.open_multi(c, &all, mirror);
                     Vec::new()
                 }
                 None => vec![Action::Status(
@@ -877,9 +1238,43 @@ pub fn run(id: &str, r: &mut Roll, view: &mut View, mirror: &mut Mirror) -> Opti
     }
     r.refresh(mirror);
     let has = !r.sel.is_empty();
-    let grid = r.geo.grid.max(1.0 / 64.0);
+    let grid = r.grid.max(1.0 / 64.0);
     let sc = r.scale();
+    // As steps, only the view's own keys and conversions (no notes are selected to move).
+    if r.steps_on
+        && !matches!(
+            cmd,
+            "close" | "step-view" | "notes-to-steps" | "steps-to-notes"
+        )
+    {
+        return Some(Vec::new());
+    }
+    if let Some(acts) = tools::run(cmd, r) {
+        return Some(acts);
+    }
     let out = match cmd {
+        "step-view" => {
+            if r.multi.is_none() {
+                r.steps_on = !r.steps_on;
+                r.steps = stepview::StepView::default();
+                if !r.steps_on {
+                    r.home = true;
+                }
+            }
+            Vec::new()
+        }
+        "notes-to-steps" => {
+            if r.multi.is_some() {
+                return Some(Vec::new());
+            }
+            r.steps_on = true;
+            if r.seq.is_none() {
+                r.convert_to_steps(None)
+            } else {
+                Vec::new()
+            }
+        }
+        "steps-to-notes" => r.steps_to_notes(),
         "up" | "down" | "octave-up" | "octave-down" if has => {
             let dir = if cmd.ends_with("up") { 1 } else { -1 };
             if !cmd.starts_with("octave") && sc.on {
@@ -993,8 +1388,14 @@ pub fn run(id: &str, r: &mut Roll, view: &mut View, mirror: &mut Mirror) -> Opti
             s.on = !s.on;
             r.set_scale(s)
         }
-        "grid-narrow" => vec![Action::Run("grid-narrow".into())],
-        "grid-wide" => vec![Action::Run("grid-wide".into())],
+        "grid-narrow" => {
+            r.grid = (r.grid / 2.0).max(1.0 / 16.0);
+            Vec::new()
+        }
+        "grid-wide" => {
+            r.grid = (r.grid * 2.0).min(4.0);
+            Vec::new()
+        }
         "close" => {
             r.close();
             Vec::new()
@@ -1020,6 +1421,7 @@ pub fn show(
 ) -> Vec<Action> {
     let mut out = Vec::new();
     r.refresh(mirror);
+    out.extend(r.groove_follow());
     if !r.showing() {
         r.release(bridge);
         r.rect = Rect::NOTHING;
@@ -1027,6 +1429,10 @@ pub fn show(
     }
     let screen = root.ctx().content_rect().height();
     let h = clamp_height(r.height, screen);
+    let beat = match (&r.meter, &r.clip) {
+        (Some(m), Some(c)) if tr.playing => Some(m.map.beat_at(tr.position / RATE) - c.span.base),
+        _ => None,
+    };
     egui::Panel::bottom("piano-roll")
         .exact_size(h)
         .frame(
@@ -1045,14 +1451,23 @@ pub fn show(
                 UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 0.0))),
                 |ui| {
                     if enabled {
-                        tool_bar(ui, r, view, &mut out);
+                        tools::bar(ui, r, view, &mut out);
                     }
                 },
             );
-            canvas_ui(ui, r, view, bridge, tr, canvas, enabled, &mut out);
+            if r.steps_on && r.multi.is_none() {
+                r.release(bridge);
+                if enabled {
+                    stepview::show(ui, r, canvas, beat, &mut out);
+                }
+            } else {
+                canvas_ui(ui, r, view, bridge, tr, canvas, enabled, &mut out);
+            }
         });
-    menus_ui(root.ctx(), r, &mut out);
+    menus_ui(root.ctx(), r, view, &mut out);
     quant_pop(root.ctx(), r, &mut out);
+    tools::more_pop(root.ctx(), r, view, &mut out);
+    groove::pop(root.ctx(), r, &mut out);
     // A press in the roll gives it the keyboard; one elsewhere takes it away.
     let press = root.ctx().input(|i| {
         i.pointer
@@ -1068,6 +1483,15 @@ pub fn show(
         }
     }
     out
+}
+
+/// A text field of the roll's has the keyboard (its keys are typing, not commands).
+pub fn typing(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|f| {
+        [tools::Field::Vel, tools::Field::Chance, tools::Field::Range]
+            .iter()
+            .any(|x| x.id() == f)
+    })
 }
 
 /// The panel's top edge: drag it, double-click it to reset.
@@ -1095,8 +1519,12 @@ fn splitter(ui: &mut Ui, r: &mut Roll, screen: f32) {
         );
         r.height = clamp_height(r.start_h - dy, screen);
     }
+    if resp.drag_stopped() {
+        r.prefs_changed = true;
+    }
     if resp.double_clicked() {
         r.height = DEFAULT_H;
+        r.prefs_changed = true;
     }
     let line = if resp.hovered() || resp.dragged() {
         t::ACCENT
@@ -1117,6 +1545,20 @@ fn open_menu(r: &mut Roll, which: Which, items: Vec<Item>, at: Rect) {
         Which::Root => "Scale root menu",
         Which::Mode => "Scale menu",
         Which::Lane => "Controller lane menu",
+        Which::Grid => "Grid menu",
+        Which::Run => "MIDI tools menu",
+        Which::Expr => "Expression menu",
+        Which::Groove => "Groove menu",
+        Which::GrooveBase => "Groove base menu",
+        Which::SeqMode => "Step mode menu",
+        Which::SeqSteps => "Step count menu",
+        Which::SeqRate => "Step rate menu",
+        Which::SeqParam => "Step parameter menu",
+        Which::SeqLaneSteps => "Lane length menu",
+        Which::SeqLaneRate => "Lane rate menu",
+        Which::SeqLaneDir => "Lane direction menu",
+        Which::SeqLaneSwing => "Lane swing menu",
+        Which::SeqLanePitch => "Lane note menu",
     };
     r.menu = Some((
         which,
@@ -1129,175 +1571,7 @@ fn open_menu(r: &mut Roll, which: Which, items: Vec<Item>, at: Rect) {
     ));
 }
 
-fn tool_bar(ui: &mut Ui, r: &mut Roll, view: &mut View, out: &mut Vec<Action>) {
-    let Some(c) = r.clip.clone() else { return };
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let name = widgets::elided(ui, &c.name, 140.0, t::TEXT);
-        let (_, nr) = ui.allocate_space(vec2(name.size().x.max(20.0), 18.0));
-        ui.painter().galley(
-            pos2(nr.min.x, nr.center().y - name.size().y / 2.0),
-            name,
-            t::TEXT,
-        );
-        ui.add_space(6.0);
-        if widgets::toggle(ui, "Draw mode", "Draw", r.draw, t::ACCENT).clicked() {
-            out.push(Action::Run("roll-draw-mode".into()));
-        }
-        let grid = geo::grid_name(r.geo.grid.max(1.0 / 64.0));
-        let snap = view.arrange.snap_on;
-        let label = if snap { grid } else { format!("{grid} (off)") };
-        if widgets::toggle(ui, "Snap to grid", &label, snap, t::ACCENT).clicked() {
-            out.push(Action::Run("snap".into()));
-        }
-        ui.add_space(6.0);
-        let sc = r.scale();
-        if widgets::toggle(ui, "Scale mode", "Scale", sc.on, t::ACCENT).clicked() {
-            let mut s = sc.clone();
-            s.on = !s.on;
-            out.extend(r.set_scale(s));
-        }
-        let rr = chip_rect(ui, 40.0);
-        if widgets::menu_chip(
-            ui,
-            rr,
-            Id::unique("roll-root"),
-            "Scale root",
-            notes::NOTE_NAMES[sc.root as usize],
-            sc.on,
-        )
-        .clicked()
-        {
-            let items = notes::NOTE_NAMES
-                .iter()
-                .map(|n| Item::toggle(n, *n, *n == notes::NOTE_NAMES[sc.root as usize]))
-                .collect();
-            open_menu(r, Which::Root, items, rr);
-        }
-        let mr = chip_rect(ui, 110.0);
-        if widgets::menu_chip(ui, mr, Id::unique("roll-mode"), "Scale", sc.name(), sc.on).clicked()
-        {
-            let items = notes::SCALE_STEPS
-                .iter()
-                .map(|s| Item::toggle(s.0, s.1, s.0 == sc.mode))
-                .collect();
-            open_menu(r, Which::Mode, items, mr);
-        }
-        let folded = matches!(r.fold, Fold::Notes | Fold::Pads);
-        if widgets::toggle(ui, "Fold", "Fold", folded, t::ACCENT).clicked() {
-            out.extend(r.set_fold(Fold::Notes));
-        }
-        if widgets::toggle(
-            ui,
-            "Fold to scale",
-            "Fold to scale",
-            r.fold == Fold::Scale,
-            t::ACCENT,
-        )
-        .clicked()
-        {
-            out.extend(r.set_fold(Fold::Scale));
-        }
-        ui.add_space(6.0);
-        if widgets::button(ui, "Quantise", "Quantise", !r.notes.is_empty()).clicked() {
-            out.extend(r.quantise());
-        }
-        let qr = chip_rect(ui, 16.0);
-        if widgets::head_button(
-            ui,
-            qr,
-            Id::unique("roll-quantise-more"),
-            "Quantise settings",
-            " ▾",
-            r.q_pop,
-        )
-        .clicked()
-        {
-            r.q_pop = !r.q_pop;
-        }
-        for (id, name) in [
-            ("roll-legato", "Legato"),
-            ("roll-reverse", "Reverse"),
-            ("roll-invert", "Invert"),
-        ] {
-            if widgets::button(ui, name, name, !r.notes.is_empty()).clicked() {
-                out.push(Action::Run(id.into()));
-            }
-        }
-        ui.add_space(6.0);
-        let lane_name = r
-            .lane
-            .as_deref()
-            .and_then(lane_info)
-            .map_or("No controller lane".to_string(), |i| i.name);
-        let lr = chip_rect(ui, 150.0);
-        if widgets::menu_chip(
-            ui,
-            lr,
-            Id::unique("roll-lane"),
-            "Controller lane",
-            &lane_name,
-            true,
-        )
-        .clicked()
-        {
-            let mut items = vec![Item::toggle("none", "No controller lane", r.lane.is_none())];
-            items.push(Item::Sep);
-            let mut keys: Vec<&'static str> = geo::COMMON_LANES.iter().map(|x| x.0).collect();
-            for k in r.cc.keys() {
-                if let Some(k) = geo::lane_key(k) {
-                    if !keys.contains(&k) {
-                        keys.push(k);
-                    }
-                }
-            }
-            for k in keys {
-                let info = lane_info(k).expect("a lane");
-                let mark = if r.cc.get(k).is_some() { " •" } else { "" };
-                items.push(Item::toggle(
-                    k,
-                    format!("{}{mark}", info.name),
-                    r.lane.as_deref() == Some(k),
-                ));
-            }
-            open_menu(r, Which::Lane, items, lr);
-        }
-        let has_pts = !r.lane_pts().is_empty();
-        if widgets::button(ui, "Clear controller lane", "Clear", has_pts).clicked() {
-            r.set_lane_pts(Vec::new());
-            r.cc_sel = None;
-            out.extend(r.commit("Clear controller lane"));
-        }
-        ui.add_space(6.0);
-        let vel = if r.sel.is_empty() {
-            "Vel —".to_string()
-        } else {
-            match notes::velocity_of(&r.notes, &r.sel) {
-                Some((lo, hi)) if lo == hi => format!("Vel {lo}"),
-                Some((lo, hi)) => format!("Vel {lo}–{hi}"),
-                None => "Vel —".into(),
-            }
-        };
-        let (_, vr) = ui.allocate_space(vec2(70.0, 18.0));
-        ui.painter().text(
-            vr.left_center(),
-            Align2::LEFT_CENTER,
-            vel,
-            t::small(),
-            t::MUTED,
-        );
-        let (_, hr) = ui.allocate_space(vec2(70.0, 18.0));
-        ui.painter().text(
-            hr.left_center(),
-            Align2::LEFT_CENTER,
-            "Esc closes",
-            t::small(),
-            t::QUIET,
-        );
-    });
-}
-
-fn menus_ui(ctx: &egui::Context, r: &mut Roll, out: &mut Vec<Action>) {
+fn menus_ui(ctx: &egui::Context, r: &mut Roll, view: &mut View, out: &mut Vec<Action>) {
     let Some((which, menu)) = &mut r.menu else {
         return;
     };
@@ -1320,7 +1594,21 @@ fn menus_ui(ctx: &egui::Context, r: &mut Roll, out: &mut Vec<Action>) {
                 Which::Lane => {
                     r.lane = (id != "none").then(|| id.to_string());
                     r.cc_sel = None;
+                    r.prefs_changed = true;
                 }
+                Which::Grid => {
+                    if id == "snap" {
+                        out.push(Action::Run("snap".into()));
+                    } else if let Some((_, g)) = tools::GRIDS.iter().find(|g| g.0 == id) {
+                        r.grid = *g;
+                    }
+                    let _ = &view;
+                }
+                Which::Run => out.push(Action::Run(id.into())),
+                Which::Expr => r.expr = (id != "notes").then_some(id),
+                Which::Groove => out.extend(r.pick_groove(id)),
+                Which::GrooveBase => out.extend(groove::pick_base(r, id)),
+                _ => out.extend(stepview::picked(r, which, id)),
             }
         }
     }
@@ -1388,6 +1676,9 @@ fn quant_pop(ctx: &egui::Context, r: &mut Roll, out: &mut Vec<Action>) {
                 .press_origin()
                 .is_some_and(|p| !area.response.rect.contains(p))
     });
+    if run_q || enter || esc || pressed_out {
+        r.prefs_changed = true;
+    }
     if run_q || enter {
         r.q_pop = false;
         out.extend(r.quantise());
@@ -1401,7 +1692,8 @@ fn layout(r: &mut Roll, view: &View, canvas: Rect) -> Geo {
     let rows = r.rows();
     let pads = r.pad_mode();
     let keys_w = if pads { KEYS_PADS } else { KEYS_NARROW };
-    let lane_on = r.lane.is_some();
+    // The controller lane shows for one clip only.
+    let lane_on = r.lane.is_some() && r.multi.is_none();
     let h = canvas.height();
     let vel_bottom = if lane_on {
         (RULER + ROW_KEYS + VEL_H).max(h - CC_H)
@@ -1445,9 +1737,8 @@ fn layout(r: &mut Roll, view: &View, canvas: Rect) -> Geo {
         lane_on,
         grid: 0.25,
     };
-    if let Some(m) = &r.meter {
-        g.grid = grid_step(m, span.base + from, ppb, view.arrange.grid_px);
-    }
+    g.grid = r.grid;
+    let _ = view;
     let max = g.rows.len().saturating_sub(g.visible_rows());
     if r.home {
         r.home = false;
@@ -1731,11 +2022,12 @@ fn press(
     // The ruler: the clip's markers, else the playhead.
     if p.y < g.top() {
         let (xs, xe) = (g.x(c.span.offset), g.x(c.span.end()));
-        if (p.x - xe).abs() <= 5.0 {
+        let one = r.multi.is_none();
+        if one && (p.x - xe).abs() <= 5.0 {
             let mut d = Drag::new(Kind::End, p);
             d.at = c.span.end();
             r.drag = Some(d);
-        } else if (p.x - xs).abs() <= 5.0 {
+        } else if one && (p.x - xs).abs() <= 5.0 {
             let mut d = Drag::new(Kind::Start, p);
             d.at = c.span.offset;
             r.drag = Some(d);
@@ -1816,6 +2108,18 @@ fn press(
         r.drag = Some(d);
         return;
     }
+    if let (Some((i, _)), Some(key)) = (hit(r, g, p), r.expr) {
+        // Expression mode (MPE): drawing over a note writes its bend, slide or pressure afresh.
+        r.sel = BTreeSet::from([i]);
+        let mut d = Drag::new(Kind::Expr, p);
+        d.start = start;
+        d.i = i;
+        d.expr = key;
+        d.moved = true;
+        expr_point(r, g, &mut d, p);
+        r.drag = Some(d);
+        return;
+    }
     if let Some((i, edge)) = hit(r, g, p) {
         if (mods.shift || mods.command) && !mods.alt {
             if !r.sel.remove(&i) {
@@ -1864,6 +2168,61 @@ fn press(
         }
         r.drag = Some(d);
     }
+}
+
+/// Expression mode: a point of the drawn expression at the pointer (time from the note's
+/// start, never back in time), the value from how far the pointer is above or below where it
+/// began: a row a semitone for a bend, 60 points the whole range for slide and pressure
+/// (pianoroll.js exprPoint; core/lite.js noteExpr cleans the points).
+fn expr_point(r: &mut Roll, g: &Geo, d: &mut Drag, p: Pos2) {
+    let Some(n) = d.start.get(d.i).cloned() else {
+        return;
+    };
+    let Some(&(_, name, min, max)) = notes::NOTE_EXPR.iter().find(|x| x.0 == d.expr) else {
+        return;
+    };
+    let t = (g.t(p.x) - n.t).clamp(0.0, n.d);
+    let v = if d.expr == "bend" {
+        (((d.y0 - p.y) / g.row_h) as f64 * 100.0).round() / 100.0
+    } else {
+        (((d.y0 - p.y) / 60.0) as f64).clamp(min, max)
+    };
+    match d.pts.last_mut() {
+        Some(last) if t < last.0 + 1.0 / 256.0 => {
+            if (t - last.0).abs() < 1.0 / 256.0 {
+                last.1 = v;
+            }
+        }
+        _ => d.pts.push((t, v)),
+    }
+    let mut clean: Vec<(f64, f64)> = d
+        .pts
+        .iter()
+        .map(|(t, v)| {
+            (
+                ((t * 10000.0).round() / 10000.0).max(0.0),
+                ((v * 1000.0).round() / 1000.0).clamp(min, max),
+            )
+        })
+        .collect();
+    clean.sort_by(|a, b| a.0.total_cmp(&b.0));
+    clean.truncate(512);
+    let list = Value::Arr(
+        clean
+            .into_iter()
+            .map(|(t, v)| Value::Arr(vec![Value::Num(t), Value::Num(v)]))
+            .collect(),
+    );
+    r.notes = d.start.clone();
+    if let Some(m) = r.notes.get_mut(d.i) {
+        m.set_field(d.expr, Some(list));
+    }
+    let text = if d.expr == "bend" {
+        format!("{}{v:.2} st", if v > 0.0 { "+" } else { "" })
+    } else {
+        format!("{name} {}%", (v * 100.0).round())
+    };
+    r.hint = Some((p, text));
 }
 
 /// Draw mode in a controller lane: the drag paints the grid cells it crosses, each held at
@@ -1950,6 +2309,7 @@ fn drag_to(
     r.hint = None;
     let free = mods.alt;
     match d.kind {
+        Kind::Expr => expr_point(r, g, &mut d, p),
         Kind::Key => {
             let pitch = g.p(p.y.min(g.bottom - 1.0));
             if pitch != d.pitch {
@@ -2085,6 +2445,14 @@ fn release(r: &mut Roll, bridge: &mut dyn Bridge, out: &mut Vec<Action>) {
     r.hint = None;
     match d.kind {
         Kind::Box | Kind::Key => {}
+        Kind::Expr => {
+            let name = notes::NOTE_EXPR
+                .iter()
+                .find(|x| x.0 == d.expr)
+                .map_or("expression", |x| x.1)
+                .to_lowercase();
+            out.extend(r.commit(&format!("Note {name}")));
+        }
         Kind::Start | Kind::End => {
             let (Some(c), Some(m), Some(id)) = (&r.clip, &r.meter, &r.id) else {
                 return;
@@ -2355,7 +2723,12 @@ fn paint(ui: &Ui, r: &Roll, g: &Geo, tr: Transport) {
             continue;
         }
         let out_of_scale = sc.on && !pads && !notes::in_scale(n.p, sc);
-        let base = if out_of_scale { t::MONITOR } else { c.color };
+        let own = if r.multi.is_some() {
+            r.span_colors.get(r.owner_of(n)).copied().unwrap_or(c.color)
+        } else {
+            c.color
+        };
+        let base = if out_of_scale { t::MONITOR } else { own };
         let alpha = 0.45 + 0.55 * (n.v as f32 / 127.0);
         let body = Rect::from_min_max(pos2(x0 + 0.5, y + 0.5), pos2(x1 - 0.5, y + g.row_h - 0.5));
         let selected = r.sel.contains(&i);
@@ -2472,6 +2845,17 @@ fn paint(ui: &Ui, r: &Roll, g: &Geo, tr: Transport) {
             .filter(|d| d.kind == k && d.moved)
             .map(|d| d.at)
     };
+    // Several clips: each one's span along the ruler, in its track's colour.
+    for (i, x) in r.spans.iter().enumerate() {
+        let (a, b) = (g.x(x.3).max(grid_x0), g.x(x.4));
+        if b > a {
+            p.rect_filled(
+                Rect::from_min_max(pos2(a, ruler.max.y - 3.0), pos2(b - 1.0, ruler.max.y)),
+                CornerRadius::ZERO,
+                r.span_colors.get(i).copied().unwrap_or(t::ACCENT),
+            );
+        }
+    }
     let sx = g.x(drag_at(Kind::Start).unwrap_or(c.span.offset));
     let ex = g.x(drag_at(Kind::End).unwrap_or(c.span.end()));
     for (x, start) in [(sx, true), (ex, false)] {

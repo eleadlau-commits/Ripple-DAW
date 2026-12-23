@@ -279,6 +279,61 @@ impl Meter {
             .collect()
     }
 
+    /// The grid step at `t` in seconds (the page's gridStep: Draw Mode's cells, a shape's
+    /// period).
+    pub fn grid_seconds(&self, t: f64, pps: f64, min_px: f64) -> f64 {
+        match self.unit(pps, t, min_px) {
+            Unit::Beats(step) => {
+                let b = self.map.beat_at(t.max(0.0));
+                self.map.time_at(b + step) - self.map.time_at(b)
+            }
+            Unit::Bars(n) => self.bar_len(t) * n,
+        }
+    }
+
+    /// The next grid line from `t` towards `dir` (±1), seconds (automation.js gridMove): the
+    /// grid at this zoom, or `bar` (Shift) a bar. A time on a line goes to the next; one between
+    /// lines to the nearer line that way. Never before 0.
+    pub fn grid_move(&self, t: f64, dir: f64, pps: f64, min_px: f64, bar: bool) -> f64 {
+        let map = &self.map;
+        let b = map.beat_at(t.max(0.0));
+        let unit = if bar {
+            Unit::Bars(1.0)
+        } else {
+            self.unit(pps, t, min_px)
+        };
+        let nb = match unit {
+            Unit::Bars(n) => {
+                let ub = n.round().max(1.0);
+                let here = self.bar_at(b + 1e-9).bar;
+                let lo = (here / ub).floor() * ub;
+                if dir > 0.0 {
+                    self.bar_beat(lo + ub)
+                } else if b > self.bar_beat(lo) + 1e-6 {
+                    self.bar_beat(lo)
+                } else {
+                    self.bar_beat(lo - ub)
+                }
+            }
+            Unit::Beats(step) => {
+                let step = if step > 0.0 { step } else { 1.0 };
+                let here = self.bar_at(b + 1e-9);
+                let k = (b - here.b0) / step;
+                if dir > 0.0 {
+                    (here.b0 + here.beats).min(here.b0 + ((k + 1e-6).floor() + 1.0) * step)
+                } else if k > 1e-6 {
+                    here.b0 + ((k - 1e-6).ceil() - 1.0) * step
+                } else if here.b0 <= 1e-9 {
+                    0.0
+                } else {
+                    let prev = self.bar_at(here.b0 - 1e-6);
+                    prev.b0 + ((prev.beats - 1e-6) / step).floor() * step
+                }
+            }
+        };
+        map.time_at(nb.max(0.0)).max(0.0)
+    }
+
     /// Seconds from `t` to the next beat (`bar`: the bar) forward or back (`dir` +1 or -1): the
     /// arrow keys' step.
     pub fn step(&self, t: f64, dir: f64, bar: bool) -> f64 {

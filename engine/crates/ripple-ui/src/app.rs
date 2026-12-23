@@ -228,6 +228,7 @@ impl Workspace {
         self.devices = Panel::from_prefs(&self.prefs);
         self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
         self.browser = crate::browser::Browser::from_prefs(&self.prefs);
+        self.roll.use_prefs(&self.prefs);
     }
 
     /// The demo song on `bridge`.
@@ -355,6 +356,7 @@ impl Workspace {
             || (crate::safety::USABLE.contains(&id) && !cfg!(target_arch = "wasm32"))
             || self.arranging_usable(id)
             || crate::make::USABLE.contains(&id)
+            || crate::automation::keys::USABLE.contains(&id)
             || arrange::tempo::USABLE.contains(&id)
             || crate::freeze::USABLE.contains(&id)
             || crate::freeze::comp::USABLE.contains(&id)
@@ -392,10 +394,20 @@ impl Workspace {
     /// audio clip: the clip view). One editor is open at a time.
     pub fn open_clip(&mut self, id: &str) {
         // The editor takes the keys from the grid (the page's openRoll: session.blur()).
-        if self.roll.open(id, &mut self.mirror) {
+        // N7b: with several MIDI clips selected, opening one opens them all (multi-clip).
+        let others: Vec<String> = self.view.arrange.sel.clips.iter().cloned().collect();
+        let multi = others.len() > 1 && others.iter().any(|c| c == id);
+        let opened = if multi {
+            self.roll.open_multi(id, &others, &mut self.mirror)
+        } else {
+            self.roll.open(id, &mut self.mirror)
+        };
+        if opened {
             self.session.focused = false;
             self.clip_view.close();
-            self.view.arrange.sel.only(id);
+            if self.roll.multi.is_none() {
+                self.view.arrange.sel.only(id);
+            }
         } else if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
             self.roll.close();
             let folder = self.song_folder();
@@ -491,6 +503,11 @@ impl Workspace {
             return r;
         }
         if self.record_run(id).is_some() {
+            return true;
+        }
+        // N7b: automation round 2 (shapes, Draw Mode, Lock Envelopes, Simplify, Clear All, the
+        // lane's keys).
+        if self.auto_run(id).is_some() {
             return true;
         }
         if self
@@ -973,7 +990,8 @@ impl Workspace {
         let knob_keys = crate::knob::has_keys(ctx);
         let typing = (ctx.egui_wants_keyboard_input() && !knob_keys)
             || self.devices.typing()
-            || self.mixer.typing();
+            || self.mixer.typing()
+            || roll::typing(ctx);
         let palette_open = self.palette.open || self.audio.open || self.shell_modal();
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
@@ -988,6 +1006,19 @@ impl Workspace {
         // N7b: Enter and the arrows are the take lanes' while a take range or a comp's segment
         // is selected.
         let take_keys = self.takes_have_keys();
+        // N7b: an automation lane clicked in automation mode has the keys (autokeys.js), after
+        // the roll's.
+        let auto_keys =
+            !roll_keys && self.view.arrange.auto.on && self.view.arrange.auto.focus.is_some();
+        let auto_works: Vec<&'static str> = if auto_keys {
+            crate::automation::keys::USABLE
+                .iter()
+                .copied()
+                .filter(|id| id.starts_with("auto-key-") && self.auto_key_works(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Shift+Tab also moves egui's focus (to whatever is focusable): only a text field
         // focused keeps it from switching the panel.
         let text_field = ctx.text_edit_focused();
@@ -1077,6 +1108,28 @@ impl Workspace {
                     })
                     .flatten()
                     .or(device);
+                let device = if device.is_none() && auto_keys && !typing && !palette_open {
+                    self.commands
+                        .for_key(*key, *modifiers, |p| p == Place::AutomationLane)
+                        .filter(|c| auto_works.contains(&c.id.as_str()))
+                        .or_else(|| {
+                            // Two commands of the lane on one key (Backspace and a typed
+                            // character): the one that works now.
+                            self.commands.list.iter().find(|c| {
+                                c.place == Place::AutomationLane
+                                    && auto_works.contains(&c.id.as_str())
+                                    && c.chords.iter().any(|ch| ch.matches(*key, *modifiers))
+                            })
+                        })
+                } else {
+                    device
+                };
+                if let Some(c) = device.filter(|c| c.id == "auto-key-type") {
+                    if let Some(ch) = crate::automation::keys::key_char(*key) {
+                        run.push((format!("{}:{ch}", c.id), *modifiers));
+                        return false;
+                    }
+                }
                 // N7a: Ctrl+I inserts time while a range is selected, else adds audio (the
                 // page's later command wins while it is available).
                 let device = device.or_else(|| {
@@ -1110,7 +1163,9 @@ impl Workspace {
         });
         // Shift+Tab is a command (the devices or the clip's editor), not egui's focus move:
         // whatever that focused lets go, or the keys after it would be taken for typing.
-        if run.iter().any(|(id, _)| id == "devices" || id == "session") {
+        if run.iter().any(|(id, _)| {
+            id == "devices" || id == "session" || id == "auto-key-tab" || id == "auto-key-shift-tab"
+        }) {
             ctx.memory_mut(|m| {
                 if let Some(f) = m.focused() {
                     m.surrender_focus(f);
@@ -1144,6 +1199,10 @@ impl Workspace {
                         self.act(acts);
                     }
                 }
+                _ if id.starts_with("auto-key-type:") => {
+                    self.view.arrange.auto.typed_key = id.chars().last();
+                    self.run("auto-key-type");
+                }
                 _ => {
                     self.run(&id);
                 }
@@ -1159,6 +1218,8 @@ impl Workspace {
         let ctx = ui.ctx().clone();
         self.bridge.poll();
         let m = self.bridge.meters();
+        // N7b: the device faces' meters (gain reduction, levels).
+        self.devices.faces.feed(&m);
         self.master.feed(m.master, ctx.input(|i| i.stable_dt));
         if self.mixer.open {
             self.mixer.feed(&m, ctx.input(|i| i.stable_dt));
@@ -1244,6 +1305,8 @@ impl Workspace {
             self.clip_painter =
                 Box::new(clips::ClipPainter::for_song(&self.song, folder.as_deref()));
         }
+        // N7b: an automation lane's keys and what it queued.
+        self.auto_frame();
         // The bottom panel: the piano roll, the clip view or the devices.
         if self.roll.showing() {
             let tr = self.bridge.transport();
@@ -1258,6 +1321,7 @@ impl Workspace {
                 enabled,
             );
             self.act(acts);
+            self.roll.keep(&mut self.prefs);
         } else {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
@@ -1272,6 +1336,7 @@ impl Workspace {
         if !self.roll.showing() && !self.clip_view.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
+            self.devices.faces.folder = self.song_folder();
             let acts = devices::show(
                 ui,
                 &mut self.devices,

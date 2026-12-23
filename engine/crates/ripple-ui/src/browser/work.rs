@@ -26,6 +26,17 @@ impl Workspace {
             let found = self.bridge.plugin_list();
             self.browser.set_plugins(&found);
         }
+        // N7b: the person's presets, read when the browser is built and after a card's Save
+        // (the one saved is shown).
+        if self.browser.needs_user_presets() || self.devices.preset_saved.is_some() {
+            let list = crate::devices::presets::list(self.devices.presets_dir.as_deref());
+            self.browser.set_user_presets(&list);
+            self.devices.user_presets = list;
+            if let Some(path) = self.devices.preset_saved.take() {
+                self.browser
+                    .show(&crate::browser::content::user_preset_id(&path));
+            }
+        }
         let screen = ui.ctx().content_rect().width();
         let width = browser::clamp_width(self.browser.width, screen);
         let enabled = !self.palette.open && !self.prompt_open();
@@ -163,13 +174,15 @@ impl Workspace {
             };
         }
         match item {
-            Item::Device(_) | Item::Preset(..) | Item::Plugin(_) | Item::MidiFx(_) => {
-                Target::Chain {
-                    lane: self.chain_lane(),
-                    index: None,
-                    into: None,
-                }
-            }
+            Item::Device(_)
+            | Item::Preset(..)
+            | Item::Plugin(_)
+            | Item::MidiFx(_)
+            | Item::UserPreset(_) => Target::Chain {
+                lane: self.chain_lane(),
+                index: None,
+                into: None,
+            },
             Item::Sample(_) | Item::Clip { .. } if !self.mixer.inline() => {
                 match self.session.selected_slot() {
                     Some((lane, scene)) => Target::Slot { lane, scene },

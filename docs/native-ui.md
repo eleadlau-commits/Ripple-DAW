@@ -100,9 +100,12 @@ locators are off (a click there moves the playhead; a drag still sets a loop). T
 Loop button has a ▾ whose popover holds Loop, Punch-In and Punch-Out as toggles.
 `tests/clipedit.rs` drives each, and drags 500 clips at once within the frame budget.
 
+Clips moved by a drag take the automation under them along (Lock Envelopes off, as Live
+starts; `automation/shapes.rs` moved_automation, a port of core/arrange.js movedAutomation, in
+the move's one step); Lock Envelopes on leaves it where it is.
+
 Not yet: audio clips in Consolidate (they need rendering), clip colours (the song format has
-none: clips take their track's), moving automation with clips (core/arrange.js
-movedAutomation, not in ripple-song yet). A double-click on a clip opens its editor (below).
+none: clips take their track's). A double-click on a clip opens its editor (below).
 
 Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
 `renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
@@ -144,8 +147,23 @@ overrides its envelope (greyed; ripple-bridge `override_automation`) until Re-en
 Automation (Alt+Shift+A). With the Automation Arm on (Alt+A) and the song recording, a knob's
 moves are written as automation (Live's touch mode, thinned as lite.js writeAutomation).
 `tests/automation.rs` drives each action; `tests/automation_bench.rs` is the frame gate with
-all 500 tracks' lanes open. Not yet: Latch mode, Draw Mode (B), Insert Shape, the keyboard's
-breakpoint editing (the page's autokeys.js), Simplify and Capture Automation, a lane's height of its own.
+all 500 tracks' lanes open.
+
+Round 2 (N7b, `automation/shapes.rs` and `automation/keys.rs`, ports of automation.js and
+autokeys.js): Insert Shape (ramp up and down, sine, triangle, square, sawtooth, ADSR) over the
+time selection on its tracks' shown parameters, the repeating ones a beat (or four grid steps)
+a cycle; Draw Mode (B: a drag across a lane paints steps, one a grid cell, a click one step);
+Lock Envelopes; Simplify (the shown envelope thinned) and Clear All (every envelope of the
+selected track, a return's or the master's); and Live 12.2's keyboard editing: a lane clicked in
+automation mode has the keys (Alt+click on a point selects it), with an insert marker (a dashed
+line) and at most one selected breakpoint (ringed): Left/Right along the grid (Shift a bar),
+Alt+Left/Right to the previous or next breakpoint, Enter selects the one at the marker or makes
+one on the line, and commits; Tab/Shift+Tab; Up/Down its value (Shift finer) or the lane
+above/below; Alt+Up/Down the track's next automated parameter (Shift+Alt any); a typed value in
+the readout's units (dB, 25L, per cent, 1.2k); Delete/Backspace; Escape cancels, then leaves;
+Ctrl+Z right after selects it again. The edit shows as it goes and is one `setAutomation` when
+committed. `tests/automation2.rs` drives each. Not yet: Latch mode (Touch only), plug-in
+parameter automation from a plug-in's card, a lane's height of its own.
 
 ## The device panel (N2, `src/devices/`)
 
@@ -200,9 +218,42 @@ device last clicked is picked: Ctrl+D duplicates it, Delete removes it (`device-
 `tests/panel_racks.rs` the racks, plug-ins, chains and returns in the panel;
 `tests/devices_bench.rs` is the frame gate with a 12-device chain open on the 500-track song.
 
-Not yet: the instrument picker on the track's box, a plug-in's parameters (its window: desktop), saving
-a preset (the page keeps them in the browser's own store, which ripple-song doesn't reach),
-the devices' own drawings (EQ curves, meters), Contextual Browsing on a title click.
+### Device faces, presets and the instrument picker (N7b)
+
+- `devices/faces/` each card's drawing beside its knobs, as the page's `core/devices/*.js`
+  cards draw them: EQ Eight's curve over the output's spectrum with a dot per band (drag:
+  frequency and gain, heard live, one `setDevice` when let go) and band tabs (click: show its
+  knobs, again: switch it off); EQ Three's curve; Compressor, Gate, Glue and Limiter a transfer
+  curve and a gain-reduction meter; Spectrum its own probe's spectrum; Utility level and width;
+  Saturator its curve; Auto Filter its response and LFO; Echo/Delay the taps; Hybrid/Reverb
+  the tail; Wavetable both tables (drag: position); Drift's oscillator, FM's algorithm,
+  Synth's envelope and filter; Sampler and Drum Sampler the sample with start, end and loop
+  markers (drag; kept inside their partners). `faces/curves.rs` is the arithmetic, tested.
+  The face is an AccessKit image named "{title}: {what}" whose value is its meter's reading
+  (reduction dB, Utility's level dBFS). Meters come from ripple-bridge `meters()` (fed once a
+  frame, `Faces::feed`; falling back as the page's), spectra from `spectrum()` and
+  `device_spectrum(id)` (NativeBridge: the master scope through the engine's analyser, a
+  Spectrum device's probe ring), read only while the song sounds.
+- `devices/presets.rs` Save on a card's head writes a user preset in the page's export format
+  (`{format: 'ripple-preset', v: 1, kind, name, settings, samples}`, its samples inline) to
+  the settings folder's `Presets` (`%APPDATA%\Ripple Workspace\Presets`); the browser lists
+  them under the kind's folder and loads one as one step (`applyPreset`, or `insertDevice`
+  `into` a chain; its samples written with `setFile` first).
+- `devices/picker.rs` the track's box lists what it plays (Audio, the instruments, Instrument
+  Rack, VST3 plug-in, the one playing checked): a pick is `setInstrument` (a VST3 instrument
+  removed first), VST3 opens the instrument slot's plug-in list.
+- An Instrument or Drum Rack's chain with no instrument offers the instruments first in its
+  "+" list. A switch or menu inside a rack maps to a macro as a knob does (right-click, or Map
+  then a click). A macro's right-click renames it; while Map is on each mapping shows Min and
+  Max knobs (`setMacroMap`).
+
+`tests/faces.rs` drives each; `tests/devices_bench.rs`'s chain is twelve devices with faces
+whose meters and spectra move every frame.
+
+Not yet: a plug-in's parameters (its window: desktop), Contextual Browsing on a title click,
+renaming or deleting a user preset, the Tuner's face, a user wavetable's drawing (flat), the
+gain reduction of a return's devices or a track's limiter (the engine reports neither), the
+browser build's spectra (WebBridge reports none).
 
 ### Racks and plug-ins (N2, `src/devices/`)
 
@@ -243,7 +294,7 @@ Knobs are heard live (`LiveTarget::Device` with a path into the rack: `macros.2.
 `chains.0.volume`, `chains.1.key.lo`, `returns.0.pan`) and committed when let go
 (`setMacro`, `setRackChain`, `setDrumReturn`, `setDevice`). `tests/racks.rs` drives each card;
 the plug-in cards run on the null engine's simulated plug-ins (`NullBridge::plugins`:
-`SimPlugins`, which counts the windows opened). Not yet: a macro's Min/Max/curve knobs and renaming,
+`SimPlugins`, which counts the windows opened). Not yet: a macro's curve knob,
 reordering macros, a chain's VST3 instrument (the bridge doesn't play one yet), a crashed
 plug-in's Restart, plug-in parameter automation from the card, Drum Rack kits.
 
@@ -288,11 +339,23 @@ fold, Alt+Shift+F fold to scale, Alt+K scale, Ctrl+A, Delete.
 Every edit is one `updateMidi` (the notes and lanes; `scale`; `offset` and `len` for the
 markers): one undo step, committed when a drag lets go. `tests/pianoroll.rs` drives each action;
 `tests/pianoroll_bench.rs` is the frame gate with a 5,000-note clip open on the 500-track song.
-Not yet: several clips at once (multi-clip editing), the step sequencer view (Alt+S), the
-generators and transformations (Live 12's MIDI tools), the groove pool, the chance, velocity
-range and velocity fields, drawing a note's own expression (Alt+X), every CC in the lane menu
-(the common lanes and those the clip uses are listed), triplet grids, the roll's height kept
-between visits.
+
+The MIDI tools (N7b, `tools.rs`, `notegen.rs` a port of notegen.js with its seeded generator,
+`groove.rs`, `steps.rs` a port of core/steps.js, `stepview.rs`): the bar as rollbar.js lays it
+out (groups give way into a "..." menu in the page's order when it is narrow): Steps, Draw, the
+roll's own grid menu (1 bar to 1/64 and the triplets 1/8T, 1/16T, 1/32T; Ctrl+1/Ctrl+2), Scale,
+Quantise, the groove (the pool's grooves and the built-in bases; its settings, Extract, Import
+and Export, Rename and Remove under ▾; Commit), Legato, Reverse, Invert, Generate... (Rhythm,
+Euclidean, Seed, Shape, Stacks) and Transform... (strum, flam, arpeggiate, connect, recombine,
+span, time warp, velocity shaper, chop, glissando, LFOs, ornaments: 29), the expression to draw
+(Alt+X: a drag over a note draws its bend, slide or pressure), the controller lane (the common
+ones, then all 128 CCs; long menus scroll), and the selection's Vel (Alt+V), Chance (Alt+C) and
+Vel ± fields (Enter sets them). Several MIDI clips selected open together (their notes on the
+song's beats in their tracks' colours, each clip's span on the ruler; an edit is one batch step).
+Alt+S shows the step sequencer (drum lanes or one melodic lane; mode, steps, rate, what the bars
+under the grid set; each lane's note, length, rate, direction, swing, turn, clear or remove; a
+click toggles a step, a drag paints; Convert, To notes). The roll's height, lane and quantise
+settings are kept between visits. `tests/miditools.rs` drives each.
 
 ## The browser (N5, `src/browser/`)
 
