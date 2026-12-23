@@ -279,3 +279,49 @@ fn a_track_with_only_session_clips_freezes() {
     );
     assert!(h.state_mut().tracks()[0].frozen);
 }
+
+#[test]
+fn a_long_import_with_a_beat_gets_warp_markers_on_its_bars() {
+    use ripple_bridge::encode::{encode, Format};
+    // 32 s of clicks at 120 bpm: a beat every half second, louder on each bar.
+    let n = 32 * 48_000;
+    let left: Vec<f32> = (0..n)
+        .map(|i| {
+            let k = i % 24_000;
+            let bar = (i / 24_000) % 4 == 0;
+            if k < 480 {
+                let env = 1.0 - k as f32 / 480.0;
+                env * if bar { 0.9 } else { 0.5 } * ((k as f32 * 0.3).sin())
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let a = ripple_bridge::Audio {
+        right: left.clone(),
+        left,
+    };
+    let bytes = encode(&a, Format::Flac { bits: 16 }, false).unwrap();
+    let mut h = harness_of(Workspace::demo_on(Box::new(engine())));
+    let lane = h.state_mut().tracks()[0].lane;
+    h.state_mut()
+        .add_audio_bytes(&bytes, "Clicks.flac", lane, 0.0)
+        .unwrap();
+    h.run_steps(2);
+    let item = h
+        .state()
+        .song()
+        .items()
+        .iter()
+        .rev()
+        .find(|i| i.get("text").and_then(Value::as_str) == Some("Clicks"))
+        .cloned()
+        .unwrap();
+    let warp = item.get("warp").cloned().unwrap_or(Value::Null);
+    let bpm = warp.get("bpm").and_then(Value::as_f64).unwrap_or(0.0);
+    assert!((bpm - 120.0).abs() < 1.0, "{warp:?}");
+    let ms = warp.get("markers").and_then(Value::as_arr).cloned().unwrap_or_default();
+    assert!(ms.len() >= 4, "a marker on each bar: {warp:?}");
+    let b0 = ms[1].get("b").and_then(Value::as_f64).unwrap() - ms[0].get("b").and_then(Value::as_f64).unwrap();
+    assert!((b0 - 4.0).abs() < 1e-9, "{ms:?}");
+}

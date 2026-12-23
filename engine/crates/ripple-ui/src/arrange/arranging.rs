@@ -32,6 +32,8 @@ pub const USABLE: [&str; 11] = [
 /// The default crossfade a command makes: 10 ms, as long as both clips allow
 /// (arrange-ui.js XFADE).
 pub const XFADE: f64 = 0.01;
+/// song.js AUTO_WARP_SECONDS: an import this long or longer gets warp markers on its bars.
+pub const AUTO_WARP_SECONDS: f64 = 30.0;
 
 /// What arranging keeps between commands: what Cut Time took out, for Paste Time.
 #[derive(Default)]
@@ -447,6 +449,18 @@ impl Workspace {
         };
         #[cfg(target_arch = "wasm32")]
         let bpm: Option<f32> = None;
+        // A long one gets a warp marker on every bar where its beats really are (song.js
+        // autoWarp, from AUTO_WARP_SECONDS).
+        #[cfg(not(target_arch = "wasm32"))]
+        let markers: Vec<(f64, f64)> = match bpm {
+            Some(b) if c.seconds() >= AUTO_WARP_SECONDS => {
+                let hits = ripple_engine::stretch::transients(&c.audio.left, &c.audio.right);
+                ripple_engine::autowarp::markers(&c.audio.left, &c.audio.right, Some(b), 4, &hits)
+            }
+            _ => Vec::new(),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let markers: Vec<(f64, f64)> = Vec::new();
         let mut add = vec![
             ("cmd", Value::from("addClip")),
             ("lane", Value::Num(lane as f64)),
@@ -460,10 +474,20 @@ impl Workspace {
         if let Some(b) = bpm {
             add.push((
                 "warp",
-                obj(&[
-                    ("on", Value::Bool(true)),
-                    ("bpm", Value::Num((b as f64 * 100.0).round() / 100.0)),
-                ]),
+                {
+                    let mut w = vec![
+                        ("on", Value::Bool(true)),
+                        ("bpm", Value::Num((b as f64 * 100.0).round() / 100.0)),
+                    ];
+                    if !markers.is_empty() {
+                        let ms = markers
+                            .iter()
+                            .map(|(s, b)| obj(&[("s", Value::Num(*s)), ("b", Value::Num(*b))]))
+                            .collect();
+                        w.push(("markers", Value::Arr(ms)));
+                    }
+                    obj(&w)
+                },
             ));
         }
         let file = obj(&[
