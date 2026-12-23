@@ -587,7 +587,7 @@ impl EngineBridge for NativeBridge {
     fn stop_all_sound(&mut self) {
         self.backend.stop_all_sound();
     }
-    fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String> {
+    fn set_audio(&mut self, request: &AudioRequest) -> Result<Option<String>, String> {
         let Output::Device(a) = &mut self.output else {
             return Err("no audio interface is open (a manual or simulated engine)".into());
         };
@@ -597,7 +597,8 @@ impl EngineBridge for NativeBridge {
         if let Some(b) = request.buffer {
             a.set_buffer(b)?;
         }
-        Ok(())
+        // Opened for playback only (its inputs refused): said, never a silent fallback.
+        Ok(a.inputs_note())
     }
 
     fn listen(&mut self, lane: usize, input: Option<TrackInput>) {

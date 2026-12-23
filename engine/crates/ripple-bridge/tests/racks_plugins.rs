@@ -71,7 +71,7 @@ fn a_racks_chains_and_macros_move_live_by_their_paths() {
 }
 
 /// Builds the test plug-in as a .vst3 bundle in a folder of its own; returns the folder.
-fn test_plugin_folder() -> std::path::PathBuf {
+fn test_plugin_folder(tag: &str) -> std::path::PathBuf {
     use std::path::PathBuf;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -90,7 +90,10 @@ fn test_plugin_folder() -> std::path::PathBuf {
         ("libripple_testplug.so", "x86_64-linux", "so")
     };
     let built = root.join("target/debug").join(lib);
-    let dir = std::env::temp_dir().join(format!("ripple-bridge-plugins-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "ripple-bridge-plugins-{tag}-{}",
+        std::process::id()
+    ));
     let contents = dir.join("Test Gain.vst3/Contents").join(arch);
     std::fs::create_dir_all(&contents).unwrap();
     let mut dest = contents.join("Test Gain");
@@ -103,7 +106,7 @@ fn test_plugin_folder() -> std::path::PathBuf {
 
 #[test]
 fn plug_ins_are_listed_loaded_read_and_refused() {
-    let dir = test_plugin_folder();
+    let dir = test_plugin_folder("cards");
     let mut song = demo();
     let mut b = manual();
     b.open_song(&song);
@@ -176,6 +179,80 @@ fn plug_ins_are_listed_loaded_read_and_refused() {
             gain.cid
         ),
     );
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The test plug-in's bundle path and class id (listed by the bridge).
+fn test_gain(b: &mut ripple_bridge::NativeBridge, dir: &std::path::Path) -> (String, String) {
+    b.backend().set_plugin_folders(vec![dir.to_path_buf()]);
+    let p = b
+        .plugin_list()
+        .into_iter()
+        .find(|p| p.error.is_none() && !p.instrument)
+        .expect("the test plug-in is found");
+    (p.path, p.cid)
+}
+
+#[test]
+fn a_racks_chain_plays_a_plug_in_and_its_envelopes_play() {
+    let dir = test_plugin_folder("chain");
+    let mut song = demo();
+    let mut b = manual();
+    b.open_song(&song);
+    let (path, cid) = test_gain(&mut b, &dir);
+    let path = ripple_song::Value::from(path.as_str()).to_json();
+    // Track 3 as an Instrument Rack whose second chain is the plug-in, with notes to play.
+    for cmd in [
+        r#"{"cmd":"setInstrument","lane":2,"kind":"instrumentRack"}"#.to_string(),
+        r#"{"cmd":"addRackChain","lane":2,"rack":"instrumentRack"}"#.to_string(),
+        format!(
+            r#"{{"cmd":"setChainPlugin","lane":2,"rack":"instrumentRack","index":1,"plugin":{{"path":{path},"cid":"{cid}","name":"Test","inApp":true}}}}"#
+        ),
+        r#"{"cmd":"addMidiClip","lane":2,"at":0,"len":2,"notes":[{"p":60,"t":0,"d":1,"v":100},{"p":64,"t":1,"d":1,"v":100}]}"#.to_string(),
+    ] {
+        apply(&mut song, &mut b, &cmd);
+    }
+    assert!(
+        b.skipped().iter().all(|s| !s.contains("plug-in")),
+        "{:?}",
+        b.skipped()
+    );
+    // On the chain's lane, slot -1 (lite.js chainPlugins).
+    let lane = ripple_bridge::devices::chain_lane(2, 1);
+    let st = b.plugin_status(lane, -1).expect("the chain's plug-in runs");
+    assert_eq!(st.error, None, "{st:?}");
+    // Taken off the chain: let go of.
+    apply(
+        &mut song,
+        &mut b,
+        r#"{"cmd":"setChainPlugin","lane":2,"rack":"instrumentRack","index":1,"plugin":null}"#,
+    );
+    assert_eq!(b.plugin_status(lane, -1), None);
+
+    // A plug-in parameter's envelope, from the track and from a MIDI clip over it: the
+    // engine plays them (its parameter moves as the song plays).
+    apply(
+        &mut song,
+        &mut b,
+        &format!(
+            r#"{{"cmd":"setPlugin","lane":1,"slot":0,"plugin":{{"path":{path},"cid":"{cid}","name":"Test","inApp":true}}}}"#
+        ),
+    );
+    let first = b.plugin_params(1, 0)[0].clone();
+    assert!((first.value - 0.1).abs() > 0.1, "{first:?}");
+    let id = first.id;
+    apply(
+        &mut song,
+        &mut b,
+        &format!(
+            r#"{{"cmd":"setAutomation","lane":1,"key":"plug:0:{id}","points":[[0,0.1],[0.5,0.1]]}}"#
+        ),
+    );
+    b.play();
+    let _ = b.process(4800);
+    let v = b.plugin_params(1, 0)[0].value;
+    assert!((v - 0.1).abs() < 0.02, "the envelope moved it: {v}");
     drop(b);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -158,7 +158,8 @@ impl Settings {
                                 buffer: Some(b),
                             };
                             self.note = Some(match bridge.set_audio(&req) {
-                                Ok(()) => (format!("Buffer: {b} frames"), false),
+                                Ok(Some(n)) => (format!("Buffer: {b} frames. {n}"), true),
+                                Ok(None) => (format!("Buffer: {b} frames"), false),
                                 Err(e) => (format!("The driver refused {b} frames: {e}"), true),
                             });
                         }

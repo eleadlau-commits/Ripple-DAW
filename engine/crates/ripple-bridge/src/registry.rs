@@ -187,6 +187,30 @@ pub fn merged(defaults: &Value, value: Option<&Value>) -> Value {
     }
 }
 
+/// A settings maker as data: [`merged`] defaults, and a patch device's abstractions kept
+/// (pd-patch.js patchOf's `files`, which no default has).
+pub fn settings_with(defaults: &Value, value: Option<&Value>) -> Value {
+    let mut out = merged(defaults, value);
+    if let (Value::Obj(o), Some(files)) = (
+        &mut out,
+        crate::pd::files_of(
+            value
+                .and_then(|v| v.get("patch"))
+                .and_then(|p| p.get("files")),
+        ),
+    ) {
+        // Only where the patch is the value's own (patchOf: the default's otherwise).
+        let own = value
+            .and_then(|v| v.get("patch"))
+            .and_then(|p| p.get("text"))
+            .is_some_and(|t| matches!(t, Value::Str(_)));
+        if let (true, Some(Value::Obj(p))) = (own, o.get_mut("patch")) {
+            p.insert("files", Value::Obj(files));
+        }
+    }
+    out
+}
+
 /// The page's registry for ripple-song: deviceSchema's data, and its settings makers as
 /// [`merged`] defaults.
 pub struct PageRegistry;
@@ -205,12 +229,12 @@ impl Registry for PageRegistry {
             "settings" => match d.kind(kind) {
                 Some(k) => {
                     let base = if wet { k.wet.as_ref() } else { None }.unwrap_or(&k.defaults);
-                    merged(base, value)
+                    settings_with(base, value)
                 }
                 None => Value::Null,
             },
             "instrument" => match d.instrument(kind) {
-                Some(i) => merged(&i.defaults, value),
+                Some(i) => settings_with(&i.defaults, value),
                 None => Value::Null,
             },
             "pad" => merged(&d.pad, value),

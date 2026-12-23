@@ -498,13 +498,11 @@ fn points_floats(d: &Value) -> (usize, Vec<f64>) {
     (pts.len(), out)
 }
 
-/// Kinds whose numbers the bridge doesn't work out as the page does yet (a CV board slot, a
-/// patch's hash, an External device's id): sent from their layout, listed as skipped.
+/// Kinds whose numbers the bridge doesn't work out as the page does yet (a CV board slot, an
+/// External device's id): sent from their layout, listed as skipped. (The patch devices'
+/// numbers are: [`crate::pd`].)
 pub fn kind_skipped(kind: &str) -> bool {
-    kind.starts_with("cv")
-        || kind.starts_with("pd")
-        || kind.starts_with("external")
-        || kind == "midiMonitor"
+    kind.starts_with("cv") || kind.starts_with("external") || kind == "midiMonitor"
 }
 
 /// deviceFloats: a device's settings as the numbers the engine reads. `key`: 1 + its place in
@@ -531,6 +529,15 @@ pub fn device_floats(d: &Value, ctx: &DevCtx, key: usize, probe: u32) -> Vec<f64
             }
         }
         "spectrum" | "tuner" => v = vec![on, probe as f64],
+        // The patch's number (pd-patch.js hashFloats) in place of its four fields: after `on`
+        // for the effects, first for the Patch Instrument's holder.
+        "pdEffect" | "pdMidi" | "pdInstrument" => {
+            let at = if kind == "pdInstrument" { 0 } else { 1 };
+            let h = crate::pd::hash_floats(d.get("patch"));
+            if v.len() >= at + 4 {
+                v[at..at + 4].copy_from_slice(&h);
+            }
+        }
         "shaper" => {
             let (n, pts) = points_floats(d);
             v.truncate(6);

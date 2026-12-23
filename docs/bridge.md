@@ -133,7 +133,7 @@ pub trait EngineBridge {
     // The audio interface
     fn audio_devices(&self) -> Vec<String>;          // keys: an ASIO driver's name, `WASAPI: <name>`
     fn audio_setup(&self) -> Option<AudioSetup>;
-    fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String>;
+    fn set_audio(&mut self, request: &AudioRequest) -> Result<Option<String>, String>; // Some: opened, but not as asked
     fn audio_route(&self) -> Option<String>;          // where the sound goes, in a sentence
     fn restart_audio(&mut self) -> Result<(), String>; // close and reopen the device, song kept
     fn stop_all_sound(&mut self);                      // panic: stop, notes off, tails cleared
@@ -246,13 +246,34 @@ Ported from the page (`sync.rs`, `devices.rs`, `instruments.rs` name each functi
   its fader, pan, mute, delay, gain and pan automation left out, no solo anywhere). The oracle's
   `frozen`, `frozen-tempo` and `comped` songs play bit-identical with the page.
 
-Not yet (listed by `skipped()` when a song has them, so a UI can say so):
-clip envelopes of MIDI clips on mixer and device parameters and
-unlinked clip envelopes; per-note expression (MPE); ARA; Pd patches (Pd devices and the Pd
-instrument); a plug-in as a rack chain's instrument; the CV devices, External Audio Effect and
-Instrument, MIDI Monitor; Hybrid Reverb impulse responses; slots with clip envelopes, an audio
-slot warped to another tempo than the song's, returns' envelope clips. The browser bridge
-renders through the page's export worker.
+- N7c (`clipenv.rs`, `pd.rs`):
+  - Unlinked clip envelopes (`envLoop`): an audio clip's volume and pan loop on their own from
+    the clip's start (`loopPoints`, `envLoopSeconds`).
+  - MIDI clips' envelopes (`playedAutomation`): device parameters (keys saved under a device's
+    old name resolved, `resolveKey`), the track's volume and pan and plug-in parameters play the
+    clip's envelope while it plays, linked or unlinked, the track's own automation either side.
+  - Plug-in parameters' automation (desktop: `pluginauto`, from the track and from its clips).
+  - Per-note expression (MPE: `noteExprSteps`), in arrangement clips (steady or mapped tempo) and
+    in MIDI slots (whose controller steps now go in frames, as the page sends them).
+  - Pd patches (desktop): Patch Effect, Patch MIDI Effect and Patch Instrument (a track's, and a
+    rack chain's) name their patch by its number (`hashFloats`, FNV-1a of `patchSource`, its
+    abstractions too) and the patch goes first, once (`pdpatch`, native.js `sendPatches`). In the
+    browser they are listed as skipped (the page loads its own Pd).
+  - A VST3 instrument on an Instrument or Drum Rack's chain (`chainPlugins`): loaded on the
+    chain's lane, slot -1 (desktop).
+  - The oracle's `clipenv-unlinked`, `midi-envelopes`, `mpe` (each also under a tempo change),
+    `pd` and `chain-plugin` songs play bit-identical with the page.
+
+Not yet (listed by `skipped()` when a song has them, so a UI can say so): ARA; the CV devices,
+External Audio Effect and Instrument, MIDI Monitor; Hybrid Reverb impulse responses; slots with
+clip envelopes, an audio slot warped to another tempo than the song's, returns' envelope clips.
+The browser bridge renders through the page's export worker.
+
+The audio interface: a device whose inputs won't open (another program holds them, a rate it
+can't do) opens for playback only and says so: `set_audio` answers `Ok(Some(sentence))` (the
+audio setup shows it as a warning) and `audio_route` carries the same sentence
+(`ripple_native::audio_devices::inputs_lost`); at start too (`Audio::start` falls back the
+same way instead of failing).
 
 ## Tests
 

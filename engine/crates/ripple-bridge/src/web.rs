@@ -384,7 +384,7 @@ impl<P: Port> EngineBridge for WebBridge<P> {
     fn audio_setup(&self) -> Option<AudioSetup> {
         None
     }
-    fn set_audio(&mut self, _: &AudioRequest) -> Result<(), String> {
+    fn set_audio(&mut self, _: &AudioRequest) -> Result<Option<String>, String> {
         Err("the browser chooses its own audio output".into())
     }
 

@@ -135,6 +135,9 @@ pub struct Audio {
     streams: Option<Streams>,
     /// The engine while no stream plays it (a restart that failed): the next open takes it.
     parked: Option<Box<Engine>>,
+    /// Why the device opened for playback only, its inputs asked for but refused (the
+    /// sentence [`audio_devices::inputs_lost`] makes); none when it opened as asked.
+    inputs_lost: Option<String>,
 }
 
 impl Audio {
@@ -153,25 +156,25 @@ impl Audio {
         let (device, choice) = find(&choice).map_err(|e| audio_devices::explain(&choice, &e))?;
         let shared = Arc::new(Shared::default());
         let (back_tx, back_rx) = mpsc::channel();
-        let o = Options {
-            record: options.record && choice.driver.records(),
-            ..options
-        };
-        let streams = Some(
-            open(&device, choice.driver, &o, engine, &shared, &back_tx)
-                .map_err(|e| audio_devices::explain(&choice, &e))?,
-        );
-        Ok(Audio {
-            device,
-            choice,
-            options: o,
+        let mut a = Audio {
+            device: device.clone(),
+            choice: choice.clone(),
+            options,
             want_record: options.record,
             shared,
             back_tx,
             back_rx,
-            streams,
+            streams: None,
             parked: None,
-        })
+            inputs_lost: None,
+        };
+        // With its inputs, else for playback only (and then it says why: `inputs_note`).
+        let (st, o) = a
+            .open_with(&device, &choice, engine)
+            .map_err(|(_, e)| audio_devices::explain(&choice, &e))?;
+        a.streams = Some(st);
+        a.options = o;
+        Ok(a)
     }
 
     /// Whether a stream is playing the engine (false after a restart that failed).
@@ -204,6 +207,7 @@ impl Audio {
             tries.insert(0, true);
         }
         let mut last = String::new();
+        let mut refused: Option<String> = None;
         for rec in tries {
             let o = Options {
                 record: rec,
@@ -217,8 +221,17 @@ impl Audio {
                 &self.shared,
                 &self.back_tx,
             ) {
-                Ok(st) => return Ok((st, o)),
+                Ok(st) => {
+                    // Its inputs were asked for and refused: it plays, and says so.
+                    self.inputs_lost = refused
+                        .filter(|_| !rec)
+                        .map(|e| audio_devices::inputs_lost(choice, &e));
+                    return Ok((st, o));
+                }
                 Err(e) => {
+                    if rec {
+                        refused = Some(e.clone());
+                    }
                     last = e;
                     match self.back_rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(e) => engine = e,
@@ -293,7 +306,14 @@ impl Audio {
         self.choice.key()
     }
 
-    /// Where the sound goes, in a sentence ([`audio_devices::route`]).
+    /// Why the device plays without its inputs, when they were asked for and refused (a
+    /// sentence for the UI); none when it opened as asked.
+    pub fn inputs_note(&self) -> Option<String> {
+        self.inputs_lost.clone()
+    }
+
+    /// Where the sound goes, in a sentence ([`audio_devices::route`]), and why it doesn't
+    /// record when its inputs were refused.
     pub fn route(&self) -> String {
         if !self.running() {
             return format!(
@@ -301,7 +321,7 @@ impl Audio {
                 self.choice.label()
             );
         }
-        audio_devices::route(
+        let route = audio_devices::route(
             &self.choice,
             self.shared.out_channels.load(Ordering::Relaxed),
             if self.options.record {
@@ -309,17 +329,22 @@ impl Audio {
             } else {
                 0
             },
-        )
+        );
+        match &self.inputs_lost {
+            Some(n) => format!("{route} {n}"),
+            None => route,
+        }
     }
 
     /// Moves the engine to the device a key names (the first-run flow's choice). The open
     /// driver is closed first (ASIO loads one at a time), then the next is looked for and
     /// opened (with its inputs, else without). If it can't be, the old one is opened again and
-    /// why returned.
-    pub fn set_device(&mut self, key: &str) -> Res<()> {
+    /// why returned. Opened without the inputs it was asked for, it says why
+    /// (`Some`, [`Audio::inputs_note`]'s sentence): the UI shows it, never a silent fallback.
+    pub fn set_device(&mut self, key: &str) -> Res<Option<String>> {
         let want = Choice::parse(key, main_driver());
         if want == self.choice && self.running() {
-            return Ok(());
+            return Ok(self.inputs_note());
         }
         let engine = self.take_engine()?;
         let found = find(&want);
@@ -330,7 +355,7 @@ impl Audio {
                     self.options = o;
                     self.device = next;
                     self.choice = choice;
-                    return Ok(());
+                    return Ok(self.inputs_note());
                 }
                 Err((engine, e)) => (engine, audio_devices::explain(&choice, &e)),
             },
@@ -635,11 +660,14 @@ pub fn open(
     shared: &Arc<Shared>,
     back: &mpsc::Sender<Engine>,
 ) -> Res<Streams> {
-    let out_cfg = device.default_output_config().map_err(|e| e.to_string())?;
     let (buffer_size, ring_block) = match driver {
         Driver::Wasapi => (BufferSize::Default, WASAPI_PERIOD),
         _ => (BufferSize::Fixed(o.buffer), o.buffer),
     };
+    // Held from the start: an open that fails anywhere (a device without the inputs asked
+    // for, too) drops it, which sends the engine back for the next try.
+    let holder = Returning::new(engine, back, Some(ring_block));
+    let out_cfg = device.default_output_config().map_err(|e| e.to_string())?;
     let out = StreamConfig {
         channels: out_cfg.channels(),
         sample_rate: SAMPLE_RATE,
@@ -679,7 +707,6 @@ pub fn open(
         out_cfg.sample_format()
     );
 
-    let holder = Returning::new(engine, back, Some(ring_block));
     // The input first: cpal's ASIO runs the streams' callbacks in the order they were made, each
     // buffer switch, so this way the output's block finds this same switch's input waiting
     // instead of the one before it (a whole buffer of monitoring latency).

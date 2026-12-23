@@ -371,7 +371,7 @@ impl EngineBridge for NullBridge {
     fn audio_setup(&self) -> Option<AudioSetup> {
         None
     }
-    fn set_audio(&mut self, _: &AudioRequest) -> Result<(), String> {
+    fn set_audio(&mut self, _: &AudioRequest) -> Result<Option<String>, String> {
         Err("the null engine plays nothing".into())
     }
     fn audio_route(&self) -> Option<String> {

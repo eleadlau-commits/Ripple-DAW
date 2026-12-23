@@ -830,8 +830,8 @@ The daily-driver blockers the N6 referee ranked first (`src/transport.rs`, `src/
 
 `tests/arranging.rs` and `tests/safety.rs` drive each one (the recovery test autosaves, drops
 the session as a kill would, and starts again). Not yet: Ogg and M4A, auto-warp markers for
-long imports, the Add audio dialog off Windows (a status says to drop the files), Pd patches
-played by this UI (the isolation setting is sent; the bridge doesn't play Pd yet).
+long imports, the Add audio dialog off Windows (a status says to drop the files). (Pd patches
+play on the desktop since N7c: the bridge sends them as the page does.)
 
 ## Run, test, bench
 
