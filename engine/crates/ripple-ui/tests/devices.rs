@@ -449,7 +449,6 @@ fn a_factory_preset_loads_as_one_step() {
         .to_string();
     click(&mut h, &format!("Presets of {title}"));
     let first = sp.presets[0].0.clone();
-    }
     click(&mut h, &first);
     assert_eq!(last_label(&h), Some(format!("Load preset {first}")));
     let (k, v) = &sp.presets[0].1[0];
