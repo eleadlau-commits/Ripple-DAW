@@ -30,6 +30,8 @@ egui = "0.38"
 # minimp3, CC0), converted to the project's 48 kHz float WAV on the way in.
 claxon = "0.4"
 nanomp3 = { version = "0.2", default-features = false, features = ["alloc", "layer12"] }
+# N7c: Ogg Vorbis imports (MIT OR Apache-2.0, pure Rust).
+lewton = { version = "0.10", default-features = false, features = ["ogg"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "clipboard", "x11", "wayland", "web_screen_reader"] }
 
 [target.'cfg(windows)'.dependencies]

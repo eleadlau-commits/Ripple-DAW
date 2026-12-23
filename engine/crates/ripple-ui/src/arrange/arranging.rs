@@ -384,7 +384,7 @@ impl Workspace {
             let files = rfd::FileDialog::new()
                 .add_filter(
                     "Audio",
-                    &["wav", "wave", "aif", "aiff", "aifc", "flac", "mp3"],
+                    &["wav", "wave", "aif", "aiff", "aifc", "flac", "mp3", "ogg"],
                 )
                 .pick_files();
             if let Some(files) = files {
