@@ -140,7 +140,7 @@ impl Workspace {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (dir, ext, bytes);
+            let _ = (dir, ext, bytes, name);
             Err("User Clips are kept in the desktop app".into())
         }
     }

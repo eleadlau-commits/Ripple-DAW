@@ -125,6 +125,7 @@ pub struct Browser {
     pub(crate) pending: Option<(ripple_bridge::Audio, f64, Id)>,
     /// The tempo found in each previewed sound (by row), and the last sound synced (row,
     /// speed, the stretched sound).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) tempos: std::collections::HashMap<String, Option<f32>>,
     pub(crate) synced: Option<(String, f64, ripple_bridge::Audio)>,
     /// N7d Show Similar: what the rows are like (its name) and the rows, best first.

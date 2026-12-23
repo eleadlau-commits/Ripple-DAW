@@ -15,6 +15,9 @@
 //!   products (cosine similarity) with a running top k.
 //! - [`midi_vector`]: a MIDI clip's notes described, for the same index.
 
+// The browser build hears nothing (no analysis there): its helpers go unused.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 /// What [`analyse`] gives (similar.js analyse's record).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Features {
