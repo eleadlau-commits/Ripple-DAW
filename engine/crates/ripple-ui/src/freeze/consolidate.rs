@@ -67,8 +67,6 @@ impl Workspace {
         self.view.arrange.select_made = true;
         self.view.arrange.sel.time = None;
         let n = picked.len();
-        let before = self.view.arrange.sel.clips.len();
-        let _ = before;
         let batch = edit::batch("Consolidate", cmds);
         match self.apply(batch) {
             Ok(v) => {
