@@ -410,7 +410,12 @@ pub(super) fn pointer(
                     a.sel.only(&e.id);
                     a.sel.time = None;
                 }
-                let items = super::menus::clip_items(a.sel.clips.len(), !a.clipboard.is_empty());
+                let mut items =
+                    super::menus::clip_items(a.sel.clips.len(), !a.clipboard.is_empty());
+                if !e.is_midi() {
+                    let range = a.sel.time.is_some_and(|t| t.is_range());
+                    items.extend(super::menus::stem_items(a.sel.clips.len(), range));
+                }
                 super::menus::open(a, super::menus::MenuKind::Clip { id: e.id }, items, p);
             }
         }

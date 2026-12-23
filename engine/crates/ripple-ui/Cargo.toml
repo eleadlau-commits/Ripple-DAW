@@ -45,6 +45,8 @@ pollster = "0.4"
 ripple-engine = { path = "../ripple-engine" }
 ripple-device-sdk = { path = "../ripple-device-sdk" }
 ripple-native = { path = "../ripple-native" }
+# N7c: Separate to Stems (Demucs) and Convert to MIDI (tomidi, Basic Pitch) on the desktop.
+ripple-plugin-stems = { path = "../ripple-plugin-stems" }
 
 # Off Windows there may be no audio interface (CI, a headless box): the simulated one plays then.
 [target.'cfg(all(not(windows), not(target_arch = "wasm32")))'.dependencies]

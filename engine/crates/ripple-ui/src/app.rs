@@ -167,6 +167,8 @@ pub struct Workspace {
     /// The transport bar's tempo field, Tap, time signature and CPU meter (N7a,
     /// `src/transport.rs`).
     pub transport: crate::transport::TransportBar,
+    /// N7c: Separate to Stems and Convert to MIDI (`src/tools/`).
+    pub tools: crate::tools::Tools,
 }
 
 impl Workspace {
@@ -209,6 +211,7 @@ impl Workspace {
             safety: Default::default(),
             arranging: Default::default(),
             transport: Default::default(),
+            tools: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -365,6 +368,7 @@ impl Workspace {
             || arrange::tempo::USABLE.contains(&id)
             || crate::freeze::USABLE.contains(&id)
             || crate::freeze::comp::USABLE.contains(&id)
+            || crate::tools::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -376,7 +380,7 @@ impl Workspace {
     }
 
     /// The song's own folder (desktop: where its recordings are), if it has one.
-    fn song_folder(&self) -> Option<std::path::PathBuf> {
+    pub(crate) fn song_folder(&self) -> Option<std::path::PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.path
@@ -484,6 +488,10 @@ impl Workspace {
             return true;
         }
         if self.shell_run(id).is_some() {
+            return true;
+        }
+        // N7c: Separate to Stems, Convert to MIDI.
+        if self.tools_run(id).is_some() {
             return true;
         }
         // N7b: freeze, flatten, the bounce family, Deactivate; comping on the take lanes.
@@ -997,7 +1005,8 @@ impl Workspace {
             || self.devices.typing()
             || self.mixer.typing()
             || roll::typing(ctx);
-        let palette_open = self.palette.open || self.audio.open || self.shell_modal();
+        let palette_open =
+            self.palette.open || self.audio.open || self.shell_modal() || self.tools.modal();
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
         // A tempo change selected in the tempo lane takes the arrows and Delete (N7a).
@@ -1436,6 +1445,7 @@ impl Workspace {
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
         self.shell_ui(&ctx);
+        self.tools_ui(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.safety_ui(&ctx);
         self.surfaces_frame();

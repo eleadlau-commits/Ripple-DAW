@@ -278,6 +278,34 @@ pub fn clip_items(n: usize, can_paste: bool) -> Vec<Item> {
     ]
 }
 
+/// N7c: what an audio clip's menu adds (convert.js openMenu): Separate to Stems (`n` clips),
+/// for the time selection when there is one, and the three conversions.
+pub fn stem_items(n: usize, range: bool) -> Vec<Item> {
+    let mut v = vec![
+        Item::Sep,
+        Item::act(
+            "separate-stems",
+            if n > 1 {
+                format!("Separate {n} Clips to Stems…")
+            } else {
+                "Separate to Stems…".into()
+            },
+        ),
+    ];
+    if range {
+        v.push(Item::act(
+            "separate-stems-selection",
+            "Separate Stems for Time Selection…",
+        ));
+    }
+    v.extend([
+        Item::act("convert-harmony", "Convert Harmony to New MIDI Track"),
+        Item::act("convert-melody", "Convert Melody to New MIDI Track"),
+        Item::act("convert-drums", "Convert Drums to New MIDI Track"),
+    ]);
+    v
+}
+
 /// N7a: a return track's head right-clicked.
 pub fn return_items() -> Vec<Item> {
     vec![Item::act("remove-return", "Delete return track")]
