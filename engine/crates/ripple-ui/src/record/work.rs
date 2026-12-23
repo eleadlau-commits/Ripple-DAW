@@ -1301,45 +1301,55 @@ impl Workspace {
         if r.clicked() {
             self.run("record");
         }
-        let label = self.record.count_in_label();
-        let b = crate::widgets::toggle(ui, "Count-in", &label, self.record.count_in > 0, t::ACCENT)
-            .on_hover_text("Count-in: none, 1 bar, 2 bars (Shift+C)");
-        if b.clicked() {
-            self.run("countin");
-        }
-        let b = crate::widgets::toggle(
-            ui,
-            "MIDI Arrangement Overdub",
-            "OVR",
-            self.record.overdub,
-            t::ACCENT,
-        )
-        .on_hover_text("MIDI Arrangement Overdub: recording over a MIDI clip adds to it");
-        if b.clicked() {
-            self.run("midi-overdub");
-        }
-        let q = notes::REC_QUANTS[self.record.rec_quant].0;
-        let text = if q == "none" {
-            "Rec Q off".to_string()
-        } else {
-            format!("Rec {q}")
-        };
-        let b = crate::widgets::toggle(
-            ui,
-            "Record quantisation",
-            &text,
-            self.record.rec_quant > 0,
-            t::ACCENT,
-        )
-        .on_hover_text(
-            "Record quantisation: recorded notes' starts on this grid (click for the next)",
-        );
-        if b.clicked() {
-            self.record.rec_quant = (self.record.rec_quant + 1) % notes::REC_QUANTS.len();
-        }
-        if icon_button(ui, Icon::Capture, "Capture MIDI", false, true).clicked() {
-            self.run("capture-midi");
-        }
+        // N7d: each gives way to the ⋯ menu when the bar is short of room.
+        self.fold_item(ui, "countin", |w, ui| {
+            let label = w.record.count_in_label();
+            let b =
+                crate::widgets::toggle(ui, "Count-in", &label, w.record.count_in > 0, t::ACCENT)
+                    .on_hover_text("Count-in: none, 1 bar, 2 bars (Shift+C)");
+            if b.clicked() {
+                w.run("countin");
+            }
+        });
+        self.fold_item(ui, "overdub", |w, ui| {
+            let b = crate::widgets::toggle(
+                ui,
+                "MIDI Arrangement Overdub",
+                "OVR",
+                w.record.overdub,
+                t::ACCENT,
+            )
+            .on_hover_text("MIDI Arrangement Overdub: recording over a MIDI clip adds to it");
+            if b.clicked() {
+                w.run("midi-overdub");
+            }
+        });
+        self.fold_item(ui, "rec-quant", |w, ui| {
+            let q = notes::REC_QUANTS[w.record.rec_quant].0;
+            let text = if q == "none" {
+                "Rec Q off".to_string()
+            } else {
+                format!("Rec {q}")
+            };
+            let b = crate::widgets::toggle(
+                ui,
+                "Record quantisation",
+                &text,
+                w.record.rec_quant > 0,
+                t::ACCENT,
+            )
+            .on_hover_text(
+                "Record quantisation: recorded notes' starts on this grid (click for the next)",
+            );
+            if b.clicked() {
+                w.record.rec_quant = (w.record.rec_quant + 1) % notes::REC_QUANTS.len();
+            }
+        });
+        self.fold_item(ui, "capture", |w, ui| {
+            if icon_button(ui, Icon::Capture, "Capture MIDI", false, true).clicked() {
+                w.run("capture-midi");
+            }
+        });
     }
 }
 

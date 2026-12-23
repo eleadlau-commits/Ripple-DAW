@@ -19,6 +19,9 @@ pub const ROW_H: f32 = 28.0;
 pub const AUTO_ROW_H: f32 = 64.0;
 /// The foot that shows hidden returns again.
 pub const FOOT_H: f32 = 22.0;
+/// N7d: the strip between the returns and the master: "+ Return track", a hint, "Hide
+/// returns" (the page's returns foot).
+pub const ADD_H: f32 = 30.0;
 
 /// One row: a return or the master, as ripple-song reads it.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,7 +90,7 @@ pub fn height(a: &Arrange, rows: usize, hidden: bool, max: f32) -> f32 {
         return FOOT_H;
     }
     let h = if a.auto.on { AUTO_ROW_H } else { ROW_H };
-    (rows as f32 * h).min(max)
+    (rows as f32 * h + ADD_H).min(max)
 }
 
 /// The strip in `area` (the heads' column to `head_r`, the lanes to its right).
@@ -132,8 +135,22 @@ pub fn show(
     let row_h = if a.auto.on { AUTO_ROW_H } else { ROW_H };
     let time = a.time;
     let xs = move |t: f64| head_r + time.x(t) as f32;
+    // N7d: "+ Return track" and "Hide returns" above the master.
+    let returns = rows.iter().filter(|r| r.lane != MASTER_LANE).count();
+    add_strip(
+        ui,
+        Rect::from_min_size(
+            pos2(area.min.x, area.min.y + returns as f32 * row_h),
+            vec2(area.width(), ADD_H),
+        )
+        .intersect(area),
+        returns,
+        ctx.enabled,
+        out,
+    );
     for (i, r) in rows.iter().enumerate() {
-        let top = area.min.y + i as f32 * row_h;
+        let below = if r.lane == MASTER_LANE { ADD_H } else { 0.0 };
+        let top = area.min.y + i as f32 * row_h + below;
         if top >= area.max.y {
             break;
         }
@@ -362,5 +379,94 @@ pub fn show(
                 playhead: ctx.playhead,
             },
         );
+    }
+}
+
+/// The strip between the returns and the master (the page's returns foot): "+ Return track"
+/// (Ctrl+Alt+T: a reverb), a hint, and "Hide returns" (Ctrl+Alt+Shift+H) at its right.
+fn add_strip(ui: &mut Ui, r: Rect, returns: usize, enabled: bool, out: &mut Vec<Action>) {
+    if r.height() <= 0.0 {
+        return;
+    }
+    let p = ui.painter_at(r);
+    p.hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, t::LINE));
+    let can_add = returns < crate::trackfx::MAX_RETURNS;
+    let y = r.center().y;
+    let font = t::small();
+    let chip = |text: &str, x: f32, right: bool| {
+        let g = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font.clone(), t::TEXT);
+        let w = g.size().x + 16.0;
+        let min = if right { x - w } else { x };
+        Rect::from_min_size(pos2(min, y - 10.0), vec2(w, 20.0))
+    };
+    let add_r = chip("+ Return track", r.min.x + 8.0, false);
+    let add = ui.interact(
+        add_r.intersect(r),
+        Id::unique("returns-add"),
+        if can_add {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    add.widget_info(|| WidgetInfo::labeled(Role::Button, enabled && can_add, "Add return track"));
+    let add = add.on_hover_text(if can_add {
+        "Insert a return track with a reverb (Ctrl+Alt+T); Insert a return track (delay) is in the palette"
+    } else {
+        "8 return tracks is the most"
+    });
+    let hide_r = chip("Hide returns", r.max.x - 8.0, true);
+    let hide = ui.interact(
+        hide_r.intersect(r),
+        Id::unique("returns-hide"),
+        Sense::click(),
+    );
+    hide.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Hide returns"));
+    let hide = hide.on_hover_text(
+        "Hide the return tracks here and in the mixer; they still play (Ctrl+Alt+Shift+H)",
+    );
+    for (rect, text, resp, on) in [
+        (add_r, "+ Return track", &add, can_add),
+        (hide_r, "Hide returns", &hide, true),
+    ] {
+        p.rect(
+            rect,
+            CornerRadius::same(t::RADIUS_FIELD),
+            if resp.hovered() && on {
+                t::PANEL_2
+            } else {
+                t::PANEL
+            },
+            Stroke::new(1.0, t::LINE),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            font.clone(),
+            if on { t::TEXT } else { t::QUIET },
+        );
+    }
+    let hint = Rect::from_min_max(
+        pos2(add_r.max.x + 10.0, r.min.y),
+        pos2(hide_r.min.x - 10.0, r.max.y),
+    );
+    if hint.width() > 40.0 {
+        p.with_clip_rect(hint).text(
+            pos2(hint.min.x, y),
+            Align2::LEFT_CENTER,
+            "Return tracks: send to them from a track's Sends, or in the mixer (Ctrl+Alt+M)",
+            font.clone(),
+            t::QUIET,
+        );
+    }
+    if enabled && can_add && add.clicked() {
+        out.push(Action::Run("add-return".into()));
+    }
+    if enabled && hide.clicked() {
+        out.push(Action::Run("returns-shown".into()));
     }
 }

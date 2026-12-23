@@ -45,7 +45,7 @@ fn workspace() -> Workspace {
 
 fn harness(ws: Workspace) -> Harness<'static, Workspace> {
     let mut h = Harness::builder()
-        .with_size(egui::vec2(1500.0, 860.0))
+        .with_size(egui::vec2(1920.0, 860.0))
         .with_context_setup(tokens::apply)
         .build_ui_state(|ui, ws: &mut Workspace| ws.ui(ui), ws);
     h.run_steps(2);

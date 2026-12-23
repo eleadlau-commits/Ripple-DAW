@@ -17,7 +17,7 @@ pub use shell::Shell;
 
 use crate::bridge::{Bridge, BUFFERS};
 use crate::tokens as t;
-use egui::{Id, Role, Sense, Stroke, Vec2, WidgetInfo};
+use egui::{Id, Role, Stroke, WidgetInfo};
 
 /// The prefs' key for the interface's size (a zoom factor).
 pub const SCALE: &str = "ui-scale";
@@ -34,26 +34,6 @@ pub enum SettingsAct {
     Sync(ripple_bridge::SyncSettings),
     /// N7a: the Plug-ins or Autosave rows.
     Safety(crate::safety::RowAct),
-}
-
-/// The logo at the transport bar's left: a button that opens Settings.
-pub fn logo(ui: &mut egui::Ui) -> egui::Response {
-    let font = egui::FontId::proportional(15.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap("Ripple Workspace".into(), font, t::TEXT);
-    let size = galley.size() + Vec2::new(12.0, 10.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let resp = resp.on_hover_text("Settings: audio, MIDI, keyboard shortcuts and sync");
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ripple Workspace: Settings"));
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        if resp.hovered() || resp.has_focus() {
-            p.rect_filled(rect, egui::CornerRadius::same(t::RADIUS), t::PANEL_2);
-        }
-        p.galley(rect.left_top() + Vec2::new(6.0, 5.0), galley, t::TEXT);
-    }
-    resp
 }
 
 /// The latency line (app.js showAudio): output, input, dropouts, as the driver reports them.
