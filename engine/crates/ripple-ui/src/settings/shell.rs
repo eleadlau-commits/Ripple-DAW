@@ -256,7 +256,10 @@ impl Workspace {
                 SettingsAct::Safety(a) => self.safety_row_act(a),
             }
         }
-        self.shell.keys.ui(ctx, &self.commands.list);
+        // N7c: the shortcut editor changes the commands' keys and keeps them.
+        if let Some(note) = self.shell.keys.ui(ctx, &mut self.commands, &mut self.prefs) {
+            self.status = note;
+        }
         let web_audio = self.web_audio;
         let acts = self
             .shell
@@ -270,6 +273,7 @@ impl Workspace {
         for a in self.shell.help.ui(ctx, &self.commands.list) {
             match a {
                 HelpAct::OpenUrl(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
+                HelpAct::Lesson(id) => self.start_lesson(id),
             }
         }
         if std::mem::take(&mut self.shell.info_toggle) {
