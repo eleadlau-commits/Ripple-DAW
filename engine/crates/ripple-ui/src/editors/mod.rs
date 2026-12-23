@@ -3,4 +3,5 @@
 //! device panel's place; Shift+Tab switches between it and the devices, Esc (or its ×) closes it.
 
 pub mod audio;
+pub mod clipenv;
 pub mod midi;

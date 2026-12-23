@@ -590,6 +590,8 @@ struct Ctx<'a> {
     playhead: f64,
     recording: bool,
     enabled: bool,
+    /// The wall clock (s).
+    wall: f64,
 }
 
 /// The panel at the window's foot (between the arrangement and the status line), when shown.
@@ -646,6 +648,7 @@ pub fn show(
                 playhead: tr.position / RATE,
                 recording: tr.recording,
                 enabled: enabled && !chain.frozen,
+                wall: ui.input(|i| i.time),
             };
             let mut kit = Kit {
                 state: std::mem::take(&mut p.cards),
@@ -653,6 +656,7 @@ pub fn show(
                 acts: Vec::new(),
             };
             kit.state.begin();
+            kit.state.see_auto(&view.arrange.auto, cx.playhead);
             body(ui, p, view, &chain, &cx, &mut out, &mut kit);
             p.cards = kit.state;
             acts = kit.acts;
@@ -694,6 +698,7 @@ pub fn standalone(
         playhead: tr.position / RATE,
         recording: tr.recording,
         enabled: !chain.frozen,
+        wall: 0.0,
     };
     let mut kit = Kit {
         state: std::mem::take(&mut p.cards),
@@ -701,6 +706,7 @@ pub fn standalone(
         acts: Vec::new(),
     };
     kit.state.begin();
+    kit.state.see_auto(&view.arrange.auto, cx.playhead);
     let mut out = Vec::new();
     let size = kit.state.size_of(&c.device);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -1735,15 +1741,15 @@ fn control(
             let overridden = key
                 .as_deref()
                 .is_some_and(|k| view.arrange.auto.overridden(lane, k));
-            let writing = key.as_deref().is_some_and(|k| {
-                view.arrange
-                    .auto
-                    .pass
-                    .as_ref()
-                    .is_some_and(|ps| ps.lane == lane && ps.key == k)
-            });
+            let writing = key
+                .as_deref()
+                .is_some_and(|k| view.arrange.auto.writing(lane, k));
             let shown = match &p.held {
                 Some((l, d, f, v)) if *l == lane && *d == c.id && *f == ctl.key => *v,
+                _ if writing => key
+                    .as_deref()
+                    .and_then(|k| view.arrange.auto.written_value(lane, k))
+                    .unwrap_or(set),
                 _ if !points.is_empty() && !overridden && !writing => {
                     env::value_at(&points, cx.playhead).unwrap_or(set)
                 }
@@ -1819,8 +1825,6 @@ fn control(
                 key.as_deref(),
                 &points,
                 shown,
-                overridden,
-                writing,
                 v,
                 done,
                 cx,
@@ -1841,75 +1845,48 @@ fn turned(
     key: Option<&str>,
     points: &[env::Point],
     shown: f64,
-    overridden: bool,
-    writing: bool,
     v: f64,
     done: bool,
     cx: &Ctx<'_>,
     out: &mut Vec<Action>,
 ) {
     let lane = cx.lane;
-    let auto = &mut view.arrange.auto;
-    if let Some(key) = key {
-        if cx.recording && auto.armed {
-            if !writing {
-                auto.pass = Some(automation::Pass {
-                    lane,
-                    key: key.to_string(),
-                    before: shown,
-                    t0: cx.playhead,
-                    written: Vec::new(),
-                });
-                if !points.is_empty() && !overridden {
-                    out.push(Action::Override(lane, Some(key.into()), true));
-                }
-            }
-            if let Some(ps) = auto.pass.as_mut() {
-                ps.written.push((cx.playhead, v));
-            }
-        } else if !points.is_empty() && !overridden {
-            auto.overrides.insert((lane, key.to_string()));
-            out.push(Action::Override(lane, Some(key.into()), true));
-            out.push(Action::Status(format!(
-                "{} {} is automated: moving it overrides the automation (Re-enable Automation plays it again)",
-                c.title, ctl.name
-            )));
-        }
-    }
     let target = LiveTarget::Device {
         lane,
         device: c.id.clone(),
         field: ctl.key.clone(),
     };
-    out.push(Action::Live(target.clone(), v));
-    if !done {
-        p.held = Some((lane, c.id.clone(), ctl.key.clone(), v));
-        return;
-    }
-    p.held = None;
-    let pass = auto.pass.take();
-    match (pass, key) {
-        (Some(ps), Some(key)) if ps.lane == lane && ps.key == key => {
-            let written = env::write_pass(
-                points,
-                &ps.written,
-                key,
-                ps.t0,
-                cx.playhead,
-                Some(ps.before),
-            );
-            out.push(Action::Apply(automation::set_command(
+    let outcome = match key {
+        Some(key) => {
+            let name = format!("{} {}", c.title, ctl.name);
+            let rc = automation::rec::Control {
                 lane,
                 key,
-                &written,
-                "Record automation",
-            )));
-            if !auto.overridden(lane, key) {
-                out.push(Action::Override(lane, Some(key.into()), false));
+                points,
+                shown,
+                playhead: cx.playhead,
+                recording: cx.recording,
+                target: Some(target.clone()),
+                name: &name,
+            };
+            view.arrange.auto.turned(&rc, v, done, cx.wall, out)
+        }
+        None => {
+            out.push(Action::Live(target.clone(), v));
+            if done {
+                automation::rec::Outcome::Commit
+            } else {
+                automation::rec::Outcome::Held
             }
         }
-        (other, _) => {
-            auto.pass = other;
+    };
+    match outcome {
+        automation::rec::Outcome::Held => {
+            p.held = Some((lane, c.id.clone(), ctl.key.clone(), v));
+        }
+        automation::rec::Outcome::Written | automation::rec::Outcome::Latched => p.held = None,
+        automation::rec::Outcome::Commit => {
+            p.held = None;
             let ch = spec::changes(&c.device, &[(&ctl.key, ctl.saved(v))]);
             if !ch.is_empty() {
                 out.push(set_device(
@@ -1919,9 +1896,9 @@ fn turned(
                     &format!("{} {}", c.title, ctl.name),
                 ));
             }
+            out.push(Action::EndLive(target));
         }
     }
-    out.push(Action::EndLive(target));
 }
 
 fn open_menu(p: &mut Panel, what: MenuFor, name: &'static str, items: Vec<Item>, pos: Pos2) {
@@ -2351,6 +2328,7 @@ mod tests {
             playhead: 0.0,
             recording: false,
             enabled: true,
+            wall: 0.0,
         };
         let mut c = card("chorus", 3);
         c.device =
@@ -2373,8 +2351,6 @@ mod tests {
             key,
             &[],
             0.8,
-            false,
-            false,
             2.0,
             false,
             &cx,
@@ -2391,8 +2367,6 @@ mod tests {
             key,
             &[],
             0.8,
-            false,
-            false,
             2.5,
             true,
             &cx,
