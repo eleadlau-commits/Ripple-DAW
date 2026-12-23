@@ -274,7 +274,7 @@ pub struct Arrange {
     pub loop_pop: bool,
     loop_pop_fresh: bool,
     /// The next answer's clips become the selection (split, duplicate, paste...).
-    select_made: bool,
+    pub(crate) select_made: bool,
     /// The playhead (s) as last drawn (the menus' "at the playhead").
     pub playhead: f64,
     /// The press under way began on an automation envelope (it, not a clip, has the gesture).

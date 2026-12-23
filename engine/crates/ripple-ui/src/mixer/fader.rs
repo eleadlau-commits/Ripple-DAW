@@ -144,6 +144,8 @@ pub fn paint_meter(p: &egui::Painter, rect: Rect, levels: &[Level]) {
 
 /// The fader's scale marks (dB).
 pub const MARKS: [f64; 6] = [6.0, 0.0, -6.0, -12.0, -24.0, -48.0];
+/// Their labels, made once (N7d: not formatted every frame).
+const MARK_TEXT: [&str; 6] = ["+6", "0", "-6", "-12", "-24", "-48"];
 /// The thumb's size.
 pub const THUMB: egui::Vec2 = egui::Vec2::new(16.0, 16.0);
 
@@ -173,9 +175,9 @@ pub fn fader(
         i.current_text_value = Some(text.clone());
         i
     });
-    let resp = resp.on_hover_text(format!(
-        "{name}: {text}. Drag (Shift: finer), double-click for 0 dB"
-    ));
+    let resp = crate::widgets::hover_text(resp, || {
+        format!("{name}: {text}. Drag (Shift: finer), double-click for 0 dB")
+    });
     let travel = (rect.height() - THUMB.y).max(1.0);
     let pos = fader_pos(db);
     let mut turn = Turn::None;
@@ -231,15 +233,11 @@ pub fn fader(
     }
     let p = ui.painter();
     let y_of = |pos: f64| track.min.y + THUMB.y / 2.0 + (1.0 - pos as f32) * travel;
-    for m in MARKS {
+    for (m, text) in MARKS.iter().zip(MARK_TEXT) {
         p.text(
-            pos2(rect.min.x + scale_w - 3.0, y_of(fader_pos(m))),
+            pos2(rect.min.x + scale_w - 3.0, y_of(fader_pos(*m))),
             Align2::RIGHT_CENTER,
-            if m > 0.0 {
-                format!("+{m}")
-            } else {
-                format!("{m}")
-            },
+            text,
             t::tiny(),
             t::QUIET,
         );
@@ -333,7 +331,7 @@ pub fn value_box(
         i.current_text_value = Some(b.text.to_string());
         i
     });
-    let resp = resp.on_hover_text(format!("{}: {}", b.name, b.text));
+    let resp = crate::widgets::hover_text(resp, || format!("{}: {}", b.name, b.text));
     let mut turn = Turn::None;
     let start_id = id.with("start");
     if enabled {
@@ -391,7 +389,8 @@ pub fn value_box(
         };
         p.rect(
             rect,
-            CornerRadius::same(t::RADIUS_CHIP + 2),
+            // A chip's radius: its corners take half the vertices of a radius over 4.5 (N7d).
+            CornerRadius::same(t::RADIUS_CHIP + 1),
             t::SUNKEN,
             Stroke::new(1.0, line),
             StrokeKind::Inside,
@@ -453,7 +452,9 @@ pub fn impact(ui: &mut Ui, rect: Rect, id: Id, load: f32) {
         i.current_text_value = Some(format!("{n} of {} bars, {text}", IMPACT_STEPS.len()));
         i
     });
-    resp.on_hover_text(format!("Performance Impact: {text} of the audio deadline"));
+    crate::widgets::hover_text(resp, || {
+        format!("Performance Impact: {text} of the audio deadline")
+    });
     if !ui.is_rect_visible(rect) {
         return;
     }

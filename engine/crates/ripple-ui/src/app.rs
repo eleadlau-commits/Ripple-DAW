@@ -504,6 +504,13 @@ impl Workspace {
         if self.tools_run(id).is_some() {
             return true;
         }
+        // N7d: Consolidate renders the audio clips it takes (MIDI alone: the arrangement's).
+        if id == "consolidate" {
+            if let Some(note) = self.consolidate_audio() {
+                self.status = note;
+                return true;
+            }
+        }
         // N7b: freeze, flatten, the bounce family, Deactivate; comping on the take lanes.
         if self.freeze_run(id).or_else(|| self.takes_run(id)).is_some() {
             return true;

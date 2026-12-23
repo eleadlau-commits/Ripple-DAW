@@ -163,8 +163,10 @@ impl Workspace {
                 Err(e) => self.status = format!("The report couldn't be made: {e}"),
             },
             "export" => {
-                self.shell.export.open = true;
-                self.shell.export.note = None;
+                let m = ripple_song::cmd::room::render_matrix_of(
+                    self.mirror.song().room().get("renderMatrix"),
+                );
+                self.shell.export.open_with(&m);
             }
             "restart-audio" => {
                 let (note, bad) = crate::audio_setup::restart(self.bridge.as_mut());
@@ -280,17 +282,12 @@ impl Workspace {
             self.shell.info.toggle(ctx);
         }
         self.shell.info.ui(ctx);
-        let choices = crate::export::Choices {
-            tracks: self
-                .mirror
-                .tracks()
-                .iter()
-                .map(|r| (r.lane, r.name.clone()))
-                .collect(),
-            has_loop: crate::arrange::menus::LoopState::of_room(self.mirror.song().room()).has(),
-            has_selection: self.view.arrange.sel.time.is_some_and(|t| t.is_range()),
+        let choices = if self.shell.export.open {
+            Some(self.export_choices())
+        } else {
+            None
         };
-        if let Some(job) = self.shell.export.ui(ctx, &choices) {
+        if let Some(job) = choices.and_then(|c| self.shell.export.ui(ctx, &c)) {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let r = self.run_export(&job);
@@ -494,37 +491,106 @@ impl Workspace {
         .join("Exports")
     }
 
+    /// The lanes with clips or Session slots (what "All individual tracks" exports).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn used_lanes(&self) -> std::collections::BTreeSet<usize> {
+        let index = crate::arrange::clips::Index::of(self.mirror.song());
+        let mut used: std::collections::BTreeSet<usize> = index
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(l, _)| l)
+            .collect();
+        used.extend(ripple_song::lite::session_lanes(self.mirror.song().room()));
+        used
+    }
+
+    /// The song's end for an export (exporter.js songEnd): its last clip and the tail.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_end(&self) -> f64 {
+        let room = self.mirror.song().room();
+        let index = crate::arrange::clips::Index::of(self.mirror.song());
+        index.end + song_tail(room, &index)
+    }
+
+    /// What the Export dialog offers for this song.
+    pub fn export_choices(&mut self) -> crate::export::Choices {
+        use crate::automation::RETURN_LANE;
+        let model = crate::mixer::model::Model::of(self.mirror.song());
+        let mut tracks: Vec<(usize, String)> = self
+            .mirror
+            .tracks()
+            .iter()
+            .map(|r| (r.lane, r.name.clone()))
+            .collect();
+        tracks.extend(
+            model
+                .returns
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (RETURN_LANE + i, s.title())),
+        );
+        let lp = crate::arrange::menus::LoopState::of_room(self.mirror.song().room());
+        let sel = self
+            .view
+            .arrange
+            .sel
+            .time
+            .filter(|t| t.is_range())
+            .map(|t| (t.start, t.end));
+        #[cfg(not(target_arch = "wasm32"))]
+        let (end, used) = (self.export_end(), self.used_lanes());
+        #[cfg(target_arch = "wasm32")]
+        let (end, used) = (0.0, std::collections::BTreeSet::new());
+        let sections: Vec<(String, f64, String)> =
+            crate::arrange::sections_of(self.mirror.song().room())
+                .into_iter()
+                .map(|(id, t, n)| (ripple_song::js::to_string(Some(&id)), t, n))
+                .collect();
+        let ranges = crate::export::stems::matrix_ranges(
+            &sections,
+            end,
+            lp.has().then_some((lp.start, lp.end)),
+            sel,
+        )
+        .into_iter()
+        .map(|r| (r.key, r.name))
+        .collect();
+        let sources = crate::export::stems::matrix_choices(&model);
+        crate::export::Choices {
+            tracks,
+            has_loop: lp.has(),
+            has_selection: sel.is_some(),
+            ranges,
+            sources,
+            matrix_count: Box::new(move |keys: &[String]| {
+                let (m, l) = crate::export::stems::matrix_sources(&model, &used, keys);
+                (m, l.len())
+            }),
+        }
+    }
+
     /// Renders and writes an export; the note for the status line.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn run_export(&mut self, job: &crate::export::Job) -> Result<String, String> {
-        use crate::export::{loudness, stem_name, Range, Source};
+        use crate::export::loudness;
+        use crate::export::stems::{self, Stem, Unique};
+        use crate::export::{Range, Source};
         let room = self.mirror.song().room().clone();
-        let index = crate::arrange::clips::Index::of(self.mirror.song());
-        let (start, end) = match job.range {
-            Range::Song => (0.0, index.end + song_tail(&room, &index)),
-            Range::Loop => {
-                let l = crate::arrange::menus::LoopState::of_room(&room);
-                (l.start, l.end)
-            }
-            Range::Selection => self
-                .view
-                .arrange
-                .sel
-                .time
-                .map(|t| (t.start, t.end))
-                .unwrap_or((0.0, 0.0)),
-        };
-        if end <= start {
-            return Err("there is nothing to render in that range".into());
-        }
-        let rate = crate::bridge::RATE;
-        let request = ripple_bridge::RenderRequest {
-            start: (start * rate).round() as u64,
-            frames: ((end - start) * rate).round() as u64,
-        };
+        let end = self.export_end();
+        let lp = crate::arrange::menus::LoopState::of_room(&room);
+        let sel = self
+            .view
+            .arrange
+            .sel
+            .time
+            .filter(|t| t.is_range())
+            .map(|t| (t.start, t.end));
         let format = crate::export::format_of(&job.format);
         let ext = format.ext().0;
         let target = match job.loudness.as_str() {
+            "none" if job.normalise => loudness::Target::Peak,
             "none" => loudness::Target::None,
             "peak" => loudness::Target::Peak,
             n => loudness::Target::Lufs(n.parse().unwrap_or(-14.0)),
@@ -534,85 +600,181 @@ impl Workspace {
         let w = crate::help::report::utc_now();
         let date = format!("{:04}-{:02}-{:02}", w.0, w.1, w.2);
         self.keep_plugin_states();
-        // What is rendered: the master, or each stem (the track soloed, the rest not).
-        let rows: Vec<(usize, String)> = self
-            .mirror
-            .tracks()
-            .iter()
-            .map(|r| (r.lane, r.name.clone()))
-            .collect();
-        let lanes: Vec<(usize, String)> = match job.source {
-            Source::Master => Vec::new(),
-            Source::All => rows
-                .iter()
-                .filter(|(l, _)| index.lanes.get(*l).is_some_and(|v| !v.is_empty()))
-                .cloned()
-                .collect(),
-            Source::Selected => {
-                let sel = self.view.arrange.sel.lanes_or(self.view.selected);
-                rows.iter()
-                    .filter(|(l, _)| sel.contains(l))
-                    .cloned()
-                    .collect()
+        let model = crate::mixer::model::Model::of(self.mirror.song());
+        let used = self.used_lanes();
+        // The song keeps the matrix as ticked (exporter.js: no undo step); a plain export
+        // turns a kept one off.
+        let kept = ripple_song::cmd::room::render_matrix_of(room.get("renderMatrix"));
+        if job.matrix || matches!(kept.get("on"), Some(Value::Bool(true))) {
+            let mut m = Obj::new();
+            m.insert("on", Value::Bool(job.matrix));
+            let list = |v: &[String]| Value::Arr(v.iter().map(|x| Value::Str(x.clone())).collect());
+            if job.matrix {
+                m.insert("ranges", list(&job.ranges));
+                m.insert("sources", list(&job.sources));
+                m.insert("pattern", Value::Str(job.pattern.clone()));
+            } else {
+                for k in ["ranges", "sources", "pattern"] {
+                    if let Some(v) = kept.get(k) {
+                        m.insert(k, v.clone());
+                    }
+                }
             }
-            Source::Track(lane) => rows.iter().filter(|(l, _)| *l == lane).cloned().collect(),
-        };
-        if job.source != Source::Master && lanes.is_empty() {
-            return Err("no tracks to export: pick tracks with clips on them".into());
+            let mut c = Obj::new();
+            c.insert("cmd", "setRenderMatrix");
+            c.insert("matrix", Value::Obj(m));
+            let _ = self.song.apply_quiet(&Value::Obj(c));
+            self.follow();
         }
+        // The (range, its name, start, end) list and the files of each.
+        let (ranges, master, list): (Vec<(String, f64, f64)>, bool, Vec<Stem>) = if job.matrix {
+            let sections: Vec<(String, f64, String)> = crate::arrange::sections_of(&room)
+                .into_iter()
+                .map(|(id, t, n)| (ripple_song::js::to_string(Some(&id)), t, n))
+                .collect();
+            let all =
+                stems::matrix_ranges(&sections, end, lp.has().then_some((lp.start, lp.end)), sel);
+            let ranges: Vec<(String, f64, f64)> = all
+                .into_iter()
+                .filter(|r| job.ranges.contains(&r.key) && r.end > r.start)
+                .map(|r| (r.name, r.start, r.end))
+                .collect();
+            let (master, list) = stems::matrix_sources(&model, &used, &job.sources);
+            (ranges, master, list)
+        } else {
+            let (start, stop, name) = match job.range {
+                Range::Song => (0.0, end, "Song"),
+                Range::Loop => (lp.start, lp.end, "Loop"),
+                Range::Selection => {
+                    sel.map_or((0.0, 0.0, "Selection"), |(a, b)| (a, b, "Selection"))
+                }
+            };
+            let choice = match job.source {
+                Source::Master => "master".to_string(),
+                Source::All => "all".to_string(),
+                Source::Selected => "selected".to_string(),
+                Source::Track(l) => format!("track:{l}"),
+            };
+            let selected = self.view.arrange.sel.lanes_or(self.view.selected);
+            let list = stems::stem_list(&model, &used, &choice, &selected);
+            if job.source != Source::Master && list.is_empty() {
+                return Err("no tracks to export: pick tracks with clips on them".into());
+            }
+            (
+                vec![(name.to_string(), start, stop)],
+                job.source == Source::Master,
+                list,
+            )
+        };
+        let per = usize::from(master) + list.len();
+        if ranges.is_empty() || per == 0 {
+            return Err(if job.matrix {
+                "tick at least one range and one track with something on it".into()
+            } else {
+                "there is nothing to render in that range".into()
+            });
+        }
+        let pattern = if job.matrix {
+            stems::matrix_pattern(&job.pattern, ranges.len(), per)
+        } else {
+            job.pattern.clone()
+        };
+        let rate = crate::bridge::RATE;
+        let mut unique = Unique::default();
         let mut written = Vec::new();
         let mut loud_note = String::new();
-        let renders: Vec<(Option<usize>, String)> = if lanes.is_empty() {
-            vec![(
-                None,
-                format!("{}.{ext}", ripple_native::project::suggested_name(&title)),
-            )]
-        } else {
-            lanes
-                .iter()
-                .enumerate()
-                .map(|(i, (l, n))| {
-                    (
-                        Some(*l),
-                        stem_name(&job.pattern, &title, n, i + 1, job.range.name(), &date, ext),
-                    )
-                })
-                .collect()
-        };
         let mut draft = None;
-        for (lane, name) in renders {
-            let song = match lane {
-                None => self.song.clone(),
-                Some(l) => soloed(&self.song, l),
+        for (rname, start, stop) in &ranges {
+            let request = ripple_bridge::RenderRequest {
+                start: (start * rate).round() as u64,
+                frames: ((stop - start) * rate).round() as u64,
             };
-            let mut out = self.bridge.render(&song, &request)?;
-            let (m, _) = loudness::to_target(&mut out.audio, target);
-            let bytes = out.encode(format)?;
-            let path =
-                ripple_native::export::folder_path(dir.parent().unwrap_or(&dir), "Exports", &name)
-                    .ok_or("the file has no name")?;
-            let at =
-                ripple_native::export::write_export(&path, &bytes).map_err(|e| e.to_string())?;
-            if m.lufs.is_finite() {
-                loud_note = format!(
-                    " · {:.1} LUFS, {:.1} dBTP",
-                    m.lufs,
-                    20.0 * m.true_peak.max(1e-9).log10()
-                );
+            // (file name, its audio, whether it is the master)
+            let mut files: Vec<(String, ripple_bridge::Rendered, bool)> = Vec::new();
+            let lanes: Vec<usize> = list.iter().map(|s| s.lane).collect();
+            let stem_name = |i: usize, s: &Stem| {
+                crate::export::stem_name(
+                    &pattern,
+                    &title,
+                    &s.name,
+                    i + 1 + usize::from(master && job.matrix),
+                    rname,
+                    &date,
+                    ext,
+                )
+            };
+            let master_name = if job.matrix {
+                crate::export::stem_name(&pattern, &title, "Master", 1, rname, &date, ext)
+            } else {
+                format!("{}.{ext}", ripple_native::project::suggested_name(&title))
+            };
+            if !job.with_fx && !lanes.is_empty() {
+                // One pass: the master and every stem tapped after its fader.
+                let (m, taps) = self.bridge.render_stems(&self.song, &request, &lanes)?;
+                if master {
+                    files.push((master_name.clone(), m, true));
+                }
+                for (i, (s, a)) in list.iter().zip(taps).enumerate() {
+                    files.push((stem_name(i, s), a, false));
+                }
+            } else {
+                if master {
+                    let m = self.bridge.render(&self.song, &request)?;
+                    files.push((master_name.clone(), m, true));
+                }
+                for (i, s) in list.iter().enumerate() {
+                    let a = self.bridge.render(&soloed(&self.song, s.lane), &request)?;
+                    files.push((stem_name(i, s), a, false));
+                }
             }
-            if m.peak > 1.0 {
-                loud_note.push_str(" (it clipped: turn the master down, or pick a loudness)");
+            for (name, mut out, is_master) in files {
+                let t = if is_master {
+                    target
+                } else if job.normalise {
+                    loudness::Target::Peak
+                } else {
+                    loudness::Target::None
+                };
+                let (m, _) = loudness::to_target(&mut out.audio, t);
+                let bytes = out.encode(format)?;
+                let name = unique.name(&name);
+                let path = ripple_native::export::folder_path(
+                    dir.parent().unwrap_or(&dir),
+                    "Exports",
+                    &name,
+                )
+                .ok_or("the file has no name")?;
+                let at = ripple_native::export::write_export(&path, &bytes)
+                    .map_err(|e| e.to_string())?;
+                if is_master && m.lufs.is_finite() {
+                    loud_note = format!(
+                        " · {:.1} LUFS, {:.1} dBTP",
+                        m.lufs,
+                        20.0 * m.true_peak.max(1e-9).log10()
+                    );
+                }
+                if is_master && m.peak > 1.0 {
+                    loud_note.push_str(" (it clipped: turn the master down, or pick a loudness)");
+                }
+                if is_master && job.draft && !job.matrix {
+                    draft = Some((bytes, format.ext().1, name.clone(), stop - start));
+                }
+                written.push(at);
             }
-            if lane.is_none() && job.draft {
-                draft = Some((bytes, format.ext().1, name.clone()));
-            }
-            written.push(at);
         }
-        if let Some((bytes, mime, name)) = draft {
-            self.make_draft(&bytes, mime, &name, end - start)?;
+        if let Some((bytes, mime, name, secs)) = draft {
+            self.make_draft(&bytes, mime, &name, secs)?;
         }
         let note = match written.as_slice() {
             [one] => format!("Exported {}{loud_note}", one.display()),
+            many if job.matrix => format!(
+                "Exported {} files ({} range{} × {per} track{}) to {}",
+                many.len(),
+                ranges.len(),
+                if ranges.len() == 1 { "" } else { "s" },
+                if per == 1 { "" } else { "s" },
+                dir.display()
+            ),
             many => format!("Exported {} files to {}", many.len(), dir.display()),
         };
         self.shell.log_note(note.clone());
@@ -694,9 +856,11 @@ fn song_tail(room: &Value, index: &crate::arrange::clips::Index) -> f64 {
     }
 }
 
-/// A copy of the song with only `lane` soloed (its stem, through the returns and the master).
+/// A copy of the song with only `lane` soloed (its stem, through the returns and the master):
+/// a track, group or return (`RETURN_LANE + r`; stems.js soloJob).
 #[cfg(not(target_arch = "wasm32"))]
 fn soloed(song: &ripple_song::Song, lane: usize) -> ripple_song::Song {
+    use crate::automation::RETURN_LANE;
     let mut s = song.clone();
     let lanes: Vec<f64> = s
         .room()
@@ -708,13 +872,24 @@ fn soloed(song: &ripple_song::Song, lane: usize) -> ripple_song::Song {
                 .collect()
         })
         .unwrap_or_default();
-    for l in lanes {
+    let solo = |on: bool| {
         let mut changes = Obj::new();
-        changes.insert("solo", Value::Bool(l as usize == lane));
+        changes.insert("solo", Value::Bool(on));
+        Value::Obj(changes)
+    };
+    for l in lanes {
         let mut c = Obj::new();
         c.insert("cmd", Value::Str("setTrack".into()));
         c.insert("lane", Value::Num(l));
-        c.insert("changes", Value::Obj(changes));
+        c.insert("changes", solo(l as usize == lane));
+        let _ = s.apply_quiet(&Value::Obj(c));
+    }
+    let n = crate::mixer::model::Model::of(&s).returns.len();
+    for r in 0..n {
+        let mut c = Obj::new();
+        c.insert("cmd", Value::Str("setReturn".into()));
+        c.insert("index", Value::Num(r as f64));
+        c.insert("changes", solo(RETURN_LANE + r == lane));
         let _ = s.apply_quiet(&Value::Obj(c));
     }
     s

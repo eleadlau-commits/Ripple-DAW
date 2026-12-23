@@ -1059,10 +1059,9 @@ pub fn shift_lane(a: &mut Arrange, focus: &mut usize, dir: i64, n: usize) -> Opt
     Some(vec![Action::Apply(batch("Move to track", cmds))])
 }
 
-/// Consolidate (Ctrl+J): on each track, the selected MIDI clips (or those the time selection
-/// covers) become one clip over the range. Audio clips need rendering, which this build
-/// doesn't do yet: it says so.
-pub fn consolidate(a: &mut Arrange) -> Vec<Action> {
+/// What Consolidate takes: the range and its clips (the selected clips, or those the time
+/// selection covers). None with nothing selected.
+pub fn consolidate_pick(a: &Arrange) -> Option<((f64, f64), Vec<Entry>)> {
     let (range, picked): (Option<(f64, f64)>, Vec<Entry>) =
         match (a.sel.time.filter(TimeSel::is_range), &a.index) {
             (Some(s), Some(ix)) => (
@@ -1079,7 +1078,14 @@ pub fn consolidate(a: &mut Arrange) -> Vec<Action> {
                 (span(&cs), cs)
             }
         };
-    let Some((ra, rb)) = range else {
+    range.map(|r| (r, picked))
+}
+
+/// Consolidate (Ctrl+J): on each track, the selected MIDI clips (or those the time selection
+/// covers) become one clip over the range. Audio clips are rendered (N7d: the Workspace's
+/// `consolidate_audio`, which runs first when there are any).
+pub fn consolidate(a: &mut Arrange) -> Vec<Action> {
+    let Some(((ra, rb), picked)) = consolidate_pick(a) else {
         return vec![Action::Status(
             "Select clips or a time range to consolidate".into(),
         )];
@@ -1114,12 +1120,7 @@ pub fn consolidate(a: &mut Arrange) -> Vec<Action> {
         a.sel.time = None;
         out.push(Action::Apply(batch("Consolidate", cmds)));
     }
-    if audio {
-        out.push(Action::Status(
-            "Consolidating audio clips renders them: not in this build yet (MIDI clips consolidate)"
-                .into(),
-        ));
-    } else if lanes.is_empty() {
+    if lanes.is_empty() && !audio {
         out.push(Action::Status("Nothing to consolidate there".into()));
     }
     out

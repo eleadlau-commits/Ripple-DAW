@@ -476,9 +476,11 @@ pub fn show(
                     Sense::click(),
                 );
                 b.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Show return tracks"));
-                let b = b.on_hover_text(
+                let b = crate::widgets::hover_text(b, || {
+                    String::from(
                     "The return tracks are hidden (they still play): click to show them (Ctrl+Alt+Shift+H)",
-                );
+                )
+                });
                 strip::chip_paint(c, r, clip, &label, b.hovered(), false, t::ACCENT);
                 if enabled && b.clicked() {
                     cx.out.push(Action::Run("returns-shown".into()));
@@ -507,7 +509,9 @@ pub fn show(
                     b.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, enabled, "Add return track")
                     });
-                    let b = b.on_hover_text("Add a return track (Ctrl+Alt+T)");
+                    let b = crate::widgets::hover_text(b, || {
+                        String::from("Add a return track (Ctrl+Alt+T)")
+                    });
                     strip::chip_paint(c, r, clip, "+", b.hovered(), false, t::ACCENT);
                     if enabled && b.clicked() {
                         cx.out.push(Action::Apply(crate::arrange::obj(&[

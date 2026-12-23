@@ -234,7 +234,7 @@ fn route_chip(
     });
     // Its tooltip only while no route menu is open (it would sit over the menu).
     let r = if st.route.is_none() {
-        r.on_hover_text(format!("{name}: {text}"))
+        crate::widgets::hover_text(r, || format!("{name}: {text}"))
     } else {
         r
     };
@@ -416,7 +416,7 @@ pub(crate) fn strip(
     hr.widget_info(|| WidgetInfo::labeled(Role::Group, true, &label));
     hr.ctx
         .accesskit_node_builder(hr.id, |b| b.set_selected(sel));
-    let hr = hr.on_hover_text(format!("{}: click to show its devices", s.title()));
+    let hr = crate::widgets::hover_text(hr, || format!("{}: click to show its devices", s.title()));
     if enabled && hr.clicked() {
         select(cx, s);
     }
@@ -875,67 +875,103 @@ fn delay(
             _ => shown.clone(),
         };
         let id = Id::unique(("mixer-delay", lane));
-        let mut field_ui = ui.new_child(egui::UiBuilder::new().max_rect(fr.intersect(clip)));
-        let resp = field_ui.add_sized(
-            fr.size(),
-            egui::TextEdit::singleline(&mut text)
-                .id(id)
-                .font(t::tiny_mono())
-                .margin(egui::Margin::symmetric(2, 1)),
-        );
-        resp.widget_info(|| {
-            let mut i = WidgetInfo::labeled(Role::TextInput, cx.enabled, "Track Delay");
-            i.current_text_value = Some(text.clone());
-            i
-        });
-        let resp = resp.on_hover_text(format!(
+        // N7d: the text field only where it can be typed in (pointed at, focused, being
+        // typed); else its look, drawn, which a click or Tab turns into the field.
+        let over = ui.rect_contains_pointer(fr.intersect(clip));
+        let focused = ui.memory(|m| m.has_focus(id));
+        if !(editing || over || focused) {
+            let idle = ui.interact(fr.intersect(clip), id.with("idle"), Sense::click());
+            idle.widget_info(|| {
+                let mut i = WidgetInfo::labeled(Role::TextInput, cx.enabled, "Track Delay");
+                i.current_text_value = Some(shown.clone());
+                i
+            });
+            if idle.has_focus() || idle.clicked() {
+                ui.memory_mut(|m| m.request_focus(id));
+                ui.ctx().request_repaint();
+            }
+            let v = ui.visuals();
+            let w = &v.widgets.inactive;
+            let p = ui.painter().with_clip_rect(clip);
+            p.rect(
+                fr,
+                w.corner_radius,
+                v.text_edit_bg_color(),
+                w.bg_stroke,
+                StrokeKind::Inside,
+            );
+            p.text(
+                pos2(fr.min.x + 2.0 + 2.0, fr.center().y),
+                Align2::LEFT_CENTER,
+                &shown,
+                t::tiny_mono(),
+                v.text_color(),
+            );
+        } else {
+            let mut field_ui = ui.new_child(egui::UiBuilder::new().max_rect(fr.intersect(clip)));
+            let resp = field_ui.add_sized(
+                fr.size(),
+                egui::TextEdit::singleline(&mut text)
+                    .id(id)
+                    .font(t::tiny_mono())
+                    .margin(egui::Margin::symmetric(2, 1)),
+            );
+            resp.widget_info(|| {
+                let mut i = WidgetInfo::labeled(Role::TextInput, cx.enabled, "Track Delay");
+                i.current_text_value = Some(text.clone());
+                i
+            });
+            let resp = crate::widgets::hover_text(resp, || {
+                format!(
             "Track Delay: heard later (+) or earlier (-) than the other tracks, {}. Up/Down step it",
             if samples { "in samples" } else { "in milliseconds" }
-        ));
-        if resp.has_focus() {
-            let (up, down, shift, esc, enter) = ui.input_mut(|i| {
-                let shift = i.modifiers.shift;
-                let m = i.modifiers;
-                (
-                    i.consume_key(m, egui::Key::ArrowUp),
-                    i.consume_key(m, egui::Key::ArrowDown),
-                    shift,
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Enter),
-                )
+        )
             });
-            let _ = enter;
-            if up || down {
-                let step = if samples { 1.0 } else { 0.1 } * if shift { 10.0 } else { 1.0 };
-                let now: f64 = text.trim().parse().unwrap_or(0.0);
-                let v = now + if up { step } else { -step };
-                text = if samples {
-                    format!("{}", v.round())
-                } else {
-                    format!("{:.2}", (v * 100.0).round() / 100.0)
-                };
-            }
-            if esc {
-                st.delay_edit = None;
-                ui.memory_mut(|m| m.surrender_focus(id));
-                return;
-            }
-            st.delay_edit = Some((lane, text.clone()));
-        } else if editing && resp.lost_focus() {
-            // Enter, a click elsewhere or Tab: set it.
-            st.delay_edit = None;
-            if let Some(ms) = view::parse_delay(&text, samples) {
-                if (ms - s.delay).abs() > 1e-9 {
-                    cx.out.push(Action::Apply(obj(&[
-                        ("cmd", "setTrackDelay".into()),
-                        ("lane", Value::Num(lane as f64)),
-                        ("ms", Value::Num(ms)),
-                        ("label", "Track Delay".into()),
-                    ])));
+            if resp.has_focus() {
+                let (up, down, shift, esc, enter) = ui.input_mut(|i| {
+                    let shift = i.modifiers.shift;
+                    let m = i.modifiers;
+                    (
+                        i.consume_key(m, egui::Key::ArrowUp),
+                        i.consume_key(m, egui::Key::ArrowDown),
+                        shift,
+                        i.key_pressed(egui::Key::Escape),
+                        i.key_pressed(egui::Key::Enter),
+                    )
+                });
+                let _ = enter;
+                if up || down {
+                    let step = if samples { 1.0 } else { 0.1 } * if shift { 10.0 } else { 1.0 };
+                    let now: f64 = text.trim().parse().unwrap_or(0.0);
+                    let v = now + if up { step } else { -step };
+                    text = if samples {
+                        format!("{}", v.round())
+                    } else {
+                        format!("{:.2}", (v * 100.0).round() / 100.0)
+                    };
                 }
+                if esc {
+                    st.delay_edit = None;
+                    ui.memory_mut(|m| m.surrender_focus(id));
+                    return;
+                }
+                st.delay_edit = Some((lane, text.clone()));
+            } else if editing && resp.lost_focus() {
+                // Enter, a click elsewhere or Tab: set it.
+                st.delay_edit = None;
+                if let Some(ms) = view::parse_delay(&text, samples) {
+                    if (ms - s.delay).abs() > 1e-9 {
+                        cx.out.push(Action::Apply(obj(&[
+                            ("cmd", "setTrackDelay".into()),
+                            ("lane", Value::Num(lane as f64)),
+                            ("ms", Value::Num(ms)),
+                            ("label", "Track Delay".into()),
+                        ])));
+                    }
+                }
+            } else if editing {
+                st.delay_edit = None;
             }
-        } else if editing {
-            st.delay_edit = None;
         }
     }
     let unit = if samples { "smp" } else { "ms" };
@@ -1116,10 +1152,12 @@ fn buttons(ui: &mut Ui, cx: &mut Cx<'_>, s: &Strip, r: Rect, clip: Rect) {
             t::MUTE,
             en && soloed,
         );
-        let b = b.on_hover_text(if soloed {
-            "Unsolo all: take every track's and return's solo off (one undo step)"
-        } else {
-            "Unsolo all: nothing is soloed"
+        let b = crate::widgets::hover_text(b, || {
+            String::from(if soloed {
+                "Unsolo all: take every track's and return's solo off (one undo step)"
+            } else {
+                "Unsolo all: nothing is soloed"
+            })
         });
         if en && soloed && b.clicked() {
             cx.out.push(Action::Run("unsolo-all".into()));
@@ -1148,7 +1186,7 @@ fn buttons(ui: &mut Ui, cx: &mut Cx<'_>, s: &Strip, r: Rect, clip: Rect) {
         en,
     );
     crate::midimap::mark_resp(ui, &b, || format!("track:{lane}:mute"));
-    let b = b.on_hover_text("Track on or off (mute)");
+    let b = crate::widgets::hover_text(b, || String::from("Track on or off (mute)"));
     if en && b.clicked() {
         let label = match (ret, s.mute) {
             (true, false) => "Mute return",
@@ -1201,7 +1239,7 @@ fn buttons(ui: &mut Ui, cx: &mut Cx<'_>, s: &Strip, r: Rect, clip: Rect) {
             en,
         );
         crate::midimap::mark_resp(ui, &b, || format!("track:{lane}:arm"));
-        let b = b.on_hover_text("Arm for recording");
+        let b = crate::widgets::hover_text(b, || String::from("Arm for recording"));
         if en && b.clicked() {
             if on {
                 cx.a.armed.remove(&lane);
@@ -1288,10 +1326,12 @@ fn xfade(ui: &mut Ui, cx: &mut Cx<'_>, st: &mut State, s: &Strip, r: Rect, clip:
             t::XFADE,
             cx.enabled,
         );
-        let b = b.on_hover_text(if on {
-            format!("On the crossfader's {side} side (click: neither)")
-        } else {
-            format!("Put it on the crossfader's {side} side")
+        let b = crate::widgets::hover_text(b, || {
+            String::from(if on {
+                format!("On the crossfader's {side} side (click: neither)")
+            } else {
+                format!("Put it on the crossfader's {side} side")
+            })
         });
         if cx.enabled && b.clicked() {
             let v = if on { Value::Null } else { side.into() };

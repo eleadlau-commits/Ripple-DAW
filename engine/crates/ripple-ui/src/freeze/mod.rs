@@ -26,6 +26,7 @@
 //! with Session clips isn't frozen here yet (the page renders its slots; not this build).
 
 pub mod comp;
+pub mod consolidate;
 
 use egui::{pos2, vec2, Id, Pos2, Rect, Role, Sense, Ui, WidgetInfo};
 use ripple_song::frozen::{self as fz};
