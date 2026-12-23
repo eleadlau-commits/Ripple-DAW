@@ -10,7 +10,9 @@ use ripple_ui::{tokens, Workspace};
 
 fn harness(ws: Workspace) -> Harness<'static, Workspace> {
     let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 1090.0))
+        // Tall enough for every head of the demo song above its returns (50 px rows since N7f,
+        // as the page's).
+        .with_size(egui::vec2(1400.0, 1160.0))
         // The clips' overviews are made on worker threads, each asking for a repaint when it
         // is done: on a slow runner the last can land after the first few frames.
         .with_max_steps(32)

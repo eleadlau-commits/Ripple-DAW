@@ -38,9 +38,10 @@ fn key(h: &mut Harness<'static, Workspace>, k: Key, m: Modifiers) {
 
 // ---- The return and master heads ----
 
-/// The text of every label drawn (a label's text is its AccessKit value).
-fn label_texts(h: &Harness<'static, Workspace>) -> Vec<(String, egui::Rect)> {
-    h.query_all(By::new().role(Role::Label))
+/// The text of the return and master heads' names as drawn ("Name" cells) and of their lanes
+/// ("Chain" cells), with where each is.
+fn cells(h: &Harness<'static, Workspace>, name: &'static str) -> Vec<(String, egui::Rect)> {
+    h.query_all(By::new().role(Role::Cell).label(name))
         .filter_map(|n| {
             let r = n.rect();
             n.accesskit_node().value().map(|v| (v.to_string(), r))
@@ -82,7 +83,7 @@ fn return_and_master_names_read_in_full_at_the_default_head_width() {
         let names = shown_names(&h);
         assert!(names.len() >= 3, "two returns and the master: {names:?}");
         for (full, _) in &names {
-            let texts = label_texts(&h);
+            let texts = cells(&h, "Name");
             assert!(
                 texts.iter().any(|(t, _)| t == full),
                 "{full:?} isn't shown whole at {w} px"
@@ -108,7 +109,7 @@ fn a_name_too_long_for_the_head_ends_in_an_ellipsis_not_under_the_buttons() {
         &format!(r#"{{"cmd":"setReturn","index":0,"changes":{{"name":"{long}"}}}}"#),
     );
     let h = harness_at(ws, 1600.0);
-    let texts = label_texts(&h);
+    let texts = cells(&h, "Name");
     assert!(!texts.iter().any(|(t, _)| t == &format!("A {long}")));
     let (_, cut) = texts
         .iter()
@@ -154,7 +155,7 @@ fn return_and_master_lanes_name_their_chains_as_the_page_does() {
     // The master's chain: an EQ, a glue compressor and a limiter to start with (masterOf).
     let master = chains.last().unwrap();
     assert!(master.contains(" › "), "{master:?}");
-    let texts = label_texts(&h);
+    let texts = cells(&h, "Chain");
     for c in &chains {
         assert!(texts.iter().any(|(t, _)| t == c), "{c:?} isn't on its lane");
     }

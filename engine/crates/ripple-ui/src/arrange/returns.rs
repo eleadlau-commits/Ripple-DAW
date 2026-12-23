@@ -267,7 +267,13 @@ pub fn show(
             Id::unique(("ret-name", r.lane)),
             Sense::hover(),
         )
-        .widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+        .widget_info(|| {
+            // A cell named "Name", its value the text as drawn (the row keeps the name a
+            // screen reader and the tests find it by).
+            let mut i = WidgetInfo::labeled(Role::Cell, true, "Name");
+            i.current_text_value = Some(text.clone());
+            i
+        });
         p.with_clip_rect(clip)
             .galley(pos2(name_x, y - galley.size().y / 2.0), galley, t::TEXT);
         let mut x = head_r - 8.0;
@@ -354,7 +360,11 @@ pub fn show(
                 Id::unique(("ret-chain", r.lane)),
                 Sense::hover(),
             )
-            .widget_info(|| WidgetInfo::labeled(Role::Label, true, &r.chain));
+            .widget_info(|| {
+                let mut i = WidgetInfo::labeled(Role::Cell, true, "Chain");
+                i.current_text_value = Some(r.chain.clone());
+                i
+            });
         }
         if !a.auto.on {
             continue;
