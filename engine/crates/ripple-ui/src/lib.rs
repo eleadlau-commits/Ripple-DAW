@@ -41,6 +41,7 @@ pub mod session;
 pub mod settings;
 pub mod surfaces;
 pub mod tokens;
+pub mod tools;
 pub mod transport;
 #[cfg(target_arch = "wasm32")]
 mod web;

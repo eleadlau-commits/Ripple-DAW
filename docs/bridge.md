@@ -98,6 +98,11 @@ Rules for a UI:
   blocks, latency in frames, whether it has a window, or why it didn't load);
   `plugin_params` its parameters with their text; `plugin_state` its settings for
   `setPluginState`.
+  `take_plugin_edits` the plug-ins' own windows' gestures since last asked (`PluginEdit`:
+  lane, slot, parameter, value, Begin, Move or End), for recording automation (N7c).
+  `NativeBridge` plays plug-in envelopes (`plug:<slot>:<id>`, the track's and its MIDI clips')
+  as the page's sync does (`SongSync`, one path), taken off while `override_automation` holds
+  them (overridden by hand or being written over) and sent again when the plug-in is reloaded.
 - `open_plugin_window` is `unsafe`: `parent` must be a live window (an HWND) on the UI thread.
   A sandboxed plug-in opens its own window above `parent` (`handle` is none).
 - Audio the bridge can't read (it reads WAV of any rate and depth from the song's files and

@@ -156,8 +156,9 @@ pub struct TransportBar {
     pub narrow: bool,
 }
 
-/// The bar's width under which the view and file buttons go into the ⋯ menu.
-pub const FULL_BAR_W: f32 = 1720.0;
+/// The bar's width under which the view and file buttons (and the automation write mode) go
+/// into the ⋯ menu.
+pub const FULL_BAR_W: f32 = 1770.0;
 
 impl TransportBar {
     /// Whether a field is being typed into (the Workspace's keys wait).
@@ -607,12 +608,28 @@ impl Workspace {
                         ui.close();
                     }
                 }
+                // N7c: the automation write mode (the bar's switch when it has room).
+                let latch = self.view.arrange.auto.latch;
+                let text = if latch {
+                    "Automation: Latch (click for Touch)"
+                } else {
+                    "Automation: Touch (click for Latch)"
+                };
+                if ui.button(text).clicked() {
+                    run = Some(if latch { "auto-touch" } else { "auto-latch" });
+                    ui.close();
+                }
             },
         );
         r.response
             .widget_info(|| WidgetInfo::labeled(Role::Button, true, "More controls"));
-        if let Some(id) = run {
-            self.run(id);
+        match run {
+            Some("auto-latch") => self.set_latch(true),
+            Some("auto-touch") => self.set_latch(false),
+            Some(id) => {
+                self.run(id);
+            }
+            None => {}
         }
     }
 
@@ -640,10 +657,14 @@ impl Workspace {
         ];
         for (text, id, on, tip) in views {
             let name = format!("Show {text}");
-            if crate::widgets::toggle(ui, &name, text, on, t::ACCENT)
-                .on_hover_text(tip)
-                .clicked()
-            {
+            let b = crate::widgets::toggle(ui, &name, text, on, t::ACCENT);
+            let spot = match id {
+                "session" => "session-btn",
+                "mixer" => "mixer-btn",
+                _ => "browser-btn",
+            };
+            crate::help::lessons::spot(ui, spot, b.rect);
+            if b.on_hover_text(tip).clicked() {
                 self.run(id);
             }
         }
@@ -679,10 +700,11 @@ impl Workspace {
         ];
         for (icon, name, id, tip) in files.into_iter().rev() {
             let usable = self.usable(id);
-            if file_button(ui, icon, name, usable)
-                .on_hover_text(tip)
-                .clicked()
-            {
+            let b = file_button(ui, icon, name, usable);
+            if id == "export" {
+                crate::help::lessons::spot(ui, "export", b.rect);
+            }
+            if b.on_hover_text(tip).clicked() {
                 self.run(id);
             }
         }

@@ -21,7 +21,9 @@
 pub mod env;
 pub mod keys;
 pub mod params;
+pub mod rec;
 pub mod shapes;
+pub mod work;
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -94,7 +96,8 @@ pub struct Committed {
     pub label: String,
 }
 
-/// A knob's moves being written as automation (Automation Arm, recording): Live's touch mode.
+/// A control's moves being written as automation (Automation Arm, recording): held by hand
+/// (Touch), or let go in Latch mode and still writing its last value (`rec.rs`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pass {
     pub lane: usize,
@@ -103,6 +106,19 @@ pub struct Pass {
     pub before: f64,
     pub t0: f64,
     pub written: Vec<(f64, f64)>,
+    /// The envelope the pass writes over (as it was when the pass began).
+    pub base: Vec<Point>,
+    /// Where the pass has got to (the playhead, s).
+    pub last: f64,
+    /// Let go in Latch mode: it goes on writing its last value until the transport stops.
+    pub latched: bool,
+    /// What the engine hears live while the pass writes (none: the source keeps its own
+    /// value, as a plug-in's window does).
+    pub target: Option<crate::arrange::LiveTarget>,
+    /// A source with no let-go of its own (a plug-in's audio half): let go after this pause
+    /// (s, wall clock), from `wall`, the time of its last move. None: let go by hand.
+    pub timed: Option<f64>,
+    pub wall: f64,
 }
 
 /// The view's automation state.
@@ -124,8 +140,10 @@ pub struct Auto {
     pub picker_opened: bool,
     /// Where the open picker hangs (screen).
     pub picker_at: egui::Pos2,
-    /// A knob's pass being written.
-    pub pass: Option<Pass>,
+    /// The passes being written (held, latched, or a plug-in window's).
+    pub passes: Vec<Pass>,
+    /// Plug-in parameters a window holds (beginEdit until endEdit): (lane, key).
+    pub holding: BTreeSet<(usize, String)>,
     /// When a press added a point (egui time), so the double-click that follows doesn't
     /// delete it.
     pub added_at: Option<f64>,
@@ -202,7 +220,7 @@ impl Auto {
         self.drag = None;
         self.hot = None;
         self.picker = None;
-        self.pass = None;
+        self.passes.clear();
         self.focus = None;
         self.committed = None;
     }

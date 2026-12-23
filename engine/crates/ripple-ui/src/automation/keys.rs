@@ -283,16 +283,6 @@ impl Workspace {
                 }
                 .into();
             }
-            "auto-write-mode" => {
-                let a = &mut self.view.arrange.auto;
-                a.latch = !a.latch;
-                self.status = if a.latch {
-                    "Latch: a touched control keeps writing its last value until playback stops"
-                } else {
-                    "Touch: writing stops when you let go"
-                }
-                .into();
-            }
             "simplify-automation" => {
                 let lane = self.auto_target();
                 let key = self.view.arrange.auto.key(lane).to_string();

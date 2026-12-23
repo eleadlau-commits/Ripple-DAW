@@ -1564,6 +1564,12 @@ impl Backend {
         }
     }
 
+    /// The plug-ins' own edits since last asked (a native UI's, as the status hands them to
+    /// the page): `{track, slot, id, value, gesture}`, oldest first.
+    pub fn take_edits(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.edits)
+    }
+
     /// Hears what each plug-in changed itself (its window's gestures, its audio half's
     /// moves), for the page: recording automation, and overriding it.
     fn gather_edits(&mut self) {

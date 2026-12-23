@@ -7,12 +7,15 @@
 //! `shell.rs` is where the N5 parts meet the Workspace: [`Shell`] holds Settings, the first run,
 //! Help, the Info View, Export and the files' state, and runs their commands.
 
+pub mod keymap;
+pub mod keys;
 pub mod shell;
+
+pub use keys::Keys;
 
 pub use shell::Shell;
 
 use crate::bridge::{Bridge, BUFFERS};
-use crate::commands::Command;
 use crate::tokens as t;
 use egui::{Id, Role, Sense, Stroke, Vec2, WidgetInfo};
 
@@ -252,135 +255,9 @@ fn frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(16))
 }
 
-/// The keyboard shortcuts (Ctrl+,): every command with keys, by group, searchable.
-#[derive(Default)]
-pub struct Keys {
-    pub open: bool,
-    pub query: String,
-    focus: bool,
-}
-
-impl Keys {
-    pub fn show(&mut self) {
-        self.open = true;
-        self.query.clear();
-        self.focus = true;
-    }
-
-    /// The commands the list shows for `query` (name, id or keys), by group.
-    pub fn rows<'a>(list: &'a [Command], query: &str) -> Vec<(&'static str, Vec<&'a Command>)> {
-        let q = query.trim().to_lowercase();
-        let words: Vec<&str> = q.split_whitespace().collect();
-        let mut groups: Vec<(&'static str, Vec<&Command>)> = Vec::new();
-        for c in list.iter().filter(|c| !c.chords.is_empty()) {
-            let hay = format!(
-                "{} {} {}",
-                c.name.to_lowercase(),
-                c.id,
-                c.keys_label().to_lowercase()
-            );
-            if !words.iter().all(|w| hay.contains(w)) {
-                continue;
-            }
-            let g = crate::help::manual::shortcut_group(&c.id);
-            match groups.iter_mut().find(|(n, _)| *n == g) {
-                Some((_, v)) => v.push(c),
-                None => groups.push((g, vec![c])),
-            }
-        }
-        groups
-    }
-
-    pub fn ui(&mut self, ctx: &egui::Context, list: &[Command]) {
-        if !self.open {
-            return;
-        }
-        let mut close = false;
-        let modal = egui::Modal::new(Id::unique("keys"))
-            .frame(frame())
-            .show(ctx, |ui| {
-                ui.set_width(600.0);
-                let head = ui.label(
-                    egui::RichText::new("Keyboard shortcuts")
-                        .strong()
-                        .size(16.0),
-                );
-                head.widget_info(|| WidgetInfo::labeled(Role::Dialog, true, "Keyboard shortcuts"));
-                let f = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("Search commands or keys")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .labelled_by(head.id);
-                if std::mem::take(&mut self.focus) {
-                    f.request_focus();
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(ctx.content_rect().height() * 0.6)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let groups = Keys::rows(list, &self.query);
-                        if groups.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No command has those keys").color(t::QUIET),
-                            );
-                        }
-                        for (g, cs) in groups {
-                            ui.add_space(6.0);
-                            ui.label(egui::RichText::new(g).strong().color(t::ACCENT));
-                            for c in cs {
-                                ui.horizontal(|ui| {
-                                    let keys = c.keys_label();
-                                    let r = ui.add_sized(
-                                        [150.0, 18.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(&keys).monospace().color(t::TEXT),
-                                        ),
-                                    );
-                                    let name = format!("{}: {keys}", c.name);
-                                    r.widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
-                                    ui.label(egui::RichText::new(&c.name).color(t::MUTED));
-                                });
-                            }
-                        }
-                    });
-                ui.label(
-                    egui::RichText::new(
-                        "The command palette (Ctrl+K) finds every command, with keys or without.",
-                    )
-                    .font(t::small())
-                    .color(t::QUIET),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::firstrun::primary(ui, "Done").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if close || modal.should_close() {
-            self.open = false;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::Commands;
-
-    #[test]
-    fn the_keys_list_finds_by_name_and_key() {
-        let c = Commands::standard();
-        let all = Keys::rows(&c.list, "");
-        assert!(all.iter().any(|(g, _)| *g == "Transport and recording"));
-        let hits = Keys::rows(&c.list, "ctrl+.");
-        assert!(hits
-            .iter()
-            .flat_map(|(_, v)| v.iter())
-            .any(|c| c.id == "stop-all-sound"));
-        assert!(Keys::rows(&c.list, "zzqq").is_empty());
-    }
 
     #[test]
     fn the_latency_line_reads_the_driver() {

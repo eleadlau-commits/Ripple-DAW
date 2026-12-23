@@ -798,6 +798,25 @@ impl EngineBridge for NativeBridge {
     fn plugin_state(&mut self, lane: usize, slot: i32) -> Option<Vec<u8>> {
         self.backend.plugin_state(lane, slot)
     }
+    fn take_plugin_edits(&mut self) -> Vec<crate::PluginEdit> {
+        self.backend
+            .take_edits()
+            .iter()
+            .filter_map(|e| {
+                Some(crate::PluginEdit {
+                    lane: e["track"].as_u64()? as usize,
+                    slot: e["slot"].as_i64()? as i32,
+                    id: e["id"].as_u64()? as u32,
+                    value: e["value"].as_f64(),
+                    gesture: match e["gesture"].as_str()? {
+                        "begin" => crate::EditGesture::Begin,
+                        "end" => crate::EditGesture::End,
+                        _ => crate::EditGesture::Move,
+                    },
+                })
+            })
+            .collect()
+    }
     fn set_plugin_sandbox(&mut self, on: bool) {
         self.backend.handle(Msg::Sandbox { on });
     }

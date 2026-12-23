@@ -142,6 +142,8 @@ pub struct Workspace {
     files_seen: usize,
     /// The MIDI clip editor (the piano roll): in the bottom panel while a clip is open.
     pub roll: Roll,
+    /// N7c: a MIDI clip's envelopes (Alt+E), in the roll's place while open.
+    pub clip_env: editors::clipenv::ClipEnv,
     /// The Session View (Tab): the clip-launch grid in the arrangement's place, or above it.
     pub session: Session,
     /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
@@ -167,6 +169,10 @@ pub struct Workspace {
     /// The transport bar's tempo field, Tap, time signature and CPU meter (N7a,
     /// `src/transport.rs`).
     pub transport: crate::transport::TransportBar,
+    /// N7c: Separate to Stems and Convert to MIDI (`src/tools/`).
+    pub tools: crate::tools::Tools,
+    /// N7c: the lesson under way (Help → Lessons).
+    pub lessons: crate::help::lessons::Lessons,
 }
 
 impl Workspace {
@@ -198,6 +204,7 @@ impl Workspace {
             clip_view: Default::default(),
             files_seen: 0,
             roll: Roll::default(),
+            clip_env: Default::default(),
             session: Session::default(),
             mixer: crate::mixer::Mixer::default(),
             browser: crate::browser::Browser::default(),
@@ -209,6 +216,8 @@ impl Workspace {
             safety: Default::default(),
             arranging: Default::default(),
             transport: Default::default(),
+            tools: Default::default(),
+            lessons: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -229,6 +238,11 @@ impl Workspace {
         self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
         self.browser = crate::browser::Browser::from_prefs(&self.prefs);
         self.roll.use_prefs(&self.prefs);
+        // N7c: the keyboard shortcuts chosen on this computer.
+        crate::settings::keymap::apply(
+            &mut self.commands,
+            &crate::settings::keymap::load(&self.prefs),
+        );
     }
 
     /// The demo song on `bridge`.
@@ -276,6 +290,7 @@ impl Workspace {
         self.view = View::default();
         self.devices.forget();
         self.roll.close();
+        self.clip_env.close();
         self.session.forget();
         self.mixer.forget();
         self.record.forget();
@@ -360,6 +375,8 @@ impl Workspace {
             || arrange::tempo::USABLE.contains(&id)
             || crate::freeze::USABLE.contains(&id)
             || crate::freeze::comp::USABLE.contains(&id)
+            || crate::tools::USABLE.contains(&id)
+            || crate::help::lessons::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -371,7 +388,7 @@ impl Workspace {
     }
 
     /// The song's own folder (desktop: where its recordings are), if it has one.
-    fn song_folder(&self) -> Option<std::path::PathBuf> {
+    pub(crate) fn song_folder(&self) -> Option<std::path::PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.path
@@ -405,11 +422,13 @@ impl Workspace {
         if opened {
             self.session.focused = false;
             self.clip_view.close();
+            self.clip_env.close();
             if self.roll.multi.is_none() {
                 self.view.arrange.sel.only(id);
             }
         } else if editors::audio::model::ClipInfo::read(self.mirror.song(), id).is_some() {
             self.roll.close();
+            self.clip_env.close();
             let folder = self.song_folder();
             self.session.focused = false;
             self.clip_view.open(id, folder);
@@ -481,6 +500,10 @@ impl Workspace {
         if self.shell_run(id).is_some() {
             return true;
         }
+        // N7c: Separate to Stems, Convert to MIDI.
+        if self.tools_run(id).is_some() {
+            return true;
+        }
         // N7b: freeze, flatten, the bounce family, Deactivate; comping on the take lanes.
         if self.freeze_run(id).or_else(|| self.takes_run(id)).is_some() {
             return true;
@@ -520,10 +543,27 @@ impl Workspace {
             }
             return true;
         }
+        // N7c: a MIDI clip's envelopes (Alt+E) in the roll's place.
+        let roll_clip = self.roll.clip.as_ref().map(|c| c.id.clone());
+        if let Some(acts) = editors::clipenv::run(
+            id,
+            &mut self.clip_env,
+            &self.view,
+            &self.mirror,
+            roll_clip.as_deref(),
+        ) {
+            if self.clip_env.showing() {
+                self.roll.close();
+                self.clip_view.close();
+            }
+            self.act(acts);
+            return true;
+        }
         if let Some(acts) = roll::run(id, &mut self.roll, &mut self.view, &mut self.mirror) {
             // One editor at a time: the roll opened from the selection closes the clip view.
             if self.roll.is_open() {
                 self.clip_view.close();
+                self.clip_env.close();
             }
             self.act(acts);
             return true;
@@ -713,7 +753,7 @@ impl Workspace {
     }
 
     /// Does what the arrangement asked.
-    fn act(&mut self, acts: Vec<Action>) {
+    pub(crate) fn act(&mut self, acts: Vec<Action>) {
         for a in acts {
             match a {
                 Action::Seek(t) => self.bridge.locate((t.max(0.0) * RATE).round() as u64),
@@ -916,6 +956,8 @@ impl Workspace {
     ) -> Option<R> {
         let version = self.mirror.version;
         let mut state = std::mem::take(&mut self.devices.cards);
+        let playhead = self.playhead();
+        state.see_auto(&self.view.arrange.auto, playhead);
         let owner = state
             .owners
             .owner(self.mirror.song(), version, lane)
@@ -967,6 +1009,22 @@ impl Workspace {
                         Err(e) => self.status = format!("No plug-in window: {e}"),
                     }
                 }
+                Act::PlugTurn {
+                    lane,
+                    slot,
+                    id,
+                    name,
+                    value,
+                    shown,
+                    done,
+                } => self.plug_turn(lane, slot, id, &name, value, shown, done),
+                Act::PlugShowAuto {
+                    lane,
+                    slot,
+                    id,
+                    name,
+                    value,
+                } => self.plug_show_auto(lane, slot, id, &name, value),
             }
         }
     }
@@ -992,13 +1050,15 @@ impl Workspace {
             || self.devices.typing()
             || self.mixer.typing()
             || roll::typing(ctx);
-        let palette_open = self.palette.open || self.audio.open || self.shell_modal();
+        let palette_open =
+            self.palette.open || self.audio.open || self.shell_modal() || self.tools.modal();
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
         // A tempo change selected in the tempo lane takes the arrows and Delete (N7a).
         let tempo_sel = self.view.arrange.tempo.sel.is_some();
         let point = self.clip_view.point_selected();
         let clip_view = self.clip_view.showing() && self.clip_view.menu.is_none();
+        let clip_env = self.clip_env.showing();
         // Shift+Tab switches the clip view and the devices even when the last one moved the
         // keyboard's focus to a control (egui's Tab), as long as nothing is being typed.
         let clip_open = self.clip_view.open.is_some() && !palette_open && !self.devices.typing();
@@ -1053,6 +1113,18 @@ impl Workspace {
                 if clip_open && *key == Key::Tab && modifiers.shift && !modifiers.command {
                     run.push(("devices".to_string(), *modifiers));
                     return false;
+                }
+                // N7c: the clip envelopes' own keys: Esc closes, Delete clears.
+                if clip_env && !typing && !palette_open {
+                    let own = match key {
+                        Key::Escape if modifiers.is_none() => Some("clipenv-close"),
+                        Key::Delete | Key::Backspace if !modifiers.command => Some("clipenv-clear"),
+                        _ => None,
+                    };
+                    if let Some(id) = own {
+                        run.push((id.to_string(), *modifiers));
+                        return false;
+                    }
                 }
                 if clip_view && !typing && !palette_open {
                     let own = match key {
@@ -1185,6 +1257,18 @@ impl Workspace {
                     self.clip_view.close();
                     self.status = "Clip view closed".into();
                 }
+                "clipenv-close" | "clipenv-clear" => {
+                    let roll_clip = self.roll.clip.as_ref().map(|c| c.id.clone());
+                    if let Some(acts) = editors::clipenv::run(
+                        &id,
+                        &mut self.clip_env,
+                        &self.view,
+                        &self.mirror,
+                        roll_clip.as_deref(),
+                    ) {
+                        self.act(acts);
+                    }
+                }
                 "env-point-delete" => {
                     let folder = self.song_folder();
                     let tr = self.bridge.transport();
@@ -1307,8 +1391,15 @@ impl Workspace {
         }
         // N7b: an automation lane's keys and what it queued.
         self.auto_frame();
-        // The bottom panel: the piano roll, the clip view or the devices.
-        if self.roll.showing() {
+        // N7c: Latch's passes, the plug-in windows' edits.
+        self.auto_rec_frame(&ctx);
+        // The bottom panel: a MIDI clip's envelopes, the piano roll, the clip view or the
+        // devices.
+        if self.clip_env.showing() {
+            let enabled = !self.palette.open && !self.prompt_open();
+            let acts = editors::clipenv::show(ui, &mut self.clip_env, &self.mirror, enabled);
+            self.act(acts);
+        } else if self.roll.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             let acts = roll::show(
@@ -1333,7 +1424,7 @@ impl Workspace {
             let acts = editors::audio::show(ui, &mut self.clip_view, &self.mirror, tr, enabled);
             self.act(acts);
         }
-        if !self.roll.showing() && !self.clip_view.showing() {
+        if !self.roll.showing() && !self.clip_view.showing() && !self.clip_env.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
             self.devices.faces.folder = self.song_folder();
@@ -1359,6 +1450,7 @@ impl Workspace {
                 let tr = self.bridge.transport();
                 let enabled = !self.palette.open && !self.prompt_open();
                 if self.mixer.inline() {
+                    crate::help::lessons::spot(ui, "mixer", ui.max_rect());
                     self.mixer_ui(ui, enabled);
                     return;
                 }
@@ -1371,6 +1463,7 @@ impl Workspace {
                     } else {
                         all.with_max_y(all.min.y + (all.height() * 0.6).round())
                     };
+                    crate::help::lessons::spot(ui, "session", grid);
                     let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
                     g.set_clip_rect(grid.intersect(ui.clip_rect()));
                     self.with_session(|s, cx, _| s.show(&mut g, cx, enabled));
@@ -1431,6 +1524,7 @@ impl Workspace {
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
         self.shell_ui(&ctx);
+        self.tools_ui(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.safety_ui(&ctx);
         self.surfaces_frame();
@@ -1571,6 +1665,7 @@ impl Workspace {
                 self.run("home");
             }
             let r = icon_button(ui, Icon::Play, "Play", tr.playing, true);
+            crate::help::lessons::spot(ui, "play", r.rect);
             crate::midimap::mark_resp(ui, &r, || "transport:play".into());
             if r.clicked() && !tr.playing {
                 self.run("play");
@@ -1590,6 +1685,7 @@ impl Workspace {
             self.transport_readouts(ui);
             self.link_button(ui);
             let r = icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true);
+            crate::help::lessons::spot(ui, "metronome", r.rect);
             crate::midimap::mark_resp(ui, &r, || "transport:metronome".into());
             if r.clicked() {
                 self.run("metronome");
@@ -1602,6 +1698,10 @@ impl Workspace {
             let (armed, overridden) = (auto.armed, !auto.overrides.is_empty());
             if icon_button(ui, Icon::AutoArm, "Automation Arm", armed, true).clicked() {
                 self.run("automation-arm");
+            }
+            // N7c: Touch or Latch (in the ⋯ menu when the bar is narrow).
+            if !self.transport.narrow {
+                self.write_mode_button(ui);
             }
             if icon_button(
                 ui,

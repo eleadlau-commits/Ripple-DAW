@@ -40,6 +40,7 @@ pub mod media;
 pub mod midi_in;
 pub mod msg;
 pub mod pd;
+pub mod plugauto;
 pub mod registry;
 pub mod status;
 pub mod sync;
@@ -332,6 +333,28 @@ pub struct PluginParam {
     pub text: String,
 }
 
+/// What a plug-in's own editor did with one of its parameters (VST3 beginEdit, performEdit,
+/// endEdit), or a move its audio half reported (a `Move` with no `Begin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditGesture {
+    Begin,
+    Move,
+    End,
+}
+
+/// A plug-in's change of its own parameter, for recording automation and overriding it (the
+/// page's `onPluginEdits`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginEdit {
+    pub lane: usize,
+    /// -1 the instrument, else the effect slot.
+    pub slot: i32,
+    pub id: u32,
+    /// Normalised 0..1 (a `Move`'s; none for `Begin` and `End`).
+    pub value: Option<f64>,
+    pub gesture: EditGesture,
+}
+
 /// What to render: frames from `start`, for `frames`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderRequest {
@@ -445,7 +468,8 @@ pub trait EngineBridge {
     /// The drag ended: `target` goes back to what the song says (if the drag committed a
     /// command, call after `song_changed`).
     fn end_live(&mut self, song: &Song, target: &LiveTarget);
-    /// A mixer envelope (`gain`, `pan`, `sendA`..) of `lane` overridden by hand (`on`: the
+    /// A mixer (`gain`, `pan`, `sendA`..) or plug-in (`plug:<slot>:<id>`) envelope of `lane`
+    /// overridden by hand or being written over (`on`: the
     /// engine stops playing it, Live's override) or played again; `key` None: every one played
     /// again (Re-enable Automation).
     fn override_automation(&mut self, _song: &Song, _lane: usize, _key: Option<&str>, _on: bool) {}
@@ -570,6 +594,10 @@ pub trait EngineBridge {
     }
     /// Its parameters, with their values now.
     fn plugin_params(&mut self, _lane: usize, _slot: i32) -> Vec<PluginParam> {
+        Vec::new()
+    }
+    /// The plug-ins' own edits since last asked (their windows' gestures), oldest first.
+    fn take_plugin_edits(&mut self) -> Vec<PluginEdit> {
         Vec::new()
     }
     /// Its settings as the song keeps them (`setPluginState`, before saving).

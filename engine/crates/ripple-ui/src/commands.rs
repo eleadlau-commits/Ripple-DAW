@@ -115,6 +115,36 @@ impl Chord {
             && (m.shift == self.shift || (symbol && !self.shift))
     }
 
+    /// The chord as the page names a key press (commands.js keyName; how the list and the
+    /// saved shortcuts write it): `Ctrl+Alt+Shift+Key`, arrows as `ArrowUp`, a symbol as typed
+    /// (`=`, `?`: no Shift written), a letter capital.
+    pub fn web_name(&self) -> String {
+        let symbol = web_key(self.key);
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        if self.shift && !(symbol.len() == 1 && !symbol.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            s.push_str("Shift+");
+        }
+        s.push_str(symbol);
+        s
+    }
+
+    /// The chord of a key press (`key` with `m` held).
+    pub fn of_press(key: Key, m: Modifiers) -> Chord {
+        Chord {
+            ctrl: m.command,
+            alt: m.alt,
+            shift: m.shift,
+            key,
+        }
+    }
+
     /// The chord as people read it (`Ctrl+Shift+Z`, `Space`, `=`).
     pub fn label(&self) -> String {
         let mut s = String::new();
@@ -133,6 +163,21 @@ impl Chord {
         }
         s.push_str(key_name(self.key));
         s
+    }
+}
+
+/// A key as the page names it (`ArrowUp`, `=`, `A`, `F1`, `Escape`).
+pub fn web_key(k: Key) -> &'static str {
+    match k {
+        Key::ArrowUp => "ArrowUp",
+        Key::ArrowDown => "ArrowDown",
+        Key::ArrowLeft => "ArrowLeft",
+        Key::ArrowRight => "ArrowRight",
+        Key::Minus => "-",
+        // keyName: "+" is the "=" key.
+        Key::Plus | Key::Equals => "=",
+        k if k.symbol_or_name().len() == 1 && k.symbol_or_name().is_ascii() => k.symbol_or_name(),
+        k => k.name(),
     }
 }
 
@@ -216,6 +261,23 @@ impl Commands {
 
     pub fn get(&self, id: &str) -> Option<&Command> {
         self.list.iter().find(|c| c.id == id)
+    }
+
+    /// Puts command `id` on these keys (as the list writes them) and on no others (N7c: the
+    /// shortcut editor). Whether there is such a command.
+    pub fn set_keys(&mut self, id: &str, keys: &[String]) -> bool {
+        let Some(c) = self.list.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        let mut seen = Vec::new();
+        for k in keys {
+            if !seen.contains(k) {
+                seen.push(k.clone());
+            }
+        }
+        c.chords = seen.iter().filter_map(|k| Chord::parse(k)).collect();
+        c.keys = seen;
+        true
     }
 
     /// The command a key press runs where `active` says which places are: the first in the

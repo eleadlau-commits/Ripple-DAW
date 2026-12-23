@@ -20,6 +20,7 @@ use crate::devices::{self as dev, DevCtx, DeviceSlots, Probes};
 use crate::instruments::{self as inst, InstMemory, Target};
 use crate::media::{self, Audio};
 use crate::msg::{EngineMsg, Synth};
+use crate::plugauto::plug_of;
 use crate::{SampleId, RATE};
 use ripple_song::cmd::clips::clip_of;
 use ripple_song::js::{clamp, finite, round, to_number, truthy};
@@ -300,6 +301,9 @@ pub struct SongSync {
     /// Mixer envelopes overridden by hand, (lane, engine param): not played until re-enabled
     /// (Live's override; the page's autorec.js silence).
     overridden: HashSet<(usize, usize)>,
+    /// Plug-in parameters' envelopes overridden by hand or being written over, (lane,
+    /// `plug:<slot>:<id>`): taken off until re-enabled (song.js autoMuted).
+    plug_overridden: HashSet<(usize, String)>,
     timing: Option<Timing>,
     timing_room: Option<Value>,
     loop_sent: Option<(u64, u64)>,
@@ -387,6 +391,14 @@ impl SongSync {
     /// overridden by hand (`on`) or played again: whether that changed anything (the next
     /// [`SongSync::sync_all`] sends it).
     pub fn set_overridden(&mut self, lane: usize, key: &str, on: bool) -> bool {
+        if plug_of(key).is_some() {
+            let k = (lane, key.to_string());
+            return if on {
+                self.plug_overridden.insert(k)
+            } else {
+                self.plug_overridden.remove(&k)
+            };
+        }
         let Some((_, param)) = MIXER_PARAMS.iter().find(|(k, _)| *k == key) else {
             return false;
         };
@@ -399,8 +411,9 @@ impl SongSync {
 
     /// Every overridden envelope played again (Re-enable Automation): whether any was.
     pub fn clear_overridden(&mut self) -> bool {
-        let any = !self.overridden.is_empty();
+        let any = !self.overridden.is_empty() || !self.plug_overridden.is_empty();
         self.overridden.clear();
+        self.plug_overridden.clear();
         any
     }
 }
@@ -2077,7 +2090,7 @@ impl SongSync {
                     })
                 },
                 plug_automation: played_keys(&automation, env_saved, tm.as_ref(), |k| {
-                    plug_of_key(k).is_some()
+                    plug_of(k).is_some()
                 }),
                 chain_plugins,
                 plugins: if frozen { Vec::new() } else { plugins_of(s) },
@@ -2341,12 +2354,14 @@ impl SongSync {
         }
         keys.sort();
         for k in keys {
-            let Some((slot, id)) = plug_of_key(&k) else {
+            let Some((slot, id)) = plug_of(&k) else {
                 continue;
             };
+            // Overridden by hand or being written over: taken off (song.js autoMuted).
+            let muted = self.plug_overridden.contains(&(lane, k.clone()));
             let points = auto
                 .iter()
-                .find(|(x, _)| *x == k)
+                .find(|(x, _)| *x == k && !muted)
                 .map(|(_, p)| p.clone())
                 .unwrap_or_default();
             let placed = (lane, k);
@@ -3177,8 +3192,14 @@ impl SongSync {
         match which {
             Some(k) => {
                 self.plugins_placed.remove(&k);
+                // Loaded again, it plays its automation again.
+                self.plug_auto_placed
+                    .retain(|(l, key), _| *l != k.0 || plug_of(key).map(|p| p.0) != Some(k.1));
             }
-            None => self.plugins_placed.clear(),
+            None => {
+                self.plugins_placed.clear();
+                self.plug_auto_placed.clear();
+            }
         }
     }
 
@@ -3556,21 +3577,6 @@ fn played_keys(
         .collect()
 }
 
-/// lite.js plugOfKey: `plug:<slot>:<id>` as (slot, id).
-fn plug_of_key(key: &str) -> Option<(i32, u32)> {
-    let rest = key.strip_prefix("plug:")?;
-    let (slot, id) = rest.split_once(':')?;
-    let slot = match slot {
-        "-1" => -1,
-        s if s.len() == 1 && s.as_bytes()[0].is_ascii_digit() => s.parse().ok()?,
-        _ => return None,
-    };
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((slot, id.parse().ok()?))
-}
-
 /// lite.js chainPlugins: the VST3 instruments an Instrument or Drum Rack's chains play, on
 /// the chains' lanes.
 fn chain_plugins(
@@ -3784,6 +3790,110 @@ mod tests {
         let mut c = Collect::default();
         sync.sync_all(&song, &mut c);
         assert_eq!(gain_sent(&c), vec![2], "played again");
+    }
+
+    /// A sink that is the desktop's (plug-ins play).
+    #[derive(Default)]
+    struct Desktop(Collect);
+    impl Sink for Desktop {
+        fn send(&mut self, m: EngineMsg) {
+            self.0.send(m);
+        }
+        fn add_sample(&mut self, a: Audio) -> SampleId {
+            self.0.add_sample(a)
+        }
+        fn relane(&mut self, _: &[u32]) -> bool {
+            false
+        }
+        fn native(&self) -> bool {
+            true
+        }
+    }
+
+    /// The `pluginauto` messages a sync sent: (track, slot, id, points).
+    fn plug_sent(c: &Desktop) -> Vec<(u64, i64, u64, Vec<[f64; 3]>)> {
+        c.0 .0
+            .iter()
+            .filter_map(|m| match m {
+                EngineMsg::Json { msg, .. } if msg["type"] == "pluginauto" => Some((
+                    msg["track"].as_u64()?,
+                    msg["slot"].as_i64()?,
+                    msg["id"].as_u64()?,
+                    serde_json::from_value(msg["points"].clone()).ok()?,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plug_in_envelope_is_sent_once_then_taken_off_when_overridden() {
+        crate::registry::install();
+        let mut song = Song::new_song("Plug", 1.0, 1);
+        song.apply(
+            &parse(
+                r#"{"cmd":"setAutomation","lane":0,"key":"plug:0:7","points":[[0,0.25],[1,0.75]]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut sync = SongSync::default();
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        let curve = vec![[0.0, 0.25, 0.0], [RATE, 0.75, 0.0]];
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, curve.clone())]);
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert!(plug_sent(&c).is_empty(), "unchanged: nothing sent");
+        // Overridden by hand (or being written over): taken off, and left off.
+        assert!(sync.set_overridden(0, "plug:0:7", true));
+        assert!(!sync.set_overridden(0, "plug:0:7", true), "already");
+        assert!(!sync.set_overridden(0, "plug:0:x", true), "not a key");
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, vec![])], "silenced");
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert!(plug_sent(&c).is_empty(), "and left off");
+        // One lane's override let go of plays it again; so does Re-enable Automation.
+        assert!(sync.set_overridden(0, "plug:0:7", false));
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, curve.clone())]);
+        assert!(sync.set_overridden(0, "plug:0:7", true));
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, vec![])], "silenced again");
+        assert!(sync.clear_overridden());
+        assert!(!sync.clear_overridden(), "nothing left");
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        sync.sync_all(&song, &mut c);
+        assert_eq!(
+            plug_sent(&c),
+            vec![(0, 0, 7, curve.clone())],
+            "played again"
+        );
+        // Its plug-in loaded again (Restart, a sandbox change): sent again.
+        sync.forget_plugins(Some((0, 0)));
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, curve.clone())]);
+        // The envelope gone: taken off.
+        song.apply(
+            &parse(r#"{"cmd":"setAutomation","lane":0,"key":"plug:0:7","points":[]}"#).unwrap(),
+        )
+        .unwrap();
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, vec![])]);
+        // The browser's engine has no plug-ins: nothing sent there.
+        let mut c = Collect::default();
+        SongSync::default().sync_all(&song, &mut c);
+        assert!(c
+            .0
+            .iter()
+            .all(|m| !matches!(m, EngineMsg::Json { msg, .. } if msg["type"] == "pluginauto")));
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub struct SimPlugins {
     pub stable: Option<Vec<String>>,
     pub isolated: Option<bool>,
     pub reloads: Vec<Option<(usize, i32)>>,
+    /// N7c: edits the plug-ins' windows made (tests push them; the next frame takes them).
+    pub edits: Vec<ripple_bridge::PluginEdit>,
 }
 
 impl SimPlugins {
@@ -450,6 +452,11 @@ impl EngineBridge for NullBridge {
             name: name.clone(),
             ..p.status.clone()
         })
+    }
+    fn take_plugin_edits(&mut self) -> Vec<ripple_bridge::PluginEdit> {
+        self.plugins
+            .as_mut()
+            .map_or(Vec::new(), |p| std::mem::take(&mut p.edits))
     }
     fn plugin_params(&mut self, lane: usize, slot: i32) -> Vec<ripple_bridge::PluginParam> {
         match &self.plugins {

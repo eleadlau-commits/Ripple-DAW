@@ -278,6 +278,34 @@ pub fn clip_items(n: usize, can_paste: bool) -> Vec<Item> {
     ]
 }
 
+/// N7c: what an audio clip's menu adds (convert.js openMenu): Separate to Stems (`n` clips),
+/// for the time selection when there is one, and the three conversions.
+pub fn stem_items(n: usize, range: bool) -> Vec<Item> {
+    let mut v = vec![
+        Item::Sep,
+        Item::act(
+            "separate-stems",
+            if n > 1 {
+                format!("Separate {n} Clips to Stems…")
+            } else {
+                "Separate to Stems…".into()
+            },
+        ),
+    ];
+    if range {
+        v.push(Item::act(
+            "separate-stems-selection",
+            "Separate Stems for Time Selection…",
+        ));
+    }
+    v.extend([
+        Item::act("convert-harmony", "Convert Harmony to New MIDI Track"),
+        Item::act("convert-melody", "Convert Melody to New MIDI Track"),
+        Item::act("convert-drums", "Convert Drums to New MIDI Track"),
+    ]);
+    v
+}
+
 /// N7a: a return track's head right-clicked.
 pub fn return_items() -> Vec<Item> {
     vec![Item::act("remove-return", "Delete return track")]
@@ -633,6 +661,7 @@ pub fn loop_bar(ui: &mut Ui, a: &mut Arrange, mirror: &Mirror) -> Vec<Action> {
     });
     let resp = resp.on_hover_text("Loop (Ctrl+L); drag in the ruler's top strip to set it");
     crate::midimap::mark_resp(ui, &resp, || "transport:loop".into());
+    crate::help::lessons::spot(ui, "loop", resp.rect);
     paint_chip(ui, r, l.on, resp.hovered());
     // The loop arrows: a circle with an arrowhead.
     let fg = if l.on { t::ON_ACCENT } else { t::TEXT };
