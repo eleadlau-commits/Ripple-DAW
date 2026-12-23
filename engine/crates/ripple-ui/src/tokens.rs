@@ -185,6 +185,14 @@ pub fn readout() -> FontId {
 pub fn small() -> FontId {
     FontId::new(11.0, FontFamily::Proportional)
 }
+/// A value box's text (the page's `.knob`: 11 px monospace).
+pub fn mono_small() -> FontId {
+    FontId::new(11.0, FontFamily::Monospace)
+}
+/// The track heads' value boxes (N7e, lite.css `.head .knobs .vol` and `.pan`).
+pub const HEAD_VOL_W: f32 = 58.0;
+pub const HEAD_PAN_W: f32 = 34.0;
+pub const HEAD_FIELD_H: f32 = 16.0;
 
 /// A colour from the song (`#rrggbb` or `#rgb`, as tracks save theirs); None if it isn't one.
 pub fn parse_hex(s: &str) -> Option<Color32> {

@@ -12,7 +12,7 @@ use super::{icon_button, obj, Icon, Workspace};
 use crate::arrange::menus::LoopState;
 use crate::bridge::RATE;
 use crate::record::notes::{self, ControlEvent, Note, NoteEvent};
-use crate::record::{autocap, takes, Held, Rec, SlotRec};
+use crate::record::{autocap, mpe, takes, Held, Rec, SlotRec};
 use crate::tokens as t;
 
 fn num(x: f64) -> Value {
@@ -22,16 +22,26 @@ fn ms(t: f64) -> f64 {
     (t * 1000.0).round() / 1000.0
 }
 fn notes_value(notes: &[Note]) -> Value {
+    notes_with(notes, &[])
+}
+/// Notes with each one's own expression (`xs[i]` note i's, in seconds from its start; none
+/// past the end of `xs`).
+fn notes_with(notes: &[Note], xs: &[mpe::Expr]) -> Value {
     Value::Arr(
         notes
             .iter()
-            .map(|n| {
-                obj(&[
+            .enumerate()
+            .map(|(i, n)| {
+                let mut o = obj(&[
                     ("p", num(n.p as f64)),
                     ("t", num(n.t)),
                     ("d", num(n.d)),
                     ("v", num(n.v as f64)),
-                ])
+                ]);
+                if let (Some(x), Value::Obj(o)) = (xs.get(i).and_then(mpe::expr_value), &mut o) {
+                    o.insert("x", x);
+                }
+                o
             })
             .collect(),
     )
@@ -84,6 +94,7 @@ impl Workspace {
             }
             "session-record" => self.session_record(),
             "take-lanes" => self.toggle_take_lanes(),
+            "mpe-input" => self.toggle_mpe(),
             _ => return None,
         }
         Some(())
@@ -225,6 +236,7 @@ impl Workspace {
         let (lanes, _) = self.armed_split();
         let events = std::mem::take(&mut self.record.events);
         let controls = std::mem::take(&mut self.record.controls);
+        let exprs = std::mem::take(&mut self.record.exprs);
         if lanes.is_empty() || (events.is_empty() && controls.is_empty()) {
             return;
         }
@@ -284,7 +296,10 @@ impl Workspace {
             ("lanes", lanes_value(&lanes)),
             ("from", num(range.0)),
             ("to", num(range.1)),
-            ("notes", notes_value(&notes)),
+            (
+                "notes",
+                notes_with(&notes, &mpe::attach_expression(&notes, &exprs, 0.0)),
+            ),
             ("grid", num(self.record.grid())),
             ("merge", Value::Bool(self.record.overdub || looped)),
             ("name", "Recorded".into()),
@@ -547,6 +562,7 @@ impl Workspace {
             v: 0,
             t: self.playhead(),
             w: (self.record.clock)(),
+            id: 0,
         };
         let playing = self.bridge.transport().playing;
         self.record.note(e, playing, lanes.to_vec());
@@ -634,6 +650,7 @@ impl Workspace {
                     v,
                     t: self.playhead(),
                     w: (self.record.clock)(),
+                    id: 0,
                 };
                 self.record.note(e, playing, lanes.clone());
             } else if let Some(i) = self.record.held.iter().position(|h| h.key == key) {
@@ -668,6 +685,7 @@ impl Workspace {
                         v: velocity,
                         t: if m.t.is_finite() { m.t } else { here },
                         w: m.wall,
+                        id: self.mpe_id(m.channel),
                     };
                     self.record.note(e, tr.playing, lanes.clone());
                 }
@@ -683,7 +701,21 @@ impl Workspace {
                         t: here,
                     });
                 }
-                _ => {}
+                // A note's own expression (MPE, polyphonic aftertouch): written into it.
+                MidiInKind::Control {
+                    kind,
+                    number,
+                    value,
+                } => {
+                    let id = self.mpe_id(m.channel);
+                    self.record.expr(mpe::ExprEvent {
+                        kind,
+                        p: number,
+                        value,
+                        t: if m.t.is_finite() { m.t } else { here },
+                        id,
+                    });
+                }
             }
         }
     }
@@ -1210,7 +1242,9 @@ impl Workspace {
                 continue;
             }
             if r.midi {
-                let notes = notes::notes_from(events, r.at as f64 / RATE, end as f64 / RATE);
+                let from = r.at as f64 / RATE;
+                let notes = notes::notes_from(events, from, end as f64 / RATE);
+                let xs = mpe::attach_expression(&notes, &self.record.exprs, from);
                 cmds.push(obj(&[
                     ("cmd", "recordSlot".into()),
                     ("lane", num(r.lane as f64)),
@@ -1218,7 +1252,7 @@ impl Workspace {
                     ("at", num(r.at as f64)),
                     ("end", num(end as f64)),
                     ("rate", num(RATE)),
-                    ("notes", notes_value(&notes)),
+                    ("notes", notes_with(&notes, &xs)),
                     ("name", format!("Recording {}", count + i + 1).into()),
                 ]));
             } else {
@@ -1386,6 +1420,7 @@ mod tests {
             t: 0.5,
             d: 0.25,
             v: 100,
+            id: 0,
         }]);
         assert_eq!(v.as_arr().map(|a| a.len()), Some(1));
         assert!(crate::record::USABLE.contains(&"record"));

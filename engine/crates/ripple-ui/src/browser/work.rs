@@ -16,7 +16,16 @@ impl Workspace {
     /// The browser on the left (while it shows): drawn before the bottom panel and the
     /// arrangement, which move over (as the page's `--browser-w`).
     pub(super) fn browser_ui(&mut self, ui: &mut Ui) {
-        if !self.browser.open {
+        // N7e: in a window of its own, it is drawn there (`src/windows.rs`).
+        if self.windows.browser {
+            return;
+        }
+        self.browser_ui_in(ui, false);
+    }
+
+    /// The browser at the left of the main window, or filling its own (`window`).
+    pub(crate) fn browser_ui_in(&mut self, ui: &mut Ui, window: bool) {
+        if !self.browser.open && !window {
             self.browser.rect = egui::Rect::NOTHING;
             self.browser.keep(&mut self.prefs);
             return;
@@ -50,7 +59,11 @@ impl Workspace {
             self.browser.read_user_clips(None);
         }
         let screen = ui.ctx().content_rect().width();
-        let width = browser::clamp_width(self.browser.width, screen);
+        let width = if window {
+            ui.max_rect().width()
+        } else {
+            browser::clamp_width(self.browser.width, screen)
+        };
         let enabled = !self.palette.open && !self.prompt_open();
         let track = self.hot_track_name();
         let now = self
@@ -60,25 +73,36 @@ impl Workspace {
             .and_then(|id| self.browser.node(id))
             .map(|n| n.name.clone());
         let mut acts = Vec::new();
-        egui::Panel::left("browser")
-            .exact_size(width)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(t::PANEL)
-                    .stroke(Stroke::new(1.0, t::LINE)),
-            )
-            .show(ui, |ui| {
-                acts = browser::view::show(
-                    ui,
-                    &mut self.browser,
-                    browser::view::ViewCx {
-                        enabled,
-                        track: &track,
-                        now: now.as_deref(),
-                    },
-                );
-            });
+        if window {
+            let cx = browser::view::ViewCx {
+                enabled,
+                track: &track,
+                now: now.as_deref(),
+            };
+            let r = ui.max_rect();
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            acts = browser::view::show(&mut inner, &mut self.browser, cx);
+        } else {
+            egui::Panel::left("browser")
+                .exact_size(width)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(t::PANEL)
+                        .stroke(Stroke::new(1.0, t::LINE)),
+                )
+                .show(ui, |ui| {
+                    acts = browser::view::show(
+                        ui,
+                        &mut self.browser,
+                        browser::view::ViewCx {
+                            enabled,
+                            track: &track,
+                            now: now.as_deref(),
+                        },
+                    );
+                });
+        }
         self.browser_acts(acts);
         self.devices.hot_on = self
             .browser
@@ -108,7 +132,7 @@ impl Workspace {
     }
 
     /// Does what the browser asked.
-    pub(super) fn browser_acts(&mut self, acts: Vec<Act>) {
+    pub(crate) fn browser_acts(&mut self, acts: Vec<Act>) {
         for a in acts {
             match a {
                 Act::Status(s) => self.status = s,
@@ -217,6 +241,7 @@ impl Workspace {
     /// the empty space under the tracks (a new track).
     pub fn drop_target(&mut self, _id: &str, at: Pos2) -> Option<Target> {
         if self.devices.shown
+            && !self.windows.devices
             && self.devices.rect.contains(at)
             && !self.roll.showing()
             && !self.clip_view.showing()

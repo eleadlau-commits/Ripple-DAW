@@ -83,6 +83,18 @@ pub fn section(ui: &mut egui::Ui, bridge: &mut dyn Bridge) {
             bridge.set_midi_off(off);
         }
     }
+    // N7e: MPE (the `mpe-input` command sets it; a controller that configures itself is MPE).
+    let mpe = if bridge.mpe() { "on" } else { "off" };
+    let r = ui.label(
+        egui::RichText::new(format!("MPE: {mpe} (the mpe-input command, Ctrl+K)"))
+            .font(t::small())
+            .color(t::MUTED),
+    );
+    r.widget_info(|| {
+        let mut i = WidgetInfo::labeled(Role::Status, true, "MPE input");
+        i.current_text_value = Some(mpe.into());
+        i
+    });
     let note = match &ports.error {
         Some(e) if ports.inputs.is_empty() => format!(
             "No MIDI keyboard here ({e}). Ctrl+Shift+K plays notes on the computer keyboard."

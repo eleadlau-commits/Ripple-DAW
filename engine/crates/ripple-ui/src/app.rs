@@ -148,6 +148,8 @@ pub struct Workspace {
     pub session: Session,
     /// The mixer (Q, Ctrl+Alt+M): in the arrangement's place, or in a window of its own.
     pub mixer: crate::mixer::Mixer,
+    /// N7e: the devices and the browser in windows of their own (`src/windows.rs`).
+    pub windows: crate::windows::Windows,
     /// The browser (Ctrl+Alt+B): a sidebar on the left.
     pub browser: crate::browser::Browser,
     /// Settings, the first run, Help, the Info View, Export and the song's files (N5,
@@ -212,6 +214,7 @@ impl Workspace {
             clip_env: Default::default(),
             session: Session::default(),
             mixer: crate::mixer::Mixer::default(),
+            windows: Default::default(),
             browser: crate::browser::Browser::default(),
             shell: Default::default(),
             link: Default::default(),
@@ -243,8 +246,13 @@ impl Workspace {
         self.prefs = Prefs::load();
         self.devices = Panel::from_prefs(&self.prefs);
         self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
+        self.windows = crate::windows::Windows::from_prefs(&self.prefs);
         self.browser = crate::browser::Browser::from_prefs(&self.prefs);
         self.roll.use_prefs(&self.prefs);
+        // N7e: MPE input, as set on this computer.
+        if self.prefs.flag(crate::record::mpe::PREFS) == Some(true) {
+            self.set_mpe(true);
+        }
         // N7c: the keyboard shortcuts chosen on this computer.
         crate::settings::keymap::apply(
             &mut self.commands,
@@ -412,6 +420,7 @@ impl Workspace {
                 && !(cfg!(target_arch = "wasm32") && id.starts_with("export-midi")))
             || crate::recbin::USABLE.contains(&id)
             || crate::trackfx::USABLE.contains(&id)
+            || crate::windows::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -527,6 +536,10 @@ impl Workspace {
                 self.status = format!("{} isn't in this build yet", c.name);
             }
             return false;
+        }
+        // N7e: the devices and the browser in windows of their own.
+        if self.windows_run(id).is_some() {
+            return true;
         }
         // N7a: making tracks and MIDI clips by hand.
         if self.make_run(id).is_some() {
@@ -952,7 +965,7 @@ impl Workspace {
     }
 
     /// Whether the path prompt is up (desktop without a system dialog).
-    fn prompt_open(&self) -> bool {
+    pub(crate) fn prompt_open(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.prompt.is_some()
@@ -1098,7 +1111,7 @@ impl Workspace {
 
     /// Runs the commands the frame's key presses name, taking those presses out of the input
     /// (so a focused button doesn't also take Space).
-    fn keys(&mut self, ctx: &egui::Context) {
+    pub(crate) fn keys(&mut self, ctx: &egui::Context) {
         // A clicked knob or slider (or the panel's edge) has the arrows, and only them; a
         // picked device takes its own keys first (Ctrl+D, Delete: `device-*`).
         let knob_keys = crate::knob::has_keys(ctx);
@@ -1376,6 +1389,10 @@ impl Workspace {
         // N6: Link's news, the Control Surface panel's keys, map mode's keys and the
         // controllers' messages, before the Workspace's own keys.
         self.link_frame();
+        // N7e: MIDI clock in is read even while nothing else moves (a Start may come).
+        if self.link.clock_in.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(15));
+        }
         self.surfaces_keys(&ctx);
         self.midimap_begin(&ctx);
         self.shell_keys(&ctx);
@@ -1482,24 +1499,12 @@ impl Workspace {
             let acts = editors::audio::show(ui, &mut self.clip_view, &self.mirror, tr, enabled);
             self.act(acts);
         }
-        if !self.roll.showing() && !self.clip_view.showing() && !self.clip_env.showing() {
-            let tr = self.bridge.transport();
-            let enabled = !self.palette.open && !self.prompt_open();
-            self.devices.faces.folder = self.song_folder();
-            let acts = devices::show(
-                ui,
-                &mut self.devices,
-                &mut self.view,
-                &mut self.mirror,
-                self.bridge.as_mut(),
-                tr,
-                enabled,
-            );
-            self.device_acts(acts);
-            self.devices.keep(&mut self.prefs);
-            if let Some(h) = self.devices.hot_swap.take() {
-                self.hot_swap(h);
-            }
+        if !self.roll.showing()
+            && !self.clip_view.showing()
+            && !self.clip_env.showing()
+            && !self.windows.devices
+        {
+            self.devices_ui(ui, false);
         }
         // N7d: the Bin at the arrangement's right.
         self.bin_ui(ui);
@@ -1576,6 +1581,7 @@ impl Workspace {
         if self.mixer.open && self.mixer.detached {
             self.mixer_window(&ctx);
         }
+        self.windows_ui(&ctx);
         self.mixer.keep(&mut self.prefs);
         // N7a: the device, buffer and MIDI inputs off, remembered between launches.
         self.remember_audio();
@@ -1592,6 +1598,28 @@ impl Workspace {
         self.midimap_end(&ctx);
         if self.bridge.transport().playing || self.master.moving() || self.mixer.moving() {
             ctx.request_repaint();
+        }
+    }
+
+    /// The devices at the bottom of the main window, or filling their own (`window`).
+    pub(crate) fn devices_ui(&mut self, ui: &mut Ui, window: bool) {
+        let tr = self.bridge.transport();
+        let enabled = !self.palette.open && !self.prompt_open();
+        self.devices.faces.folder = self.song_folder();
+        let acts = devices::show_in(
+            ui,
+            &mut self.devices,
+            &mut self.view,
+            &mut self.mirror,
+            self.bridge.as_mut(),
+            tr,
+            enabled,
+            window,
+        );
+        self.device_acts(acts);
+        self.devices.keep(&mut self.prefs);
+        if let Some(h) = self.devices.hot_swap.take() {
+            self.hot_swap(h);
         }
     }
 
@@ -2380,7 +2408,16 @@ mod tests {
         assert!(!w.song().can_undo());
         w.run("redo");
         assert_eq!(w.tracks().len(), n + 1);
-        assert!(!w.run("show-similar"));
-        assert!(w.status().contains("isn't in this build yet"));
+        // A command of the list this build doesn't run yet says so (none may be left).
+        let missing = w
+            .commands
+            .list
+            .iter()
+            .map(|c| c.id.clone())
+            .find(|id| !w.usable(id));
+        if let Some(id) = missing {
+            assert!(!w.run(&id));
+            assert!(w.status().contains("isn't in this build yet"));
+        }
     }
 }

@@ -4,13 +4,15 @@
 //! (`recordMidi`, `captureLoop`, `captureSlots`, `recordSlot`).
 
 /// A note event played: pitch, velocity (0 an off), the song second the playhead was on, and
-/// seconds on a steady clock.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// seconds on a steady clock; `id` an MPE note's channel plus one (0: not MPE), so two fingers
+/// on one pitch are two notes (midi-input.js noteKey).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NoteEvent {
     pub p: u8,
     pub v: u8,
     pub t: f64,
     pub w: f64,
+    pub id: u8,
 }
 
 /// A controller played: kind (0 a CC, 1 bend -1..1, 2 pressure), number, value, song second.
@@ -22,13 +24,15 @@ pub struct ControlEvent {
     pub t: f64,
 }
 
-/// A note: pitch, start and length (seconds or beats, as the caller counts), velocity.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A note: pitch, start and length (seconds or beats, as the caller counts), velocity, and
+/// the MPE id it was played with (the song's notes don't keep it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Note {
     pub p: u8,
     pub t: f64,
     pub d: f64,
     pub v: u8,
+    pub id: u8,
 }
 
 /// capture.js passesOf: note events split into loop passes (a wrap begins a new one: counted
@@ -36,27 +40,29 @@ pub struct Note {
 /// notes in song seconds; a note held over a wrap ends at `loop_end`, or at `to` in the last.
 pub fn passes_of(events: &[NoteEvent], loop_end: f64, to: f64, loop_len: f64) -> Vec<Vec<Note>> {
     let mut passes = Vec::new();
-    let mut open: Vec<(u8, f64, u8)> = Vec::new();
+    // Held: (pitch, id, start, velocity).
+    let mut open: Vec<(u8, u8, f64, u8)> = Vec::new();
     let mut notes: Vec<Note> = Vec::new();
-    fn close(open: &mut Vec<(u8, f64, u8)>, notes: &mut Vec<Note>, p: u8, at: f64) {
-        if let Some(i) = open.iter().position(|o| o.0 == p) {
-            let (p, t, v) = open.remove(i);
+    fn close(open: &mut Vec<(u8, u8, f64, u8)>, notes: &mut Vec<Note>, p: u8, id: u8, at: f64) {
+        if let Some(i) = open.iter().position(|o| o.0 == p && o.1 == id) {
+            let (p, id, t, v) = open.remove(i);
             notes.push(Note {
                 p,
                 t,
                 d: (at - t).max(0.01),
                 v,
+                id,
             });
         }
     }
     fn end(
-        open: &mut Vec<(u8, f64, u8)>,
+        open: &mut Vec<(u8, u8, f64, u8)>,
         notes: &mut Vec<Note>,
         passes: &mut Vec<Vec<Note>>,
         at: f64,
     ) {
         while let Some(o) = open.first().copied() {
-            close(open, notes, o.0, at);
+            close(open, notes, o.0, o.1, at);
         }
         let mut n = std::mem::take(notes);
         n.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.p.cmp(&b.p)));
@@ -77,9 +83,9 @@ pub fn passes_of(events: &[NoteEvent], loop_end: f64, to: f64, loop_len: f64) ->
             }
         }
         last = Some(*e);
-        close(&mut open, &mut notes, e.p, e.t);
+        close(&mut open, &mut notes, e.p, e.id, e.t);
         if e.v > 0 {
-            open.push((e.p, e.t, e.v));
+            open.push((e.p, e.id, e.t, e.v));
         }
     }
     let at = to.max(last.map_or(to, |l| l.t));
@@ -108,27 +114,28 @@ pub fn punch_notes(notes: Vec<Note>, punch: (f64, f64)) -> Vec<Note> {
 /// midi-input.js notesFrom: note events into notes from `from` (t counted from it), held ones
 /// ending at `to`; notes that began before `from` cut there.
 pub fn notes_from(events: &[NoteEvent], from: f64, to: f64) -> Vec<Note> {
-    let mut open: Vec<(u8, f64, u8)> = Vec::new();
+    let mut open: Vec<(u8, u8, f64, u8)> = Vec::new();
     let mut out = Vec::new();
-    let close = |open: &mut Vec<(u8, f64, u8)>, out: &mut Vec<Note>, p: u8, at: f64| {
-        if let Some(i) = open.iter().position(|o| o.0 == p) {
-            let (p, t, v) = open.remove(i);
+    let close = |open: &mut Vec<(u8, u8, f64, u8)>, out: &mut Vec<Note>, p: u8, id: u8, at: f64| {
+        if let Some(i) = open.iter().position(|o| o.0 == p && o.1 == id) {
+            let (p, id, t, v) = open.remove(i);
             out.push(Note {
                 p,
                 t: t - from,
                 d: (at - t).max(0.01),
                 v,
+                id,
             });
         }
     };
     for e in events {
-        close(&mut open, &mut out, e.p, e.t);
+        close(&mut open, &mut out, e.p, e.id, e.t);
         if e.v > 0 {
-            open.push((e.p, e.t, e.v));
+            open.push((e.p, e.id, e.t, e.v));
         }
     }
     while let Some(o) = open.first().copied() {
-        close(&mut open, &mut out, o.0, to);
+        close(&mut open, &mut out, o.0, o.1, to);
     }
     let mut kept: Vec<Note> = out
         .into_iter()
@@ -360,6 +367,7 @@ mod tests {
             v,
             t,
             w: f64::NAN,
+            id: 0,
         }
     }
 
@@ -374,7 +382,8 @@ mod tests {
                 p: 60,
                 t: 1.0,
                 d: 1.0,
-                v: 100
+                v: 100,
+                id: 0,
             }
         );
         assert_eq!(
@@ -383,7 +392,8 @@ mod tests {
                 p: 62,
                 t: 1.5,
                 d: 1.5,
-                v: 90
+                v: 90,
+                id: 0,
             }
         );
     }
@@ -417,18 +427,21 @@ mod tests {
                 t: 0.5,
                 d: 1.0,
                 v: 1,
+                id: 0,
             },
             Note {
                 p: 2,
                 t: 1.5,
                 d: 2.0,
                 v: 1,
+                id: 0,
             },
             Note {
                 p: 3,
                 t: 3.0,
                 d: 1.0,
                 v: 1,
+                id: 0,
             },
         ];
         let k = punch_notes(n, (1.0, 3.0));
@@ -447,7 +460,8 @@ mod tests {
                 p: 60,
                 t: 0.0,
                 d: 0.5,
-                v: 100
+                v: 100,
+                id: 0,
             }
         );
         assert_eq!(
@@ -456,7 +470,8 @@ mod tests {
                 p: 61,
                 t: 1.0,
                 d: 1.0,
-                v: 100
+                v: 100,
+                id: 0,
             }
         );
     }
@@ -521,6 +536,7 @@ mod tests {
                 t: 0.9,
                 d: 1.0,
                 v: 1,
+                id: 0,
             }],
             0.5,
         );

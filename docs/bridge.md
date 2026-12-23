@@ -157,6 +157,12 @@ pub trait EngineBridge {
     fn take_midi(&mut self) -> Vec<MidiIn>;           // notes and controls since the last call
     fn midi_ports(&self) -> MidiPorts;                // MIDI inputs, outputs, the ones off
     fn set_midi_off(&mut self, off: Vec<String>);
+    // N7e (defaults: off, none, nothing)
+    fn set_mpe(&mut self, on: bool);                  // MPE input for every MIDI input
+    fn mpe(&self) -> bool;                            // the setting, or a controller that configured itself
+    fn take_midi_clock(&mut self) -> Vec<MidiClock>;  // clock in: bytes, stamp, the beat heard then
+    fn nudge_phase(&mut self, frames: i64);           // clock in's phase lock (NudgePhase)
+    fn device_pitch(&mut self, device: &str) -> Option<(f32, f32)>; // a Tuner's pitch and how sure
     // Plug-in windows
     unsafe fn open_plugin_window(&mut self, lane: usize, slot: i32, parent: WindowParent)
         -> Result<PluginWindow, String>;

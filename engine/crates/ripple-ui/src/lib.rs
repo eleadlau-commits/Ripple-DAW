@@ -50,5 +50,6 @@ pub mod transport;
 #[cfg(target_arch = "wasm32")]
 mod web;
 pub mod widgets;
+pub mod windows;
 
 pub use app::{App, Workspace};

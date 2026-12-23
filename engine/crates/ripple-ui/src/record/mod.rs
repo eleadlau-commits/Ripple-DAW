@@ -21,14 +21,16 @@
 
 pub mod autocap;
 pub mod midi_setup;
+pub mod mpe;
 pub mod notes;
 pub mod takes;
 
 use notes::{ControlEvent, NoteEvent};
 
 /// The commands this module runs.
-pub const USABLE: [&str; 9] = [
+pub const USABLE: [&str; 10] = [
     "record",
+    "mpe-input",
     "countin",
     "midi-overdub",
     "capture-midi",
@@ -105,6 +107,10 @@ pub struct Recorder {
     /// Notes and controllers played since recording began (arrangement or slots).
     pub events: Vec<NoteEvent>,
     pub controls: Vec<ControlEvent>,
+    /// The notes' own expression played meanwhile (MPE, polyphonic aftertouch; N7e).
+    pub exprs: Vec<mpe::ExprEvent>,
+    /// MPE input on (the setting; `mpe-input`).
+    pub mpe: bool,
     /// Whether events are being written down.
     pub writing: bool,
     /// The notes played lately (Capture MIDI).
@@ -149,6 +155,8 @@ impl Default for Recorder {
             started: false,
             events: Vec::new(),
             controls: Vec::new(),
+            exprs: Vec::new(),
+            mpe: false,
             writing: false,
             history: Vec::new(),
             slots: Vec::new(),
@@ -203,11 +211,19 @@ impl Recorder {
         }
     }
 
+    /// A note's own expression played: written down while recording.
+    pub fn expr(&mut self, e: mpe::ExprEvent) {
+        if self.writing && self.exprs.len() < 1 << 20 {
+            self.exprs.push(e);
+        }
+    }
+
     /// Starts writing down what is played.
     pub fn start_writing(&mut self) {
         self.writing = true;
         self.events.clear();
         self.controls.clear();
+        self.exprs.clear();
     }
 
     /// Stops writing down (once neither the arrangement nor a slot records).
@@ -240,8 +256,10 @@ impl Recorder {
     /// Forgets what was played (a new song).
     pub fn forget(&mut self) {
         let keep = (self.count_in, self.overdub, self.rec_quant, self.computer);
+        let mpe = self.mpe;
         *self = Recorder::default();
         (self.count_in, self.overdub, self.rec_quant, self.computer) = keep;
+        self.mpe = mpe;
     }
 }
 
@@ -250,7 +268,13 @@ mod tests {
     use super::*;
 
     fn e(p: u8, v: u8, w: f64) -> NoteEvent {
-        NoteEvent { p, v, t: w, w }
+        NoteEvent {
+            p,
+            v,
+            t: w,
+            w,
+            id: 0,
+        }
     }
 
     #[test]

@@ -242,9 +242,10 @@ fn a_returns_head_shows_its_chain() {
     assert!(h.query_by_label("Chorus device").is_some());
     assert!(h.query_by_label("Echo device").is_none());
     let row = h.get_by_label_contains("Return A").rect();
+    // On its name (the value boxes take the rest of the row).
     click_at(
         &mut h,
-        row.left_center() + egui::vec2(60.0, 0.0),
+        row.left_center() + egui::vec2(24.0, 0.0),
         egui::PointerButton::Primary,
     );
     assert!(

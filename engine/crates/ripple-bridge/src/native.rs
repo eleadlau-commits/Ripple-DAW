@@ -452,6 +452,12 @@ impl EngineBridge for NativeBridge {
         ripple_engine::kinds::spectrum::read_probe(p.checked_sub(1)?, &mut a.frames);
         Some(a.bands())
     }
+    fn device_pitch(&mut self, device: &str) -> Option<(f32, f32)> {
+        let p = self.sync.probe(device)? as usize;
+        let a = self.analyser.get_or_insert_with(Analyser::new);
+        ripple_engine::kinds::spectrum::read_probe(p.checked_sub(1)?, &mut a.frames);
+        ripple_engine::kinds::tuner::pitch_of(&a.frames)
+    }
 
     fn cpu(&mut self) -> Option<crate::CpuLoads> {
         let st = self.status.clone();
@@ -668,6 +674,24 @@ impl EngineBridge for NativeBridge {
     fn set_midi_off(&mut self, off: Vec<String>) {
         if let Some(m) = &mut self.midi {
             m.set_off(off);
+        }
+    }
+    fn set_mpe(&mut self, on: bool) {
+        if let Some(m) = &mut self.midi {
+            m.set_mpe(on);
+        }
+    }
+    fn mpe(&self) -> bool {
+        self.midi.as_ref().is_some_and(|m| m.mpe())
+    }
+    fn take_midi_clock(&mut self) -> Vec<crate::MidiClock> {
+        self.midi.as_mut().map_or(Vec::new(), |m| m.take_clock())
+    }
+    fn nudge_phase(&mut self, frames: i64) {
+        if frames != 0 {
+            let _ = self.backend.handle(Msg::Nudge {
+                frames: frames as f64,
+            });
         }
     }
     fn take_recordings(&mut self) -> Vec<Take> {

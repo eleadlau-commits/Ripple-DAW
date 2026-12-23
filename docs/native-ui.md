@@ -122,8 +122,9 @@ track isn't armed.
 ### Track heads, return tracks, automation (N1 round 2)
 
 A head's rows (`arrange/head.rs`, the page's fillHead): colour, name (double-click: rename),
-fold, Mute, Solo, Arm; then the volume and pan knobs (`src/knob.rs`: drag, Shift finer,
-double-click resets; the engine hears a turn live through `live`, the command at the let-go),
+fold, Mute, Solo, Arm; then the volume and pan value boxes (N7e: "-6.0 dB" and "L20" as the
+page's `.knob` chips, `knob::field`; `src/knob.rs`: drag up or down, sideways for pan, Shift
+finer, double-click resets; the engine hears a turn live through `live`, the command at the let-go),
 Live's monitor switch (In, Auto, Off: `setTrack monitor`) and the interface input the track
 records, by name ("Focusrite In 1+2", from ripple-native's `recording::input_choices`; picked
 from a menu: `setTrack input`, heard at once if armed or monitoring In); the foot drags the
@@ -277,11 +278,13 @@ device last clicked is picked: Ctrl+D duplicates it, Delete removes it (`device-
   then a click). A macro's right-click renames it; while Map is on each mapping shows Min and
   Max knobs (`setMacroMap`).
 
+N7e: the Tuner's face (devices4.js tuner): a needle for how many cents off (green within 3),
+and "A3 +4c · 441.0 Hz" under it, from its probe (`EngineBridge::device_pitch`).
 `tests/faces.rs` drives each; `tests/devices_bench.rs`'s chain is twelve devices with faces
 whose meters and spectra move every frame.
 
 Not yet: a plug-in's parameters (its window: desktop), Contextual Browsing on a title click,
-renaming or deleting a user preset, the Tuner's face, a user wavetable's drawing (flat), the
+renaming or deleting a user preset, a user wavetable's drawing (flat), the
 gain reduction of a return's devices or a track's limiter (the engine reports neither), the
 browser build's spectra (WebBridge reports none).
 
@@ -728,7 +731,7 @@ own MIDI input on the simulated interface (`NativeBridge::feed_midi`): a mapped 
 fader, a Launchpad's pad launches its slot on the engine, and neither (nor a mapped note) is
 written down as a note while a keyboard's note is. Not yet: Push 2/3 (User mode, encoders, the display, touch strip,
 Repeat), Steps mode, RGB lights (the palette's nearest colours are used), the session box
-outline on the Session View, MIDI clock in, Link Audio, the Tempo Follower, a clip's own scale in
+outline on the Session View, Link Audio, the Tempo Follower, a clip's own scale in
 Note mode, recording into an empty slot from a pad and a computer-key map mode (the page has
 none).
 
@@ -760,7 +763,7 @@ midi-input.js, autocap.js), every song change a ripple-song command:
 
 `tests/record.rs` drives each action on the null engine; `tests/record_sim.rs` records on the
 simulated interface (two takes in a row, a seek after recording, a MIDI take, a slot).
-Not yet: MPE expression recording, tempo lock while recording audio.
+Not yet: tempo lock while recording audio.
 
 ## Freeze, bounce and comping (N7b, `src/freeze/`, `src/arrange/takes.rs`)
 
@@ -939,6 +942,34 @@ the real Demucs and Basic Pitch run in CI (they need the ONNX Runtime library).
   becomes the mark first) into the "More controls" (⋯) menu; the title, the views, the files,
   Help and Commands never fold. The Ripple logo opens Settings. `tests/n7d.rs` checks 1536 px
   (1080p at 125 %) and widths 1280 to 1920.
+
+## MPE input, MIDI clock in, panels in windows of their own (N7e, `src/record/mpe.rs`, `src/link/clockin.rs`, `src/windows.rs`)
+
+- **MPE input** (`mpe-input`, kept on this computer as Prefs `mpe`, the page's
+  `ripple-lite:mpe`): the desktop's MIDI inputs play each member channel's bend, slide (CC 74)
+  and pressure as that note's own (ripple-native `mpe.rs`, through `EngineBridge::set_mpe`; a
+  controller that sends its MPE Configuration Message is MPE anyway, `EngineBridge::mpe`).
+  Recording writes each note's own expression into it (mpe.js attachExpression and thin:
+  `recordMidi` and `recordSlot` notes with `x`); a note keeps its channel plus one from
+  note-on to note-off, so two fingers on one pitch are two notes with their own bends. Audio
+  and MIDI setup says whether MPE is on.
+- **MIDI clock in** (`midi-clock-in`): midiclock.js in Rust. The clock coming in on the desktop's
+  MIDI inputs (`EngineBridge::take_midi_clock`, each message stamped where it was played with
+  the beat the engine was heard on then) sets the tempo quietly (one `endFollow` step when
+  following ends, as Link's), Start, Continue and Stop run the transport, the Song Position
+  Pointer moves the stopped playhead, and the phase lock nudges the transport onto the clock's
+  beat (`EngineBridge::nudge_phase`, the engine's NudgePhase) when the error is over the
+  deadband it measures from the noise. Not kept between launches, as the page's.
+- **Windows of their own** (`window-devices` Ctrl+Alt+Shift+D, `window-browser`
+  Ctrl+Alt+Shift+B; the mixer's `window-mixer` is `mixer/mod.rs`'s): the panel moves into a
+  second native window (egui's immediate viewport; inside the main window in the browser and the
+  tests) with a "Back into the main window" button, its keys working there too; closing it
+  brings the panel back. Shift+Tab and Ctrl+Alt+B bring the window to the front while it is out.
+  Where each window was is kept (Prefs `windows`). Not yet: dragging from the browser's window
+  onto the main window's tracks (drags don't cross windows; Load and the row's menu do).
+
+`tests/n7e.rs` drives each: MPE recorded from a simulated Seaboard on the simulated interface,
+clock from a simulated drum machine (tempo, Start, Stop), each window opened and brought back.
 
 ## Run, test, bench
 
