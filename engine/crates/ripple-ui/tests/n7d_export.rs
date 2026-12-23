@@ -301,7 +301,8 @@ fn a_long_import_with_a_beat_gets_warp_markers_on_its_bars() {
         right: left.clone(),
         left,
     };
-    let bytes = encode(&a, Format::Flac { bits: 16 }, false).unwrap();
+    // 24-bit FLAC: more than 127 frames (their numbers coded in two bytes).
+    let bytes = encode(&a, Format::Flac { bits: 24 }, false).unwrap();
     let mut h = harness_of(Workspace::demo_on(Box::new(engine())));
     let lane = h.state_mut().tracks()[0].lane;
     h.state_mut()
@@ -324,4 +325,94 @@ fn a_long_import_with_a_beat_gets_warp_markers_on_its_bars() {
     assert!(ms.len() >= 4, "a marker on each bar: {warp:?}");
     let b0 = ms[1].get("b").and_then(Value::as_f64).unwrap() - ms[0].get("b").and_then(Value::as_f64).unwrap();
     assert!((b0 - 4.0).abs() < 1e-9, "{ms:?}");
+}
+
+#[test]
+fn save_clip_keeps_midi_and_audio_clips_in_user_clips_and_they_load_back() {
+    let mut h = harness_of(Workspace::demo_on(Box::new(engine())));
+    let dir = temp("clips");
+    h.state_mut().browser.clips_dir = Some(dir.clone());
+    h.state_mut().browser.set_open(true);
+    h.run_steps(3);
+    // Nothing selected: says so.
+    h.state_mut().view.arrange.sel.clips.clear();
+    run(&mut h, "save-clip");
+    assert_eq!(h.state().status(), "Select a clip to save");
+    // A MIDI clip: its notes and loop as a file, shown under User Clips.
+    cmd(
+        &mut h,
+        r#"{"cmd":"addMidiClip","lane":1,"at":2,"len":2,"name":"Riff","notes":[{"t":0,"d":1,"p":60,"v":100}]}"#,
+    );
+    let midi = h
+        .state()
+        .song()
+        .room()
+        .get("midi")
+        .and_then(Value::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    h.state_mut().view.arrange.sel.clips = [midi].into_iter().collect();
+    run(&mut h, "save-clip");
+    assert!(h.state().status().starts_with("Saved "), "{}", h.state().status());
+    let json: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    assert_eq!(json.len(), 1);
+    let row = ripple_ui::browser::userclips::row_id(&json[0]);
+    assert!(h.state().browser.node(&row).is_some(), "listed under User Clips");
+    // The kick: the part of the recording it plays, as a float WAV.
+    h.state_mut().view.arrange.sel.clips = ["i-m-kick".to_string()].into_iter().collect();
+    run(&mut h, "save-clip");
+    let wav: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+        .collect();
+    assert_eq!(wav.len(), 1, "{}", h.state().status());
+    let b = std::fs::read(&wav[0]).unwrap();
+    assert_eq!(&b[..4], b"RIFF");
+    assert!(b.len() > 44 + 48_000, "audio in it");
+    // The MIDI one loads back onto a track as a new clip.
+    let before = h
+        .state()
+        .song()
+        .room()
+        .get("midi")
+        .and_then(Value::as_arr)
+        .map_or(0, |a| a.len());
+    let lane = h.state_mut().tracks().len() - 1;
+    h.state_mut().browser_load(
+        &row,
+        Some(ripple_ui::browser::Target::Track { lane, at: Some(0.0) }),
+    );
+    h.run_steps(2);
+    let after = h
+        .state()
+        .song()
+        .room()
+        .get("midi")
+        .and_then(Value::as_arr)
+        .map_or(0, |a| a.len());
+    assert_eq!(after, before + 1, "{}", h.state().status());
+}
+
+#[test]
+fn save_preset_keeps_the_selected_tracks_instrument() {
+    let mut h = harness_of(Workspace::demo_on(Box::new(engine())));
+    let dir = temp("presets");
+    h.state_mut().devices.presets_dir = Some(dir.clone());
+    cmd(&mut h, r#"{"cmd":"setInstrument","lane":0,"kind":"analog"}"#);
+    h.state_mut().view.selected = 0;
+    run(&mut h, "save-preset");
+    assert!(h.state().status().starts_with("Saved "), "{}", h.state().status());
+    let list = ripple_ui::devices::presets::list(Some(&dir));
+    assert_eq!(list.len(), 1);
+    assert!(h.state().browser.open);
 }

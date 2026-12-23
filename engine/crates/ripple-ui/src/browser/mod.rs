@@ -26,8 +26,10 @@ pub mod bench;
 pub mod content;
 pub mod index;
 pub mod kit;
+pub mod save;
 pub mod load;
 pub mod tags;
+pub mod userclips;
 pub mod view;
 
 use std::collections::{BTreeMap, HashSet};
@@ -127,6 +129,10 @@ pub struct Browser {
     plugins_read: bool,
     /// N7b: the person's presets were listed (built again: listed again).
     user_presets_read: bool,
+    /// N7d: the person's clips were listed (built again: listed again).
+    user_clips_read: bool,
+    /// N7d: the User Clips folder on this computer.
+    pub clips_dir: Option<PathBuf>,
     /// Files dropped on the browser (this session).
     dropped: usize,
     /// A row's menu: the row and where.
@@ -175,6 +181,8 @@ impl Default for Browser {
             song_seen: None,
             plugins_read: false,
             user_presets_read: false,
+            user_clips_read: false,
+            clips_dir: userclips::default_dir(),
             dropped: 0,
             menu: None,
             tagging: None,
@@ -308,6 +316,22 @@ impl Browser {
         self.user_presets_read = true;
         content::fill_user_presets(&mut self.tree, list);
         self.dirty();
+    }
+
+    /// The person's clips need listing (once the tree is built).
+    pub fn needs_user_clips(&self) -> bool {
+        self.built && !self.user_clips_read
+    }
+    /// Lists the User Clips folder again (after a save, `show`: the row shown).
+    pub fn read_user_clips(&mut self, show: Option<&std::path::Path>) {
+        self.user_clips_read = true;
+        let list = userclips::list(self.clips_dir.as_deref());
+        content::fill_user_clips(&mut self.tree, &list);
+        self.dirty();
+        if let Some(p) = show {
+            self.set_open(true);
+            self.show(&userclips::row_id(p));
+        }
     }
 
     pub fn node(&self, id: &str) -> Option<&index::Node> {

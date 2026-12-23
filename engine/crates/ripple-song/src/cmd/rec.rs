@@ -981,3 +981,17 @@ fn end_follow(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     }
     Ok(Value::Bool(true))
 }
+
+/// lite.js slotFromClip, read from a song (the browser's Save to User Clips): arrangement clip
+/// `id` as a slot, looping its length; None when there is no such clip.
+pub fn clip_as_slot(song: &crate::Song, id: &str) -> Option<Obj> {
+    let mut s = song.clone();
+    s.set_logging(false);
+    let mut out = None;
+    let id = Value::Str(id.to_string());
+    let _ = s.edit("Read", |tx| {
+        out = slot_from_clip(tx, &id);
+        Ok(())
+    });
+    out
+}

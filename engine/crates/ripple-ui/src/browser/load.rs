@@ -266,7 +266,10 @@ pub fn plan(
             let lane = ripple_song::lite::track_count(cx.song);
             let midi = matches!(
                 item,
-                Item::Instrument(_) | Item::MidiFx(_) | Item::Clip { midi: true, .. }
+                Item::Instrument(_)
+                    | Item::MidiFx(_)
+                    | Item::Clip { midi: true, .. }
+                    | Item::UserClip(_)
             ) || matches!(item, Item::Plugin(p) if p.instrument);
             let insert = obj(vec![
                 ("cmd", s("insertTrack")),
@@ -523,6 +526,37 @@ fn on_track(
                 status: format!("{name} copied"),
             })
         }
+        // A MIDI clip of the person's own (browser.js loadClip): a new clip at the playhead,
+        // its loop long; a synth first on a track that plays none.
+        Item::UserClip(c) => {
+            if group {
+                return Err(group_refused());
+            }
+            let mut cmds = Vec::new();
+            if !inst_track && !fresh {
+                cmds.push(obj(vec![
+                    ("cmd", s("setInstrument")),
+                    ("lane", ln.clone()),
+                    ("kind", s("synth")),
+                ]));
+            }
+            let bpm = ripple_song::time::tempo_of(cx.song.room().get("tempo"))
+                .get("bpm")
+                .and_then(Value::as_f64)
+                .unwrap_or(120.0);
+            cmds.push(obj(vec![
+                ("cmd", s("addMidiClip")),
+                ("lane", ln),
+                ("at", num(at)),
+                ("len", num(c.looped * 60.0 / bpm)),
+                ("name", s(&c.name)),
+                ("notes", Value::Arr(c.notes.clone())),
+            ]));
+            Ok(Plan {
+                cmd: batch("Add MIDI clip", cmds),
+                status: format!("{name} added"),
+            })
+        }
         _ => Err(format!("{name} doesn't load")),
     }
 }
@@ -751,6 +785,23 @@ fn on_slot(
                     ("lane", num(lane as f64)),
                     ("scene", s(scene)),
                 ]),
+                status: format!("{name} in the slot"),
+            })
+        }
+        Item::UserClip(c) => {
+            if ret {
+                return Err(ret_refused());
+            }
+            if !inst_track {
+                return Err("An instrument track takes MIDI clips".into());
+            }
+            Ok(Plan {
+                cmd: set_slot(obj(vec![
+                    ("kind", s("midi")),
+                    ("name", s(&c.name)),
+                    ("notes", Value::Arr(c.notes.clone())),
+                    ("loop", num(c.looped)),
+                ])),
                 status: format!("{name} in the slot"),
             })
         }

@@ -37,6 +37,10 @@ impl Workspace {
                     .show(&crate::browser::content::user_preset_id(&path));
             }
         }
+        // N7d: the person's clips (User Clips).
+        if self.browser.needs_user_clips() {
+            self.browser.read_user_clips(None);
+        }
         let screen = ui.ctx().content_rect().width();
         let width = browser::clamp_width(self.browser.width, screen);
         let enabled = !self.palette.open && !self.prompt_open();
@@ -183,7 +187,7 @@ impl Workspace {
                 index: None,
                 into: None,
             },
-            Item::Sample(_) | Item::Clip { .. } if !self.mixer.inline() => {
+            Item::Sample(_) | Item::Clip { .. } | Item::UserClip(_) if !self.mixer.inline() => {
                 match self.session.selected_slot() {
                     Some((lane, scene)) => Target::Slot { lane, scene },
                     None => Target::Track {
