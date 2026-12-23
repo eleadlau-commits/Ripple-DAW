@@ -12,6 +12,13 @@ use ripple_song::json::{Obj, Value};
 /// The shortest note (lite.js noteOf).
 pub const MIN_LEN: f64 = 1.0 / 64.0;
 const EPS: f64 = 1e-9;
+/// A note's own expression (core/lite.js NOTE_EXPR): key, name, least and most.
+pub const NOTE_EXPR: [(&str, &str, f64, f64); 3] = [
+    ("bend", "Bend", -48.0, 48.0),
+    ("slide", "Slide", 0.0, 1.0),
+    ("pressure", "Pressure", 0.0, 1.0),
+];
+pub const EXPR_KEYS: [&str; 3] = ["bend", "slide", "pressure"];
 
 /// One note, its other fields kept as they came.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +85,37 @@ impl Note {
     /// One of its other fields (`chance`, `bend`...).
     pub fn field(&self, k: &str) -> Option<&Value> {
         self.rest.as_ref().and_then(|r| r.get(k))
+    }
+
+    /// Sets one of its other fields, or takes it away (None).
+    pub fn set_field(&mut self, k: &str, v: Option<Value>) {
+        match v {
+            Some(v) => {
+                self.rest.get_or_insert_with(Default::default).insert(k, v);
+            }
+            None => {
+                if let Some(r) = &mut self.rest {
+                    r.remove(k);
+                    if r.is_empty() {
+                        self.rest = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The note without its own expression (bend, slide, pressure).
+    pub fn without_expr(&self) -> Note {
+        let mut n = self.clone();
+        for k in EXPR_KEYS {
+            n.set_field(k, None);
+        }
+        n
+    }
+
+    /// Its chance (0..1; 1 when it says none).
+    pub fn chance(&self) -> f64 {
+        self.field("chance").and_then(Value::as_f64).unwrap_or(1.0)
     }
 }
 
@@ -248,6 +286,44 @@ pub fn velocity_of(notes: &[Note], sel: &BTreeSet<usize>) -> Option<(i32, i32)> 
     let lo = s.iter().map(|n| n.v).min()?;
     let hi = s.iter().map(|n| n.v).max()?;
     Some((lo, hi))
+}
+
+/// Sets the selection's chance in per cent (notes.js setChance); 100 takes it off.
+pub fn set_chance(notes: &[Note], sel: &BTreeSet<usize>, pct: f64) -> Vec<Note> {
+    let c = (pct + 0.5).floor().clamp(0.0, 100.0);
+    map_sel(notes, sel, |n| {
+        let mut n = n.clone();
+        n.set_field("chance", (c < 100.0).then(|| Value::Num(c / 100.0)));
+        n
+    })
+}
+
+/// Sets the selection's velocity range (-127..127); 0 takes it off (notes.js setVelRange).
+pub fn set_vel_range(notes: &[Note], sel: &BTreeSet<usize>, r: f64) -> Vec<Note> {
+    let v = (r + 0.5).floor().clamp(-127.0, 127.0);
+    map_sel(notes, sel, |n| {
+        let mut n = n.clone();
+        n.set_field("velRange", (v != 0.0).then_some(Value::Num(v)));
+        n
+    })
+}
+
+/// The selection's lowest and highest chance in per cent, or None for none.
+pub fn chance_of(notes: &[Note], sel: &BTreeSet<usize>) -> Option<(i32, i32)> {
+    let cs: Vec<i32> = picked(notes, sel)
+        .iter()
+        .map(|n| (n.chance() * 100.0 + 0.5).floor() as i32)
+        .collect();
+    Some((*cs.iter().min()?, *cs.iter().max()?))
+}
+
+/// The selection's lowest and highest velocity range, or None for none.
+pub fn vel_range_of(notes: &[Note], sel: &BTreeSet<usize>) -> Option<(i32, i32)> {
+    let rs: Vec<i32> = picked(notes, sel)
+        .iter()
+        .map(|n| n.field("velRange").and_then(Value::as_f64).unwrap_or(0.0) as i32)
+        .collect();
+    Some((*rs.iter().min()?, *rs.iter().max()?))
 }
 
 // ---- Edits ----

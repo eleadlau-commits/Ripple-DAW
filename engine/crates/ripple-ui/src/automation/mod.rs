@@ -19,7 +19,9 @@
 //! - here: the view's state, reading envelopes from the mirror, the picker's list, drawing.
 
 pub mod env;
+pub mod keys;
 pub mod params;
+pub mod shapes;
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -61,6 +63,35 @@ pub enum DragHow {
     Point(usize),
     Segment(usize),
     Curve(usize),
+    /// Draw Mode: steps painted, one a grid cell (its length in seconds).
+    Paint(f64),
+}
+
+/// A lane that has the keyboard (autokeys.js `ui.autoFocus`): its insert marker, at most one
+/// selected breakpoint, and the edit pending on it (written on Enter, dropped on Escape).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Focus {
+    pub lane: usize,
+    pub key: String,
+    /// The insert marker (s).
+    pub at: f64,
+    pub sel: Option<usize>,
+    /// The envelope before and during a pending edit.
+    pub base: Option<Vec<Point>>,
+    pub points: Option<Vec<Point>>,
+    /// The selected breakpoint's index when the edit began.
+    pub from: Option<usize>,
+    /// A value being typed.
+    pub typed: String,
+}
+
+/// The last edit committed from the keyboard: Ctrl+Z right after selects its breakpoint again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Committed {
+    pub lane: usize,
+    pub key: String,
+    pub i: Option<usize>,
+    pub label: String,
 }
 
 /// A knob's moves being written as automation (Automation Arm, recording): Live's touch mode.
@@ -98,6 +129,23 @@ pub struct Auto {
     /// When a press added a point (egui time), so the double-click that follows doesn't
     /// delete it.
     pub added_at: Option<f64>,
+    /// Draw Mode (B): a drag across a lane paints steps on the grid.
+    pub draw_mode: bool,
+    /// Lock Envelopes: automation stays put when clips move (off: it goes with them).
+    pub lock: bool,
+    /// Latch: a control touched while writing keeps writing its last value until the
+    /// transport stops (off: Touch).
+    pub latch: bool,
+    /// The lane that has the keyboard.
+    pub focus: Option<Focus>,
+    pub committed: Option<Committed>,
+    /// Commands made outside a command's run (a press that moved the focus commits the edit
+    /// pending on the lane before): applied by the workspace each frame.
+    pub queued: Vec<Value>,
+    /// The character of the key that ran `auto-key-type`.
+    pub typed_key: Option<char>,
+    /// A press gave a lane the keys this frame (the piano roll lets go of them).
+    pub took_keys: bool,
     cache: Cache,
 }
 
@@ -155,6 +203,8 @@ impl Auto {
         self.hot = None;
         self.picker = None;
         self.pass = None;
+        self.focus = None;
+        self.committed = None;
     }
 
     fn fresh(&mut self, song: &Song, version: u64) {
@@ -194,6 +244,14 @@ impl Auto {
 
     /// The envelope `key` of `lane` as the mirror has it (read once per change of the song).
     pub fn points(&mut self, song: &Song, version: u64, lane: usize, key: &str) -> Rc<Vec<Point>> {
+        if let Some(p) = self
+            .focus
+            .as_ref()
+            .filter(|f| f.lane == lane && f.key == key)
+            .and_then(|f| f.points.as_ref())
+        {
+            return Rc::new(p.clone());
+        }
         self.fresh(song, version);
         if let Some(p) = self.cache.envs.get(&(lane, key.to_string())) {
             return p.clone();
@@ -202,6 +260,24 @@ impl Auto {
         let pts = Rc::new(envelope(saved, key));
         self.cache.envs.insert((lane, key.to_string()), pts.clone());
         pts
+    }
+}
+
+impl Auto {
+    /// The envelope `key` of `lane` as saved (not an edit pending from the keyboard).
+    pub fn saved_points(
+        &mut self,
+        song: &Song,
+        version: u64,
+        lane: usize,
+        key: &str,
+    ) -> Vec<Point> {
+        let pending = self.focus.as_mut().and_then(|f| f.points.take());
+        let out = self.points(song, version, lane, key).to_vec();
+        if let (Some(f), Some(p)) = (self.focus.as_mut(), pending) {
+            f.points = Some(p);
+        }
+        out
     }
 }
 
@@ -594,6 +670,31 @@ pub fn paint_lane(
     );
 }
 
+/// The lane with the keys: its insert marker (a dashed line) and the selected breakpoint
+/// (ringed), as timeline.js draws `autokeys.shown()`.
+pub fn paint_focus(
+    p: &Painter,
+    rect: Rect,
+    xs: impl Fn(f64) -> f32,
+    band: &Band,
+    f: &Focus,
+    points: &[Point],
+) {
+    let x = xs(f.at);
+    let mut y = rect.min.y;
+    while y < rect.max.y {
+        p.line_segment(
+            [pos2(x, y), pos2(x, (y + 3.0).min(rect.max.y))],
+            Stroke::new(1.0, t::TEXT),
+        );
+        y += 6.0;
+    }
+    if let Some(q) = f.sel.and_then(|i| points.get(i)) {
+        let c = pos2(xs(q[0]), band.y(&f.key, q[1]));
+        p.circle_stroke(c, 6.0, Stroke::new(1.5, t::TEXT));
+    }
+}
+
 /// The clips step back in automation mode so the envelopes read (below a clip's header band).
 pub fn shade(p: &Painter, row: Rect) {
     let r = Rect::from_min_max(pos2(row.min.x, row.min.y + CLIP_BAND), row.max);
@@ -617,6 +718,9 @@ pub fn dragged(d: &EnvDrag, band: &Band, t: f64, y: f32, shift: bool) -> Vec<Poi
         DragHow::Curve(i) => {
             let c = env::curve_for(&d.base, i, &d.key, band.frac(y - d.y0));
             env::bend_segment(&d.base, i, c)
+        }
+        DragHow::Paint(grid) => {
+            shapes::paint_step(&d.points, t, grid, band.value(&d.key, y), &d.key)
         }
     }
 }
