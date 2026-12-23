@@ -177,7 +177,8 @@ its name with the song, then its lane in automation mode), and its turns are wri
 recording or override its envelope; a plug-in's own window is heard through ripple-bridge
 `take_plugin_edits` (beginEdit, performEdit, endEdit; a move with no gesture is let go after a
 pause), written or overriding as a knob is. ripple-bridge plays plug-in envelopes on the native
-engine (`plugauto.rs`: `pluginauto`, taken off while overridden or written over).
+engine (`SongSync`'s `pluginauto`, the track's and its MIDI clips' envelopes, taken off while
+overridden or written over).
 
 A MIDI clip's envelopes (`editors/clipenv.rs`, the page's clipenv.js): Alt+E on a selected
 MIDI clip, or the piano roll's Env button, opens them in the roll's place: the envelope shown
@@ -856,8 +857,8 @@ The daily-driver blockers the N6 referee ranked first (`src/transport.rs`, `src/
 the session as a kill would, and starts again). Not yet: M4A/AAC (no
 permissively licensed AAC decoder in Rust: symphonia is MPL-2.0; the page reads M4A through the
 browser's decoder), auto-warp markers for
-long imports, the Add audio dialog off Windows (a status says to drop the files), Pd patches
-played by this UI (the isolation setting is sent; the bridge doesn't play Pd yet).
+long imports, the Add audio dialog off Windows (a status says to drop the files). (Pd patches
+play on the desktop since N7c: the bridge sends them as the page does.)
 
 ## Stems, Convert to MIDI, shortcuts and lessons (N7c, `src/tools/`, `src/settings/keys.rs`, `src/help/lessons.rs`)
 

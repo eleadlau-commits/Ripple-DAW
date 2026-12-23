@@ -220,20 +220,28 @@ impl AudioSetupState {
             self.note = None;
         }
         if let Some(r) = request {
-            self.note = Some(match bridge.set_audio(&r) {
-                Ok(()) => match &r.device {
-                    Some(d) => (format!("{} is open.", device_label(d)), false),
-                    None => (format!("Buffer: {} frames", r.buffer.unwrap_or(0)), false),
-                },
-                Err(e) => match &r.device {
-                    Some(d) => (explain(d, &e), true),
-                    None => (
-                        format!("The driver refused {} frames: {e}", r.buffer.unwrap_or(0)),
-                        true,
-                    ),
-                },
-            });
+            self.note = Some(set_note(&r, bridge.set_audio(&r)));
         }
+    }
+}
+
+/// What a change of device or buffer leaves as the setup's note (and whether it warns): a
+/// device that opened without the inputs asked for says so (`Ok(Some)`: never a silent
+/// fallback to playback only).
+pub fn set_note(r: &AudioRequest, result: Result<Option<String>, String>) -> (String, bool) {
+    match result {
+        Ok(Some(n)) => (n, true),
+        Ok(None) => match &r.device {
+            Some(d) => (format!("{} is open.", device_label(d)), false),
+            None => (format!("Buffer: {} frames", r.buffer.unwrap_or(0)), false),
+        },
+        Err(e) => match &r.device {
+            Some(d) => (explain(d, &e), true),
+            None => (
+                format!("The driver refused {} frames: {e}", r.buffer.unwrap_or(0)),
+                true,
+            ),
+        },
     }
 }
 
@@ -307,6 +315,20 @@ mod tests {
             "Speakers (Realtek) (Windows audio)"
         );
         assert_eq!(device_label("Focusrite USB ASIO"), "Focusrite USB ASIO");
+    }
+
+    #[test]
+    fn a_device_opened_for_playback_only_says_so() {
+        let r = AudioRequest {
+            device: Some("Focusrite USB ASIO".into()),
+            buffer: None,
+        };
+        let why = "Focusrite USB ASIO (ASIO) opened for playback only: its inputs didn't open";
+        assert_eq!(set_note(&r, Ok(Some(why.into()))), (why.to_string(), true));
+        assert_eq!(
+            set_note(&r, Ok(None)),
+            ("Focusrite USB ASIO is open.".to_string(), false)
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

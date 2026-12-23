@@ -30,6 +30,7 @@
 //! bridge.song_changed(&song, &change);
 //! ```
 
+pub mod clipenv;
 pub mod control;
 pub mod devices;
 pub mod encode;
@@ -38,6 +39,7 @@ pub mod media;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod midi_in;
 pub mod msg;
+pub mod pd;
 pub mod plugauto;
 pub mod registry;
 pub mod status;
@@ -466,7 +468,8 @@ pub trait EngineBridge {
     /// The drag ended: `target` goes back to what the song says (if the drag committed a
     /// command, call after `song_changed`).
     fn end_live(&mut self, song: &Song, target: &LiveTarget);
-    /// A mixer envelope (`gain`, `pan`, `sendA`..) of `lane` overridden by hand (`on`: the
+    /// A mixer (`gain`, `pan`, `sendA`..) or plug-in (`plug:<slot>:<id>`) envelope of `lane`
+    /// overridden by hand or being written over (`on`: the
     /// engine stops playing it, Live's override) or played again; `key` None: every one played
     /// again (Re-enable Automation).
     fn override_automation(&mut self, _song: &Song, _lane: usize, _key: Option<&str>, _on: bool) {}
@@ -503,8 +506,9 @@ pub trait EngineBridge {
     fn audio_devices(&self) -> Vec<String>;
     /// The interface as it runs (none when no device is open).
     fn audio_setup(&self) -> Option<AudioSetup>;
-    /// Opens another driver or buffer size.
-    fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String>;
+    /// Opens another driver or buffer size. `Ok(Some(sentence))`: it opened, but not as asked
+    /// (a device whose inputs were refused plays without them): the UI shows the sentence.
+    fn set_audio(&mut self, request: &AudioRequest) -> Result<Option<String>, String>;
     /// Where the sound goes, in a sentence (the device, its driver, the outputs; that ASIO
     /// doesn't play through the PC's speakers). None where the UI can't say.
     fn audio_route(&self) -> Option<String> {

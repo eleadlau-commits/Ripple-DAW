@@ -1475,7 +1475,8 @@ pub fn run() -> Result<(), String> {
                 }
                 meter.restart();
                 log.add(match &result {
-                    Ok(()) => format!("audio: switched to {now}"),
+                    Ok(Some(n)) => format!("audio: switched to {now}: {n}"),
+                    Ok(None) => format!("audio: switched to {now}"),
                     Err(e) => format!("audio: {e}; {now} stays"),
                 });
                 let answer = json!({ "type": "audiodevice", "name": now, "route": route, "error": result.err() });

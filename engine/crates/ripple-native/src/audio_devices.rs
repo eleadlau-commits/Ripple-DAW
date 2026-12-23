@@ -253,6 +253,25 @@ pub fn explain(choice: &Choice, error: &str) -> String {
     }
 }
 
+/// A device that opened for playback only because its inputs wouldn't open (the driver's
+/// `error` for the try with them), in a sentence a UI shows: it plays, recording is off, and
+/// what to do about it.
+pub fn inputs_lost(choice: &Choice, error: &str) -> String {
+    let e = error.to_lowercase();
+    let hint = if e.contains("already") || e.contains("in use") || e.contains("exclusive") {
+        "another program may be using them: close it, then Restart audio"
+    } else if e.contains("sample rate") || e.contains("samplerate") || e.contains("48000") {
+        "they can't run at 48 kHz: set the interface to 48 kHz in its control panel, then Restart audio"
+    } else {
+        "check the interface's inputs in its control panel, then Restart audio"
+    };
+    format!(
+        "{} opened for playback only: its inputs didn't open ({}), so recording and monitoring are off. To record, {hint}.",
+        choice.label(),
+        error.trim().trim_end_matches('.')
+    )
+}
+
 /// The audio settings the app keeps (in its settings file, beside others).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Saved {
@@ -449,6 +468,24 @@ mod tests {
         let r = route(&Choice::new(Driver::Wasapi, "Speakers"), 2, 0);
         assert!(r.contains("Windows audio (WASAPI, shared)"), "{r}");
         assert!(r.contains("Recording needs an ASIO driver"), "{r}");
+    }
+
+    #[test]
+    fn a_device_without_its_inputs_says_so() {
+        let a = Choice::new(Driver::Asio, "Focusrite USB ASIO");
+        let n = inputs_lost(&a, "the device is in use by another application.");
+        assert!(
+            n.starts_with("Focusrite USB ASIO (ASIO) opened for playback only"),
+            "{n}"
+        );
+        assert!(
+            n.contains("(the device is in use by another application)"),
+            "{n}"
+        );
+        assert!(n.contains("recording and monitoring are off"), "{n}");
+        assert!(n.contains("close it, then Restart audio"), "{n}");
+        let n = inputs_lost(&a, "unsupported config");
+        assert!(n.contains("control panel"), "{n}");
     }
 
     #[test]

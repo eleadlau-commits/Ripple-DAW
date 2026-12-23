@@ -6,17 +6,21 @@
 //!
 //! What it plays (docs/bridge.md "What the sync covers"): tracks' mixers, routing and
 //! sidechains; device chains on tracks, returns and the master (racks, macros, modulators,
-//! MIDI effects) and every instrument but Pd's; mixer and device automation; audio clips
+//! MIDI effects) and every instrument; mixer and device automation; audio clips
 //! (warped too: every warp mode warped by the engine as it plays, with their clip envelopes
 //! and grooves) and MIDI clips (with grooves); the tempo, loop and punch; VST3 plug-ins
-//! (desktop); the Session view's slot tables. What it doesn't yet (frozen tracks, unlinked
-//! clip envelopes, MIDI clips' envelopes, per-note expression, ARA, Pd) is reported in
-//! [`SongSync::skipped`].
+//! (desktop: on tracks and as rack chains' instruments, with their parameters' envelopes);
+//! frozen tracks; clip envelopes, linked and unlinked, MIDI clips' too (in place of their
+//! track's automation while they play); per-note expression (MPE); Pd patches (desktop); the
+//! Session view's slot tables. What it doesn't yet (ARA, the CV and External devices, slots'
+//! envelopes...) is reported in [`SongSync::skipped`].
 
+use crate::clipenv::{self as env, EnvClip, Point};
 use crate::devices::{self as dev, DevCtx, DeviceSlots, Probes};
 use crate::instruments::{self as inst, InstMemory, Target};
 use crate::media::{self, Audio};
 use crate::msg::{EngineMsg, Synth};
+use crate::plugauto::plug_of;
 use crate::{SampleId, RATE};
 use ripple_song::cmd::clips::clip_of;
 use ripple_song::js::{clamp, finite, round, to_number, truthy};
@@ -188,6 +192,11 @@ struct TrackView {
     /// Its devices' parameters' automation: (key `dev:<id>:<field>`, points in frames).
     dev_automation: Vec<(String, Vec<[f64; 3]>)>,
     plugins: Vec<PluginRef>,
+    /// Its plug-ins' parameters' automation: (key `plug:<slot>:<id>`, points in frames).
+    plug_automation: Vec<(String, Vec<[f64; 3]>)>,
+    /// Its Instrument or Drum Rack's chains' VST3 instruments: (the chain's lane, the plug-in;
+    /// lite.js chainPlugins).
+    chain_plugins: Vec<(usize, PluginRef)>,
     /// A group track (its slots are scene launchers, not clips).
     group: bool,
     /// An instrument track (MIDI slots fit it, audio ones don't).
@@ -273,6 +282,14 @@ pub struct SongSync {
     /// The master's fixed chain as sent (engine.js masterKey).
     master_fx: Option<String>,
     auto_placed: HashMap<(usize, usize), Vec<[f64; 3]>>,
+    /// Plug-in parameters' envelopes as sent, (lane, `plug:<slot>:<id>`) (song.js
+    /// plugAutoPlaced).
+    plug_auto_placed: HashMap<(usize, String), Vec<[f64; 3]>>,
+    /// Each lane's MIDI clips with envelopes, as the sync that is running read them
+    /// (playedAutomation's clips; keys as saved).
+    env_clips: HashMap<usize, Vec<EnvClip>>,
+    /// The patches sent (by number: native.js pdSent).
+    pd_sent: HashSet<u64>,
     plugins_placed: HashMap<(usize, i32), String>,
     /// The plug-ins marked stable that run in the app (sandbox mode "stable"), by class id or
     /// path; None: only a plug-in's own "In app" does.
@@ -284,6 +301,9 @@ pub struct SongSync {
     /// Mixer envelopes overridden by hand, (lane, engine param): not played until re-enabled
     /// (Live's override; the page's autorec.js silence).
     overridden: HashSet<(usize, usize)>,
+    /// Plug-in parameters' envelopes overridden by hand or being written over, (lane,
+    /// `plug:<slot>:<id>`): taken off until re-enabled (song.js autoMuted).
+    plug_overridden: HashSet<(usize, String)>,
     timing: Option<Timing>,
     timing_room: Option<Value>,
     loop_sent: Option<(u64, u64)>,
@@ -371,6 +391,14 @@ impl SongSync {
     /// overridden by hand (`on`) or played again: whether that changed anything (the next
     /// [`SongSync::sync_all`] sends it).
     pub fn set_overridden(&mut self, lane: usize, key: &str, on: bool) -> bool {
+        if plug_of(key).is_some() {
+            let k = (lane, key.to_string());
+            return if on {
+                self.plug_overridden.insert(k)
+            } else {
+                self.plug_overridden.remove(&k)
+            };
+        }
         let Some((_, param)) = MIXER_PARAMS.iter().find(|(k, _)| *k == key) else {
             return false;
         };
@@ -383,8 +411,9 @@ impl SongSync {
 
     /// Every overridden envelope played again (Re-enable Automation): whether any was.
     pub fn clear_overridden(&mut self) -> bool {
-        let any = !self.overridden.is_empty();
+        let any = !self.overridden.is_empty() || !self.plug_overridden.is_empty();
         self.overridden.clear();
+        self.plug_overridden.clear();
         any
     }
 }
@@ -608,8 +637,8 @@ fn pitch_code(n: &Value) -> f64 {
     p + 128.0 * (lost + 101.0 * zz)
 }
 
-/// One MIDI clip as the engine plays it (core/lite.js midiView without grooves and per-note
-/// expression; song.js noteFrames, controlFrames): (lane, at, len frames, notes, controls).
+/// One MIDI clip as the engine plays it (core/lite.js midiView, its groove applied before;
+/// song.js noteFrames, controlFrames): (lane, at, len frames, notes, controls).
 type MidiClip = (String, usize, u64, u64, Vec<[f64; 4]>, Vec<[f64; 4]>);
 fn midi_clip(c: &Obj, tm: &TempoMap, steady_bpm: Option<f64>) -> MidiClip {
     let g = |k: &str| c.get(k);
@@ -641,7 +670,11 @@ fn midi_clip(c: &Obj, tm: &TempoMap, steady_bpm: Option<f64>) -> MidiClip {
                 let d = (to_number(n.get("d")) * beat).min(len - t);
                 notes.push(note(n, t, d));
             }
-            control_steps(g("cc"), offset, len / beat, beat)
+            // With the notes' own expression (MPE: lite.js noteExprSteps).
+            env::with_expr(
+                control_steps(g("cc"), offset, len / beat, beat),
+                env::note_expr_steps(&list, offset, len / beat, beat),
+            )
         }
         None => {
             let b0 = tm.beat_at(at) - offset;
@@ -656,10 +689,13 @@ fn midi_clip(c: &Obj, tm: &TempoMap, steady_bpm: Option<f64>) -> MidiClip {
             }
             let a0 = tm.beat_at(at);
             let span = tm.beat_at(at + len) - a0;
-            control_steps(g("cc"), offset, span, 1.0)
-                .into_iter()
-                .map(|[b, k, n, v]| [(tm.time_at(a0 + b) - at).max(0.0), k, n, v])
-                .collect()
+            env::with_expr(
+                control_steps(g("cc"), offset, span, 1.0),
+                env::note_expr_steps(&list, offset, span, 1.0),
+            )
+            .into_iter()
+            .map(|[b, k, n, v]| [(tm.time_at(a0 + b) - at).max(0.0), k, n, v])
+            .collect()
         }
     };
     let controls = controls
@@ -691,6 +727,8 @@ struct AudioClip {
     xfade: f64,
     media: String,
     envelopes: Obj,
+    /// Its envelopes' unlinked length (beats; 0 linked: lite.js envLoopOf).
+    env_loop: f64,
     /// Its time map: (seconds into the clip's audio, seconds of the recording).
     map: Vec<[f64; 2]>,
     /// A warped clip's warp (lite.js clipOf's warp, beat0, raw and groove).
@@ -960,12 +998,30 @@ fn crossfaded(clips: &[AudioClip]) -> Vec<Played> {
     out
 }
 
-/// core/arrange.js clipEnvelopeFrames (linked): [[frames from where the engine's clip starts,
-/// value]], through its warp (the points are at seconds of the recording).
-fn envelope_frames(c: &AudioClip, key: &str, start: f64) -> Vec<(u64, f32)> {
+/// core/arrange.js clipEnvelopeFrames: [[frames from where the engine's clip starts, value]],
+/// through its warp (the points are at seconds of the recording); unlinked (`loop_s` the
+/// envelope's length in seconds, arrange.js envLoopSeconds) it loops from the clip's start.
+fn envelope_frames(c: &AudioClip, key: &str, start: f64, loop_s: f64) -> Vec<(u64, f32)> {
     let Some(Value::Arr(pts)) = c.envelopes.get(key) else {
         return Vec::new();
     };
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    if loop_s > 0.0 {
+        let local: Vec<Point> = pts
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_arr()?;
+                let at = ripple_song::cmd::clips::lerp_map(&c.map, to_number(a.first()), 1, 0);
+                Some([at - c.offset, to_number(a.get(1)), 0.0])
+            })
+            .collect();
+        return env::loop_points(&local, loop_s, 0.0, c.len)
+            .into_iter()
+            .map(|p| (round((p[0] + start) * RATE).max(0.0) as u64, p[1] as f32))
+            .collect();
+    }
     pts.iter()
         .filter_map(|p| {
             let a = p.as_arr()?;
@@ -1197,9 +1253,8 @@ impl SongSync {
     /// with the song's slots, made at the song's tempo (at its start, under a tempo map), so
     /// the engine launches them, runs their follow actions and Repeat on its own clock. Audio
     /// slots play unwarped or warped at the song's own tempo; MIDI slots their notes and
-    /// controllers. A slot the bridge can't make yet (a warp that stretches, clip envelopes, a
-    /// groove, per-note expression, a return's envelope clip) is listed as skipped and left
-    /// empty.
+    /// controllers (with their notes' expression). A slot the bridge can't make yet (a warp that
+    /// stretches, clip envelopes, a return's envelope clip) is listed as skipped and left empty.
     fn sync_slots(&mut self, song: &Song, tracks: &[TrackView], sink: &mut dyn Sink) {
         let empty = Obj::new();
         let room = song.room().as_obj().unwrap_or(&empty);
@@ -1330,6 +1385,9 @@ impl SongSync {
                     .and_then(Value::as_arr)
                     .cloned()
                     .unwrap_or_default();
+                // Their own expression (MPE) as the slot has it, before any groove (lite.js
+                // slotTiming of the slot itself: song.js sessionClip's `t.controls`).
+                let expr = env::note_expr_steps(&notes, 0.0, lp, beat);
                 // Its groove moves its notes from the loop's start (song.js sessionClip).
                 if let Some(Value::Str(gid)) = x.get("groove") {
                     if let Some((amount, gr)) =
@@ -1337,15 +1395,6 @@ impl SongSync {
                     {
                         notes = ripple_song::groove::apply_notes(&notes, &gr, amount, 0.0);
                     }
-                }
-                if notes.iter().any(|n| {
-                    ["bend", "slide", "pressure"].iter().any(|k| {
-                        n.get(k)
-                            .and_then(Value::as_arr)
-                            .is_some_and(|a| !a.is_empty())
-                    })
-                }) {
-                    return Err(format!("the per-note expression of the slot {name}"));
                 }
                 let mut out = Vec::new();
                 for n in notes.iter().filter(|n| to_number(n.get("t")) < lp) {
@@ -1357,7 +1406,12 @@ impl SongSync {
                         to_number(n.get("v")) / 127.0,
                     ]);
                 }
-                let controls = control_steps(x.get("cc"), 0.0, lp, beat);
+                // In frames from the loop's start (song.js controlFrames).
+                let controls: Vec<[f64; 4]> =
+                    env::with_expr(control_steps(x.get("cc"), 0.0, lp, beat), expr)
+                        .into_iter()
+                        .map(|[t, k, n, v]| [round(t * RATE), k, n, v])
+                        .collect();
                 Ok(
                     serde_json::json!({ "len": len, "midi": { "len": len, "notes": out, "controls": controls } }),
                 )
@@ -1579,6 +1633,11 @@ impl SongSync {
             .drain()
             .map(|((l, s), v)| ((relane_lane(to, l), s), v))
             .collect();
+        self.plug_auto_placed = self
+            .plug_auto_placed
+            .drain()
+            .map(|((l, k), v)| ((relane_lane(to, l), k), v))
+            .collect();
         true
     }
 
@@ -1618,10 +1677,6 @@ impl SongSync {
                         .then(|| ripple_song::js::to_string(gid)),
                 }
             });
-            if num(it.get("envLoop"), 0.0) > 0.0 {
-                self.skipped
-                    .push(format!("the unlinked envelopes of clip {id}"));
-            }
             let media = ripple_song::cmd::clips::active_take(it)
                 .and_then(|t| t.get("media"))
                 .map(|m| ripple_song::js::to_string(Some(m)))
@@ -1639,6 +1694,7 @@ impl SongSync {
                 xfade: clamp(num(it.get("xfade"), 0.0), 0.0, 60.0),
                 media,
                 envelopes: lite::clip_envelopes_of(it.get("envelopes")),
+                env_loop: lite::env_loop(it.get("envLoop")).unwrap_or(0.0),
                 map: c.map,
                 warp,
             });
@@ -1663,6 +1719,7 @@ impl SongSync {
                     xfade: 0.0,
                     media: f.media,
                     envelopes: Obj::new(),
+                    env_loop: 0.0,
                     map: f.warp.as_ref().map(|w| w.map.clone()).unwrap_or_default(),
                     warp: f.warp.map(|w| WarpOf {
                         warp: ripple_song::cmd::clips::Warp::of(&w.w),
@@ -1706,6 +1763,13 @@ impl SongSync {
                 }
             };
             let start = c.at - e.at;
+            // Unlinked: its envelopes loop on their own (song.js engineClips, at the song's
+            // tempo where the clip starts).
+            let loop_s = if c.env_loop > 0.0 {
+                env::env_loop_seconds(c.at, c.env_loop, &TempoMap::of_room(room_obj))
+            } else {
+                0.0
+            };
             if let (Some(w), Some(tm)) = (&c.warp, &tm) {
                 // Beats and Complex play with the recording's hits; a groove moves them.
                 let mode = warp_mode(&w.w);
@@ -1733,8 +1797,8 @@ impl SongSync {
                     fade_out: frames(e.fade_out),
                     power_in: e.power_in,
                     power_out: e.power_out,
-                    gain_env: envelope_frames(c, "gain", start),
-                    pan_env: envelope_frames(c, "pan", start),
+                    gain_env: envelope_frames(c, "gain", start, loop_s),
+                    pan_env: envelope_frames(c, "pan", start, loop_s),
                 };
                 let at = frames(e.at);
                 let n = self.number(&c.id);
@@ -1796,8 +1860,8 @@ impl SongSync {
                 fade_out: frames(e.fade_out),
                 power_in: e.power_in,
                 power_out: e.power_out,
-                gain_env: envelope_frames(c, "gain", start),
-                pan_env: envelope_frames(c, "pan", start),
+                gain_env: envelope_frames(c, "gain", start, loop_s),
+                pan_env: envelope_frames(c, "pan", start, loop_s),
             };
             let at = frames(e.at);
             let n = self.number(&c.id);
@@ -1917,6 +1981,8 @@ impl SongSync {
         let mut out = Vec::with_capacity(n);
         // lite.js restingLanes (a group being frozen: its tracks play for it).
         let rest = ripple_song::frozen::resting_lanes(room, &lanes, self.freezing);
+        let tm = (!self.env_clips.is_empty())
+            .then(|| TempoMap::of_room(room.as_obj().unwrap_or(&Obj::new())));
         for lane in 0..n {
             let s = saved.get(&lane).copied();
             let f = |k: &str| field_of(s, lane, k);
@@ -1948,6 +2014,10 @@ impl SongSync {
                 o.map(|o| o.instrument.clone()).unwrap_or(Value::Null)
             };
             let automation = o.map(|o| o.automation.clone()).unwrap_or_default();
+            let group_track = o.is_some_and(|o| o.group);
+            let env_saved: &[EnvClip] = self.env_clips.get(&lane).map_or(&[], |c| &c[..]);
+            let env_resolved = resolved_clips(env_saved, &devices);
+            let chain_plugins = chain_plugins(lane, &devices, &instrument, group_track);
             let group = r.group;
             let targets = inst::targets(lane, &devices, &instrument, group);
             for k in dev::skipped_kinds(&devices) {
@@ -2009,12 +2079,20 @@ impl SongSync {
                 targets,
                 devices,
                 ctx,
-                automation: mixer_automation(mixer_auto.as_ref(), false),
+                // Its MIDI clips' envelopes in place of its own while they play (keys as the
+                // track names its devices now; plug-ins' as saved: song.js envMidi, laneMidi).
+                automation: played_mixer(mixer_auto.as_ref(), &env_resolved, tm.as_ref()),
                 dev_automation: if frozen {
                     Vec::new()
                 } else {
-                    device_automation(&automation)
+                    played_keys(&automation, &env_resolved, tm.as_ref(), |k| {
+                        dev::dev_of_key(k).is_some()
+                    })
                 },
+                plug_automation: played_keys(&automation, env_saved, tm.as_ref(), |k| {
+                    plug_of(k).is_some()
+                }),
+                chain_plugins,
                 plugins: if frozen { Vec::new() } else { plugins_of(s) },
                 group: o.is_some_and(|o| o.group),
                 instrument_track: o.is_some_and(|o| o.inst_track()),
@@ -2046,6 +2124,8 @@ impl SongSync {
             automation: Vec::new(),
             dev_automation: Vec::new(),
             plugins: Vec::new(),
+            plug_automation: Vec::new(),
+            chain_plugins: Vec::new(),
             group: false,
             instrument_track: false,
         }
@@ -2218,6 +2298,7 @@ impl SongSync {
         self.devices_sent.insert(lane, (key, fresh.to_string()));
         self.devices_in
             .insert(lane, (devices.to_vec(), ctx.clone()));
+        self.send_patches(sink, crate::pd::patch_texts(devices));
         let mut m = serde_json::json!({ "type": "devices", "track": lane });
         if let (Some(o), serde_json::Value::Object(b)) = (m.as_object_mut(), body) {
             o.extend(b);
@@ -2252,6 +2333,78 @@ impl SongSync {
         }
     }
 
+    /// song.js syncRest's plug-in parameters (the desktop): each envelope sent when it changed,
+    /// taken off when it went.
+    fn send_plugin_automation(
+        &mut self,
+        sink: &mut dyn Sink,
+        lane: usize,
+        auto: &[(String, Vec<[f64; 3]>)],
+    ) {
+        let mut keys: Vec<String> = self
+            .plug_auto_placed
+            .keys()
+            .filter(|(l, _)| *l == lane)
+            .map(|(_, k)| k.clone())
+            .collect();
+        for (k, _) in auto {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        keys.sort();
+        for k in keys {
+            let Some((slot, id)) = plug_of(&k) else {
+                continue;
+            };
+            // Overridden by hand or being written over: taken off (song.js autoMuted).
+            let muted = self.plug_overridden.contains(&(lane, k.clone()));
+            let points = auto
+                .iter()
+                .find(|(x, _)| *x == k && !muted)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
+            let placed = (lane, k);
+            if self
+                .plug_auto_placed
+                .get(&placed)
+                .map_or(points.is_empty(), |w| *w == points)
+            {
+                continue;
+            }
+            if points.is_empty() {
+                self.plug_auto_placed.remove(&placed);
+            } else {
+                self.plug_auto_placed.insert(placed, points.clone());
+            }
+            sink.send(EngineMsg::json(
+                serde_json::json!({ "type": "pluginauto", "track": lane, "slot": slot, "id": id, "points": points }),
+                vec![],
+            ));
+        }
+    }
+
+    /// native.js sendPatches: the patches `texts` that the engine doesn't have yet, ahead of the
+    /// devices and instruments that name them (the desktop; the browser's Pd is the page's own,
+    /// so there they are listed as skipped).
+    fn send_patches(&mut self, sink: &mut dyn Sink, texts: Vec<String>) {
+        if texts.is_empty() {
+            return;
+        }
+        if !sink.native() {
+            self.skipped.push("Pd patches (desktop only)".into());
+            return;
+        }
+        for text in texts {
+            if self.pd_sent.insert(crate::pd::pd_hash(&text)) {
+                sink.send(EngineMsg::json(
+                    serde_json::json!({ "type": "pdpatch", "text": text }),
+                    vec![],
+                ));
+            }
+        }
+    }
+
     /// song.js syncInstruments and syncTarget: a track's instruments, each on its lane, with
     /// their settings and samples; chain lanes it no longer plays let go of theirs.
     fn sync_instruments(&mut self, song: &Song, sink: &mut dyn Sink, t: &TrackView) {
@@ -2270,12 +2423,6 @@ impl SongSync {
         );
         for x in &t.targets {
             lanes.push(x.lane);
-            if x.off && x.kind == "plugin" {
-                self.skipped.push(format!(
-                    "a plug-in as a rack chain's instrument on track {}",
-                    t.lane + 1
-                ));
-            }
             if x.off {
                 out.extend(
                     self.inst
@@ -2435,6 +2582,22 @@ impl SongSync {
                 vec![],
             )),
             "synth" => {}
+            // engine.js synth3: its patch first, then its numbers (the patch's, its parameters').
+            "pdInstrument" => {
+                self.send_patches(
+                    sink,
+                    vec![crate::pd::patch_source(s.get("patch"))]
+                        .into_iter()
+                        .filter(|t| !t.is_empty())
+                        .collect(),
+                );
+                let mut f = crate::pd::hash_floats(s.get("patch")).to_vec();
+                f.extend((1..=16).map(|i| num(s.get(&format!("p{i}")), 0.0)));
+                let code = crate::registry::data()
+                    .instrument("pdInstrument")
+                    .map_or(15, |i| i.code);
+                out.extend(one(self.inst.synth3(lane, "pdInstrument", code, f), vec![]));
+            }
             k => {
                 let Some(i) = crate::registry::data().instrument(k).cloned() else {
                     self.skipped.push(format!("the instrument {k}"));
@@ -2569,6 +2732,7 @@ impl SongSync {
         let bpm = num(tempo.get("bpm"), 120.0);
         let tm = TempoMap::of_room(room.as_obj().unwrap_or(&Obj::new()));
         let mut seen_midi = HashSet::new();
+        self.env_clips.clear();
         let raw = room
             .get("midi")
             .and_then(Value::as_arr)
@@ -2581,24 +2745,21 @@ impl SongSync {
             if away.contains(&(num(c.get("lane"), 0.0).max(0.0) as usize)) {
                 continue;
             }
-            if c.get("envelopes")
+            // Its envelopes play in place of its track's automation while it plays (song.js
+            // syncRest: arrange.js playedAutomation, worked out with the track's devices).
+            if let Some(e) = c
+                .get("envelopes")
                 .and_then(Value::as_obj)
-                .is_some_and(|e| !e.is_empty())
+                .filter(|e| !e.is_empty())
             {
-                self.skipped.push("a MIDI clip's envelopes".into());
-            }
-            let expressive = |n: &Value| {
-                ["bend", "slide", "pressure"].iter().any(|k| {
-                    n.get(k)
-                        .and_then(Value::as_arr)
-                        .is_some_and(|a| !a.is_empty())
-                })
-            };
-            if c.get("notes")
-                .and_then(Value::as_arr)
-                .is_some_and(|l| l.iter().any(expressive))
-            {
-                self.skipped.push("per-note expression".into());
+                let lane = num(c.get("lane"), 0.0).max(0.0) as usize;
+                self.env_clips.entry(lane).or_default().push(EnvClip {
+                    at: num(c.get("at"), 0.0),
+                    len: num(c.get("len"), 2.0),
+                    beat_offset: num(c.get("offset"), 0.0),
+                    env_loop: num(c.get("envLoop"), 0.0),
+                    envelopes: e.clone(),
+                });
             }
             // A groove moves the notes (in beats) as the clip plays (lite.js midiView,
             // groove.js playedNotes: ripple-song's groove arithmetic).
@@ -2726,6 +2887,9 @@ impl SongSync {
             self.send_devices(sink, t.lane, &t.devices, &t.ctx);
             self.sync_instruments(song, sink, t);
             self.send_unit_automation(sink, t.lane, &t.dev_automation, &t.devices, &t.ctx);
+            if native {
+                self.send_plugin_automation(sink, t.lane, &t.plug_automation);
+            }
         }
         // The lanes past the song are as a new track's now: forgotten, as a fresh engine's.
         if was > count {
@@ -2741,10 +2905,14 @@ impl SongSync {
             self.devices_in.retain(|l, _| !gone(l));
             self.slot_table.retain(|l, _| !gone(l));
             self.auto_placed.retain(|(l, _), _| !gone(l));
+            self.plug_auto_placed.retain(|(l, _), _| !gone(l));
         }
         if native {
             self.sync_plugins(&tracks, sink);
-        } else if tracks.iter().any(|t| !t.plugins.is_empty()) {
+        } else if tracks
+            .iter()
+            .any(|t| !t.plugins.is_empty() || !t.chain_plugins.is_empty())
+        {
             self.skipped.push("VST3 plug-ins (desktop only)".into());
         }
         // Returns.
@@ -2914,6 +3082,12 @@ impl SongSync {
                 want.insert((t.lane, p.slot), p);
             }
         }
+        // Racks' chains' VST3 instruments, on their chains' lanes (slot -1).
+        for t in tracks {
+            for (lane, p) in &t.chain_plugins {
+                want.insert((*lane, -1), p);
+            }
+        }
         let mut keys: Vec<_> = want.keys().copied().collect();
         keys.sort_unstable();
         for key in keys {
@@ -3018,8 +3192,14 @@ impl SongSync {
         match which {
             Some(k) => {
                 self.plugins_placed.remove(&k);
+                // Loaded again, it plays its automation again.
+                self.plug_auto_placed
+                    .retain(|(l, key), _| *l != k.0 || plug_of(key).map(|p| p.0) != Some(k.1));
             }
-            None => self.plugins_placed.clear(),
+            None => {
+                self.plugins_placed.clear();
+                self.plug_auto_placed.clear();
+            }
         }
     }
 
@@ -3307,6 +3487,136 @@ fn device_automation(auto: &Obj) -> Vec<(String, Vec<[f64; 3]>)> {
         .collect()
 }
 
+/// lite.js resolveKey: a key saved under a device's old name (`eqCut`) as the track names the
+/// device now (`dev:<id>:cut`, its first device of that kind), else as it is.
+fn resolve_key(devices: &[Value], key: &str) -> String {
+    let Some((_, _, _, kind, field)) = ripple_song::autoparams::AUTOMATABLE
+        .iter()
+        .find(|a| a.0 == key && !a.3.is_empty())
+    else {
+        return key.to_string();
+    };
+    devices
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some(kind))
+        .and_then(|d| d.get("id").and_then(Value::as_str))
+        .map_or_else(|| key.to_string(), |id| format!("dev:{id}:{field}"))
+}
+
+/// A lane's MIDI clips with their envelopes' keys resolved (song.js envMidi).
+fn resolved_clips(clips: &[EnvClip], devices: &[Value]) -> Vec<EnvClip> {
+    clips
+        .iter()
+        .map(|c| {
+            let mut e = Obj::new();
+            for (k, v) in c.envelopes.iter() {
+                e.insert(resolve_key(devices, k), v.clone());
+            }
+            EnvClip {
+                envelopes: e,
+                ..c.clone()
+            }
+        })
+        .collect()
+}
+
+/// Points in seconds to the engine's frames (song.js `[Math.round(s * RATE), v, c || 0]`).
+fn to_frames(points: Vec<Point>) -> Vec<[f64; 3]> {
+    points
+        .into_iter()
+        .map(|[t, v, c]| [round(t * RATE), v, c])
+        .collect()
+}
+
+/// A track's mixer automation as it plays: its own, and its MIDI clips' envelopes for the same
+/// keys while they play (arrange.js playedAutomation).
+fn played_mixer(
+    saved: Option<&Value>,
+    clips: &[EnvClip],
+    tm: Option<&TempoMap>,
+) -> Vec<(usize, Vec<[f64; 3]>)> {
+    let Some(tm) = tm.filter(|_| !clips.is_empty()) else {
+        return mixer_automation(saved, false);
+    };
+    let auto = ripple_song::automation::automation_of(saved);
+    MIXER_PARAMS
+        .iter()
+        .filter_map(|(k, param)| {
+            let own = env::points_of(auto.get(k));
+            let pts = env::played_automation(&own, k, clips, tm);
+            (!pts.is_empty()).then(|| (*param, to_frames(pts)))
+        })
+        .collect()
+}
+
+/// An owner's envelopes of the keys `pick` takes (devices', plug-ins'), its own and its MIDI
+/// clips' for the same keys while they play: (key, points in frames).
+fn played_keys(
+    auto: &Obj,
+    clips: &[EnvClip],
+    tm: Option<&TempoMap>,
+    pick: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<[f64; 3]>)> {
+    let mut keys: Vec<String> = auto.keys().filter(|k| pick(k)).cloned().collect();
+    for c in clips {
+        for k in c.envelopes.keys() {
+            if pick(k) && !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    keys.into_iter()
+        .filter_map(|k| {
+            let own = env::points_of(auto.get(&k));
+            let pts = match tm {
+                Some(tm) => env::played_automation(&own, &k, clips, tm),
+                None => own,
+            };
+            (!pts.is_empty()).then(|| (k, to_frames(pts)))
+        })
+        .collect()
+}
+
+/// lite.js chainPlugins: the VST3 instruments an Instrument or Drum Rack's chains play, on
+/// the chains' lanes.
+fn chain_plugins(
+    lane: usize,
+    devices: &[Value],
+    instrument: &Value,
+    group: bool,
+) -> Vec<(usize, PluginRef)> {
+    if !truthy(Some(instrument)) || group {
+        return Vec::new();
+    }
+    let Some(top) = dev::top_instrument(devices).filter(|t| {
+        matches!(
+            t.get("kind").and_then(Value::as_str),
+            Some("instrumentRack" | "drumRack")
+        )
+    }) else {
+        return Vec::new();
+    };
+    top.get("chains")
+        .and_then(Value::as_arr)
+        .map(|chains| {
+            chains
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let p = c.get("plugin").filter(|p| truthy(Some(p)))?;
+                    Some((
+                        dev::chain_lane(lane, i),
+                        PluginRef {
+                            slot: -1,
+                            ..plugin_ref(p)?
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 thread_local! {
     static BASE_DEVICES: Vec<Value> = {
         crate::registry::install();
@@ -3335,21 +3645,22 @@ fn plugins_of(s: Option<&Value>) -> Vec<PluginRef> {
     let Some(Value::Arr(list)) = s.and_then(|s| s.get("plugins")) else {
         return Vec::new();
     };
-    list.iter()
-        .filter_map(|p| {
-            let path = p.get("path")?.as_str()?.to_string();
-            Some(PluginRef {
-                slot: num(p.get("slot"), 0.0) as i32,
-                path,
-                cid: p.get("cid").and_then(Value::as_str).map(String::from),
-                state: p
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .and_then(media::base64),
-                in_app: truthy(p.get("inApp")),
-            })
-        })
-        .collect()
+    list.iter().filter_map(plugin_ref).collect()
+}
+
+/// One saved plug-in (lite.js pluginOf's fields the engine needs).
+fn plugin_ref(p: &Value) -> Option<PluginRef> {
+    let path = p.get("path")?.as_str()?.to_string();
+    Some(PluginRef {
+        slot: num(p.get("slot"), 0.0) as i32,
+        path,
+        cid: p.get("cid").and_then(Value::as_str).map(String::from),
+        state: p
+            .get("state")
+            .and_then(Value::as_str)
+            .and_then(media::base64),
+        in_app: truthy(p.get("inApp")),
+    })
 }
 
 /// The ids of the items the ops changed, when they touched only items (in place); None when
@@ -3481,6 +3792,110 @@ mod tests {
         assert_eq!(gain_sent(&c), vec![2], "played again");
     }
 
+    /// A sink that is the desktop's (plug-ins play).
+    #[derive(Default)]
+    struct Desktop(Collect);
+    impl Sink for Desktop {
+        fn send(&mut self, m: EngineMsg) {
+            self.0.send(m);
+        }
+        fn add_sample(&mut self, a: Audio) -> SampleId {
+            self.0.add_sample(a)
+        }
+        fn relane(&mut self, _: &[u32]) -> bool {
+            false
+        }
+        fn native(&self) -> bool {
+            true
+        }
+    }
+
+    /// The `pluginauto` messages a sync sent: (track, slot, id, points).
+    fn plug_sent(c: &Desktop) -> Vec<(u64, i64, u64, Vec<[f64; 3]>)> {
+        c.0 .0
+            .iter()
+            .filter_map(|m| match m {
+                EngineMsg::Json { msg, .. } if msg["type"] == "pluginauto" => Some((
+                    msg["track"].as_u64()?,
+                    msg["slot"].as_i64()?,
+                    msg["id"].as_u64()?,
+                    serde_json::from_value(msg["points"].clone()).ok()?,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plug_in_envelope_is_sent_once_then_taken_off_when_overridden() {
+        crate::registry::install();
+        let mut song = Song::new_song("Plug", 1.0, 1);
+        song.apply(
+            &parse(
+                r#"{"cmd":"setAutomation","lane":0,"key":"plug:0:7","points":[[0,0.25],[1,0.75]]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut sync = SongSync::default();
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        let curve = vec![[0.0, 0.25, 0.0], [RATE, 0.75, 0.0]];
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, curve.clone())]);
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert!(plug_sent(&c).is_empty(), "unchanged: nothing sent");
+        // Overridden by hand (or being written over): taken off, and left off.
+        assert!(sync.set_overridden(0, "plug:0:7", true));
+        assert!(!sync.set_overridden(0, "plug:0:7", true), "already");
+        assert!(!sync.set_overridden(0, "plug:0:x", true), "not a key");
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, vec![])], "silenced");
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert!(plug_sent(&c).is_empty(), "and left off");
+        // One lane's override let go of plays it again; so does Re-enable Automation.
+        assert!(sync.set_overridden(0, "plug:0:7", false));
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, curve.clone())]);
+        assert!(sync.set_overridden(0, "plug:0:7", true));
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, vec![])], "silenced again");
+        assert!(sync.clear_overridden());
+        assert!(!sync.clear_overridden(), "nothing left");
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        sync.sync_all(&song, &mut c);
+        assert_eq!(
+            plug_sent(&c),
+            vec![(0, 0, 7, curve.clone())],
+            "played again"
+        );
+        // Its plug-in loaded again (Restart, a sandbox change): sent again.
+        sync.forget_plugins(Some((0, 0)));
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, curve.clone())]);
+        // The envelope gone: taken off.
+        song.apply(
+            &parse(r#"{"cmd":"setAutomation","lane":0,"key":"plug:0:7","points":[]}"#).unwrap(),
+        )
+        .unwrap();
+        let mut c = Desktop::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(plug_sent(&c), vec![(0, 0, 7, vec![])]);
+        // The browser's engine has no plug-ins: nothing sent there.
+        let mut c = Collect::default();
+        SongSync::default().sync_all(&song, &mut c);
+        assert!(c
+            .0
+            .iter()
+            .all(|m| !matches!(m, EngineMsg::Json { msg, .. } if msg["type"] == "pluginauto")));
+    }
+
     #[test]
     fn renumberings_make_one_table() {
         // A track inserted at 0 (4 tracks → 5): every track one down, the new one at 0.
@@ -3518,6 +3933,56 @@ mod tests {
         assert_eq!(s.cutoff, 20000.0);
         assert_eq!(s.amp, [0.1, 300.0, 0.7, 250.0]);
         assert_eq!(s.gain, -12.0);
+    }
+
+    #[test]
+    fn a_midi_slot_plays_its_controllers_and_expression_in_frames() {
+        crate::registry::install();
+        let mut song = Song::new_song("Slots", 1.0, 3);
+        let scene = ripple_song::session::session_of(song.room().as_obj().unwrap())
+            .get("scenes")
+            .and_then(Value::as_arr)
+            .and_then(|l| l.first())
+            .and_then(|x| x.get("id"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        // An instrument track (MIDI slots fit it).
+        song.apply(&parse(r#"{"cmd":"setInstrument","lane":0,"kind":"synth"}"#).unwrap())
+            .unwrap();
+        let lanes = track_count(&song);
+        for lane in 0..lanes {
+            let cmd = format!(
+                r#"{{"cmd":"setSlot","lane":{lane},"scene":"{scene}","slot":{{"kind":"midi","name":"M","loop":4,"notes":[{{"p":60,"t":0,"d":1,"v":100,"bend":[[0,0],[0.5,2]]}}],"cc":{{"cc1":[[0,0],[2,127]]}}}}}}"#
+            );
+            let _ = song.apply(&parse(&cmd).unwrap());
+        }
+        let mut sync = SongSync::default();
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        let controls: Vec<Vec<f64>> = c
+            .0
+            .iter()
+            .find_map(|m| match m {
+                EngineMsg::Json { msg, .. } if msg["type"] == "slot" && !msg["clip"].is_null() => {
+                    serde_json::from_value(msg["clip"]["midi"]["controls"].clone()).ok()
+                }
+                _ => None,
+            })
+            .expect("a MIDI slot sent");
+        // In frames (song.js controlFrames): CC 1 reaches its top at beat 2 (1 s at 120).
+        let last_cc = controls.iter().rfind(|s| s[1] == 0.0).unwrap();
+        assert_eq!(last_cc[0], 48_000.0);
+        // The note's bend (kind 3) ramps over its first half beat (0.25 s).
+        let bend: Vec<_> = controls.iter().filter(|s| s[1] == 3.0).collect();
+        assert!(bend.len() > 10, "{}", bend.len());
+        assert_eq!(bend.last().unwrap()[0], 12_000.0);
+        assert!(controls.windows(2).all(|w| w[0][0] <= w[1][0]));
+        assert!(
+            sync.skipped.iter().all(|s| !s.contains("expression")),
+            "{:?}",
+            sync.skipped
+        );
     }
 
     #[test]

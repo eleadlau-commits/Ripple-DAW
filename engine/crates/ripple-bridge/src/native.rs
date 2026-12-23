@@ -138,8 +138,6 @@ pub struct NativeBridge {
     /// The analyser the faces' spectra are read with (made at the first read), its frames
     /// and its bands.
     analyser: Option<Analyser>,
-    /// Plug-in parameters' automation as sent (N7c: `crate::plugauto`).
-    plug_auto: crate::plugauto::PlugAuto,
 }
 
 /// An FFT analyser with room to read the output or a probe (allocated once).
@@ -184,7 +182,6 @@ impl NativeBridge {
             polls: 0,
             midi: None,
             analyser: None,
-            plug_auto: Default::default(),
         }
         .with_midi()
     }
@@ -356,19 +353,6 @@ impl NativeBridge {
         self.run(|_, h| h.send(m));
     }
 
-    /// Plug-in parameters' envelopes that changed, to the engine (`pluginauto`).
-    fn sync_plug_auto(&mut self, song: &Song) {
-        for (track, slot, id, pts) in self.plug_auto.changes(song) {
-            let points = pts.iter().map(|p| p.to_vec()).collect();
-            self.backend.handle(Msg::Pluginauto {
-                track,
-                slot,
-                id,
-                points,
-            });
-        }
-    }
-
     fn shared(&self) -> Option<&audio::Shared> {
         match &self.output {
             Output::Device(a) => Some(&a.shared),
@@ -382,12 +366,9 @@ impl NativeBridge {
 impl EngineBridge for NativeBridge {
     fn open_song(&mut self, song: &Song) {
         self.run(|s, h| s.open(song, h));
-        self.plug_auto.forget();
-        self.sync_plug_auto(song);
     }
     fn song_changed(&mut self, song: &Song, change: &SongChange) {
         self.run(|s, h| s.sync(song, change, h));
-        self.sync_plug_auto(song);
     }
     fn add_media(&mut self, id: &str, audio: Audio) {
         self.run(|s, h| {
@@ -509,13 +490,6 @@ impl EngineBridge for NativeBridge {
             Some(k) => self.sync.set_overridden(lane, k, on),
             None => self.sync.clear_overridden(),
         };
-        let plugs = match key {
-            Some(k) => self.plug_auto.set_overridden(lane, k, on),
-            None => self.plug_auto.clear_overridden(),
-        };
-        if plugs {
-            self.sync_plug_auto(song);
-        }
         if changed {
             self.run(|s, h| s.sync_all(song, h));
         }
@@ -613,7 +587,7 @@ impl EngineBridge for NativeBridge {
     fn stop_all_sound(&mut self) {
         self.backend.stop_all_sound();
     }
-    fn set_audio(&mut self, request: &AudioRequest) -> Result<(), String> {
+    fn set_audio(&mut self, request: &AudioRequest) -> Result<Option<String>, String> {
         let Output::Device(a) = &mut self.output else {
             return Err("no audio interface is open (a manual or simulated engine)".into());
         };
@@ -623,7 +597,8 @@ impl EngineBridge for NativeBridge {
         if let Some(b) = request.buffer {
             a.set_buffer(b)?;
         }
-        Ok(())
+        // Opened for playback only (its inputs refused): said, never a silent fallback.
+        Ok(a.inputs_note())
     }
 
     fn listen(&mut self, lane: usize, input: Option<TrackInput>) {
@@ -851,9 +826,6 @@ impl EngineBridge for NativeBridge {
     fn reload_plugins(&mut self, song: &Song, which: Option<(usize, i32)>) {
         self.sync.forget_plugins(which);
         self.run(|s, h| s.sync_all(song, h));
-        // A plug-in loaded again plays its automation again.
-        self.plug_auto.forget();
-        self.sync_plug_auto(song);
     }
     fn set_patch_isolation(&mut self, on: bool) -> Vec<String> {
         self.backend

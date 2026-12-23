@@ -41,7 +41,7 @@ fn kind_of(d: &Value) -> &str {
 /// An instrument's settings (INST_SETTINGS[kind], INSTRUMENTS[kind].of).
 pub fn settings_of(kind: &str, d: &Value) -> Value {
     match data().instrument(kind) {
-        Some(i) => merged(&i.defaults, Some(d)),
+        Some(i) => crate::registry::settings_with(&i.defaults, Some(d)),
         None => d.clone(),
     }
 }
