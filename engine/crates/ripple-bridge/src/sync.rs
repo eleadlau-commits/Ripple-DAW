@@ -95,6 +95,8 @@ struct TrackSent {
     solo: bool,
     on: bool,
     delay: i32,
+    /// Heard only through its sends (lite.js sendsOnly).
+    only: bool,
 }
 
 /// An audio clip as the engine holds it (song.js `placed`).
@@ -171,6 +173,8 @@ struct TrackView {
     delay: i32,
     sends: Vec<f32>,
     sends_pre: Vec<bool>,
+    /// A frozen group's track heard only through its sends (lite.js sendsOnly).
+    sends_only: bool,
     route: RouteKey,
     monitor: String,
     ext_out: u8,
@@ -288,6 +292,10 @@ pub struct SongSync {
     resend_transport: bool,
     /// What the song has that the sync doesn't play yet, as of the last sync (one line each).
     pub skipped: Vec<String>,
+    /// A freeze's render (song.js `freezing`): this track at unity (no fader, pan, mute, solo,
+    /// crossfader side, Track Delay or fader and pan envelopes), nothing soloed, and, a group,
+    /// its tracks playing for it.
+    pub freezing: Option<usize>,
 }
 
 // ---- Small readers (core/lite.js's) ----
@@ -1214,6 +1222,7 @@ impl SongSync {
             .map(|t| (t.lane, t.instrument_track, false))
             .collect();
         lanes.extend((0..self.return_sent.len()).map(|r| (RETURN_LANE + r, false, true)));
+        let frozen = ripple_song::frozen::frozen_lanes_of(song.room());
         for (lane, inst_track, ret) in lanes {
             let had = self.slot_table.get(&lane).map_or(0, Vec::len);
             let n = SLOT_ROWS.min(had.max(scenes.len()));
@@ -1237,6 +1246,14 @@ impl SongSync {
                     kind == "env"
                 } else {
                     kind != "env" && (kind == "midi") == inst_track
+                };
+                // A frozen track plays its slots' frozen recordings in their place (song.js
+                // sessionClip, lite.js frozenSlotOf).
+                let slot = match (slot, frozen.get(&lane)) {
+                    (Some(x), Some(f)) => {
+                        Some(ripple_song::cmd::freeze::frozen_slot_of(f, &x).unwrap_or(x))
+                    }
+                    (x, _) => x,
                 };
                 let made = match (&slot, fits) {
                     (Some(x), true) => match self.slot_clip(song, sink, x, bpm, beat) {
@@ -1460,6 +1477,12 @@ impl SongSync {
         if let Some(h) = self.hits.get(id) {
             return h.clone();
         }
+        // A frozen recording's are known exactly (lite.js freezeHits).
+        if let Some(h) = ripple_song::frozen::frozen_hits(song.room(), id) {
+            let h = std::sync::Arc::new(h.iter().map(|x| round(x * RATE) as u32).collect());
+            self.hits.insert(id.to_string(), std::sync::Arc::clone(&h));
+            return h;
+        }
         let found = song
             .files()
             .get(id)
@@ -1513,6 +1536,8 @@ impl SongSync {
             Some(ids)
                 if change.relanes.is_empty()
                     && !moved
+                    && self.freezing.is_none()
+                    && ripple_song::frozen::frozen_lanes_of(song.room()).is_empty()
                     && track_count(song) == self.lanes_synced =>
             {
                 self.sync_clips(song, &ids, sink)
@@ -1617,6 +1642,37 @@ impl SongSync {
                 map: c.map,
                 warp,
             });
+        }
+        if only.is_none() {
+            // A frozen track's (or group's) recording in place of its own clips and its
+            // tracks' (song.js playedAudioClips).
+            let frozen = ripple_song::frozen::frozen_clips(room);
+            if !frozen.is_empty() {
+                let away = ripple_song::frozen::frozen_away(room);
+                out.retain(|c| !away.contains(&c.lane));
+                out.extend(frozen.into_iter().map(|f| AudioClip {
+                    id: f.id,
+                    lane: f.lane,
+                    at: f.at,
+                    offset: 0.0,
+                    len: f.len,
+                    length: f.len,
+                    gain: 1.0,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    xfade: 0.0,
+                    media: f.media,
+                    envelopes: Obj::new(),
+                    map: f.warp.as_ref().map(|w| w.map.clone()).unwrap_or_default(),
+                    warp: f.warp.map(|w| WarpOf {
+                        warp: ripple_song::cmd::clips::Warp::of(&w.w),
+                        w: w.w,
+                        beat0: w.beat0,
+                        raw: w.raw,
+                        groove: None,
+                    }),
+                }));
+            }
         }
         out
     }
@@ -1859,19 +1915,17 @@ impl SongSync {
         let saved = lite::saved_tracks(room);
         let scales = clip_scales(room);
         let mut out = Vec::with_capacity(n);
+        // lite.js restingLanes (a group being frozen: its tracks play for it).
+        let rest = ripple_song::frozen::resting_lanes(room, &lanes, self.freezing);
         for lane in 0..n {
             let s = saved.get(&lane).copied();
             let f = |k: &str| field_of(s, lane, k);
-            if truthy(s.and_then(|s| s.get("frozen"))) {
-                self.skipped.push(format!("frozen track {}", lane + 1));
-            }
+            // lite.js frozenTrack: its recording plays; its instrument, MIDI effects, devices
+            // and plug-ins are bypassed. A freeze's render plays its track at unity.
+            let frozen = ripple_song::frozen::is_frozen(s);
+            let freezing = self.freezing == Some(lane);
             let r = lanes.t.get(lane).cloned().unwrap_or_default();
-            let on = f("active") != Value::Bool(false);
-            let resting = !on
-                || lanes
-                    .groups_of(lane)
-                    .iter()
-                    .any(|&g| field_of(saved.get(&g).copied(), g, "active") == Value::Bool(false));
+            let resting = rest.get(lane).copied().unwrap_or(false);
             // Audio From (lite.js audioFromLane): the master, Link Audio (none here), a lane.
             let input = f("input");
             let (from, tap) = match r.input {
@@ -1883,8 +1937,16 @@ impl SongSync {
                 l => (l, tap_of(&input)),
             };
             let o = owners.get(lane);
-            let devices = o.map(|o| o.devices.clone()).unwrap_or_default();
-            let instrument = o.map(|o| o.instrument.clone()).unwrap_or(Value::Null);
+            let devices = if frozen {
+                Vec::new()
+            } else {
+                o.map(|o| o.devices.clone()).unwrap_or_default()
+            };
+            let instrument = if frozen {
+                Value::Null
+            } else {
+                o.map(|o| o.instrument.clone()).unwrap_or(Value::Null)
+            };
             let automation = o.map(|o| o.automation.clone()).unwrap_or_default();
             let group = r.group;
             let targets = inst::targets(lane, &devices, &instrument, group);
@@ -1896,23 +1958,49 @@ impl SongSync {
                 .flatten();
             let ctx = DevCtx::of(&automation, clip_scale);
             let (keys, key_taps) = dev::route_keys(&devices);
+            let mixer_auto = if freezing {
+                // Its fader and pan envelopes stay out of the recording.
+                s.and_then(|s| s.get("automation"))
+                    .and_then(Value::as_obj)
+                    .map(|a| {
+                        let mut a = a.clone();
+                        a.remove("gain");
+                        a.remove("pan");
+                        Value::Obj(a)
+                    })
+            } else {
+                s.and_then(|s| s.get("automation")).cloned()
+            };
             out.push(TrackView {
                 lane,
-                gain: to_number(Some(&f("gain"))) as f32,
-                pan: to_number(Some(&f("pan"))) as f32,
-                mute: truthy(Some(&f("mute"))),
-                solo: truthy(Some(&f("solo"))),
+                gain: if freezing {
+                    std::f32::consts::SQRT_2
+                } else {
+                    to_number(Some(&f("gain"))) as f32
+                },
+                pan: if freezing {
+                    0.0
+                } else {
+                    to_number(Some(&f("pan"))) as f32
+                },
+                mute: !freezing && truthy(Some(&f("mute"))),
+                solo: self.freezing.is_none() && truthy(Some(&f("solo"))),
                 active: !resting,
-                delay: delay_frames(s),
+                delay: if freezing { 0 } else { delay_frames(s) },
                 sends: f32s(&f("sends")),
                 sends_pre: bools(&f("sendsPre")),
+                sends_only: ripple_song::frozen::sends_only(s),
                 route: RouteKey {
                     output: r.output.map_or(-1, |o| o as i64),
                     from,
                     tap,
                     midi_from: r.midi_from.map_or(-1, |o| o as i64),
                     midi_to: r.midi_to.map_or(-1, |o| o as i64),
-                    side: side_of(&f("xfade")),
+                    side: if freezing {
+                        side_of(&Value::Null)
+                    } else {
+                        side_of(&f("xfade"))
+                    },
                     keys,
                     key_taps,
                 },
@@ -1921,9 +2009,13 @@ impl SongSync {
                 targets,
                 devices,
                 ctx,
-                automation: mixer_automation(s.and_then(|s| s.get("automation")), false),
-                dev_automation: device_automation(&automation),
-                plugins: plugins_of(s),
+                automation: mixer_automation(mixer_auto.as_ref(), false),
+                dev_automation: if frozen {
+                    Vec::new()
+                } else {
+                    device_automation(&automation)
+                },
+                plugins: if frozen { Vec::new() } else { plugins_of(s) },
                 group: o.is_some_and(|o| o.group),
                 instrument_track: o.is_some_and(|o| o.inst_track()),
             });
@@ -1944,6 +2036,7 @@ impl SongSync {
             delay: 0,
             sends: vec![0.0; RETURNS],
             sends_pre: vec![false; RETURNS],
+            sends_only: false,
             route: RouteKey::none(),
             monitor: "auto".into(),
             ext_out: 0,
@@ -1989,6 +2082,12 @@ impl SongSync {
             sink.send(EngineMsg::Active {
                 track: lane,
                 on: t.on,
+            });
+        }
+        if was.is_some_and(|w| w.only) != t.only {
+            sink.send(EngineMsg::SendsOnly {
+                track: lane,
+                on: t.only,
             });
         }
         if was.map_or(0, |w| w.delay) != t.delay {
@@ -2475,8 +2574,13 @@ impl SongSync {
             .and_then(Value::as_arr)
             .cloned()
             .unwrap_or_default();
+        // None of a frozen track's, or a frozen group's tracks' (song.js playedMidiClips).
+        let away = ripple_song::frozen::frozen_away(room);
         for c in raw.iter().filter(|c| truthy(c.get("id"))) {
             let mut c = lite::norm_midi(c);
+            if away.contains(&(num(c.get("lane"), 0.0).max(0.0) as usize)) {
+                continue;
+            }
             if c.get("envelopes")
                 .and_then(Value::as_obj)
                 .is_some_and(|e| !e.is_empty())
@@ -2612,6 +2716,7 @@ impl SongSync {
                 solo: t.solo,
                 on: t.active,
                 delay: t.delay,
+                only: t.sends_only,
             };
             // Automation first: an envelope sent (or taken off) leaves the engine's fader
             // where the envelope had it, so the track's own settings go again right after.
@@ -2751,6 +2856,7 @@ impl SongSync {
                     solo: r.solo,
                     on: true,
                     delay: r.delay,
+                    only: false,
                 };
                 self.send_track(sink, r.lane, &t);
                 self.send_sends(sink, r.lane, &r.sends, &r.sends_pre);
@@ -2791,6 +2897,7 @@ impl SongSync {
                 solo: false,
                 on: true,
                 delay: 0,
+                only: false,
             };
             self.send_track(sink, lane, &t);
             self.send_automation(sink, lane, &[]);

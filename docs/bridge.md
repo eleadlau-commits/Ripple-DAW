@@ -236,8 +236,17 @@ Ported from the page (`sync.rs`, `devices.rs`, `instruments.rs` name each functi
   only those clips (and their track's, where crossfades join them or joined them: `syncClips`);
   anything else compares everything, which costs only what changed to send.
 
-Not yet (listed by `skipped()` when a song has them, so a UI can say so): frozen tracks (they
-need lite.js frozenLanesOf, frozenTrack, frozenAway and frozenClipOf in ripple-song first);
+- Frozen tracks (N7b): ripple-song's `frozen` module is lite.js frozenLanesOf, frozenAway,
+  restingLanes, frozenClipOf and the frozen hits. A frozen track plays its recording in place of
+  its clips (plain at the tempo it was rendered at, otherwise a warped Complex clip), its
+  instrument, devices, plug-ins and MIDI chain bypassed, its slots replaced by their frozen
+  ones; a frozen group's tracks rest, or play only into their sends (`sendsOnly`). While any
+  track is frozen every edit compares everything. `EngineBridge::render_track` (NativeBridge:
+  the offline engine) renders one track at unity as a freeze hears it (`SongSync::freezing`:
+  its fader, pan, mute, delay, gain and pan automation left out, no solo anywhere). The oracle's
+  `frozen`, `frozen-tempo` and `comped` songs play bit-identical with the page.
+
+Not yet (listed by `skipped()` when a song has them, so a UI can say so):
 clip envelopes of MIDI clips on mixer and device parameters and
 unlinked clip envelopes; per-note expression (MPE); ARA; Pd patches (Pd devices and the Pd
 instrument); a plug-in as a rack chain's instrument; the CV devices, External Audio Effect and

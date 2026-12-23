@@ -1,6 +1,7 @@
 //! The bridge against today's page: for the demo, the templates and the oracle songs
 //! (scripts/bridge-songs.mjs; among them the demo's recordings warped in every mode, with warp
-//! markers, clip envelopes, a groove and a tempo change), what the page's sync sends a fresh desktop engine (scripts/bridge-oracle.mjs:
+//! markers, clip envelopes, a groove and a tempo change; frozen tracks and groups at their
+//! tempo and another; a comped take group), what the page's sync sends a fresh desktop engine (scripts/bridge-oracle.mjs:
 //! app/web/lite/song.js on native.js's message list, with the audio it hands over) is played
 //! on one engine, the bridge's own sync of the same song on another, and both must come out
 //! bit for bit the same.
@@ -175,6 +176,14 @@ fn the_bridge_plays_songs_as_the_page_does() {
                 "{name}: the page sent no warped clip"
             );
         }
+        if name == "frozen-tempo" {
+            // A frozen recording under another tempo plays warped (Complex) on its hits.
+            let text = std::fs::read_to_string(d.join("messages.json")).unwrap();
+            assert!(
+                text.contains("\"mode\":2"),
+                "{name}: the page sent no warped frozen clip"
+            );
+        }
         let (pl, pr, refused) = page_render(d, frames);
         let (bl, br, skipped) = bridge_render(d, frames);
         let same = pl.iter().zip(&bl).all(|(a, b)| a.to_bits() == b.to_bits())
@@ -189,7 +198,7 @@ fn the_bridge_plays_songs_as_the_page_does() {
             rms(&bl),
             if same { "the same".to_string() } else { format!("differ from frame {first:?}") },
         );
-        if !same {
+        if !same || (name.starts_with("frozen") && !skipped.is_empty()) {
             failed.push(name);
         }
     }

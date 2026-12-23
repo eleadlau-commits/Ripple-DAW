@@ -716,9 +716,37 @@ midi-input.js, autocap.js), every song change a ripple-song command:
 
 `tests/record.rs` drives each action on the null engine; `tests/record_sim.rs` records on the
 simulated interface (two takes in a row, a seek after recording, a MIDI take, a slot).
-Not yet: take lanes drawn under the track and comping (the takes land as a take group with
-`takeLanes` on; the arrangement shows the active take), MPE expression recording, tempo lock
-while recording audio.
+Not yet: MPE expression recording, tempo lock while recording audio.
+
+## Freeze, bounce and comping (N7b, `src/freeze/`, `src/arrange/takes.rs`)
+
+- **Freeze** (`freeze`, Ctrl+Alt+Shift+F; again: Unfreeze): the track rendered offline at unity
+  through ripple-bridge's `render_track` (with a tail rendered again while it rings, up to 32 s),
+  kept with the song as a 48 kHz float WAV with its hits and the tempo it was made at
+  (ripple-song `frozen::freeze_hits`, `frozen_warp`), one `setFrozen` step. A group freezes its
+  bus. The head shows a ❄ tag (a click unfreezes); its clips, instrument and devices can't be
+  edited: `Workspace::apply` takes such an edit back (`apply_guarded`: `frozen_sources` before
+  and after) and the status says why. A track with Session clips isn't frozen here yet (the
+  page renders its slots).
+- **Flatten** (`flatten`): frozen first, then `flattenTrack` (two steps, as the page).
+- **Bounce Track in Place** (`bounce-in-place`), **Bounce to New Track** (`bounce-new`,
+  Ctrl+B: the selected clips or the time selection), **Paste Bounced Audio** (`paste-bounced`,
+  Ctrl+Alt+Shift+V: at the playhead, or as a new take of the selected take range's lane), as
+  bounce.js: `layoutBounce`, `bounceToNewTrack`, `placeBounce`, `addBounceTake`.
+- **Deactivate** (`deactivate`, Ctrl+Alt+0): the selected tracks switched off or on; a ⏻ tag on
+  the head switches one on. Resting tracks (off, or in a group off or frozen) have muted names.
+- **Take lanes** (Ctrl+Alt+U shows them): each take of the track's loop recordings in a lane
+  under the track (`Rows::rebuild_with_takes`, view.js TAKE_H), drawn by the clip painter
+  (`ClipPainter::paint_takes`: the take dim, the comp's parts bright). A head per take lane
+  (a click selects the whole take); a drag on a take lane selects a range of it, a click the
+  comp's stretch under it. Enter (`take-promote`) puts the range in the comp, Up and Down
+  (`take-up`, `take-down`) let the take above or below play it, also on a comp segment
+  selected in the main lane. Every change is ripple-song's `compRange`; the groups are
+  `ripple_song::takes::take_groups_of`.
+
+`tests/freeze.rs` drives each on the offline engine (`NativeBridge::manual_with`).
+Not yet: auditioning a take and a "flatten comp" of its own (the page has neither in the
+arrangement; Flatten renders a comped track to one recording).
 
 ## The transport bar, tempo and making MIDI parts (N7a)
 

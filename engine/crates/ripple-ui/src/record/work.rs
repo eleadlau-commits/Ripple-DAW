@@ -334,7 +334,7 @@ impl Workspace {
 
     /// Recorded audio kept with the song as 48 kHz 32-bit float WAV (`setFile`), handed to the
     /// engine and the clip painter as it is (no decoding): its media id and seconds.
-    fn keep_audio(
+    pub(crate) fn keep_audio(
         &mut self,
         left: Vec<f32>,
         right: Vec<f32>,

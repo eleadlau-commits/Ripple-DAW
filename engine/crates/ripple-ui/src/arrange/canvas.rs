@@ -13,7 +13,7 @@ use ripple_song::json::Value;
 use ripple_song::time::loop_of;
 use ripple_song::Song;
 
-use super::clips::{self, ClipFrame, ClipPainter, ClipView};
+use super::clips::{self, ClipFrame, ClipPainter, ClipView, TakeFrame};
 use super::envelope::{self, Lane};
 use super::head::{self, HeadCtx};
 use super::layout::TimeView;
@@ -97,15 +97,21 @@ pub fn show(
     }
     a.armed.retain(|l| *l < n);
     let default_h = view.track_h.clamp(t::TRACK_H_MIN, TRACK_H_MAX);
+    a.takes.refresh(song, version);
     {
         let heights = &a.heights;
-        a.rows.rebuild(tracks, |l| {
-            heights
-                .get(&l)
-                .copied()
-                .unwrap_or(default_h)
-                .clamp(t::TRACK_H_MIN, TRACK_H_MAX)
-        });
+        let takes = &a.takes;
+        a.rows.rebuild_with_takes(
+            tracks,
+            |l| {
+                heights
+                    .get(&l)
+                    .copied()
+                    .unwrap_or(default_h)
+                    .clamp(t::TRACK_H_MIN, TRACK_H_MAX)
+            },
+            |l| takes.height(l),
+        );
     }
 
     // A gesture whose widget went away (scrolled off, a dialog over it) ends with the button.
@@ -360,7 +366,55 @@ pub fn show(
         _ => None,
     };
     let out_before = out.len();
-    if enabled && !env_gesture {
+    // ---- Take lanes (N7b comping): a drag selects a range of a take, a click the comp's
+    // stretch under it (app.js startTakeSel) ----
+    let take_at = |a: &Arrange, p: egui::Pos2| {
+        if !lanes.contains(p) {
+            return None;
+        }
+        let (r, dy) = a.rows.take_at(p.y - lanes.min.y + scroll_y)?;
+        Some((a.rows.lanes[r], (dy / t::TAKE_H) as usize))
+    };
+    if enabled && !env_gesture && lanes_resp.hovered() && ui.input(|i| i.pointer.primary_pressed())
+    {
+        a.takes.press = ui
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(|p| take_at(a, p).is_some());
+    }
+    let take_gesture = enabled && !env_gesture && a.takes.press;
+    if take_gesture {
+        let start = lanes_resp.drag_started() || lanes_resp.clicked();
+        if start {
+            if let Some((p, (lane, k))) = ui
+                .input(|i| i.pointer.press_origin())
+                .and_then(|p| Some((p, take_at(a, p)?)))
+            {
+                a.pick(&mut view.selected, lane, Pick::Only);
+                a.sel.clear();
+                let t0 = time_at(a, p.x);
+                let snapped = a.snap(t0, free);
+                if a.takes.press(lane, k, t0, snapped).is_some() && lanes_resp.clicked() {
+                    a.takes.click(t0);
+                }
+            }
+        }
+        if lanes_resp.dragged() && !lanes_resp.clicked() {
+            if let Some(p) = lanes_resp.interact_pointer_pos() {
+                let tt = a.snap(time_at(a, p.x), free);
+                a.takes.drag_to(tt);
+            }
+        }
+        if lanes_resp.drag_stopped() {
+            a.takes.drag_end();
+        }
+        if lanes_resp.drag_stopped() || lanes_resp.clicked() {
+            a.takes.press = false;
+        }
+    }
+    if enabled && !env_gesture && !take_gesture {
+        if lanes_resp.drag_started() || lanes_resp.clicked() {
+            a.takes.sel = None;
+        }
         edit::pointer(
             ui,
             a,
@@ -451,6 +505,18 @@ pub fn show(
             p.rect_filled(rr, CornerRadius::ZERO, t::ARMED_LANE);
         }
         p.hline(rr.x_range(), rr.max.y - 0.5, Stroke::new(1.0, t::LANE_SEP));
+    }
+    // The take lanes' ground under their tracks.
+    for r in vis.clone() {
+        let n = (a.rows.takes_h(r) / t::TAKE_H).round() as usize;
+        if n > 0 {
+            let (own, end) = (a.rows.span(r).1, a.rows.full(r).1);
+            let area = Rect::from_min_max(
+                pos2(lanes.min.x, lanes.min.y + own - scroll_y),
+                pos2(lanes.max.x, lanes.min.y + end - scroll_y),
+            );
+            super::takes::paint_ground(&p, area, n);
+        }
     }
     let rows_bottom = (lanes.min.y + a.rows.total() - scroll_y).min(lanes.max.y);
     let (t0, t1) = (a.time.time(0.0), a.time.time(w));
@@ -560,6 +626,48 @@ pub fn show(
             {
                 break;
             }
+        }
+    }
+    // The takes on their lanes (dim, the comp's parts bright), the range selected.
+    for r in vis.clone() {
+        let lane = a.rows.lanes[r];
+        let n = (a.rows.takes_h(r) / t::TAKE_H).round() as usize;
+        if n == 0 {
+            continue;
+        }
+        let top = lanes.min.y + a.rows.span(r).1 - scroll_y;
+        let take_rows: Vec<Rect> = (0..n)
+            .map(|k| {
+                let y = top + k as f32 * t::TAKE_H;
+                Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + t::TAKE_H))
+            })
+            .collect();
+        let area = Rect::from_min_max(take_rows[0].min, take_rows[n - 1].max).intersect(lanes);
+        if area.height() <= 0.0 {
+            continue;
+        }
+        let rp = p.with_clip_rect(area);
+        let tr_ = &tracks[lane];
+        let groups: Vec<_> = a.takes.of_lane(lane).cloned().collect();
+        painter.paint_takes(
+            &rp,
+            &groups,
+            &take_rows,
+            TakeFrame {
+                left: lanes.min.x,
+                scroll_x: a.time.scroll_x,
+                pps: a.time.pps,
+                color: tr_.color,
+                audible: !tr_.mute && !tr_.resting,
+            },
+        );
+        if let Some(s) = a
+            .takes
+            .sel
+            .as_ref()
+            .filter(|s| s.lane == lane && s.take < n)
+        {
+            super::takes::paint_sel(&rp, top, xs(s.from), xs(s.to), s.take);
         }
     }
     // The clips being moved, where they'd land; the box or crossfade being dragged.
@@ -711,6 +819,57 @@ pub fn show(
             &hctx,
             &mut out,
         );
+        // Its take lanes: a name each; a click selects that whole take (Enter puts it in
+        // the comp: app.js take-heads).
+        let names = if a.rows.takes_h(r) > 0.0 {
+            a.takes.names(lane)
+        } else {
+            Vec::new()
+        };
+        for (k, name) in names.iter().enumerate() {
+            let y = heads.min.y + bottom - scroll_y + k as f32 * t::TAKE_H;
+            let th = Rect::from_min_max(pos2(heads.min.x, y), pos2(heads.max.x, y + t::TAKE_H));
+            if !th.intersects(heads) {
+                continue;
+            }
+            let resp = ui.interact(
+                th.intersect(heads),
+                Id::unique(("take-head", lane, k)),
+                Sense::click(),
+            );
+            let on = a
+                .takes
+                .sel
+                .as_ref()
+                .is_some_and(|s| s.lane == lane && s.take == k);
+            info(&resp, Role::Button, &format!("{name}, take lane"), None);
+            let hpp = hp.with_clip_rect(th.intersect(heads));
+            hpp.rect_filled(
+                th,
+                CornerRadius::ZERO,
+                if k % 2 == 1 {
+                    t::TAKE_LANE_ALT
+                } else {
+                    t::TAKE_LANE
+                },
+            );
+            hpp.hline(th.x_range(), th.max.y - 0.5, Stroke::new(1.0, t::LANE_SEP));
+            hpp.text(
+                pos2(th.min.x + 28.0, th.center().y),
+                egui::Align2::LEFT_CENTER,
+                name,
+                egui::FontId::proportional(11.0),
+                if on { t::TEXT } else { t::MUTED },
+            );
+            if enabled && resp.clicked() {
+                a.pick(&mut view.selected, lane, Pick::Only);
+                a.sel.clear();
+                a.takes.pick_take(lane, k);
+            }
+            resp.on_hover_text(
+                "Click to select this take; Enter puts it in the comp, Up and Down pick another",
+            );
+        }
     }
     hp.vline(
         heads.max.x - 0.5,
@@ -1202,6 +1361,12 @@ fn head_ui(
     if armed {
         label.push_str(", armed");
     }
+    if tr.frozen {
+        label.push_str(", frozen");
+    }
+    if tr.inactive {
+        label.push_str(", switched off");
+    }
     resp.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &label));
     mark_selected(&resp, is_sel);
     if enabled && resp.clicked() {
@@ -1390,6 +1555,9 @@ fn head_ui(
         }
         bx -= BTN.x + 4.0;
     }
+    // N7b: frozen (❄, click to unfreeze) and switched off (⏻, click to switch on), as the
+    // page's frozen-tag and inactive-tag.
+    x += crate::freeze::head_tags(c, &p, tr, pos2(x, top), heads, enabled, out);
     // The name.
     let name_rect =
         Rect::from_min_max(pos2(x, rect.min.y), pos2(bx + BTN.x, rect.max.y)).intersect(heads);
@@ -1398,7 +1566,9 @@ fn head_ui(
         Align2::LEFT_CENTER,
         &tr.name,
         t::body(),
-        if tr.group {
+        if tr.resting {
+            t::MUTED
+        } else if tr.group {
             t::TEXT
         } else {
             t::TEXT.gamma_multiply(0.92)

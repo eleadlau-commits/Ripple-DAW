@@ -152,7 +152,7 @@ pub fn frozen_slot_key(slot: &Obj) -> String {
 }
 
 /// lite.js frozenSlotOf: the audio slot a frozen track plays in place of `slot`.
-fn frozen_slot_of(f: &Obj, slot: &Obj) -> Option<Obj> {
+pub fn frozen_slot_of(f: &Obj, slot: &Obj) -> Option<Obj> {
     let key = frozen_slot_key(slot);
     let s = f
         .get("slots")?

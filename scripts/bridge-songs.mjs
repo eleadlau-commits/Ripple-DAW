@@ -7,6 +7,7 @@
 // recordings make them too big to keep).
 import { Song } from '../app/web/lite/song.js';
 import { buildTemplate } from '../app/web/lite/templates/index.js';
+import * as L from '../core/lite.js';
 import { readFileSync } from 'node:fs';
 
 const DEMO = () => readFileSync(new URL('../core/samples/demo.briktion', import.meta.url), 'utf8');
@@ -46,6 +47,22 @@ async function warped(song, { offset = 0, tempo = false, groove = false } = {}) 
   if (tempo) await run(song, { cmd: 'addTempoPoint', b: 4, bpm: 140 });
 }
 
+// The demo with frozen tracks (made through setFrozen, as freeze.js leaves a song), and
+// `tempo`: the song at another tempo than the renders were made at.
+async function frozen(song, tempo) {
+  await run(song, { cmd: 'setFrozen', lane: 1, frozen: { media: 'm-pad', at: 0, len: 4, warp: { bpm: 120 }, hits: [0, 1, 2.5] } });
+  await run(song, { cmd: 'addReturn' });
+  await run(song, { cmd: 'groupTracks', lanes: [2, 3] });
+  const g = song.tracks().find((t) => t.group).lane;
+  const member = L.groupMembers(song.tracks(), g)[0];
+  await run(song, { cmd: 'setTrack', lane: member, changes: { sends: [0.7] } });
+  await run(song, { cmd: 'setFrozen', lane: g, frozen: { media: 'm-bass', at: 0.5, len: 4, warp: { bpm: 120 }, hits: [0.5, 2] }, members: { [member]: { media: 'm-kick', at: 0, len: 4, warp: { bpm: 120 } } } });
+  if (tempo) {
+    await run(song, { cmd: 'setTempo', changes: { bpm: 100 } });
+    await run(song, { cmd: 'setTrack', lane: 0, changes: { active: false } });
+  }
+}
+
 const run = async (song, cmd) => { try { await song.command('edit', cmd); } catch { /* refused: as the page leaves it */ } };
 
 // [[name, text]]; `Engine`: a recording engine (bridge-oracle.mjs Oracle).
@@ -83,5 +100,20 @@ export async function extraSongs(Engine) {
   songs.push(['warp-modes', await made(Engine, 'demo', (song) => warped(song, { groove: true }))]);
   songs.push(['warp-tempo', await made(Engine, 'demo', (song) => warped(song, { offset: 1, tempo: true }))]);
   songs.push(['warp-more', await made(Engine, 'demo', (song) => warped(song, { offset: 3, groove: true, tempo: true }))]);
+  // Frozen tracks (N7b): a track playing its recording (the demo's pad as its render, with its
+  // hits), a frozen group whose track sends to a return (frozen with it for its sends), a
+  // switched-off track; at the tempo they were rendered at, and under another (warped, Complex).
+  songs.push(['frozen', await made(Engine, 'demo', (song) => frozen(song, false))]);
+  songs.push(['frozen-tempo', await made(Engine, 'demo', (song) => frozen(song, true))]);
+  // A comped take group: three takes, ranges of two of them in the main lane.
+  songs.push(['comped', await made(Engine, 'demo', async (song) => {
+    const takes = ['m-kick', 'm-bass', 'm-pad'].map((media, i) => ({ media, mime: 'audio/wav', seconds: 4, name: `Take ${i + 1}` }));
+    await run(song, { cmd: 'addTakeGroup', lane: 4, at: 0.5, takes });
+    const g = song.audioClips().find((c) => c.lane === 4);
+    const item = song.world.items.find((i) => i.id === g.id);
+    const [t1, t2] = item.takes.map((t) => t.id);
+    await run(song, { cmd: 'compRange', group: item.takeGroup, take: t1, from: 1, to: 2 });
+    await run(song, { cmd: 'compRange', group: item.takeGroup, take: t2, from: 2.5, to: 3.25 });
+  })]);
   return songs;
 }
