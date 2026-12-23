@@ -177,7 +177,10 @@ pub struct Workspace {
 
 impl Workspace {
     /// The Workspace on `song`, playing through `bridge`.
-    pub fn new(song: Song, bridge: Box<dyn Bridge>) -> Workspace {
+    pub fn new(mut song: Song, bridge: Box<dyn Bridge>) -> Workspace {
+        // N7d: audio the page kept as imported (MP3, M4A, Flowstate's memos) becomes the
+        // project's WAV as the song opens.
+        let converted = crate::import::convert_song(&mut song, None);
         let clip_painter = Box::new(clips::ClipPainter::for_song(&song, None));
         let mut w = Workspace {
             mirror: Mirror::of(&song),
@@ -227,6 +230,7 @@ impl Workspace {
         let _ = w.song.take_log();
         w.bridge.open_song(&w.song);
         w.note_skipped();
+        w.note_converted(&converted);
         w
     }
 
@@ -276,8 +280,29 @@ impl Workspace {
         }
     }
 
+    /// Puts what opening converted (or couldn't read) before the status line's note.
+    pub fn note_converted(&mut self, c: &crate::import::SongConversion) {
+        let note = c.note();
+        if note.is_empty() {
+            return;
+        }
+        let note = format!("{}{}", note[..1].to_uppercase(), &note[1..]);
+        self.status = if self.status.is_empty() {
+            note
+        } else {
+            format!("{}. {note}", self.status)
+        };
+    }
+
     /// Opens another song in place of this one.
-    pub fn load(&mut self, mut song: Song) {
+    pub fn load(&mut self, song: Song) {
+        self.load_from(song, None);
+    }
+
+    /// Opens another song in place of this one, from the project folder `project` (where
+    /// its converted recordings are kept: [`crate::import::convert_song`]).
+    pub fn load_from(&mut self, mut song: Song, project: Option<&std::path::Path>) {
+        let converted = crate::import::convert_song(&mut song, project);
         song.set_logging(true);
         let _ = song.take_log();
         self.song = song;
@@ -299,6 +324,7 @@ impl Workspace {
         self.files_seen = self.files_count();
         self.status = format!("Opened {}", self.mirror.title());
         self.note_skipped();
+        self.note_converted(&converted);
         self.mark_saved();
     }
 

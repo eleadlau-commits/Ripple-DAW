@@ -13,6 +13,14 @@ sim = ["ripple-native/sim"]
 ripple-song = { path = "../ripple-song" }
 serde_json = "1"
 ripple-mp3 = { path = "../ripple-mp3" }
+# Reading a song's audio files (src/decode/): every decoder is pure Rust under a permissive
+# licence (THIRD_PARTY.md "Audio decoding"). FLAC (Apache-2.0), MP3 (nanomp3: MIT OR Apache-2.0,
+# a port of minimp3, CC0), Ogg Vorbis (MIT OR Apache-2.0), Opus (BSD-3-Clause), AAC (Apache-2.0).
+claxon = "0.4"
+nanomp3 = { version = "0.2", default-features = false, features = ["alloc", "layer12"] }
+lewton = { version = "0.10", default-features = false, features = ["ogg"] }
+opus-pure = "0.2"
+rusty_aac = "2.3"
 # The engine's transient detector (a warped clip's hits), on the web too.
 ripple-engine = { path = "../ripple-engine" }
 

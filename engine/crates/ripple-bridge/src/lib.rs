@@ -32,6 +32,7 @@
 
 pub mod clipenv;
 pub mod control;
+pub mod decode;
 pub mod devices;
 pub mod encode;
 pub mod instruments;

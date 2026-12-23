@@ -641,12 +641,19 @@ the page's to the last bit. Licence:
   tool run by hand; only its output, `app/web/brand/ripple-workspace.ico`, is in the repo.
 - **winresource** (MIT) embeds the icon in `ripple-workspace.exe` and `ripple-workspace-native.exe`.
 
-## Audio import in the native UI (`engine/crates/ripple-ui/src/import.rs`)
+## Audio decoding (`engine/crates/ripple-bridge/src/decode/`; imports and songs opened in the native UI, `engine/crates/ripple-ui/src/import.rs`)
+
+All used as dependencies, pure Rust, no C:
 
 | What | Source |
 |---|---|
-| FLAC decoding | The `claxon` crate (Ruud van Asseldonk, Apache-2.0), used as a dependency |
-| MP3 decoding | The `nanomp3` and `nanomp3-core` crates (Robert B. Langer, MIT OR Apache-2.0), a Rust port of minimp3 by lieff (CC0) |
-| Ogg Vorbis decoding (native UI, N7c) | The `lewton` crate (est31, MIT OR Apache-2.0) and its `ogg` dependency (MIT OR Apache-2.0), used as dependencies |
+| FLAC decoding | The `claxon` crate (Ruud van Asseldonk, Apache-2.0) |
+| MP3 decoding (also MP3 in MP4) | The `nanomp3` and `nanomp3-core` crates (Robert B. Langer, MIT OR Apache-2.0), a Rust port of minimp3 by lieff (CC0) |
+| Vorbis decoding (Ogg and WebM, N7c/N7d) | The `lewton` crate (est31, MIT OR Apache-2.0) and its `ogg` dependency (MIT OR Apache-2.0) |
+| Opus decoding (Ogg Opus, Opus in WebM and MP4, N7d) | The `opus-pure` crate (Stephen Berry, BSD-3-Clause; <https://github.com/stephenberry/opus-pure>), a Rust implementation of RFC 6716/7845 |
+| AAC decoding (M4A/MP4, AAC in Matroska, ADTS, N7d) | The `rusty_aac` crate (Remade With Rust, Apache-2.0; <https://github.com/Remade-With-Rust/remade_ffmpeg_rs>) |
+| WebM/Matroska demuxing (N7d) | Our own, from the Matroska specification (IETF RFC 9559) and the WebM container guidelines |
+| MP4/M4A/QuickTime demuxing, plain and fragmented (N7d) | Our own, from ISO/IEC 14496-12 (ISO base media file format) and 14496-14 (the `esds` box) |
 | AIFF and AIFF-C reading, including the 80-bit extended sample rate | Our own, from Apple's "Audio Interchange File Format" specification (1989) and the AIFF-C draft (1991) |
 | Conversion to 48 kHz | Ripple's own resampler (`ripple_bridge::media::resample`) |
+| Test fixtures (`ripple-bridge/tests/fixtures/media/`) | Made with FFmpeg's tone generator and encoders; generated data, no third-party content |

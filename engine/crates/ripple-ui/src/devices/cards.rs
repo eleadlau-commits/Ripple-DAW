@@ -307,7 +307,9 @@ pub fn is_audio_file(f: &egui::DroppedFileHandle) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg"]
-        .iter()
-        .any(|e| name.ends_with(e))
+    [
+        ".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".mp4", ".aac", ".webm",
+    ]
+    .iter()
+    .any(|e| name.ends_with(e))
 }

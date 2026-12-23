@@ -850,13 +850,19 @@ The daily-driver blockers the N6 referee ranked first (`src/transport.rs`, `src/
   keeps its notes inside); Crossfade (Ctrl+Alt+F, on the clip menu: 10 ms where selected audio
   clips meet).
 - **Add audio** (Ctrl+I without a range; drops): WAV at any rate and depth, AIFF/AIFF-C, FLAC
-  (`claxon`), MP3 (`nanomp3`) and Ogg Vorbis (`lewton`, N7c) are converted to the project's 48 kHz 32-bit float WAV on the
-  way in and kept in the song (Media/ when saved); the browser and the Drum Rack read them too.
+  (`claxon`), MP3 (`nanomp3`), Ogg Vorbis (`lewton`, N7c) and (N7d) Ogg Opus, WebM (Opus,
+  Vorbis), M4A/MP4 (AAC with `rusty_aac`, Opus with `opus-pure`) and ADTS AAC are converted to
+  the project's 48 kHz 32-bit float WAV on the way in and kept in the song (Media/ when saved);
+  the browser and the Drum Rack read them too. The decoders are ripple-bridge's `decode`.
+- **Opening a song whose audio isn't WAV** (N7d, `import::convert_song`): the page keeps
+  imports as they came and Flowstate's voice memos are WebM/Opus or MP4/AAC, so as a song opens
+  each such file becomes the project's WAV under the same media id (no song field changes; not
+  an undo step; the song isn't marked changed). Opened from a project folder, the WAV is kept in
+  `Media/<id>.wav` at once and used again next time; the next save points the song file at it.
+  The status line says what was converted, and names any recording that can't be read and why.
 
 `tests/arranging.rs` and `tests/safety.rs` drive each one (the recovery test autosaves, drops
-the session as a kill would, and starts again). Not yet: M4A/AAC (no
-permissively licensed AAC decoder in Rust: symphonia is MPL-2.0; the page reads M4A through the
-browser's decoder), auto-warp markers for
+the session as a kill would, and starts again). Not yet: auto-warp markers for
 long imports, the Add audio dialog off Windows (a status says to drop the files). (Pd patches
 play on the desktop since N7c: the bridge sends them as the page does.)
 

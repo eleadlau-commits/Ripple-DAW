@@ -169,17 +169,24 @@ impl Workspace {
         let file = crate::open::song_file(path)?;
         let opened = project::open(&file)?;
         let song = crate::open::open_text(&opened.text)?;
-        self.load(song);
+        // N7d: its recordings in other formats are converted and kept in its Media folder.
+        let dir = opened.project.as_ref().map(|p| p.dir.clone());
+        self.load_from(song, dir.as_deref());
         let painter = crate::clips::ClipPainter::for_song(&self.song, file.parent());
         self.set_clip_painter(Box::new(painter));
         self.path = Some(file.clone());
         self.shell.files.project = opened.project;
         self.mark_saved();
         if !opened.missing.is_empty() {
+            // What else opening said (not played, converted) stays after it.
+            let opened_as = format!("Opened {}", self.mirror.title());
+            let before = std::mem::take(&mut self.status);
+            let rest = before.strip_prefix(&opened_as).unwrap_or(&before);
+            let rest = rest.trim_start_matches(". ");
             self.status = format!(
-                "Opened {}: {} recordings are missing from its Media folder",
-                self.mirror.title(),
-                opened.missing.len()
+                "{opened_as}: {} recordings are missing from its Media folder{}{rest}",
+                opened.missing.len(),
+                if rest.is_empty() { "" } else { ". " }
             );
         }
         Ok(())
