@@ -290,6 +290,38 @@ pub const MAP_MAPPED: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c
 pub const MAP_SELECTED: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 128);
 pub const MAP_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x8c, 0xff, 191);
 
+// ---- Device faces (N7b, `devices/faces/`; the page's canvas colours in devices*.js) ----
+
+/// A face's grid lines (`#22262f`, as [`LINE`]) and its dimmed curve when off (`#5b6070`).
+pub const FACE_GRID: Color32 = LINE;
+pub const FACE_OFF: Color32 = QUIET;
+/// The faces' curves: amber (Saturator, the oscillators, the bright wavetable frame), violet
+/// (Auto Filter), green (echoes, in tune), blue (reverbs), cyan (spectra, waveforms).
+pub const FACE_AMBER: Color32 = Color32::from_rgb(0xff, 0xb5, 0x47);
+pub const FACE_VIOLET: Color32 = Color32::from_rgb(0xc5, 0x8c, 0xff);
+pub const FACE_GREEN: Color32 = Color32::from_rgb(0x5e, 0xe3, 0xa1);
+pub const FACE_BLUE: Color32 = Color32::from_rgb(0x7d, 0x8c, 0xff);
+pub const FACE_BLUE_HI: Color32 = Color32::from_rgb(0xc9, 0xd0, 0xff);
+pub const FACE_CYAN: Color32 = ACCENT;
+/// A spectrum's fill and a waveform outside its start..end.
+pub const FACE_FILL: Color32 = Color32::from_rgba_unmultiplied_const(0x46, 0xd1, 0xe0, 46);
+pub const FACE_WAVE_OUT: Color32 = Color32::from_rgb(0x2a, 0x3a, 0x44);
+/// A sampler's loop region.
+pub const FACE_LOOP: Color32 = Color32::from_rgba_unmultiplied_const(0xff, 0xb5, 0x47, 31);
+/// A gain reduction meter's bar.
+pub const FACE_GR: Color32 = Color32::from_rgb(0xff, 0xb5, 0x47);
+/// EQ Eight's bands, one colour each.
+pub const EQ8_BANDS: [Color32; 8] = [
+    Color32::from_rgb(0xff, 0x6b, 0x6b),
+    Color32::from_rgb(0xff, 0xb5, 0x47),
+    Color32::from_rgb(0xf5, 0xe6, 0x63),
+    Color32::from_rgb(0x5e, 0xe3, 0xa1),
+    Color32::from_rgb(0x46, 0xd1, 0xe0),
+    Color32::from_rgb(0x7d, 0x8c, 0xff),
+    Color32::from_rgb(0xb7, 0x7d, 0xff),
+    Color32::from_rgb(0xff, 0x7a, 0xc6),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

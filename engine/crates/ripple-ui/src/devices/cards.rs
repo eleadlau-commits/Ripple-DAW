@@ -118,6 +118,8 @@ pub struct DeviceUi {
     /// the marks a card's Stable switch asked for (plug-in id, on), taken by the Workspace.
     pub stable_marks: Option<Vec<String>>,
     pub stable_asked: Vec<(String, bool)>,
+    /// N7b: a macro being renamed: (lane, rack, macro, the name as typed).
+    pub renaming: Option<(usize, String, usize, String)>,
 }
 
 /// A device inside a chain, laid out at `rect` (clipped to `clip`) for the panel's card.

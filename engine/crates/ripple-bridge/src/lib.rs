@@ -141,6 +141,9 @@ impl SlotState {
     }
 }
 
+/// The bands [`EngineBridge::spectrum`] gives (ripple-engine's `master::BANDS`).
+pub const SPECTRUM_BANDS: usize = ripple_engine::master::BANDS;
+
 /// The meters since they were last read: peaks (linear, 0..), gain reductions (dB, ≤ 0) and
 /// loudness (LUFS, -inf unmeasured).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -415,6 +418,17 @@ pub trait EngineBridge {
     fn transport(&self) -> Transport;
     /// The meters since the last read (peaks are held until read).
     fn meters(&mut self) -> Meters;
+    /// The master output's spectrum now (the page's `engine.spectrum()`): [`SPECTRUM_BANDS`]
+    /// bands log-spaced from 20 Hz to 20 kHz, dB (a full-scale sine about 0 in its band).
+    /// Default: none (an engine that can't read its output).
+    fn spectrum(&mut self) -> Option<Vec<f32>> {
+        None
+    }
+    /// What Spectrum or Tuner device `device` hears now (its probe), as [`EngineBridge::spectrum`].
+    /// Default: none.
+    fn device_spectrum(&mut self, _device: &str) -> Option<Vec<f32>> {
+        None
+    }
     /// The CPU meters (shares of the audio deadline: the engine's, and each track's, return's
     /// and the master's Performance Impact), where the engine measures them. Default: none.
     fn cpu(&mut self) -> Option<CpuLoads> {

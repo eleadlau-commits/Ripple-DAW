@@ -1137,6 +1137,8 @@ impl Workspace {
         let ctx = ui.ctx().clone();
         self.bridge.poll();
         let m = self.bridge.meters();
+        // N7b: the device faces' meters (gain reduction, levels).
+        self.devices.faces.feed(&m);
         self.master.feed(m.master, ctx.input(|i| i.stable_dt));
         if self.mixer.open {
             self.mixer.feed(&m, ctx.input(|i| i.stable_dt));
@@ -1250,6 +1252,7 @@ impl Workspace {
         if !self.roll.showing() && !self.clip_view.showing() {
             let tr = self.bridge.transport();
             let enabled = !self.palette.open && !self.prompt_open();
+            self.devices.faces.folder = self.song_folder();
             let acts = devices::show(
                 ui,
                 &mut self.devices,

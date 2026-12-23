@@ -35,9 +35,12 @@
 pub mod add;
 pub mod cards;
 pub mod drum;
+pub mod faces;
 pub mod macros;
 pub mod model;
+pub mod picker;
 pub mod plugin;
+pub mod presets;
 pub mod rack;
 pub mod spec;
 
@@ -358,6 +361,13 @@ pub struct Panel {
     pub hot_swap: Option<HotSwap>,
     /// The device the browser is hot-swapping (lane, id): its ⇄ is lit.
     pub hot_on: Option<(usize, String)>,
+    /// The devices' faces (N7b): meters, spectra, the samples' overviews, a face dragged.
+    pub faces: faces::Faces,
+    /// User presets (N7b): the folder Save writes to (None: nowhere, the browser build), the
+    /// presets there as last read, and the one saved last (the browser shows it).
+    pub presets_dir: Option<std::path::PathBuf>,
+    pub user_presets: Vec<Rc<presets::UserPreset>>,
+    pub preset_saved: Option<std::path::PathBuf>,
 }
 
 /// A device to hot-swap from the browser.
@@ -391,6 +401,10 @@ impl Default for Panel {
             cards: DeviceUi::default(),
             hot_swap: None,
             hot_on: None,
+            faces: faces::Faces::default(),
+            presets_dir: presets::default_dir(),
+            user_presets: Vec::new(),
+            preset_saved: None,
         }
     }
 }
@@ -821,6 +835,21 @@ fn body(
         .interact(tb, Id::unique("devices-track"), Sense::hover())
         .on_hover_text(format!("The devices of {name}"));
     r.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Devices"));
+    // What the track plays (N7b): the instrument picker under its name.
+    if !chain.ret && !chain.group && tb.height() > 70.0 {
+        let pr = Rect::from_min_max(
+            pos2(tb.min.x + 4.0, tb.min.y + 42.0),
+            pos2(tb.max.x - 4.0, tb.max.y - 2.0),
+        );
+        if let Some((cmd, open)) = picker::show(ui, pr, chain, cx.enabled) {
+            if !cmd.is_null() {
+                out.push(Action::Apply(cmd));
+            }
+            if open {
+                kit.state.picking = Some((chain.lane, -1));
+            }
+        }
+    }
 
     let area = Rect::from_min_max(pos2(tb.max.x + 8.0, inner.min.y), inner.max);
     let card_h = area.height() - 10.0;
@@ -840,9 +869,7 @@ fn body(
                     .map_or(300.0, |s| s.x)
                     .clamp(130.0, 1600.0);
             }
-            let n = cells(c);
-            let (_, cols) = grid(n, card_h - HEAD - 4.0);
-            (cols.min(MAX_COLS) as f32 * CELL.x + 12.0).max(130.0)
+            card_w(&c.kind, cells(c), card_h)
         })
         .collect();
     // The Plug-ins card (a track's or a return's VST3 slots) before the audio effects.
@@ -1037,21 +1064,23 @@ fn open_add(p: &mut Panel, chain: &Chain, state: &DeviceUi, pos: Pos2, chain_pic
 
 /// How many cells a card's body has.
 fn cells(c: &Card) -> usize {
-    spec::spec(&c.kind).controls.len().max(1)
+    faces::cell_count(&c.kind, spec::spec(&c.kind).controls.len()).max(1)
+}
+
+/// A card's width for `n` cells at height `h`: its face (N7b) and its columns of controls.
+fn card_w(kind: &str, n: usize, h: f32) -> f32 {
+    let (_, cols) = grid(n, h - HEAD - 4.0);
+    let face = faces::width(kind);
+    (cols.min(MAX_COLS) as f32 * CELL.x + 12.0).max(130.0)
+        + if face > 0.0 { face + 6.0 } else { 0.0 }
 }
 
 /// The size of device `d`'s card inside a rack's chain: [`INNER_H`] tall, its controls in two
 /// rows (pages past [`MAX_COLS`] columns).
 pub fn inner_size(d: &Value) -> egui::Vec2 {
-    let n = spec::spec(ripple_song::devices::kind_of(d))
-        .controls
-        .len()
-        .max(1);
-    let (_, cols) = grid(n, INNER_H - HEAD - 4.0);
-    vec2(
-        (cols.min(MAX_COLS) as f32 * CELL.x + 12.0).max(130.0),
-        INNER_H,
-    )
+    let kind = ripple_song::devices::kind_of(d);
+    let n = faces::cell_count(kind, spec::spec(kind).controls.len()).max(1);
+    vec2(card_w(kind, n, INNER_H), INNER_H)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1161,6 +1190,8 @@ fn card(
             52.0
         } else if glyph.contains('/') {
             26.0
+        } else if glyph.chars().count() > 2 {
+            34.0
         } else {
             18.0
         };
@@ -1216,9 +1247,31 @@ fn card(
             inst: top_inst,
         });
     }
+    // Save these settings as a preset (N7b; devices.js saveButton): in the Presets folder, listed
+    // by the browser under the device.
+    if c.kind != "plugin"
+        && p.presets_dir.is_some()
+        && button(
+            ui,
+            &mut right,
+            format!("Save {} as a preset", c.title),
+            "Save",
+            false,
+            "device-save",
+        )
+        && enabled
+    {
+        save_preset(p, c, cx, out);
+    }
     let body_h = rect.height() - HEAD - 4.0;
-    let (rows, _) = grid(sp.controls.len().max(1), body_h);
-    let page_n = pages(sp.controls.len(), rows);
+    // EQ Eight shows the selected band's knobs (its face's tabs pick it).
+    let shown = faces::shown_controls(
+        &c.kind,
+        &sp,
+        p.faces.eq8_sel.get(&c.id).copied().unwrap_or(1),
+    );
+    let (rows, _) = grid(shown.len().max(1), body_h);
+    let page_n = pages(shown.len(), rows);
     let page = p.pages.get(&c.id).copied().unwrap_or(0).min(page_n - 1);
     if page_n > 1
         && button(
@@ -1274,7 +1327,7 @@ fn card(
     );
     title_drag(ui, p, c, title_r, cx, out);
     // ---- The body ----
-    let body = Rect::from_min_max(
+    let mut body = Rect::from_min_max(
         pos2(rect.min.x + 6.0, rect.min.y + HEAD),
         pos2(rect.max.x - 6.0, rect.max.y - 4.0),
     );
@@ -1284,6 +1337,13 @@ fn card(
     if handles(&c.kind) {
         kind_body(ui, c, body, chain, cx, kit);
         return;
+    }
+    // Its face (N7b): the drawing at the body's left, the controls beside it.
+    let fw = faces::width(&c.kind);
+    if fw > 0.0 && body.height() >= 40.0 {
+        let fr = Rect::from_min_size(body.min + vec2(0.0, 2.0), vec2(fw, body.height() - 4.0));
+        face(ui, p, chain, c, fr, cx, out, kit);
+        body.min.x += fw + 6.0;
     }
     if sp.controls.is_empty() {
         ui.painter().text(
@@ -1295,8 +1355,13 @@ fn card(
         );
     }
     let per = rows * MAX_COLS;
-    for i in page * per..sp.controls.len().min((page + 1) * per) {
-        let k = i - page * per;
+    for (j, &i) in shown
+        .iter()
+        .enumerate()
+        .take(shown.len().min((page + 1) * per))
+        .skip(page * per)
+    {
+        let k = j - page * per;
         let (col, row) = (k / rows, k % rows);
         let cell = Rect::from_min_size(
             body.min + vec2(col as f32 * CELL.x, row as f32 * CELL.y),
@@ -1306,6 +1371,80 @@ fn card(
             continue;
         }
         control(ui, p, view, chain, c, &sp, i, cell, cx, out, kit);
+    }
+}
+
+/// Saves card `c`'s settings as a user preset (the next free name of its kind).
+fn save_preset(p: &mut Panel, c: &Card, cx: &Ctx<'_>, out: &mut Vec<Action>) {
+    let Some(dir) = p.presets_dir.clone() else {
+        return;
+    };
+    p.user_presets = presets::list(Some(&dir));
+    let name = presets::next_name(&c.kind, &p.user_presets);
+    let preset = presets::capture(
+        &c.kind,
+        &name,
+        &c.device,
+        cx.song,
+        p.faces.folder.as_deref(),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    match presets::save(&dir, &preset) {
+        Ok(path) => {
+            p.user_presets = presets::list(Some(&dir));
+            p.preset_saved = Some(path);
+            out.push(Action::Status(format!(
+                "Saved {name} (the browser lists it under {})",
+                c.title
+            )));
+        }
+        Err(e) => out.push(Action::Status(e)),
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (preset, out);
+    }
+}
+
+/// A card's face at `r` ([`faces::show`]): what it asks becomes the panel's actions (heard
+/// live while dragged, one `setDevice` when let go).
+#[allow(clippy::too_many_arguments)]
+fn face(
+    ui: &mut Ui,
+    p: &mut Panel,
+    chain: &Chain,
+    c: &Card,
+    r: Rect,
+    cx: &Ctx<'_>,
+    out: &mut Vec<Action>,
+    kit: &mut Kit<'_>,
+) {
+    let x = faces::In {
+        lane: cx.lane,
+        id: &c.id,
+        kind: &c.kind,
+        title: &c.title,
+        device: &c.device,
+        on: c.on,
+        enabled: cx.enabled,
+        color: chain.color,
+        song: cx.song,
+    };
+    let target = |field: String| LiveTarget::Device {
+        lane: cx.lane,
+        device: c.id.clone(),
+        field,
+    };
+    for o in faces::show(ui, r, &mut p.faces, &x, &mut *kit.bridge) {
+        match o {
+            faces::Out::Live(f, v) => out.push(Action::Live(target(f), v)),
+            faces::Out::EndLive(f) => out.push(Action::EndLive(target(f))),
+            faces::Out::Set(ch, label) => out.push(set_device(cx.lane, &c.id, ch, &label)),
+            faces::Out::Status(s) => out.push(Action::Status(s)),
+        }
+    }
+    if p.faces.dragging() {
+        p.picked = Some((cx.lane, c.id.clone()));
     }
 }
 
@@ -1502,6 +1641,25 @@ fn auto_key(c: &Card, field: &str, automatable: bool) -> Option<String> {
     automatable.then(|| env::dev_key(&c.id, field))
 }
 
+/// A switch's or a menu's Map to Macro (N7b), as a knob's: inside a rack, for a parameter
+/// a macro can move (an automatable one), its right-click or a click while a macro maps.
+/// Whether the press was taken.
+fn map_hooks(
+    c: &Card,
+    ctl: &spec::Control,
+    resp: &egui::Response,
+    chain: &Chain,
+    cx: &Ctx<'_>,
+    kit: &mut Kit<'_>,
+) -> bool {
+    c.inner.is_some()
+        && cx.enabled
+        && ctl.automatable
+        && kit.run(chain, cx.song, |k| {
+            macros::knob_hooks(k, resp, &c.id, &ctl.key)
+        })
+}
+
 /// One control of a card in its cell.
 #[allow(clippy::too_many_arguments)]
 fn control(
@@ -1519,15 +1677,20 @@ fn control(
 ) {
     let ctl = &sp.controls[i];
     let name = format!("{}: {}", c.title, ctl.name);
+    let label = faces::label(&c.kind, &ctl.key, &ctl.name);
     let id = Id::unique(("device-ctl", &c.id, &ctl.key));
     let set = ctl.read(&c.device);
     let lane = cx.lane;
     match &ctl.ctl {
         Ctl::Switch => {
             let on = set >= 0.5;
-            if widgets::switch_cell(ui, cell, id, &name, &ctl.name, on, cx.enabled).clicked()
-                && cx.enabled
-            {
+            let resp = widgets::switch_cell(ui, cell, id, &name, &label, on, cx.enabled);
+            // Inside a rack (N7b): Map to Macro from its right-click, or a click while mapping.
+            if map_hooks(c, ctl, &resp, chain, cx, kit) {
+                p.menu = None;
+                return;
+            }
+            if resp.clicked() && cx.enabled {
                 let ch = spec::changes(&c.device, &[(&ctl.key, Value::Bool(!on))]);
                 out.push(set_device(
                     lane,
@@ -1539,7 +1702,11 @@ fn control(
         }
         Ctl::Menu(names) => {
             let text = ctl.text(set);
-            let resp = widgets::menu_cell(ui, cell, id, &name, &ctl.name, &text, cx.enabled);
+            let resp = widgets::menu_cell(ui, cell, id, &name, &label, &text, cx.enabled);
+            if map_hooks(c, ctl, &resp, chain, cx, kit) {
+                p.menu = None;
+                return;
+            }
             if resp.clicked() && cx.enabled {
                 let items = names
                     .iter()
@@ -1585,7 +1752,7 @@ fn control(
             let text = ctl.text(shown);
             let cellv = Cell {
                 name: &name,
-                label: &ctl.name,
+                label: &label,
                 norm: ctl.to_norm(shown),
                 reset: ctl.to_norm(ctl.default),
                 text: &text,
@@ -1903,12 +2070,30 @@ fn add_popover(
     let Some(pop) = p.add.as_mut() else { return };
     let entries = match &pop.into {
         // A MIDI Effect Rack's chain takes MIDI effects; any other chain audio effects and racks.
-        Some((rack, _, _)) => {
-            let midi = model::find(&chain.all, rack).is_some_and(|r| model::kind(r) == "midiRack");
-            add::entries(midi)
-                .into_iter()
-                .filter(|e| (e.category == add::MIDI) == midi)
-                .collect()
+        Some((rack, ci, _)) => {
+            let host = model::find(&chain.all, rack);
+            let midi = host.is_some_and(|r| model::kind(r) == "midiRack");
+            // An Instrument or Drum Rack's chain without an instrument takes one first (not a
+            // Drum Rack's returns).
+            let kind = host.map_or("", model::kind);
+            let wants = matches!(kind, "instrumentRack" | "drumRack")
+                && host.is_some_and(|r| {
+                    *ci < model::list(r, "chains").len()
+                        && model::sub_chains(r)
+                            .get(*ci)
+                            .is_some_and(|c| model::chain_instrument(c).is_none())
+                });
+            let mut list = if wants {
+                add::instrument_entries(kind == "drumRack")
+            } else {
+                Vec::new()
+            };
+            list.extend(
+                add::entries(midi)
+                    .into_iter()
+                    .filter(|e| (e.category == add::MIDI) == midi),
+            );
+            list
         }
         None => add::entries(chain.instrument && !chain.group),
     };

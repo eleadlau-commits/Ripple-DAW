@@ -32,7 +32,7 @@ fn workspace() -> Workspace {
 
 fn harness() -> Harness<'static, Workspace> {
     let mut h = Harness::builder()
-        .with_size(egui::vec2(3000.0, 1000.0))
+        .with_size(egui::vec2(4200.0, 1000.0))
         .with_step_dt(0.05)
         .with_context_setup(tokens::apply)
         .build_ui_state(|ui, ws: &mut Workspace| ws.ui(ui), workspace());
@@ -423,9 +423,9 @@ fn the_plus_adds_a_device_found_by_typing() {
 fn a_factory_preset_loads_as_one_step() {
     let mut h = harness();
     // Add a device that has presets (the Echo's manifest lists some).
-    let kind = ripple_ui::bench::CHAIN
+    let kind = ["echo", "autoPan", "busComp", "bass"]
         .iter()
-        .chain(["echo", "autoPan", "busComp", "bass"].iter())
+        .chain(ripple_ui::bench::CHAIN.iter())
         .find(|k| !devices::spec::spec(k).presets.is_empty())
         .copied()
         .expect("a kind with presets");
@@ -449,6 +449,7 @@ fn a_factory_preset_loads_as_one_step() {
         .to_string();
     click(&mut h, &format!("Presets of {title}"));
     let first = sp.presets[0].0.clone();
+    }
     click(&mut h, &first);
     assert_eq!(last_label(&h), Some(format!("Load preset {first}")));
     let (k, v) = &sp.presets[0].1[0];

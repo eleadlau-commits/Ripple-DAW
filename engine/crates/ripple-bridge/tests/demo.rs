@@ -70,6 +70,14 @@ fn the_demo_plays_on_an_engine_run_by_hand() {
         let s = &out.left[from * 48_000..to * 48_000];
         assert!(rms(s) > 0.01, "sound from {from} s to {to} s: {}", rms(s));
     }
+    // The output's spectrum (the device faces' backdrop): every band, some of them loud.
+    let bands = b.spectrum().expect("the native engine analyses its output");
+    assert_eq!(bands.len(), ripple_bridge::SPECTRUM_BANDS);
+    assert!(
+        bands.iter().any(|v| *v > -60.0),
+        "the song is in the spectrum: {bands:?}"
+    );
+    assert_eq!(b.device_spectrum("no-such-device"), None);
     // Muting the kick's track by a live change takes it away at once; ending the change
     // brings back what the song says.
     b.stop();

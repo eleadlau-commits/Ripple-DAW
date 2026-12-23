@@ -463,24 +463,27 @@ pub fn automation_workspace() -> Workspace {
     ws
 }
 
-/// The kinds of the device panel's gate: a 12-device chain on the first track.
+/// The kinds of the device panel's gate: a 12-device chain on the first track, each with a
+/// face (N7b: curves, transfer curves, meters, a spectrum).
 pub const CHAIN: [&str; 12] = [
-    "eq",
+    "eq8",
     "comp",
-    "chorus",
-    "delay",
-    "reverb",
-    "autoFilter",
-    "saturator",
-    "phaser",
-    "echo",
-    "drumBuss",
+    "gate",
     "glue",
-    "consoleEq",
+    "limiter",
+    "spectrum",
+    "utility",
+    "saturator",
+    "autoFilter",
+    "echo",
+    "hybrid",
+    "eq",
 ];
 
 /// The bench song with [`CHAIN`] on its first track (selected: the device panel shows it
-/// through the whole script).
+/// through the whole script), on a null engine whose meters move every frame (every track's
+/// level and reduction, the master's) and that reports an output spectrum and a Spectrum
+/// device's: the faces' meters and spectra are redrawn live.
 pub fn devices_workspace() -> Workspace {
     ripple_bridge::registry::install();
     let mut song = song();
@@ -499,7 +502,23 @@ pub fn devices_workspace() -> Workspace {
     batch.insert("cmds", Value::Arr(cmds));
     song.apply(&Value::Obj(batch)).expect("the chain");
     song.clear_history();
-    let mut ws = Workspace::new(song, Box::new(NullBridge::default()));
+    let tracks = 600; // every lane of the bench song (500 tracks)
+    let mut bridge = NullBridge::default();
+    bridge.wobble = true;
+    bridge.levels = ripple_bridge::Meters {
+        tracks: vec![0.7; tracks],
+        reductions: vec![9.0; tracks],
+        returns: vec![0.4; 4],
+        master: [0.8, 0.8],
+        master_reductions: [4.0, 2.0],
+        loudness: [-14.0; 3],
+    };
+    bridge.spectrum = Some(
+        (0..ripple_bridge::SPECTRUM_BANDS)
+            .map(|i| -20.0 - i as f32 * 0.4)
+            .collect(),
+    );
+    let mut ws = Workspace::new(song, Box::new(bridge));
     ws.view.selected = 0;
     ws
 }

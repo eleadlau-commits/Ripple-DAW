@@ -1,4 +1,5 @@
-//! The frame-time gate with the device panel open on a 12-device chain (CI, release): the
+//! The frame-time gate with the device panel open on a 12-device chain, every card with its
+//! face and live meters (CI, release): the
 //! 500-track song with [`bench::CHAIN`] on its first track, selected, through the same scripted
 //! scroll, zoom and play as tests/frame_bench.rs, under the same limits.
 

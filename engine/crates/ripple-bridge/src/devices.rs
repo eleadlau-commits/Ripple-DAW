@@ -238,6 +238,10 @@ impl DeviceSlots {
     pub fn slot(&self, id: &str) -> Option<usize> {
         self.map.get(id).or_else(|| self.pinned.get(id)).copied()
     }
+    /// The probe a Spectrum or Tuner device was given.
+    pub fn probe(&self, id: &str) -> Option<u32> {
+        self.probes.get(id).copied()
+    }
     /// The slots by id, in order (tests compare memories).
     pub fn sorted(&self) -> Vec<(String, usize)> {
         let mut v: Vec<(String, usize)> = self

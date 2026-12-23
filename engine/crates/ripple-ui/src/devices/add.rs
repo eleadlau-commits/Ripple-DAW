@@ -113,6 +113,9 @@ pub const AUDIO_CATEGORIES: &[(&str, &[&str])] = &[
 ];
 
 pub const MIDI: &str = "MIDI effects";
+/// An Instrument or Drum Rack's chain without an instrument offers them first (addmenu.js
+/// via devices.js addDeviceButton: `L.INSTRUMENT_DEVICES`).
+pub const INSTRUMENTS: &str = "Instruments";
 pub const RECENT_MAX: usize = 6;
 
 /// An audio kind's category.
@@ -125,7 +128,8 @@ pub fn audio_category(kind: &str) -> &'static str {
 
 /// The order categories are listed in.
 pub fn category_order() -> Vec<&'static str> {
-    let mut out: Vec<&str> = AUDIO_CATEGORIES.iter().map(|c| c.0).collect();
+    let mut out: Vec<&str> = vec![INSTRUMENTS];
+    out.extend(AUDIO_CATEGORIES.iter().map(|c| c.0));
     out.push("Other");
     out.push(MIDI);
     out
@@ -179,6 +183,35 @@ pub fn entries(instrument_track: bool) -> Vec<Entry> {
 }
 
 /// The categories `entries` have, in order.
+/// The instruments a rack's chain takes (lite.js INSTRUMENT_DEVICES: every plain instrument;
+/// the Drum Sampler in a Drum Rack's), in the registry's order.
+pub fn instrument_entries(drum: bool) -> Vec<Entry> {
+    let data = ripple_bridge::registry::data();
+    let mut insts: Vec<(&String, u16)> = data
+        .instruments
+        .iter()
+        .filter(|(k, _)| super::model::is_instrument(k))
+        .map(|(k, d)| (k, d.code))
+        .collect();
+    insts.sort_by_key(|(k, c)| (*c, (*k).clone()));
+    let mut out: Vec<Entry> = insts
+        .into_iter()
+        .map(|(k, _)| Entry {
+            kind: k.clone(),
+            name: kind_name(k),
+            category: INSTRUMENTS,
+        })
+        .collect();
+    if drum {
+        out.push(Entry {
+            kind: "drumSampler".into(),
+            name: kind_name("drumSampler"),
+            category: INSTRUMENTS,
+        });
+    }
+    out
+}
+
 pub fn categories(entries: &[Entry]) -> Vec<&'static str> {
     category_order()
         .into_iter()

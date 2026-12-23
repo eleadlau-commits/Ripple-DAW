@@ -125,6 +125,8 @@ pub struct Browser {
     song_key: String,
     song_seen: Option<u64>,
     plugins_read: bool,
+    /// N7b: the person's presets were listed (built again: listed again).
+    user_presets_read: bool,
     /// Files dropped on the browser (this session).
     dropped: usize,
     /// A row's menu: the row and where.
@@ -172,6 +174,7 @@ impl Default for Browser {
             song_key: String::new(),
             song_seen: None,
             plugins_read: false,
+            user_presets_read: false,
             dropped: 0,
             menu: None,
             tagging: None,
@@ -294,6 +297,16 @@ impl Browser {
     pub fn set_plugins(&mut self, found: &[ripple_bridge::PluginClass]) {
         self.plugins_read = true;
         content::fill_plugins(&mut self.tree, found);
+        self.dirty();
+    }
+
+    /// The person's presets need listing (once the tree is built).
+    pub fn needs_user_presets(&self) -> bool {
+        self.built && !self.user_presets_read
+    }
+    pub fn set_user_presets(&mut self, list: &[std::rc::Rc<crate::devices::presets::UserPreset>]) {
+        self.user_presets_read = true;
+        content::fill_user_presets(&mut self.tree, list);
         self.dirty();
     }
 

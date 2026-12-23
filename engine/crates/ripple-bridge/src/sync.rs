@@ -2881,6 +2881,11 @@ impl SongSync {
         self.timing_room = Some(rid);
     }
 
+    /// The probe (1..=16) the engine gave Spectrum or Tuner device `id`, on any owner.
+    pub fn probe(&self, id: &str) -> Option<u32> {
+        self.slots.values().find_map(|s| s.probe(id))
+    }
+
     /// The tracks the last full sync sent (the song's, or more while lanes past it were reset).
     pub fn lanes(&self) -> usize {
         self.lanes_synced
@@ -3009,6 +3014,9 @@ impl SongSync {
         }
         let slots = self.slots.entry(lane).or_default();
         let body = dev::devices_message(&devices, slots, &mut self.probes, &ctx);
+        // Kept, so two fields moved together (an EQ band's dot: its frequency and its gain)
+        // are both heard; the next sync after the live change ends sends the song's again.
+        self.devices_in.insert(lane, (devices, ctx));
         let mut m = serde_json::json!({ "type": "devices", "track": lane });
         if let (Some(o), serde_json::Value::Object(b)) = (m.as_object_mut(), body) {
             o.extend(b);
