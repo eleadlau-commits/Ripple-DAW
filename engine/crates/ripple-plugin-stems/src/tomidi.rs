@@ -386,11 +386,12 @@ pub fn drums_to_notes(left: &[f32], right: Option<&[f32]>) -> Vec<Note> {
         .collect();
     let raw = |k: usize, i: usize| -> f32 {
         let n = flux[k].len();
-        let mut m = 0f32;
-        for j in i.saturating_sub(2)..=(i + 2).min(n.saturating_sub(1)) {
-            m = m.max(flux[k][j]);
-        }
-        m
+        let (lo, hi) = (i.saturating_sub(2), (i + 2).min(n.saturating_sub(1)));
+        flux[k]
+            .iter()
+            .take(hi + 1)
+            .skip(lo)
+            .fold(0f32, |m, &x| m.max(x))
     };
     let rel = |k: usize, i: usize| raw(k, i) / norm[k];
     // kickLeak: the snare band's flux over the kick band's at the kick hits, their median.

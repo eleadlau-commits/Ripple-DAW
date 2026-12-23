@@ -182,7 +182,7 @@ pub fn notes_from_activations(
         .collect();
     cells.sort_by(|&a, &b| energy[b].total_cmp(&energy[a]).then(a.cmp(&b)));
     for cell in cells {
-        if !(energy[cell] > frame_threshold) {
+        if energy[cell].partial_cmp(&frame_threshold) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
         let (mid, f) = (cell / f_n, cell % f_n);

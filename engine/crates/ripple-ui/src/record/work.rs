@@ -1296,7 +1296,9 @@ impl Workspace {
     /// Play and Stop (the page's #rec, #countin, #overdub, #rec-quant, #capture).
     pub(super) fn record_buttons(&mut self, ui: &mut Ui) {
         let on = self.record.rec.is_some() || !self.record.slots.is_empty();
-        if icon_button(ui, Icon::Record, "Record", on, true).clicked() {
+        let r = icon_button(ui, Icon::Record, "Record", on, true);
+        crate::help::lessons::spot(ui, "record", r.rect);
+        if r.clicked() {
             self.run("record");
         }
         let label = self.record.count_in_label();

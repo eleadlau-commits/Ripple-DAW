@@ -661,6 +661,7 @@ pub fn loop_bar(ui: &mut Ui, a: &mut Arrange, mirror: &Mirror) -> Vec<Action> {
     });
     let resp = resp.on_hover_text("Loop (Ctrl+L); drag in the ruler's top strip to set it");
     crate::midimap::mark_resp(ui, &resp, || "transport:loop".into());
+    crate::help::lessons::spot(ui, "loop", resp.rect);
     paint_chip(ui, r, l.on, resp.hovered());
     // The loop arrows: a circle with an arrowhead.
     let fg = if l.on { t::ON_ACCENT } else { t::TEXT };

@@ -169,6 +169,8 @@ pub struct Workspace {
     pub transport: crate::transport::TransportBar,
     /// N7c: Separate to Stems and Convert to MIDI (`src/tools/`).
     pub tools: crate::tools::Tools,
+    /// N7c: the lesson under way (Help → Lessons).
+    pub lessons: crate::help::lessons::Lessons,
 }
 
 impl Workspace {
@@ -212,6 +214,7 @@ impl Workspace {
             arranging: Default::default(),
             transport: Default::default(),
             tools: Default::default(),
+            lessons: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -369,6 +372,7 @@ impl Workspace {
             || crate::freeze::USABLE.contains(&id)
             || crate::freeze::comp::USABLE.contains(&id)
             || crate::tools::USABLE.contains(&id)
+            || crate::help::lessons::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -1373,6 +1377,7 @@ impl Workspace {
                 let tr = self.bridge.transport();
                 let enabled = !self.palette.open && !self.prompt_open();
                 if self.mixer.inline() {
+                    crate::help::lessons::spot(ui, "mixer", ui.max_rect());
                     self.mixer_ui(ui, enabled);
                     return;
                 }
@@ -1385,6 +1390,7 @@ impl Workspace {
                     } else {
                         all.with_max_y(all.min.y + (all.height() * 0.6).round())
                     };
+                    crate::help::lessons::spot(ui, "session", grid);
                     let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
                     g.set_clip_rect(grid.intersect(ui.clip_rect()));
                     self.with_session(|s, cx, _| s.show(&mut g, cx, enabled));
@@ -1586,6 +1592,7 @@ impl Workspace {
                 self.run("home");
             }
             let r = icon_button(ui, Icon::Play, "Play", tr.playing, true);
+            crate::help::lessons::spot(ui, "play", r.rect);
             crate::midimap::mark_resp(ui, &r, || "transport:play".into());
             if r.clicked() && !tr.playing {
                 self.run("play");
@@ -1605,6 +1612,7 @@ impl Workspace {
             self.transport_readouts(ui);
             self.link_button(ui);
             let r = icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true);
+            crate::help::lessons::spot(ui, "metronome", r.rect);
             crate::midimap::mark_resp(ui, &r, || "transport:metronome".into());
             if r.clicked() {
                 self.run("metronome");

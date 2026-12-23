@@ -273,6 +273,7 @@ impl Workspace {
         for a in self.shell.help.ui(ctx, &self.commands.list) {
             match a {
                 HelpAct::OpenUrl(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
+                HelpAct::Lesson(id) => self.start_lesson(id),
             }
         }
         if std::mem::take(&mut self.shell.info_toggle) {

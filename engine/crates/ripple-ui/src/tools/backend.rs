@@ -159,11 +159,14 @@ pub fn mock_pitch() -> PitchMaker {
     Arc::new(|| Ok(Box::new(basicpitch::MockPitch) as Box<dyn PitchNetwork>))
 }
 
+/// What a conversion found, or why it didn't.
+type Outcome = Result<Vec<Note>, String>;
+
 /// A conversion running on its thread.
 pub struct Conversion {
     pub share: Arc<Mutex<f32>>,
     cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Result<Vec<Note>, String>>>>,
+    result: Arc<Mutex<Option<Outcome>>>,
 }
 
 impl Conversion {

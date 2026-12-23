@@ -231,8 +231,8 @@ fn the_palette_lists_commands_this_build_cant_run_disabled() {
     h.run_steps(2);
     h.key_press_modifiers(Modifiers::COMMAND, Key::K);
     h.run_steps(2);
-    search(&h, "convert melody");
+    search(&h, "show similar");
     h.run_steps(2);
-    let hit = h.get_by_label_contains("Convert melody to a new MIDI track");
+    let hit = h.get_by_label_contains("Show similar sounds");
     assert!(hit.accesskit_node().is_disabled());
 }

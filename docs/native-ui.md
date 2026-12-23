@@ -512,7 +512,7 @@ page's keys; `src/settings/shell.rs` (`Shell`) holds them and wires them into th
 `tests/settings.rs` drives each action through the AccessKit tree.
 
 Not yet: switching a MIDI input off from the setup (the bridge takes `set_midi_off`; no toggle
-yet), rebinding keys, the lessons, the render matrix and the tempo `.mid` export, stems without the returns and
+yet), the render matrix and the tempo `.mid` export, stems without the returns and
 the master (a stem is always its track soloed through them), Export, Report a problem and Save As in the
 browser build, sync itself (a note says where it lives), and a session template's first scene
 playing on Play.
@@ -825,13 +825,48 @@ The daily-driver blockers the N6 referee ranked first (`src/transport.rs`, `src/
   keeps its notes inside); Crossfade (Ctrl+Alt+F, on the clip menu: 10 ms where selected audio
   clips meet).
 - **Add audio** (Ctrl+I without a range; drops): WAV at any rate and depth, AIFF/AIFF-C, FLAC
-  (`claxon`) and MP3 (`nanomp3`) are converted to the project's 48 kHz 32-bit float WAV on the
+  (`claxon`), MP3 (`nanomp3`) and Ogg Vorbis (`lewton`, N7c) are converted to the project's 48 kHz 32-bit float WAV on the
   way in and kept in the song (Media/ when saved); the browser and the Drum Rack read them too.
 
 `tests/arranging.rs` and `tests/safety.rs` drive each one (the recovery test autosaves, drops
-the session as a kill would, and starts again). Not yet: Ogg and M4A, auto-warp markers for
+the session as a kill would, and starts again). Not yet: M4A/AAC (no
+permissively licensed AAC decoder in Rust: symphonia is MPL-2.0; the page reads M4A through the
+browser's decoder), auto-warp markers for
 long imports, the Add audio dialog off Windows (a status says to drop the files), Pd patches
 played by this UI (the isolation setting is sent; the bridge doesn't play Pd yet).
+
+## Stems, Convert to MIDI, shortcuts and lessons (N7c, `src/tools/`, `src/settings/keys.rs`, `src/help/lessons.rs`)
+
+- **Separate to Stems** (an audio clip's menu, Ctrl+K): the page's dialog (vocals, drums, bass,
+  other; Merge to Single Track; Fast or Best, both remembered as the page keeps them), a progress
+  box with Cancel, then the stems as new tracks below the original, which is muted (or, for
+  **Separate Stems for Time Selection**, its part silenced): one undo step (`separateStems`).
+  The desktop runs Demucs through `ripple-plugin-stems` (`Jobs`: ONNX Runtime, the model
+  downloaded once, as the desktop app's Stems); the stems are written to the song folder's
+  `Stems/`. The browser build says it needs the desktop app.
+- **Convert Harmony / Melody / Drums to New MIDI Track**: Basic Pitch for harmony (its ONNX model
+  run through ORT, `ripple-plugin-stems::basicpitch`, a port of basicpitch.js), the page's pitch
+  tracker for melody and its onset finder for drums (`tomidi`, ports of tomidi.js whose tests
+  match the page's numbers). The new MIDI track plays Keys, Lead or the Ripple Kit on a Drum
+  Rack (`convertToMidi` and `applyPreset` in one undo step).
+- **Keyboard shortcuts** (`keys`, Settings → Shortcuts): every command with its keys, grouped as
+  the shortcut sheet, a search and Find by key, Changed only; add a key (pressed), take one off,
+  reset one or all; a key already on a command of the same place asks Give it to this command
+  only / Keep both / Cancel. Kept as the page keeps them (`ripple-lite:keys`, only what differs
+  from the defaults), read at start and used by the Workspace's own key handling; Export… and
+  Import… use the page's `ripple-keys/1` file.
+- **Lessons** (Help → Lessons, `lessons`, `lesson-<id>`): the page's six lessons, their words
+  from `docs/manual/lessons/*.md`. A lesson opens its template (asking first when the song has
+  unsaved changes) and shows a card at the top right with a ring round the place the step is
+  about (the views name their places only while a lesson runs, `lessons::spot`); it watches the
+  song and the window and moves on when the step is done (a tick first). Skip, Show me (the
+  step's command, or its own action), End; the lessons finished are kept (`ripple-lite:lessons`)
+  and marked in the tab; Next lesson at the end. Help's search finds the lessons' words.
+
+`tests/tools.rs`, `tests/keys.rs` and `tests/lessons.rs` drive each one (the stems and Basic
+Pitch on the page's stand-in networks). Not yet: a Ripple Kit button on the Drum Rack's card
+(the Beat from Empty lesson's Show me loads it), the stems and conversions in the browser build,
+the real Demucs and Basic Pitch run in CI (they need the ONNX Runtime library).
 
 ## Run, test, bench
 

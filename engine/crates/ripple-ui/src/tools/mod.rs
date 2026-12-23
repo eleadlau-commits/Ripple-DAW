@@ -51,6 +51,7 @@ pub const QUALITY_KEY: &str = "ripple:stems-quality";
 pub const PICK_KEY: &str = "ripple:stems-pick";
 /// Frames of context each side of a part (demucs.js CONTEXT).
 pub const CONTEXT: usize = 48000;
+#[cfg(not(target_arch = "wasm32"))]
 const RATE: f64 = 48000.0;
 
 /// stemrange.js canMerge: two or three stems picked.
@@ -144,8 +145,12 @@ pub struct Separating {
     pub kept: Vec<Vec<(String, f64)>>,
     pub files: Vec<Value>,
     /// Decoded recordings, by media.
-    audio: std::collections::HashMap<String, (std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>)>,
+    audio: std::collections::HashMap<String, Decoded>,
 }
+
+/// A recording decoded: its left and right.
+#[cfg(not(target_arch = "wasm32"))]
+type Decoded = (std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>);
 
 /// A conversion under way.
 #[cfg(not(target_arch = "wasm32"))]
@@ -170,6 +175,7 @@ pub struct Tools {
     pub converting: Option<Converting>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(clippy::derivable_impls))]
 impl Default for Tools {
     fn default() -> Self {
         Tools {
@@ -393,9 +399,47 @@ impl Workspace {
     }
 
     /// Runs one of these commands; None when `id` isn't one of them.
+    /// setFile commands for the Ripple Kit's sounds `sounds` the song doesn't hold yet.
+    pub(crate) fn kit_files(&self, sounds: Vec<&'static str>) -> Vec<Value> {
+        let mut files = Vec::new();
+        for key in sounds {
+            let media = crate::browser::kit::media_id(key);
+            if self.song.files().get(&media).is_none() {
+                if let Some(wav) = crate::browser::kit::wav(key) {
+                    files.push(obj(&[
+                        ("cmd", "setFile".into()),
+                        ("media", media.as_str().into()),
+                        (
+                            "file",
+                            obj(&[
+                                ("mime", "audio/wav".into()),
+                                ("data", crate::devices::plugin::base64(&wav).into()),
+                            ]),
+                        ),
+                    ]));
+                }
+            }
+        }
+        files
+    }
+
+    /// The commands that put the preset for `kind` (Keys, Lead, Drums: the Ripple Kit) on
+    /// track `lane`, its sounds first.
+    pub(crate) fn kit_cmds(&self, lane: usize, kind: &str) -> Vec<Value> {
+        let (preset, sounds) = preset_of(kind);
+        let mut cmds = self.kit_files(sounds);
+        let mut p = Obj::new();
+        p.insert("cmd", "applyPreset");
+        p.insert("lane", lane as f64);
+        p.insert("preset", preset);
+        cmds.push(Value::Obj(p));
+        cmds
+    }
+
     pub(crate) fn tools_run(&mut self, id: &str) -> Option<()> {
         if !USABLE.contains(&id) {
-            return None;
+            // N7c: the lessons (Help → Lessons).
+            return self.lessons_run(id);
         }
         if cfg!(target_arch = "wasm32") {
             self.status = "Separate to Stems and Convert to MIDI need the desktop app for now (the web app runs them in the browser)".into();
@@ -865,25 +909,7 @@ impl Workspace {
             .collect();
         let (preset, sounds) = preset_of(name);
         self.song.begin_step(&label);
-        let mut files = Vec::new();
-        for key in sounds {
-            let media = crate::browser::kit::media_id(key);
-            if self.song.files().get(&media).is_none() {
-                if let Some(wav) = crate::browser::kit::wav(key) {
-                    files.push(obj(&[
-                        ("cmd", "setFile".into()),
-                        ("media", media.as_str().into()),
-                        (
-                            "file",
-                            obj(&[
-                                ("mime", "audio/wav".into()),
-                                ("data", crate::devices::plugin::base64(&wav).into()),
-                            ]),
-                        ),
-                    ]));
-                }
-            }
-        }
+        let mut files = self.kit_files(sounds);
         let mut cmd = Obj::new();
         cmd.insert("cmd", "convertToMidi");
         cmd.insert("id", c.id.as_str());
@@ -957,6 +983,7 @@ impl Workspace {
 
     /// Draws the dialog and the progress box.
     pub(crate) fn tools_ui(&mut self, ctx: &egui::Context) {
+        self.lessons_ui(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if self.tools.busy() {
             self.tools_poll();
