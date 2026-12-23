@@ -104,8 +104,13 @@ Clips moved by a drag take the automation under them along (Lock Envelopes off, 
 starts; `automation/shapes.rs` moved_automation, a port of core/arrange.js movedAutomation, in
 the move's one step); Lock Envelopes on leaves it where it is.
 
-Not yet: audio clips in Consolidate (they need rendering), clip colours (the song format has
-none: clips take their track's). A double-click on a clip opens its editor (below).
+Consolidate (Ctrl+J) takes audio clips too (N7d, `freeze/consolidate.rs`): each track's audio
+clips over the range are rendered as they play but dry (no devices, fader or pan, as Live) into
+a new recording that takes their place (`placeConsolidated`), MIDI clips merge, one step. An
+audio file of 30 s or more added with a clear beat gets a warp marker on every bar
+(`autowarp::markers`, song.js autoWarp).
+
+Not yet: clip colours (the song format has none: clips take their track's). A double-click on a clip opens its editor (below).
 
 Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
 `renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
@@ -443,10 +448,19 @@ kind first; Enter puts the row in its place (the next ⇄ press or Esc ends it).
 drives each action; `tests/browser_bench.rs` is the frame gate: 20,000 samples listed and
 scrolled, then searched as someone types, on the 500-track song.
 
-Not yet: Show Similar and Swap to similar (the page's sound analysis), the tag filters (Live
-12's sound types: they come from that analysis), Sync on the preview (loops at the song's
-tempo), Packs and the User Library (saving presets and clips: the page keeps them in the
-browser's own store), Grooves and Templates (the page's browser has neither), Places and drops
+N7d: **Show Similar** (`show-similar`, and a row's menu): the browser hears its sounds
+(`browser/similar.rs`, a port of similar.js: MFCC, centroid, flatness, onsets, length, loudness,
+bands, attack, voicing) and lists the row's nearest by cosine over the standardised features
+(a MIDI clip by its notes); the **sound filters** (kick, snare, hat, perc, drums, bass, pad, lead,
+vocal; loop, one-shot) list the sounds the analysis tags so. **Sync** in the footer (kept on this
+computer): a loop previews at the song's tempo, stretched with its pitch kept, and starts on the
+next beat while the song plays (`browser/sync.rs`). **User Library**: `save-preset` (the selected
+track's instrument, as a card's Save) and `save-clip` (the selected clip into Clips › User Clips:
+a MIDI clip's notes as a small JSON file, an audio clip's part of its recording as a float WAV, in
+the settings folder's Clips folder; `browser/userclips.rs`).
+
+Not yet: Swap to similar, the analysis kept between sessions (it is heard again each session,
+up to 400 sounds at a time), Show Similar on presets, Packs and user folders in the User Library, Grooves and Templates (the page's browser has neither), Places and drops
 in the browser build (no folders there; dropped audio is listed on the desktop only), decoding
 AIFF, FLAC, MP3 (WAV only: the bridge reads WAV), the browser in its own window
 (Ctrl+Alt+Shift+B), Contextual Browsing from a track's header and the mixer's slots.
@@ -536,9 +550,14 @@ page's keys; `src/settings/shell.rs` (`Shell`) holds them and wires them into th
 
 `tests/settings.rs` drives each action through the AccessKit tree.
 
+N7d: the **render matrix** (ranges × tracks in one go: the song, the loop, the selection and each
+section, by the master, all tracks, each track and return; kept with the song as
+`room.renderMatrix`, `setRenderMatrix`, no undo step), **stems without the returns** by default
+(every stem tapped after its fader in one offline pass, ripple-bridge `render_stems`; "Include
+return and master effects" solos each through them as before), and Normalize per file.
+
 Not yet: switching a MIDI input off from the setup (the bridge takes `set_midi_off`; no toggle
-yet), the render matrix and the tempo `.mid` export, stems without the returns and
-the master (a stem is always its track soloed through them), Export, Report a problem and Save As in the
+yet), the tempo `.mid` export, Export, Report a problem and Save As in the
 browser build, sync itself (a note says where it lives), and a session template's first scene
 playing on Play.
 
@@ -751,8 +770,9 @@ Not yet: MPE expression recording, tempo lock while recording audio.
   (ripple-song `frozen::freeze_hits`, `frozen_warp`), one `setFrozen` step. A group freezes its
   bus. The head shows a ❄ tag (a click unfreezes); its clips, instrument and devices can't be
   edited: `Workspace::apply` takes such an edit back (`apply_guarded`: `frozen_sources` before
-  and after) and the status says why. A track with Session clips isn't frozen here yet (the
-  page renders its slots).
+  and after) and the status says why. A track with Session clips freezes its
+  slots too (N7d: each one that fits rendered looping, the second time round kept as
+  `frozen.slots[scene]`); one with only Session clips freezes its slots alone.
 - **Flatten** (`flatten`): frozen first, then `flattenTrack` (two steps, as the page).
 - **Bounce Track in Place** (`bounce-in-place`), **Bounce to New Track** (`bounce-new`,
   Ctrl+B: the selected clips or the time selection), **Paste Bounced Audio** (`paste-bounced`,
