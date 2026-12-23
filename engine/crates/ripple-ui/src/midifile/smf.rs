@@ -1281,10 +1281,7 @@ pub type Controllers = Vec<(String, Vec<(f64, f64)>)>;
 
 /// smf.js clipPart: a clip's notes and controllers on the song's beats as it plays (the notes
 /// that start inside it, cut at its end).
-pub fn clip_part(
-    c: &Clip,
-    map: &TempoMap,
-) -> (Vec<(f64, f64, f64, f64)>, Controllers) {
+pub fn clip_part(c: &Clip, map: &TempoMap) -> (Vec<(f64, f64, f64, f64)>, Controllers) {
     let start = clip_beat(map, c.at);
     let end = clip_beat(map, c.at + c.len);
     let mut notes = Vec::new();
