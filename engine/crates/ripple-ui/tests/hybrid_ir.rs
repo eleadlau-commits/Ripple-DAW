@@ -3,7 +3,7 @@
 //! `setDevice`), and the song keeps the reverb's `ir` through ripple-song (the bridge's
 //! registry keeps the fields no default has).
 
-use egui::{PointerButton, Pos2};
+#[cfg(not(windows))]
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use ripple_song::devices::song_owners;
@@ -36,19 +36,20 @@ fn device(ws: &Workspace, lane: usize, id: &str) -> Value {
         .expect("the device")
 }
 
-fn press(h: &mut Harness<'static, Workspace>, p: Pos2) {
+#[cfg(not(windows))]
+fn press(h: &mut Harness<'static, Workspace>, p: egui::Pos2) {
     h.hover_at(p);
     h.run_steps(1);
     h.event(egui::Event::PointerButton {
         pos: p,
-        button: PointerButton::Primary,
+        button: egui::PointerButton::Primary,
         pressed: true,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(1);
     h.event(egui::Event::PointerButton {
         pos: p,
-        button: PointerButton::Primary,
+        button: egui::PointerButton::Primary,
         pressed: false,
         modifiers: egui::Modifiers::NONE,
     });
@@ -88,17 +89,21 @@ fn a_hybrid_reverb_loads_and_keeps_its_own_impulse_response() {
     );
 
     // On the card's head, lit, its hover naming the file.
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut h = harness(ws, 1, &id);
     let lit = ir::tooltip(&device(h.state(), 1, &id));
     assert!(lit.contains("Hall"), "{lit}");
-    let p = h.get_by_label(&lit).rect().center();
-    press(&mut h, p);
-    // Off Windows there's no Open window: the status says so and the song is as it was.
+    // Off Windows there's no Open window: the status says so and the song is as it was. (On
+    // Windows the click opens the system's Open window, which a test can't answer.)
     #[cfg(not(windows))]
-    assert!(
-        h.state().status().contains("impulse response"),
-        "{}",
-        h.state().status()
-    );
+    {
+        let p = h.get_by_label(&lit).rect().center();
+        press(&mut h, p);
+        assert!(
+            h.state().status().contains("impulse response"),
+            "{}",
+            h.state().status()
+        );
+    }
     assert_eq!(model::text(&device(h.state(), 1, &id), "ir"), "m-ir");
 }
