@@ -657,10 +657,14 @@ impl Workspace {
         ];
         for (text, id, on, tip) in views {
             let name = format!("Show {text}");
-            if crate::widgets::toggle(ui, &name, text, on, t::ACCENT)
-                .on_hover_text(tip)
-                .clicked()
-            {
+            let b = crate::widgets::toggle(ui, &name, text, on, t::ACCENT);
+            let spot = match id {
+                "session" => "session-btn",
+                "mixer" => "mixer-btn",
+                _ => "browser-btn",
+            };
+            crate::help::lessons::spot(ui, spot, b.rect);
+            if b.on_hover_text(tip).clicked() {
                 self.run(id);
             }
         }
@@ -696,10 +700,11 @@ impl Workspace {
         ];
         for (icon, name, id, tip) in files.into_iter().rev() {
             let usable = self.usable(id);
-            if file_button(ui, icon, name, usable)
-                .on_hover_text(tip)
-                .clicked()
-            {
+            let b = file_button(ui, icon, name, usable);
+            if id == "export" {
+                crate::help::lessons::spot(ui, "export", b.rect);
+            }
+            if b.on_hover_text(tip).clicked() {
                 self.run(id);
             }
         }

@@ -1,5 +1,5 @@
-//! Audio files brought into a song (N7a): WAV of any rate and depth, AIFF and AIFF-C, FLAC and
-//! MP3, decoded here and converted on the way in to the standard setup's 48 kHz 32-bit float
+//! Audio files brought into a song (N7a): WAV of any rate and depth, AIFF and AIFF-C, FLAC,
+//! MP3 and (N7c) Ogg Vorbis, decoded here and converted on the way in to the standard setup's 48 kHz 32-bit float
 //! WAV (CLAUDE.md: "imports converted, the converted file is kept"). The song keeps the
 //! converted file (`setFile`, `audio/wav`); a save writes it into the project's `Media/` folder.
 //! The browser, drops (on the arrangement, the browser, a Drum Rack's pad) and Add audio files
@@ -7,7 +7,9 @@
 //!
 //! Decoders: WAV through ripple-bridge's `media::decode_wav` (any rate; resampled there);
 //! AIFF here (big-endian PCM 8 to 32 bits, AIFF-C `NONE`, `sowt`, `fl32`, `fl64`); FLAC with
-//! claxon (Apache-2.0); MP3 with nanomp3 (MIT OR Apache-2.0, a port of minimp3, CC0). Other
+//! claxon (Apache-2.0); MP3 with nanomp3 (MIT OR Apache-2.0, a port of minimp3, CC0); Ogg
+//! Vorbis with lewton (MIT OR Apache-2.0). M4A (AAC) isn't read yet: no AAC decoder under a
+//! licence the project takes (the page has the browser's). Other
 //! rates are resampled with ripple-bridge's windowed-sinc `media::resample`.
 
 use ripple_bridge::media::{resample, Audio};
@@ -22,6 +24,7 @@ pub enum Kind {
     Aiff,
     Flac,
     Mp3,
+    Ogg,
 }
 
 impl Kind {
@@ -31,6 +34,7 @@ impl Kind {
             Kind::Aiff => "AIFF",
             Kind::Flac => "FLAC",
             Kind::Mp3 => "MP3",
+            Kind::Ogg => "Ogg Vorbis",
         }
     }
 }
@@ -47,6 +51,9 @@ pub fn sniff(bytes: &[u8], name: &str) -> Option<Kind> {
     }
     if at(0, b"fLaC") {
         return Some(Kind::Flac);
+    }
+    if at(0, b"OggS") {
+        return Some(Kind::Ogg);
     }
     if at(0, b"ID3") {
         return Some(Kind::Mp3);
@@ -69,7 +76,7 @@ pub fn readable(bytes: &[u8], name: &str) -> bool {
 
 /// Why a file isn't read, for the status line.
 pub fn unreadable(name: &str) -> String {
-    format!("{name}: only WAV, AIFF, FLAC and MP3 files can be imported (convert it to one of those first)")
+    format!("{name}: only WAV, AIFF, FLAC, MP3 and Ogg Vorbis files can be imported (convert it to one of those first)")
 }
 
 /// A file decoded to 48 kHz stereo (one channel doubled; past two, the first two).
@@ -79,8 +86,27 @@ pub fn decode(bytes: &[u8], name: &str) -> Result<Audio, String> {
         Some(Kind::Aiff) => decode_aiff(bytes),
         Some(Kind::Flac) => decode_flac(bytes),
         Some(Kind::Mp3) => decode_mp3(bytes),
+        Some(Kind::Ogg) => decode_ogg(bytes),
         None => Err(unreadable(name)),
     }
+}
+
+/// Ogg Vorbis (lewton), any rate and channel count.
+fn decode_ogg(bytes: &[u8]) -> Result<Audio, String> {
+    use lewton::inside_ogg::OggStreamReader;
+    use lewton::samples::InterleavedSamples;
+    let mut r = OggStreamReader::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("not an Ogg Vorbis file we can read ({e})"))?;
+    let channels = r.ident_hdr.audio_channels as usize;
+    let rate = r.ident_hdr.audio_sample_rate;
+    let mut x: Vec<f32> = Vec::new();
+    while let Some(p) = r
+        .read_dec_packet_generic::<InterleavedSamples<f32>>()
+        .map_err(|e| format!("the Ogg Vorbis stream is damaged ({e})"))?
+    {
+        x.extend_from_slice(&p.samples);
+    }
+    from_interleaved(&x, channels, rate)
 }
 
 /// A file converted for the song: its audio at 48 kHz and the project's WAV of it (32-bit
@@ -348,7 +374,8 @@ mod tests {
         assert_eq!(sniff(b"fLaC\0\0\0\x22", "x"), Some(Kind::Flac));
         assert_eq!(sniff(b"ID3\x03\0\0\0\0\0\0", "x"), Some(Kind::Mp3));
         assert_eq!(sniff(&[0xff, 0xfb, 0x90, 0x00], "a.mp3"), Some(Kind::Mp3));
-        assert_eq!(sniff(b"OggS\0\0", "a.ogg"), None);
+        assert_eq!(sniff(b"OggS\0\0", "a.ogg"), Some(Kind::Ogg));
+        assert_eq!(sniff(b"\0\0\0\x20ftypM4A ", "a.m4a"), None);
         assert!(!readable(b"hello", "a.txt"));
     }
 
@@ -385,6 +412,19 @@ mod tests {
             .collect();
         let right = left.iter().map(|v| v * 0.5).collect();
         Audio { left, right }
+    }
+
+    #[test]
+    fn ogg_vorbis_comes_in_at_48k() {
+        // ffmpeg's libvorbis: a 440 Hz tone, stereo, 0.5 s at 44.1 kHz.
+        let b = include_bytes!("../tests/fixtures/tone.ogg");
+        assert_eq!(sniff(b, "tone.ogg"), Some(Kind::Ogg));
+        let c = convert(b, "tone.ogg").unwrap();
+        assert_eq!(c.kind, Kind::Ogg);
+        assert!((c.seconds() - 0.5).abs() < 0.03, "{}", c.seconds());
+        let peak = c.audio.left.iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!(peak > 0.05, "{peak}");
+        assert!(convert(b"OggS not really", "x.ogg").is_err());
     }
 
     #[test]

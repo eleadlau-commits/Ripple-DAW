@@ -169,6 +169,10 @@ pub struct Workspace {
     /// The transport bar's tempo field, Tap, time signature and CPU meter (N7a,
     /// `src/transport.rs`).
     pub transport: crate::transport::TransportBar,
+    /// N7c: Separate to Stems and Convert to MIDI (`src/tools/`).
+    pub tools: crate::tools::Tools,
+    /// N7c: the lesson under way (Help → Lessons).
+    pub lessons: crate::help::lessons::Lessons,
 }
 
 impl Workspace {
@@ -212,6 +216,8 @@ impl Workspace {
             safety: Default::default(),
             arranging: Default::default(),
             transport: Default::default(),
+            tools: Default::default(),
+            lessons: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -232,6 +238,11 @@ impl Workspace {
         self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
         self.browser = crate::browser::Browser::from_prefs(&self.prefs);
         self.roll.use_prefs(&self.prefs);
+        // N7c: the keyboard shortcuts chosen on this computer.
+        crate::settings::keymap::apply(
+            &mut self.commands,
+            &crate::settings::keymap::load(&self.prefs),
+        );
     }
 
     /// The demo song on `bridge`.
@@ -364,6 +375,8 @@ impl Workspace {
             || arrange::tempo::USABLE.contains(&id)
             || crate::freeze::USABLE.contains(&id)
             || crate::freeze::comp::USABLE.contains(&id)
+            || crate::tools::USABLE.contains(&id)
+            || crate::help::lessons::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -375,7 +388,7 @@ impl Workspace {
     }
 
     /// The song's own folder (desktop: where its recordings are), if it has one.
-    fn song_folder(&self) -> Option<std::path::PathBuf> {
+    pub(crate) fn song_folder(&self) -> Option<std::path::PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.path
@@ -485,6 +498,10 @@ impl Workspace {
             return true;
         }
         if self.shell_run(id).is_some() {
+            return true;
+        }
+        // N7c: Separate to Stems, Convert to MIDI.
+        if self.tools_run(id).is_some() {
             return true;
         }
         // N7b: freeze, flatten, the bounce family, Deactivate; comping on the take lanes.
@@ -1033,7 +1050,8 @@ impl Workspace {
             || self.devices.typing()
             || self.mixer.typing()
             || roll::typing(ctx);
-        let palette_open = self.palette.open || self.audio.open || self.shell_modal();
+        let palette_open =
+            self.palette.open || self.audio.open || self.shell_modal() || self.tools.modal();
         let picked = self.devices.picked.is_some();
         let marker = self.clip_view.marker_selected();
         // A tempo change selected in the tempo lane takes the arrows and Delete (N7a).
@@ -1432,6 +1450,7 @@ impl Workspace {
                 let tr = self.bridge.transport();
                 let enabled = !self.palette.open && !self.prompt_open();
                 if self.mixer.inline() {
+                    crate::help::lessons::spot(ui, "mixer", ui.max_rect());
                     self.mixer_ui(ui, enabled);
                     return;
                 }
@@ -1444,6 +1463,7 @@ impl Workspace {
                     } else {
                         all.with_max_y(all.min.y + (all.height() * 0.6).round())
                     };
+                    crate::help::lessons::spot(ui, "session", grid);
                     let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
                     g.set_clip_rect(grid.intersect(ui.clip_rect()));
                     self.with_session(|s, cx, _| s.show(&mut g, cx, enabled));
@@ -1504,6 +1524,7 @@ impl Workspace {
         #[cfg(not(target_arch = "wasm32"))]
         self.prompt_ui(&ctx);
         self.shell_ui(&ctx);
+        self.tools_ui(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.safety_ui(&ctx);
         self.surfaces_frame();
@@ -1644,6 +1665,7 @@ impl Workspace {
                 self.run("home");
             }
             let r = icon_button(ui, Icon::Play, "Play", tr.playing, true);
+            crate::help::lessons::spot(ui, "play", r.rect);
             crate::midimap::mark_resp(ui, &r, || "transport:play".into());
             if r.clicked() && !tr.playing {
                 self.run("play");
@@ -1663,6 +1685,7 @@ impl Workspace {
             self.transport_readouts(ui);
             self.link_button(ui);
             let r = icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true);
+            crate::help::lessons::spot(ui, "metronome", r.rect);
             crate::midimap::mark_resp(ui, &r, || "transport:metronome".into());
             if r.clicked() {
                 self.run("metronome");

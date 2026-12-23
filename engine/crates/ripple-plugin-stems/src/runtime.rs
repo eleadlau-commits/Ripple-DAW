@@ -255,7 +255,7 @@ pub fn ensure_model(
 static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
 
 /// ONNX Runtime, loaded once per process.
-fn environment() -> Result<&'static ort::environment::Environment, Error> {
+pub fn environment() -> Result<&'static ort::environment::Environment, Error> {
     ENV.get_or_init(|| {
         let lib = ort_library();
         ort::init_from(&lib)

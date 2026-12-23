@@ -159,6 +159,15 @@ impl Jobs {
         Some(pack(&stems))
     }
 
+    /// A finished job's stems as they are (the native app's Separate to Stems); the job is
+    /// then forgotten.
+    pub fn take_stems(&self, id: u64) -> Option<Stems> {
+        let job = self.list.lock().unwrap().get(&id).cloned()?;
+        let stems = job.stems.lock().unwrap().take()?;
+        self.list.lock().unwrap().remove(&id);
+        Some(stems)
+    }
+
     /// Stops a job between segments and forgets it.
     pub fn cancel(&self, id: u64) {
         if let Some(job) = self.list.lock().unwrap().remove(&id) {

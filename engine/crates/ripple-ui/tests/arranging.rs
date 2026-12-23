@@ -434,7 +434,7 @@ fn audio_files_of_any_kind_are_added_as_the_projects_wav() {
     let bad = dir.join("Notes.ogg");
     std::fs::write(&bad, b"OggS not really").unwrap();
     assert_eq!(h.state_mut().add_audio_files(&[bad], 0, 0.0), 0);
-    assert!(h.state().status().contains("only WAV, AIFF, FLAC and MP3"));
+    assert!(h.state().status().contains("Notes.ogg"));
     // Each file one step.
     undo(&mut h);
     let on3: Vec<_> = clips(&h)

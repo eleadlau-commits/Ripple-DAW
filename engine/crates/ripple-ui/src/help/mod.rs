@@ -10,6 +10,7 @@
 //!   AccessKit.
 //! - Report a problem (`report-problem`): `report.rs`, one zip in the page's layout (`zip.rs`).
 
+pub mod lessons;
 pub mod manual;
 pub mod report;
 pub mod zip;
@@ -29,11 +30,15 @@ pub struct Help {
     scroll: bool,
     /// What the search field holds.
     pub query: String,
+    /// The lessons finished (the Lessons tab marks them).
+    pub finished: Vec<String>,
 }
 
 /// What the panel asked the Workspace to do.
 pub enum HelpAct {
     OpenUrl(String),
+    /// Start this lesson (the Lessons tab).
+    Lesson(&'static str),
 }
 
 impl Help {
@@ -130,6 +135,7 @@ impl Help {
                                 let mut items: Vec<(&str, &str)> =
                                     manual::PAGES.iter().map(|p| (p.0, p.2)).collect();
                                 items.push((manual::SHORTCUTS, "Shortcuts"));
+                                items.push((lessons::PAGE, "Lessons"));
                                 for (id, name) in items {
                                     let on = self.page == id && self.query.trim().is_empty();
                                     let b = ui.add_sized(
@@ -168,7 +174,16 @@ impl Help {
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.set_max_width(page_w - 12.0);
-                                            if self.query.trim().is_empty() {
+                                            if self.query.trim().is_empty()
+                                                && self.page == lessons::PAGE
+                                            {
+                                                draw_markdown(ui, lessons::INTRO, "", "", false);
+                                                if let Some(l) =
+                                                    lessons::list_ui(ui, &self.finished)
+                                                {
+                                                    acts.push(HelpAct::Lesson(l));
+                                                }
+                                            } else if self.query.trim().is_empty() {
                                                 let md = manual::text_of(&self.page, commands)
                                                     .unwrap_or_default();
                                                 let scroll = std::mem::take(&mut self.scroll);
@@ -218,6 +233,7 @@ impl Help {
             "Shortcuts".into(),
             manual::shortcuts_markdown(commands),
         ));
+        pages.extend(lessons::pages());
         let q = self.query.trim().to_string();
         let hits = manual::search(&pages, &q, 30);
         let head = if hits.is_empty() {
@@ -239,7 +255,12 @@ impl Help {
             );
             r.widget_info(|| WidgetInfo::labeled(Role::Link, true, &h.heading));
             if r.clicked() {
-                picked = Some((h.page.clone(), h.anchor.clone()));
+                // A lesson's hit opens the Lessons tab, where it starts.
+                picked = Some(if h.page.starts_with("lesson-") {
+                    (lessons::PAGE.to_string(), String::new())
+                } else {
+                    (h.page.clone(), h.anchor.clone())
+                });
             }
         }
         picked
