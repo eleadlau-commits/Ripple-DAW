@@ -4216,6 +4216,25 @@ fn items_only(song: &Song, ops: &[Op]) -> Option<HashSet<String>> {
         .collect()
 }
 
+/// A launch's velocity on a slot's clip (session.js clipFor): MIDI notes' velocities and an
+/// audio clip's gain scaled by `k`.
+pub fn scale_clip(clip: &mut serde_json::Value, k: f64) {
+    if let Some(notes) = clip
+        .get_mut("midi")
+        .and_then(|m| m.get_mut("notes"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for n in notes {
+            if let Some(v) = n.get_mut(3) {
+                *v = (v.as_f64().unwrap_or(0.0) * k).into();
+            }
+        }
+    }
+    if let Some(g) = clip.get_mut("audio").and_then(|a| a.get_mut("gain")) {
+        *g = (g.as_f64().unwrap_or(1.0) * k).into();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4265,9 +4284,8 @@ mod tests {
     fn a_slot_launched_at_a_velocity_or_as_a_take_plays_as_a_clip_of_its_own() {
         crate::registry::install();
         let mut song = Song::new_song("Velocity", 1.0, 2);
-        for c in [r#"{"cmd":"setInstrument","lane":0,"kind":"analog"}"#] {
-            song.apply(&parse(c).unwrap()).unwrap();
-        }
+        song.apply(&parse(r#"{"cmd":"setInstrument","lane":0,"kind":"analog"}"#).unwrap())
+            .unwrap();
         let scene = SongSync::scene_rows(&song)[0].clone();
         let slot = format!(
             r#"{{"cmd":"setSlot","lane":0,"scene":"{scene}","slot":{{"kind":"midi","name":"Loop","loop":4,
@@ -4576,24 +4594,5 @@ mod tests {
         assert_eq!(bend[0][0], 1.0);
         assert!((bend[0][3] - 8191.0 / 8192.0).abs() < 1e-12);
         assert!(steps.windows(2).all(|w| w[0][0] <= w[1][0]));
-    }
-}
-
-/// A launch's velocity on a slot's clip (session.js clipFor): MIDI notes' velocities and an
-/// audio clip's gain scaled by `k`.
-pub fn scale_clip(clip: &mut serde_json::Value, k: f64) {
-    if let Some(notes) = clip
-        .get_mut("midi")
-        .and_then(|m| m.get_mut("notes"))
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for n in notes {
-            if let Some(v) = n.get_mut(3) {
-                *v = (v.as_f64().unwrap_or(0.0) * k).into();
-            }
-        }
-    }
-    if let Some(g) = clip.get_mut("audio").and_then(|a| a.get_mut("gain")) {
-        *g = (g.as_f64().unwrap_or(1.0) * k).into();
     }
 }
