@@ -146,7 +146,7 @@ impl Board {
     /// A slot saved in an instrument's settings (CV Instrument's), held so no other device is
     /// handed it.
     pub fn reserve(&mut self, slot: f64) {
-        if !(slot > 0.0) || self.slots.values().any(|v| *v as f64 == slot) {
+        if slot.is_nan() || slot <= 0.0 || self.slots.values().any(|v| *v as f64 == slot) {
             return;
         }
         let s = slot as u32;

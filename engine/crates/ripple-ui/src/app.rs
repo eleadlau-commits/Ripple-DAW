@@ -2396,7 +2396,8 @@ mod tests {
         assert!(!w.song().can_undo());
         w.run("redo");
         assert_eq!(w.tracks().len(), n + 1);
-        assert!(!w.run("show-similar"));
-        assert!(w.status().contains("isn't in this build yet"));
+        // Show Similar runs now (N7d), on the browser's selected row.
+        assert!(w.run("show-similar"));
+        assert!(w.status().contains("Select a sample"), "{}", w.status());
     }
 }

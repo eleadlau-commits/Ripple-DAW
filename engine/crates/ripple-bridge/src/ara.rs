@@ -45,7 +45,7 @@ pub fn rgb(color: &str) -> Option<[f64; 3]> {
 
 /// lite.js meterUnit: a time signature's bottom, the nearest of 1, 2, 4, 8 and 16 (4 for none).
 pub fn meter_unit(u: f64) -> f64 {
-    if !(u > 0.0) {
+    if u.is_nan() || u <= 0.0 {
         return 4.0;
     }
     let d = |x: f64| (x / u).log2().abs();
