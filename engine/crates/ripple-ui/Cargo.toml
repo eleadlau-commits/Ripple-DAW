@@ -44,6 +44,10 @@ ripple-device-sdk = { path = "../ripple-device-sdk" }
 ripple-native = { path = "../ripple-native" }
 # N7c: Separate to Stems (Demucs) and Convert to MIDI (tomidi, Basic Pitch) on the desktop.
 ripple-plugin-stems = { path = "../ripple-plugin-stems" }
+# N7f: `--selftest-isolation` (src/selftest.rs): a sandboxed plug-in and an isolated Pd patch
+# played through this exe as their host (both already in the tree through ripple-native).
+ripple-pd = { path = "../ripple-pd" }
+serde_json = "1"
 
 # Off Windows there may be no audio interface (CI, a headless box): the simulated one plays then.
 [target.'cfg(all(not(windows), not(target_arch = "wasm32")))'.dependencies]

@@ -130,8 +130,12 @@ records, by name ("Focusrite In 1+2", from ripple-native's `recording::input_cho
 from a menu: `setTrack input`, heard at once if armed or monitoring In); the foot drags the
 height. Arm records the track's own input.
 
-The return tracks and the master sit at the arrangement's foot (`arrange/returns.rs`): name,
-mute, solo, volume, pan (`setReturn`, `setMaster`). Hide or show them with
+The return tracks and the master sit at the arrangement's foot (`arrange/returns.rs`), laid out
+as the page's `.ret-row` (N7f): the name (cut with an ellipsis only when it can't fit), mute and
+solo on the first line, the volume and pan value boxes under them (`setReturn`, `setMaster`);
+out of automation mode each lane names its chain ("Reverb", "EQ › Compressor › Limiter", "No
+devices"; a plug-in by its name). `tests/n7f.rs` checks the names read whole at 1280, 1600 and
+1920 px. Hide or show them with
 Ctrl+Alt+Shift+H (`returns-shown`: `setReturnsHidden`, saved with the song); hidden, a foot
 says so and shows them again.
 
@@ -337,9 +341,9 @@ Knobs are heard live (`LiveTarget::Device` with a path into the rack: `macros.2.
 `chains.0.volume`, `chains.1.key.lo`, `returns.0.pan`) and committed when let go
 (`setMacro`, `setRackChain`, `setDrumReturn`, `setDevice`). `tests/racks.rs` drives each card;
 the plug-in cards run on the null engine's simulated plug-ins (`NullBridge::plugins`:
-`SimPlugins`, which counts the windows opened). Not yet: a macro's curve knob,
-reordering macros, a chain's VST3 instrument (the bridge doesn't play one yet), a crashed
-plug-in's Restart, plug-in parameter automation from the card, Drum Rack kits.
+`SimPlugins`, which counts the windows opened). A chain's VST3 instrument, a crashed plug-in's
+Restart and plug-in parameter automation from the card came in N7c. Not yet: a macro's curve
+knob, reordering macros, Drum Rack kits.
 
 ### The piano roll (N3, `src/editors/midi/`)
 
@@ -474,9 +478,9 @@ the settings folder's Clips folder; `browser/userclips.rs`).
 
 Not yet: Swap to similar, the analysis kept between sessions (it is heard again each session,
 up to 400 sounds at a time), Show Similar on presets, Packs and user folders in the User Library, Grooves and Templates (the page's browser has neither), Places and drops
-in the browser build (no folders there; dropped audio is listed on the desktop only), decoding
-AIFF, FLAC, MP3 (WAV only: the bridge reads WAV), the browser in its own window
-(Ctrl+Alt+Shift+B), Contextual Browsing from a track's header and the mixer's slots.
+in the browser build (no folders there; dropped audio is listed on the desktop only),
+Contextual Browsing from a track's header and the mixer's slots. (AIFF, FLAC, MP3 and the other
+formats decode since N7d; the browser has its own window, Ctrl+Alt+Shift+B, since N7e.)
 
 ## The mixer (N4, `src/mixer/`)
 
@@ -569,8 +573,8 @@ section, by the master, all tracks, each track and return; kept with the song as
 (every stem tapped after its fader in one offline pass, ripple-bridge `render_stems`; "Include
 return and master effects" solos each through them as before), and Normalize per file.
 
-Not yet: switching a MIDI input off from the setup (the bridge takes `set_midi_off`; no toggle
-yet), the tempo `.mid` export, Export, Report a problem and Save As in the
+A MIDI input is switched off from the setup (`record/midi_setup.rs`). Not yet: the tempo `.mid`
+export, Export, Report a problem and Save As in the
 browser build, sync itself (a note says where it lives), and a session template's first scene
 playing on Play.
 
@@ -773,7 +777,11 @@ midi-input.js, autocap.js), every song change a ripple-song command:
 
 `tests/record.rs` drives each action on the null engine; `tests/record_sim.rs` records on the
 simulated interface (two takes in a row, a seek after recording, a MIDI take, a slot).
-Not yet: tempo lock while recording audio.
+The tempo is locked while audio records (N7f, `record/tempolock.rs`, app.js
+`song.tempoLocked`): with an armed audio track recording, or Session slots recording, a command
+or an undo that would move the beats (`setTempo`, the tempo lane's edits, a scene's tempo) is
+taken back and the status says why; a tempo from Link or MIDI clock in is held and lands once
+recording stops. Recording MIDI alone the tempo may change. `tests/n7f.rs` drives it.
 
 ## Freeze, bounce and comping (N7b, `src/freeze/`, `src/arrange/takes.rs`)
 
@@ -859,6 +867,11 @@ The daily-driver blockers the N6 referee ranked first (`src/transport.rs`, `src/
   A crashed plug-in's card shows **Restart** (`reload_plugins` for that slot). "Isolate
   patches" runs each Pd patch in a process of its own (`--pdhost`, `set_patch_isolation`).
   Commands: `plugin-sandbox`, `plugin-stable-in-app`, `pd-isolate`; kept in the prefs.
+- **Isolation self-test** (N7f, `src/selftest.rs`): `ripple-workspace-native --selftest-isolation
+  <plug-in folder> [--out report.json]` plays the plug-in found there through a sandbox (this exe
+  with `--plughost`) and the engine's gain patch isolated (this exe with `--pdhost`), headless,
+  each within 30 s, and fails unless both sound as in the app. CI's Windows Native UI job runs it
+  with `ripple-testplug` under a `timeout`.
 - **Autosave** (`safety/store.rs`): the song is kept every 30 s (Settings: 10 s to 5 min) after
   a change not saved yet, by a writer thread (the UI thread only hands it the text; recordings
   are written once). Layout: `<settings>/Autosave/<session>/` with `lock` (held while the app
@@ -895,8 +908,8 @@ The daily-driver blockers the N6 referee ranked first (`src/transport.rs`, `src/
   The status line says what was converted, and names any recording that can't be read and why.
 
 `tests/arranging.rs` and `tests/safety.rs` drive each one (the recovery test autosaves, drops
-the session as a kill would, and starts again). Not yet: auto-warp markers for
-long imports, the Add audio dialog off Windows (a status says to drop the files). (Pd patches
+the session as a kill would, and starts again). Long imports get auto-warp markers
+(`arrange/arranging.rs`). Not yet: the Add audio dialog off Windows (a status says to drop the files). (Pd patches
 play on the desktop since N7c: the bridge sends them as the page does.)
 
 ## Stems, Convert to MIDI, shortcuts and lessons (N7c, `src/tools/`, `src/settings/keys.rs`, `src/help/lessons.rs`)

@@ -308,6 +308,23 @@ jobs:
           # --version prints it (the installer test's check).
           RIPPLE_BUILD: ${{ github.run_number }}
         run: cargo build --release --bin ripple-workspace-native --features asio
+      - name: Crash isolation through the exe (the test plug-in sandboxed, a Pd patch isolated; headless)
+        # N7f: ripple-workspace-native.exe hosts its own sandboxes (--plughost) and Pd processes
+        # (--pdhost); each must sound as in the app. Time-limited so it can never hang.
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          (cd ../.. && cargo build --release -p ripple-testplug)
+          plug="$RUNNER_TEMP/ripple-selftest-plugins"
+          mkdir -p "$plug/Test Gain.vst3/Contents/x86_64-win"
+          cp ../../target/release/ripple_testplug.dll "$plug/Test Gain.vst3/Contents/x86_64-win/Test Gain.vst3"
+          timeout 300 ../../target/release/ripple-workspace-native.exe --selftest-isolation "$plug" --out selftest-isolation.json \
+            || { cat selftest-isolation.json 2>/dev/null; exit 1; }
+          cat selftest-isolation.json
+          echo '## Crash isolation through ripple-workspace-native.exe (Windows runner)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat selftest-isolation.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Frame-time bench, offscreen on DX12 (WARP on the runner; a report, not a gate)
         shell: bash
         run: |

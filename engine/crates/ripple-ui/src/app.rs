@@ -505,9 +505,13 @@ impl Workspace {
     pub fn apply(&mut self, cmd: Value) -> Result<Value, Error> {
         // A frozen track's clips, instrument and devices can't be edited (N7b: song.js
         // refuseFrozen).
-        let r = match self.apply_guarded(&cmd) {
+        // N7f: and while audio records, a change that would move the beats (song.js apply).
+        let r = match self.apply_tempo_locked(&cmd) {
             Some(r) => r,
-            None => self.song.apply(&cmd),
+            None => match self.apply_guarded(&cmd) {
+                Some(r) => r,
+                None => self.song.apply(&cmd),
+            },
         };
         let mut change = SongChange::ops(self.song.take_log());
         if let Ok(answer) = &r {
@@ -719,21 +723,25 @@ impl Workspace {
                 Ok(())
             }
             "undo" => {
-                let label = self.song.undo();
+                let label = self.undo_redo_locked(true);
                 self.follow();
-                self.status = match label {
-                    Some(l) => format!("Undid {l}"),
-                    None => "Nothing to undo".into(),
-                };
+                match label {
+                    Ok(Some(l)) => self.status = format!("Undid {l}"),
+                    // N7f: refused while the tempo is locked (the status says so).
+                    Err(()) => {}
+                    Ok(None) => self.status = "Nothing to undo".into(),
+                }
                 Ok(())
             }
             "redo" => {
-                let label = self.song.redo();
+                let label = self.undo_redo_locked(false);
                 self.follow();
-                self.status = match label {
-                    Some(l) => format!("Redid {l}"),
-                    None => "Nothing to redo".into(),
-                };
+                match label {
+                    Ok(Some(l)) => self.status = format!("Redid {l}"),
+                    // N7f: refused while the tempo is locked (the status says so).
+                    Err(()) => {}
+                    Ok(None) => self.status = "Nothing to redo".into(),
+                }
                 Ok(())
             }
             "palette" => {
@@ -1405,6 +1413,8 @@ impl Workspace {
         // N6: Link's news, the Control Surface panel's keys, map mode's keys and the
         // controllers' messages, before the Workspace's own keys.
         self.link_frame();
+        // N7f: a tempo held through a recording lands once it ends.
+        self.release_tempo();
         // N7e: MIDI clock in is read even while nothing else moves (a Start may come).
         if self.link.clock_in.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(15));

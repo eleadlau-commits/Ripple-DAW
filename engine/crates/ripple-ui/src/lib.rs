@@ -42,6 +42,8 @@ pub mod prefs;
 pub mod recbin;
 pub mod record;
 pub mod safety;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod selftest;
 pub mod session;
 pub mod settings;
 pub mod surfaces;

@@ -24,6 +24,7 @@ pub mod midi_setup;
 pub mod mpe;
 pub mod notes;
 pub mod takes;
+pub mod tempolock;
 
 use notes::{ControlEvent, NoteEvent};
 
@@ -128,6 +129,9 @@ pub struct Recorder {
     /// The steady clock (s) for the computer keyboard's events: the bridge's MIDI clock on
     /// the desktop.
     pub clock: fn() -> f64,
+    /// A tempo from outside (Link, MIDI clock in) held while the tempo is locked (N7f:
+    /// song.js followHeld), and the step's label.
+    pub tempo_held: Option<(f64, String)>,
 }
 
 fn wall() -> f64 {
@@ -165,6 +169,7 @@ impl Default for Recorder {
             targets: Vec::new(),
             autocap: autocap::AutoCap::default(),
             clock: wall,
+            tempo_held: None,
         }
     }
 }
