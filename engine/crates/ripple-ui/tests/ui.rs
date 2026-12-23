@@ -231,8 +231,9 @@ fn the_palette_lists_commands_this_build_cant_run_disabled() {
     h.run_steps(2);
     h.key_press_modifiers(Modifiers::COMMAND, Key::K);
     h.run_steps(2);
-    search(&h, "show similar");
+    // (Show Similar runs since N7d; the Bin of Flowstate's recordings doesn't yet.)
+    search(&h, "show or hide the bin");
     h.run_steps(2);
-    let hit = h.get_by_label_contains("Show similar sounds");
+    let hit = h.get_by_label_contains("Show or hide the Bin");
     assert!(hit.accesskit_node().is_disabled());
 }

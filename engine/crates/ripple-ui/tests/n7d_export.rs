@@ -560,6 +560,7 @@ fn show_similar_lists_the_nearest_sounds_and_the_type_filter_hears_them() {
     // The Kick type: the kick is one.
     click(&mut h, "End Show Similar");
     assert!(h.state().browser.similar.is_none());
+    click(&mut h, "Sound types");
     click(&mut h, "Sound kick");
     h.run_steps(2);
     let shown: Vec<String> = h

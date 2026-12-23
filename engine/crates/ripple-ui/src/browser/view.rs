@@ -222,6 +222,21 @@ fn sound_bar(ui: &mut Ui, b: &mut Browser) {
                 b.dirty();
             }
         }
+        // The types fold away behind one chip (a picked one keeps them shown).
+        let open = b.sounds_open || b.sound_filter.is_some();
+        let r = crate::widgets::toggle(ui, "Sound types", "Sounds…", open, t::ACCENT);
+        let r = crate::widgets::hover_text(r, || {
+            "The sound types and forms the browser hears in its sounds".to_string()
+        });
+        if r.clicked() {
+            b.sounds_open = !open;
+            if !b.sounds_open && b.sound_filter.take().is_some() {
+                b.dirty();
+            }
+        }
+        if !b.sounds_open && b.sound_filter.is_none() {
+            return;
+        }
         for tag in super::similar::FORMS
             .iter()
             .chain(super::similar::SOUND_TYPES.iter())

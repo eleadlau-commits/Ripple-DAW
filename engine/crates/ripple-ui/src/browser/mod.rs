@@ -136,6 +136,8 @@ pub struct Browser {
     pub(crate) heard: std::collections::HashMap<String, std::rc::Rc<similar::Features>>,
     /// The listed sounds want hearing (a sound filter was picked).
     pub analyse_wanted: bool,
+    /// The sound types' chips are shown.
+    pub sounds_open: bool,
     /// What the preview plays.
     pub previewing: Option<Id>,
     /// Hot-swap: the place Enter loads into, and the bar's text.
@@ -201,6 +203,7 @@ impl Default for Browser {
             sound_filter: None,
             heard: std::collections::HashMap::new(),
             analyse_wanted: false,
+            sounds_open: false,
             previewing: None,
             hot: None,
             collection: None,
