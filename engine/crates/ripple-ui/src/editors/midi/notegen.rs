@@ -89,7 +89,7 @@ impl Rng {
     pub fn new(seed: u32) -> Rng {
         Rng(seed)
     }
-    pub fn next(&mut self) -> f64 {
+    pub fn next_f(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x6d2b_79f5);
         let mut t = self.0;
         t = (t ^ (t >> 15)).wrapping_mul(t | 1);
@@ -127,10 +127,10 @@ pub fn seed(
     }
     let mut more = Vec::new();
     for _ in 0..count {
-        let step = (r.next() * steps).floor();
-        let d = ((1.0 + (r.next() * longest).floor()) * sp.grid).min(sp.len - step * sp.grid);
-        let p = pitches[(r.next() * pitches.len() as f64).floor() as usize];
-        let vv = vel(v + (r.next() * 2.0 - 1.0) * spread);
+        let step = (r.next_f() * steps).floor();
+        let d = ((1.0 + (r.next_f() * longest).floor()) * sp.grid).min(sp.len - step * sp.grid);
+        let p = pitches[(r.next_f() * pitches.len() as f64).floor() as usize];
+        let vv = vel(v + (r.next_f() * 2.0 - 1.0) * spread);
         more.push(Note::new(p, sp.from + step * sp.grid, MIN_LEN.max(d), vv));
     }
     more.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.p.cmp(&b.p)));
@@ -196,7 +196,7 @@ pub fn rhythm(
             } else {
                 0.0
             };
-            (i, r.next() + w)
+            (i, r.next_f() + w)
         })
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -259,8 +259,8 @@ pub fn shape(
     let count = ((sp.len / sp.grid + EPS).floor()).max(1.0) as usize;
     let mut more: Vec<Note> = Vec::new();
     for i in 0..count {
-        let keep = r.next() < density + EPS;
-        let wob = (r.next() * 2.0 - 1.0) * jitter;
+        let keep = r.next_f() < density + EPS;
+        let wob = (r.next_f() * 2.0 - 1.0) * jitter;
         if !keep {
             continue;
         }
@@ -415,7 +415,7 @@ pub fn connect(notes: &[Note], sel: &BTreeSet<usize>, rate: f64, scale: Option<&
         }
         let count = ((b.t - end) / rate + EPS).floor() as usize;
         for j in 0..count {
-            if r.next() >= density + EPS {
+            if r.next_f() >= density + EPS {
                 continue;
             }
             let mut p =
@@ -474,7 +474,7 @@ pub fn recombine(
         Recombine::Shuffle(seed) => {
             let mut r = Rng::new(seed);
             for i in (1..vals.len()).rev() {
-                let j = (r.next() * (i + 1) as f64).floor() as usize;
+                let j = (r.next_f() * (i + 1) as f64).floor() as usize;
                 vals.swap(i, j);
             }
         }
@@ -826,8 +826,8 @@ mod tests {
     fn mulberry_matches_the_page() {
         // node -e "rng(1)" in notegen.js: 0.6270739405881613, 0.002735721180215478
         let mut r = Rng::new(1);
-        assert!((r.next() - 0.627_073_940_588_161_3).abs() < 1e-15);
-        assert!((r.next() - 0.002_735_721_180_215_478).abs() < 1e-15);
+        assert!((r.next_f() - 0.627_073_940_588_161_3).abs() < 1e-15);
+        assert!((r.next_f() - 0.002_735_721_180_215_478).abs() < 1e-15);
     }
 
     #[test]

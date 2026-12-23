@@ -201,7 +201,7 @@ fn generate_and_transform_from_their_menus() {
         .filter(|n| num(n, "t").unwrap() >= 2.0)
         .map(|n| (num(n, "p").unwrap() as i64, num(n, "t").unwrap()))
         .collect();
-    chord.sort_by(|a, b| a.0.cmp(&b.0));
+    chord.sort_by_key(|a| a.0);
     assert!(
         chord[0].1 < chord[1].1 && chord[1].1 < chord[2].1,
         "{chord:?}"

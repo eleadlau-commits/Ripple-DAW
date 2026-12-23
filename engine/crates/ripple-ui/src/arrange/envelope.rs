@@ -9,7 +9,14 @@ use egui::Pos2;
 
 use super::{Action, Arrange, Drag};
 use crate::automation::env::{self, Band, Grab, Point};
-use crate::automation::{self, DragHow, EnvDrag};
+use crate::automation::{self, keys, shapes, DragHow, EnvDrag};
+
+/// Draw Mode's cell at `t`: the grid at this zoom (s).
+fn grid_seconds(a: &Arrange, t: f64) -> f64 {
+    a.meter
+        .as_ref()
+        .map_or(0.5, |m| m.grid_seconds(t, a.time.pps, a.grid_px))
+}
 
 /// One lane as the pointer sees it.
 pub struct Lane<'a> {
@@ -27,7 +34,30 @@ pub fn grab(l: &Lane<'_>, xs: &impl Fn(f64) -> f32, p: Pos2) -> Option<Grab> {
 /// A drag starts at `p` (`t` its time, snapped unless Alt): the gesture is the arrangement's.
 pub fn press(a: &mut Arrange, l: &Lane<'_>, xs: &impl Fn(f64) -> f32, p: Pos2, t: f64, alt: bool) {
     let base = l.points.to_vec();
-    let (how, points, added) = match grab(l, xs, p) {
+    let g = grab(l, xs, p);
+    // The lane takes the keys, its insert marker at the point pressed or where (autokeys.js).
+    let at = match g {
+        Some(Grab::Point(i)) => base[i][0],
+        _ => t,
+    };
+    keys::pressed(&mut a.auto, l.lane, l.key, at, None, &base);
+    // Draw Mode: steps on the grid, one a cell under the pointer (not on a point).
+    if a.auto.draw_mode && !matches!(g, Some(Grab::Point(_))) {
+        let grid = grid_seconds(a, t);
+        let points = shapes::paint_step(&base, t, grid, l.band.value(l.key, p.y), l.key);
+        a.auto.drag = Some(EnvDrag {
+            lane: l.lane,
+            key: l.key.to_string(),
+            base: base.clone(),
+            points,
+            how: DragHow::Paint(grid),
+            added: true,
+            y0: p.y,
+        });
+        a.drag = Some(Drag::Envelope);
+        return;
+    }
+    let (how, points, added) = match g {
         Some(Grab::Segment(i)) if alt => (DragHow::Curve(i), base.clone(), false),
         Some(Grab::Segment(i)) => (DragHow::Segment(i), base.clone(), false),
         Some(Grab::Point(i)) => (DragHow::Point(i), base.clone(), false),
@@ -62,6 +92,7 @@ pub fn release(a: &mut Arrange, out: &mut Vec<Action>) {
         if d.points != d.base || d.added {
             let label = match d.how {
                 DragHow::Curve(_) => "Curve automation",
+                DragHow::Paint(_) => "Draw automation",
                 _ if d.added => "Add automation point",
                 _ => "Automation",
             };
@@ -76,18 +107,50 @@ pub fn release(a: &mut Arrange, out: &mut Vec<Action>) {
 }
 
 /// A click (no drag) at `p`: a point added there, unless it is on the envelope's points or
-/// line. `now`: egui's time, so a double-click's second click doesn't delete what the first
-/// added.
+/// line; the lane takes the keys (Alt on a point: that breakpoint selected, as Live's); in Draw
+/// Mode one step drawn. `now`: egui's time, so a double-click's second click doesn't delete
+/// what the first added.
+#[allow(clippy::too_many_arguments)]
 pub fn click(
     a: &mut Arrange,
     l: &Lane<'_>,
     xs: &impl Fn(f64) -> f32,
     p: Pos2,
     t: f64,
+    alt: bool,
     now: f64,
     out: &mut Vec<Action>,
 ) {
-    if grab(l, xs, p).is_some() {
+    let g = grab(l, xs, p);
+    match g {
+        Some(Grab::Point(i)) if alt && !a.auto.draw_mode => {
+            keys::pressed(
+                &mut a.auto,
+                l.lane,
+                l.key,
+                l.points[i][0],
+                Some(i),
+                l.points,
+            );
+            return;
+        }
+        Some(Grab::Point(i)) => {
+            keys::pressed(&mut a.auto, l.lane, l.key, l.points[i][0], None, l.points)
+        }
+        _ => keys::pressed(&mut a.auto, l.lane, l.key, t, None, l.points),
+    }
+    if a.auto.draw_mode && !matches!(g, Some(Grab::Point(_))) {
+        let grid = grid_seconds(a, t);
+        let pts = shapes::paint_step(l.points, t, grid, l.band.value(l.key, p.y), l.key);
+        out.push(Action::Apply(automation::set_command(
+            l.lane,
+            l.key,
+            &pts,
+            "Draw automation",
+        )));
+        return;
+    }
+    if g.is_some() {
         return;
     }
     let (pts, _) = env::add_point(l.points, t, l.band.value(l.key, p.y));
@@ -121,5 +184,17 @@ pub fn double_click(
             &env::delete_point(l.points, i),
             "Delete automation point",
         )));
+    }
+}
+
+impl Arrange {
+    /// The time a press on an envelope at `t` means: on the grid (Alt: off it); in Draw Mode
+    /// the time itself (its cell is the grid's).
+    pub(crate) fn env_time(&self, t: f64, free: bool) -> f64 {
+        if self.auto.draw_mode {
+            t.max(0.0)
+        } else {
+            self.snap(t, free)
+        }
     }
 }

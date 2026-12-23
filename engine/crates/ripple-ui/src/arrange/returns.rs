@@ -310,13 +310,13 @@ pub fn show(
         if ctx.enabled {
             if lr.drag_started() {
                 if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
-                    let tt = a.snap(time_at(o.x), alt);
+                    let tt = a.env_time(time_at(o.x), alt);
                     envelope::press(a, &l, &xs, o, tt, alt);
                 }
             }
             if lr.dragged() && a.drag == Some(Drag::Envelope) {
                 if let Some(q) = ui.input(|i| i.pointer.interact_pos()) {
-                    let tt = a.snap(time_at(q.x), alt);
+                    let tt = a.env_time(time_at(q.x), alt);
                     envelope::drag_to(a, &band, tt, q.y, shift);
                 }
             }
@@ -325,8 +325,8 @@ pub fn show(
             }
             if lr.clicked() {
                 if let Some(q) = lr.interact_pointer_pos() {
-                    let tt = a.snap(time_at(q.x), alt);
-                    envelope::click(a, &l, &xs, q, tt, now, out);
+                    let tt = a.env_time(time_at(q.x), alt);
+                    envelope::click(a, &l, &xs, q, tt, alt, now, out);
                 }
             }
             if lr.double_clicked() {

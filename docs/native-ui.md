@@ -100,9 +100,12 @@ locators are off (a click there moves the playhead; a drag still sets a loop). T
 Loop button has a ▾ whose popover holds Loop, Punch-In and Punch-Out as toggles.
 `tests/clipedit.rs` drives each, and drags 500 clips at once within the frame budget.
 
+Clips moved by a drag take the automation under them along (Lock Envelopes off, as Live
+starts; `automation/shapes.rs` moved_automation, a port of core/arrange.js movedAutomation, in
+the move's one step); Lock Envelopes on leaves it where it is.
+
 Not yet: audio clips in Consolidate (they need rendering), clip colours (the song format has
-none: clips take their track's), moving automation with clips (core/arrange.js
-movedAutomation, not in ripple-song yet). A double-click on a clip opens its editor (below).
+none: clips take their track's). A double-click on a clip opens its editor (below).
 
 Every edit is a ripple-song command, one undo step: `setLoop`, `addSection`, `moveSection`,
 `renameSection` (an empty name deletes), `setTrack` (mute, solo, folded, name, color),
@@ -144,8 +147,23 @@ overrides its envelope (greyed; ripple-bridge `override_automation`) until Re-en
 Automation (Alt+Shift+A). With the Automation Arm on (Alt+A) and the song recording, a knob's
 moves are written as automation (Live's touch mode, thinned as lite.js writeAutomation).
 `tests/automation.rs` drives each action; `tests/automation_bench.rs` is the frame gate with
-all 500 tracks' lanes open. Not yet: Latch mode, Draw Mode (B), Insert Shape, the keyboard's
-breakpoint editing (the page's autokeys.js), Simplify and Capture Automation, a lane's height of its own.
+all 500 tracks' lanes open.
+
+Round 2 (N7b, `automation/shapes.rs` and `automation/keys.rs`, ports of automation.js and
+autokeys.js): Insert Shape (ramp up and down, sine, triangle, square, sawtooth, ADSR) over the
+time selection on its tracks' shown parameters, the repeating ones a beat (or four grid steps)
+a cycle; Draw Mode (B: a drag across a lane paints steps, one a grid cell, a click one step);
+Lock Envelopes; Simplify (the shown envelope thinned) and Clear All (every envelope of the
+selected track, a return's or the master's); and Live 12.2's keyboard editing: a lane clicked in
+automation mode has the keys (Alt+click on a point selects it), with an insert marker (a dashed
+line) and at most one selected breakpoint (ringed): Left/Right along the grid (Shift a bar),
+Alt+Left/Right to the previous or next breakpoint, Enter selects the one at the marker or makes
+one on the line, and commits; Tab/Shift+Tab; Up/Down its value (Shift finer) or the lane
+above/below; Alt+Up/Down the track's next automated parameter (Shift+Alt any); a typed value in
+the readout's units (dB, 25L, per cent, 1.2k); Delete/Backspace; Escape cancels, then leaves;
+Ctrl+Z right after selects it again. The edit shows as it goes and is one `setAutomation` when
+committed. `tests/automation2.rs` drives each. Not yet: Latch mode (Touch only), plug-in
+parameter automation from a plug-in's card, a lane's height of its own.
 
 ## The device panel (N2, `src/devices/`)
 
@@ -288,11 +306,23 @@ fold, Alt+Shift+F fold to scale, Alt+K scale, Ctrl+A, Delete.
 Every edit is one `updateMidi` (the notes and lanes; `scale`; `offset` and `len` for the
 markers): one undo step, committed when a drag lets go. `tests/pianoroll.rs` drives each action;
 `tests/pianoroll_bench.rs` is the frame gate with a 5,000-note clip open on the 500-track song.
-Not yet: several clips at once (multi-clip editing), the step sequencer view (Alt+S), the
-generators and transformations (Live 12's MIDI tools), the groove pool, the chance, velocity
-range and velocity fields, drawing a note's own expression (Alt+X), every CC in the lane menu
-(the common lanes and those the clip uses are listed), triplet grids, the roll's height kept
-between visits.
+
+The MIDI tools (N7b, `tools.rs`, `notegen.rs` a port of notegen.js with its seeded generator,
+`groove.rs`, `steps.rs` a port of core/steps.js, `stepview.rs`): the bar as rollbar.js lays it
+out (groups give way into a "..." menu in the page's order when it is narrow): Steps, Draw, the
+roll's own grid menu (1 bar to 1/64 and the triplets 1/8T, 1/16T, 1/32T; Ctrl+1/Ctrl+2), Scale,
+Quantise, the groove (the pool's grooves and the built-in bases; its settings, Extract, Import
+and Export, Rename and Remove under ▾; Commit), Legato, Reverse, Invert, Generate... (Rhythm,
+Euclidean, Seed, Shape, Stacks) and Transform... (strum, flam, arpeggiate, connect, recombine,
+span, time warp, velocity shaper, chop, glissando, LFOs, ornaments: 29), the expression to draw
+(Alt+X: a drag over a note draws its bend, slide or pressure), the controller lane (the common
+ones, then all 128 CCs; long menus scroll), and the selection's Vel (Alt+V), Chance (Alt+C) and
+Vel ± fields (Enter sets them). Several MIDI clips selected open together (their notes on the
+song's beats in their tracks' colours, each clip's span on the ruler; an edit is one batch step).
+Alt+S shows the step sequencer (drum lanes or one melodic lane; mode, steps, rate, what the bars
+under the grid set; each lane's note, length, rate, direction, swing, turn, clear or remove; a
+click toggles a step, a drag paints; Convert, To notes). The roll's height, lane and quantise
+settings are kept between visits. `tests/miditools.rs` drives each.
 
 ## The browser (N5, `src/browser/`)
 
