@@ -50,6 +50,13 @@ pub trait Sink {
     fn relane(&mut self, to: &[u32]) -> bool;
     /// Whether the engine is the desktop's (plug-ins, Ext. Out).
     fn native(&self) -> bool;
+    /// One message to the engine, and its answer where the engine gives one at once (the
+    /// desktop's: a plug-in loaded says whether it joined an ARA document). None: no answer
+    /// here (an export's recorder, the browser's engine).
+    fn ask(&mut self, m: EngineMsg) -> Option<serde_json::Value> {
+        self.send(m);
+        None
+    }
 }
 
 /// What changed in the song since the last sync: the ops `Song::take_log` gave (undo and redo
@@ -294,6 +301,14 @@ pub struct SongSync {
     /// (engine.js deviceIrs' `irs`).
     irs_sent: HashMap<usize, HashMap<usize, SampleId>>,
     plugins_placed: HashMap<(usize, i32), String>,
+    /// ARA (desktop): the factory of each loaded plug-in that joined an ARA document, by
+    /// (lane, slot) (song.js pluginAra); the `ara` message as last sent (araKey); the song's
+    /// archives waiting to go before its plug-ins load (factory, archive ID, base64; loadAra);
+    /// a sync running again because the ARA lanes changed.
+    plugin_ara: HashMap<(usize, i32), String>,
+    ara_key: Option<String>,
+    ara_pending: Vec<(String, String, String)>,
+    ara_again: bool,
     /// The plug-ins marked stable that run in the app (sandbox mode "stable"), by class id or
     /// path; None: only a plug-in's own "In app" does.
     pub stable_in_app: Option<HashSet<String>>,
@@ -738,6 +753,10 @@ struct AudioClip {
     map: Vec<[f64; 2]>,
     /// A warped clip's warp (lite.js clipOf's warp, beat0, raw and groove).
     warp: Option<WarpOf>,
+    /// Its name and what of its recording it plays (lite.js clipOf's `name`, `src`: an ARA
+    /// plug-in's view of it).
+    name: String,
+    src: Option<[f64; 2]>,
 }
 
 /// What song.js warpOf reads of a warped clip.
@@ -1654,6 +1673,30 @@ impl SongSync {
     /// sync). The engine keeps its lanes' settings; only what differs is sent.
     pub fn open(&mut self, song: &Song, sink: &mut dyn Sink) {
         sink.send(EngineMsg::Clear);
+        if sink.native() {
+            // song.js openRoom: the plug-ins let go of (the new song's load afresh), and the
+            // ARA documents go with them.
+            let mut placed: Vec<(usize, i32)> = self.plugins_placed.keys().copied().collect();
+            placed.sort_unstable();
+            for (track, slot) in placed {
+                sink.send(EngineMsg::Plugin {
+                    track,
+                    slot,
+                    path: None,
+                    cid: None,
+                    state: None,
+                    in_app: false,
+                });
+            }
+            self.plugins_placed.clear();
+            self.plug_auto_placed.clear();
+            self.plugin_ara.clear();
+            self.ara_key = None;
+            sink.send(EngineMsg::json(
+                serde_json::json!({ "type": "araclear" }),
+                vec![],
+            ));
+        }
         self.placed.clear();
         self.midi_placed.clear();
         self.numbers.clear();
@@ -1690,7 +1733,8 @@ impl SongSync {
                     && !moved
                     && self.freezing.is_none()
                     && ripple_song::frozen::frozen_lanes_of(song.room()).is_empty()
-                    && track_count(song) == self.lanes_synced =>
+                    && track_count(song) == self.lanes_synced
+                    && self.ara_now(song, sink.native()).is_empty() =>
             {
                 self.sync_clips(song, &ids, sink)
             }
@@ -1775,10 +1819,27 @@ impl SongSync {
                         .then(|| ripple_song::js::to_string(gid)),
                 }
             });
-            let media = ripple_song::cmd::clips::active_take(it)
+            let take = ripple_song::cmd::clips::active_take(it);
+            let media = take
                 .and_then(|t| t.get("media"))
                 .map(|m| ripple_song::js::to_string(Some(m)))
                 .unwrap_or_default();
+            // lite.js clipOf: `String(item.text || take.name || 'Recording').slice(0, 80)`.
+            let name = [it.get("text"), take.and_then(|t| t.get("name"))]
+                .into_iter()
+                .flatten()
+                .find(|v| truthy(Some(v)))
+                .map_or_else(
+                    || "Recording".to_string(),
+                    |v| ripple_song::js::to_string(Some(v)),
+                )
+                .chars()
+                .take(80)
+                .collect();
+            let trim = it.get("trim");
+            let tg = |k: &str| trim.and_then(|t| t.get(k));
+            let src_from = clamp(num(tg("start"), 0.0), 0.0, c.raw);
+            let src = [src_from, clamp(num(tg("end"), c.raw), src_from, c.raw)];
             out.push(AudioClip {
                 id,
                 lane: c.lane as usize,
@@ -1795,6 +1856,8 @@ impl SongSync {
                 env_loop: lite::env_loop(it.get("envLoop")).unwrap_or(0.0),
                 map: c.map,
                 warp,
+                name,
+                src: Some(src),
             });
         }
         if only.is_none() {
@@ -1826,6 +1889,8 @@ impl SongSync {
                         raw: w.raw,
                         groove: None,
                     }),
+                    name: String::new(),
+                    src: None,
                 }));
             }
         }
@@ -2872,8 +2937,12 @@ impl SongSync {
         let room = song.room();
         // The tempo first: a keep-beat change moves the playhead before anything else.
         self.send_timing(song, sink);
-        // Audio clips.
-        let clips = self.audio_clips(song, None);
+        // Audio clips (those of the tracks an ARA plug-in plays go to it instead: syncNow).
+        let ara_before = self.ara_now(song, sink.native());
+        let mut clips = self.audio_clips(song, None);
+        if !ara_before.is_empty() {
+            clips.retain(|c| !ara_before.contains_key(&c.lane));
+        }
         let mut seen = HashSet::new();
         self.place_clips(song, &clips, &mut seen, sink);
         let gone: Vec<String> = self
@@ -3069,6 +3138,7 @@ impl SongSync {
             self.irs_sent.retain(|l, _| !gone(l));
         }
         if native {
+            self.send_ara_archives(sink);
             self.sync_plugins(&tracks, sink);
         } else if tracks
             .iter()
@@ -3136,9 +3206,136 @@ impl SongSync {
             self.punch_sent = Some(punch);
         }
         self.sync_slots(song, &tracks, sink);
+        // ARA (desktop): the clips of the tracks its plug-ins play, to them; when those tracks
+        // changed, the clips go again (song.js syncAra's sync).
+        let ara_moved = native && self.sync_ara(song, sink, &ara_before);
         self.free_unused(sink);
         self.skipped.sort();
         self.skipped.dedup();
+        if ara_moved && !self.ara_again {
+            self.ara_again = true;
+            self.sync_all(song, sink);
+            self.ara_again = false;
+        }
+    }
+
+    /// The tracks whose clips an ARA plug-in plays now (ara.js araLanes; none off the desktop).
+    fn ara_now(
+        &self,
+        song: &Song,
+        native: bool,
+    ) -> std::collections::BTreeMap<usize, (i32, String)> {
+        if !native || self.plugin_ara.is_empty() {
+            return Default::default();
+        }
+        let room = song.room();
+        let saved = lite::saved_tracks(room);
+        let tracks: Vec<(usize, bool, Vec<i32>)> = (0..track_count(song))
+            .map(|lane| {
+                let s = saved.get(&lane).copied();
+                let slots = plugins_of(s).iter().map(|p| p.slot).collect();
+                (lane, ripple_song::frozen::is_frozen(s), slots)
+            })
+            .collect();
+        crate::ara::ara_lanes(&tracks, &self.plugin_ara)
+    }
+
+    /// The song's ARA archives (room.ara, read from its project's ARA folder by the client:
+    /// [`SongSync::load_ara`]) to the engine, before its plug-ins load (song.js loadAra).
+    fn send_ara_archives(&mut self, sink: &mut dyn Sink) {
+        for (factory, archive, data) in std::mem::take(&mut self.ara_pending) {
+            sink.send(EngineMsg::json(
+                serde_json::json!({ "type": "araload", "factory": factory, "archive": archive, "data": data }),
+                vec![],
+            ));
+        }
+    }
+
+    /// An archive of the song's for factory `factory`'s ARA document, restored when its
+    /// plug-in's clips are there: sent before the plug-ins at the next sync (desktop).
+    pub fn load_ara(&mut self, factory: &str, archive: &str, bytes: &[u8]) {
+        self.ara_pending.push((
+            factory.to_string(),
+            archive.to_string(),
+            crate::ara::base64(bytes),
+        ));
+    }
+
+    /// The tracks an ARA plug-in plays and the plug-in in each (lane → slot): a UI marks them.
+    pub fn ara_lanes(&self, song: &Song) -> Vec<(usize, i32)> {
+        self.ara_now(song, true)
+            .into_iter()
+            .map(|(l, (s, _))| (l, s))
+            .collect()
+    }
+
+    /// song.js syncAra: the `ara` message (the ARA lanes' clips, each with its recording's
+    /// audio, and the tempo) when it changed. Whether the ARA lanes differ from `before`.
+    fn sync_ara(
+        &mut self,
+        song: &Song,
+        sink: &mut dyn Sink,
+        before: &std::collections::BTreeMap<usize, (i32, String)>,
+    ) -> bool {
+        let lanes = self.ara_now(song, true);
+        let clips: Vec<AudioClip> = if lanes.is_empty() {
+            Vec::new()
+        } else {
+            self.audio_clips(song, None)
+                .into_iter()
+                .filter(|c| lanes.contains_key(&c.lane))
+                .collect()
+        };
+        let mut samples = HashMap::new();
+        let mut names = HashMap::new();
+        for c in &clips {
+            if samples.contains_key(&c.media) {
+                continue;
+            }
+            if let Ok(s) = self.media(song, sink, &c.media) {
+                samples.insert(c.media.clone(), s);
+            }
+            names.insert(c.media.clone(), c.name.clone());
+        }
+        let list: Vec<crate::ara::AraClip> = clips
+            .iter()
+            .map(|c| crate::ara::AraClip {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                media: c.media.clone(),
+                lane: c.lane,
+                at: c.at,
+                len: c.len,
+                src: c.src.unwrap_or([c.offset, c.offset + c.len]),
+            })
+            .collect();
+        let saved = lite::saved_tracks(song.room());
+        let tracks: Vec<(usize, String, String)> = lanes
+            .keys()
+            .map(|&l| {
+                let s = saved.get(&l).copied();
+                let text = |k: &str| match field_of(s, l, k) {
+                    Value::Str(x) => x,
+                    _ => String::new(),
+                };
+                (l, text("name"), text("color"))
+            })
+            .collect();
+        let tempo = ripple_song::time::tempo_of(song.room().get("tempo"));
+        let m = serde_json::json!({
+            "type": "ara",
+            "tracks": crate::ara::ara_tracks(&tracks, &list, &lanes, &samples, &names),
+            "bpm": num(tempo.get("bpm"), 120.0),
+            "beats": num(tempo.get("beats"), 4.0).max(1.0) as u32,
+            "unit": crate::ara::meter_unit(num(tempo.get("unit"), 4.0)) as u32,
+        });
+        let key = m.to_string();
+        if self.ara_key.as_ref() != Some(&key) {
+            self.ara_key = Some(key);
+            let used: Vec<SampleId> = samples.values().copied().collect();
+            sink.send(EngineMsg::json(m, used));
+        }
+        lanes.keys().ne(before.keys())
     }
 
     /// engine.js returns: each return that changed sent as the track it is (lane
@@ -3273,7 +3470,7 @@ impl SongSync {
                 continue;
             }
             self.plugins_placed.insert(key, id);
-            sink.send(EngineMsg::Plugin {
+            let answer = sink.ask(EngineMsg::Plugin {
                 track: key.0,
                 slot: key.1,
                 path: Some(p.path.clone()),
@@ -3281,6 +3478,18 @@ impl SongSync {
                 state: p.state.clone(),
                 in_app,
             });
+            // Whether it joined an ARA document (an export's recorder answers nothing: it
+            // keeps the live engine's).
+            if let Some(a) = answer {
+                match a.get("ara").and_then(serde_json::Value::as_str) {
+                    Some(f) => {
+                        self.plugin_ara.insert(key, f.to_string());
+                    }
+                    None => {
+                        self.plugin_ara.remove(&key);
+                    }
+                }
+            }
         }
         let gone: Vec<_> = self
             .plugins_placed
@@ -3290,6 +3499,9 @@ impl SongSync {
             .collect();
         for k in gone {
             self.plugins_placed.remove(&k);
+            if sink.native() {
+                self.plugin_ara.remove(&k);
+            }
             sink.send(EngineMsg::Plugin {
                 track: k.0,
                 slot: k.1,
@@ -3377,6 +3589,8 @@ impl SongSync {
     /// copy sharing them): not decoded or sent again.
     pub fn share_media(&mut self, other: &SongSync) {
         self.media = other.media.clone();
+        // (An export's recorder hears no answers: it keeps the live engine's ARA tracks.)
+        self.plugin_ara = other.plugin_ara.clone();
         // (Not this sync's to let go of.)
         self.client_media = self.media.keys().cloned().collect();
     }

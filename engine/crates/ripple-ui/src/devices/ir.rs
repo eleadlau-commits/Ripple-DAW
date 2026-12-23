@@ -8,9 +8,16 @@ use ripple_song::Value;
 
 /// Whether a Hybrid Reverb plays an impulse response of its own, and its name.
 pub fn of(d: &Value) -> Option<String> {
-    let ir = d.get("ir").and_then(Value::as_str).filter(|m| !m.is_empty())?;
+    let ir = d
+        .get("ir")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())?;
     let name = d.get("irName").and_then(Value::as_str).unwrap_or("");
-    Some(if name.is_empty() { ir.to_string() } else { name.to_string() })
+    Some(if name.is_empty() {
+        ir.to_string()
+    } else {
+        name.to_string()
+    })
 }
 
 /// What the IR button says when hovered.
@@ -59,14 +66,26 @@ pub fn load(lane: usize, id: &str, media: &str, name: &str, wav: &[u8]) -> Value
     command("batch", label, vec![("cmds", Value::Arr(vec![file, set]))])
 }
 
-/// The file the person picks, as the commands that load it (or why it can't be read).
-#[cfg(not(target_arch = "wasm32"))]
+/// The file the person picks (the system's Open window, Windows), as the commands that load
+/// it (or why it can't be read).
+#[cfg(not(windows))]
+pub fn pick(_lane: usize, _id: &str) -> Option<Result<Value, String>> {
+    Some(Err(
+        "Loading an impulse response needs the Open window of the Windows app".into(),
+    ))
+}
+
+/// The file the person picks (the system's Open window), as the commands that load it (or why
+/// it can't be read).
+#[cfg(windows)]
 pub fn pick(lane: usize, id: &str) -> Option<Result<Value, String>> {
     let path = rfd::FileDialog::new()
         .set_title("Load impulse response")
         .add_filter(
             "Audio",
-            &["wav", "aif", "aiff", "flac", "mp3", "ogg", "opus", "m4a", "mp4", "aac", "webm"],
+            &[
+                "wav", "aif", "aiff", "flac", "mp3", "ogg", "opus", "m4a", "mp4", "aac", "webm",
+            ],
         )
         .pick_file()?;
     let file = path
@@ -88,7 +107,7 @@ pub fn pick(lane: usize, id: &str) -> Option<Result<Value, String>> {
 }
 
 /// A new media id (the page's `newId('m')`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(windows)]
 fn media_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -114,6 +133,9 @@ mod tests {
         let d = ripple_song::json::parse(r#"{"kind":"hybrid","ir":"m1","irName":"Hall"}"#).unwrap();
         assert_eq!(of(&d).as_deref(), Some("Hall"));
         assert!(tooltip(&d).contains("Hall"));
-        assert_eq!(of(&ripple_song::json::parse(r#"{"kind":"hybrid"}"#).unwrap()), None);
+        assert_eq!(
+            of(&ripple_song::json::parse(r#"{"kind":"hybrid"}"#).unwrap()),
+            None
+        );
     }
 }

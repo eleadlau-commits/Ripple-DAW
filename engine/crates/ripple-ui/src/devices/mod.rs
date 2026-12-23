@@ -1282,7 +1282,6 @@ fn card(
         )
         && enabled
     {
-        #[cfg(not(target_arch = "wasm32"))]
         match ir::pick(lane, &c.id) {
             Some(Ok(cmd)) => out.push(Action::Apply(cmd)),
             Some(Err(e)) => out.push(Action::Status(e)),
