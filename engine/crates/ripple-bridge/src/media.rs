@@ -1,7 +1,8 @@
 //! A song's audio files as the engine takes them: the song keeps each recording as a file
 //! (`files`: `{ mime, data }`, base64), the engine wants 48 kHz stereo floats. WAV of any rate
 //! and depth is read here and converted to the standard rate (as the browser's decodeAudioData
-//! does for the page); other formats are left to the client ([`crate::EngineBridge::add_media`]).
+//! does for the page); every other kind the page reads (AIFF, FLAC, MP3, Ogg, WebM, MP4/M4A, AAC)
+//! through [`crate::decode`] (N7d).
 
 use std::f64::consts::PI;
 
@@ -121,16 +122,14 @@ fn ripple_song_rate() -> u32 {
     crate::RATE as u32
 }
 
-/// An audio file as the engine takes it: WAV by its bytes (whatever `mime` says); anything
-/// else is an error the caller can answer by decoding it itself.
+/// An audio file as the engine takes it, told by its bytes (`mime` only helps with a raw MP3
+/// stream): WAV here, everything else through [`crate::decode`]. An error says what the file
+/// is and why it isn't read (the UI lists it as not played).
 pub fn decode(bytes: &[u8], mime: &str) -> Result<Audio, String> {
     if bytes.starts_with(b"RIFF") {
         return decode_wav(bytes);
     }
-    Err(format!(
-        "{} audio isn't read here (only WAV): decode it and hand it over with add_media",
-        if mime.is_empty() { "this" } else { mime }
-    ))
+    crate::decode::decode(bytes, mime)
 }
 
 fn gcd(a: u32, b: u32) -> u32 {
@@ -278,9 +277,8 @@ mod tests {
     }
 
     #[test]
-    fn other_formats_are_left_to_the_client() {
-        assert!(decode(b"ID3...", "audio/mpeg")
-            .unwrap_err()
-            .contains("add_media"));
+    fn a_file_not_read_says_so() {
+        let e = decode(b"\x89PNG\r\n\x1a\n", "image/png").unwrap_err();
+        assert!(e.contains("isn't audio"), "{e}");
     }
 }

@@ -79,7 +79,9 @@ impl Item {
 }
 
 /// The audio files a place lists.
-pub const AUDIO: [&str; 8] = ["wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "m4a"];
+pub const AUDIO: [&str; 12] = [
+    "wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "opus", "webm", "aac", "mp4",
+];
 
 /// A file's name without its extension.
 pub fn stem(name: &str) -> &str {

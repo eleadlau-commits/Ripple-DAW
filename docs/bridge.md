@@ -105,9 +105,12 @@ Rules for a UI:
   them (overridden by hand or being written over) and sent again when the plug-in is reloaded.
 - `open_plugin_window` is `unsafe`: `parent` must be a live window (an HWND) on the UI thread.
   A sandboxed plug-in opens its own window above `parent` (`handle` is none).
-- Audio the bridge can't read (it reads WAV of any rate and depth from the song's files and
-  converts it to 48 kHz) is decoded by the UI and handed over with `add_media(id, audio)`, as
-  are files the UI kept after `Song::take_files`.
+- The bridge reads every audio kind the page reads from the song's files and converts it to
+  48 kHz (`media::decode`; N7d `src/decode/`: WAV, AIFF, FLAC, MP3, Ogg Vorbis and Opus,
+  WebM/Matroska with Opus, Vorbis, AAC or PCM, MP4/M4A plain or fragmented with AAC, Opus or
+  MP3, ADTS AAC; all pure Rust). A file it can't read is listed in `skipped()` with what it is
+  and why. Audio the UI decoded itself (a recording just made) and files the UI kept after
+  `Song::take_files` are handed over with `add_media(id, audio)`.
 
 ## The trait
 

@@ -2708,6 +2708,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "opus-pure"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5698f600b1e6ade6b0122e8de6f94c30cb2d15cd74df2e0e34ebaeca3c6ba7f7"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3226,11 +3232,16 @@ dependencies = [
 name = "ripple-bridge"
 version = "0.1.0"
 dependencies = [
+ "claxon",
  "js-sys",
+ "lewton",
+ "nanomp3",
+ "opus-pure",
  "ripple-engine",
  "ripple-mp3",
  "ripple-native",
  "ripple-song",
+ "rusty_aac",
  "serde_json",
  "wasm-bindgen",
  "web-sys",
@@ -3319,13 +3330,10 @@ version = "0.1.0"
 name = "ripple-ui"
 version = "0.1.0"
 dependencies = [
- "claxon",
  "eframe",
  "egui",
  "egui_kittest",
  "js-sys",
- "lewton",
- "nanomp3",
  "pollster 0.4.0",
  "raw-window-handle",
  "rfd",
@@ -3411,6 +3419,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_aac"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad17919c00d7ccf33302170fb417709c4090fd76d4c9e842a94043ca371aa33e"
 
 [[package]]
 name = "rusty_mp3"

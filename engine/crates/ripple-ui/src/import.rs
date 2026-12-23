@@ -1,73 +1,17 @@
-//! Audio files brought into a song (N7a): WAV of any rate and depth, AIFF and AIFF-C, FLAC,
-//! MP3 and (N7c) Ogg Vorbis, decoded here and converted on the way in to the standard setup's 48 kHz 32-bit float
-//! WAV (CLAUDE.md: "imports converted, the converted file is kept"). The song keeps the
-//! converted file (`setFile`, `audio/wav`); a save writes it into the project's `Media/` folder.
-//! The browser, drops (on the arrangement, the browser, a Drum Rack's pad) and Add audio files
-//! (Ctrl+I) all come through [`convert`].
-//!
-//! Decoders: WAV through ripple-bridge's `media::decode_wav` (any rate; resampled there);
-//! AIFF here (big-endian PCM 8 to 32 bits, AIFF-C `NONE`, `sowt`, `fl32`, `fl64`); FLAC with
-//! claxon (Apache-2.0); MP3 with nanomp3 (MIT OR Apache-2.0, a port of minimp3, CC0); Ogg
-//! Vorbis with lewton (MIT OR Apache-2.0). M4A (AAC) isn't read yet: no AAC decoder under a
-//! licence the project takes (the page has the browser's). Other
-//! rates are resampled with ripple-bridge's windowed-sinc `media::resample`.
+//! Audio files brought into a song (N7a; N7d every kind the page reads): WAV of any rate and
+//! depth, AIFF and AIFF-C, FLAC, MP3, Ogg Vorbis and Opus, WebM (Opus, Vorbis), MP4/M4A (AAC,
+//! Opus) and ADTS AAC, decoded by ripple-bridge's [`ripple_bridge::decode`] and converted on the
+//! way in to the standard setup's 48 kHz 32-bit float WAV (CLAUDE.md: "imports converted, the
+//! converted file is kept"). The song keeps the converted file (`setFile`, `audio/wav`); a save
+//! writes it into the project's `Media/` folder. The browser, drops (on the arrangement, the
+//! browser, a Drum Rack's pad) and Add audio files (Ctrl+I) all come through [`convert`]; a
+//! song opened with files in other formats (the page keeps imports as they came; Flowstate's
+//! voice memos are WebM/Opus or MP4/AAC) comes through [`convert_song`].
 
-use ripple_bridge::media::{resample, Audio};
-
-/// The rate everything is converted to.
-pub const RATE: u32 = 48_000;
-
-/// The kinds of audio file read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Wav,
-    Aiff,
-    Flac,
-    Mp3,
-    Ogg,
-}
-
-impl Kind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::Wav => "WAV",
-            Kind::Aiff => "AIFF",
-            Kind::Flac => "FLAC",
-            Kind::Mp3 => "MP3",
-            Kind::Ogg => "Ogg Vorbis",
-        }
-    }
-}
-
-/// What a file's first bytes say it is (MP3 also by its name: a raw MPEG stream has no
-/// header to tell it by but its first frame's sync).
-pub fn sniff(bytes: &[u8], name: &str) -> Option<Kind> {
-    let at = |i: usize, s: &[u8]| bytes.get(i..i + s.len()) == Some(s);
-    if at(0, b"RIFF") && at(8, b"WAVE") || at(0, b"RF64") && at(8, b"WAVE") {
-        return Some(Kind::Wav);
-    }
-    if at(0, b"FORM") && (at(8, b"AIFF") || at(8, b"AIFC")) {
-        return Some(Kind::Aiff);
-    }
-    if at(0, b"fLaC") {
-        return Some(Kind::Flac);
-    }
-    if at(0, b"OggS") {
-        return Some(Kind::Ogg);
-    }
-    if at(0, b"ID3") {
-        return Some(Kind::Mp3);
-    }
-    let lower = name.to_ascii_lowercase();
-    let mpeg_sync = bytes.len() > 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0;
-    if mpeg_sync && (lower.ends_with(".mp3") || lower.is_empty() || !lower.contains('.')) {
-        return Some(Kind::Mp3);
-    }
-    if lower.ends_with(".mp3") && mpeg_sync {
-        return Some(Kind::Mp3);
-    }
-    None
-}
+pub use ripple_bridge::decode::aiff::{decode as decode_aiff, extended};
+pub use ripple_bridge::decode::{from_interleaved, sniff, Kind, RATE};
+use ripple_bridge::media::Audio;
+use ripple_song::{Obj, Song, Value};
 
 /// Whether this build reads the file (by its first bytes and name).
 pub fn readable(bytes: &[u8], name: &str) -> bool {
@@ -76,37 +20,15 @@ pub fn readable(bytes: &[u8], name: &str) -> bool {
 
 /// Why a file isn't read, for the status line.
 pub fn unreadable(name: &str) -> String {
-    format!("{name}: only WAV, AIFF, FLAC, MP3 and Ogg Vorbis files can be imported (convert it to one of those first)")
+    format!("{name}: only WAV, AIFF, FLAC, MP3, Ogg (Vorbis, Opus), WebM, M4A/MP4 and AAC files can be imported (convert it to one of those first)")
 }
 
 /// A file decoded to 48 kHz stereo (one channel doubled; past two, the first two).
 pub fn decode(bytes: &[u8], name: &str) -> Result<Audio, String> {
     match sniff(bytes, name) {
-        Some(Kind::Wav) => ripple_bridge::media::decode_wav(bytes),
-        Some(Kind::Aiff) => decode_aiff(bytes),
-        Some(Kind::Flac) => decode_flac(bytes),
-        Some(Kind::Mp3) => decode_mp3(bytes),
-        Some(Kind::Ogg) => decode_ogg(bytes),
+        Some(k) => ripple_bridge::decode::decode_kind(bytes, k),
         None => Err(unreadable(name)),
     }
-}
-
-/// Ogg Vorbis (lewton), any rate and channel count.
-fn decode_ogg(bytes: &[u8]) -> Result<Audio, String> {
-    use lewton::inside_ogg::OggStreamReader;
-    use lewton::samples::InterleavedSamples;
-    let mut r = OggStreamReader::new(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("not an Ogg Vorbis file we can read ({e})"))?;
-    let channels = r.ident_hdr.audio_channels as usize;
-    let rate = r.ident_hdr.audio_sample_rate;
-    let mut x: Vec<f32> = Vec::new();
-    while let Some(p) = r
-        .read_dec_packet_generic::<InterleavedSamples<f32>>()
-        .map_err(|e| format!("the Ogg Vorbis stream is damaged ({e})"))?
-    {
-        x.extend_from_slice(&p.samples);
-    }
-    from_interleaved(&x, channels, rate)
 }
 
 /// A file converted for the song: its audio at 48 kHz and the project's WAV of it (32-bit
@@ -130,194 +52,209 @@ pub fn convert(bytes: &[u8], name: &str) -> Result<Converted, String> {
     if audio.frames() == 0 {
         return Err(format!("{name} has no audio in it"));
     }
-    let wav = if audio.left == audio.right {
+    Ok(Converted {
+        wav: wav_of(&audio),
+        audio,
+        kind,
+    })
+}
+
+/// The project's WAV of `audio`: 48 kHz 32-bit float, mono kept mono.
+pub fn wav_of(audio: &Audio) -> Vec<u8> {
+    if audio.left == audio.right {
         crate::clips::peaks::wav_f32(RATE, &[&audio.left])
     } else {
         crate::clips::peaks::wav_f32(RATE, &[&audio.left, &audio.right])
+    }
+}
+
+/// What [`convert_song`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct SongConversion {
+    /// The kinds converted (one entry per file).
+    pub converted: Vec<Kind>,
+    /// Files whose converted WAV was in the project's `Media/` folder already.
+    pub reused: usize,
+    /// Audio files that couldn't be read: (media id, why).
+    pub failed: Vec<(String, String)>,
+}
+
+impl SongConversion {
+    /// The status line's note ("" when nothing was converted or failed).
+    pub fn note(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.converted.is_empty() {
+            let mut kinds: Vec<&str> = self.converted.iter().map(|k| k.name()).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let n = self.converted.len();
+            parts.push(format!(
+                "converted {n} recording{} ({}) to 48 kHz WAV",
+                if n == 1 { "" } else { "s" },
+                kinds.join(", ")
+            ));
+        }
+        if !self.failed.is_empty() {
+            let n = self.failed.len();
+            parts.push(format!(
+                "{n} recording{} can't be played: {}",
+                if n == 1 { "" } else { "s" },
+                self.failed
+                    .iter()
+                    .map(|(id, why)| format!("{id} ({why})"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+/// The song's audio files that aren't WAV (MP3, FLAC, Ogg, AIFF, M4A as the page imported
+/// them; Flowstate's WebM/Opus and MP4/AAC voice memos), converted in place to 48 kHz 32-bit
+/// float WAV under the same media id, so every clip, take and slot that names it plays it
+/// unchanged (no saved field changes: the file entry becomes `{ mime: "audio/wav", data }`, as
+/// an import makes it). A WAV plays as it is. Not an undo step: it is the song as it opens.
+/// With `project` (the song's project folder) the converted file is kept in its `Media/`
+/// folder at once (`<id>.wav`) and found there the next time, so a song is converted once; a
+/// save then writes the song file's entry as that file. Files that aren't audio (pictures) are
+/// left alone; audio that can't be read is left as it is and listed.
+pub fn convert_song(song: &mut Song, project: Option<&std::path::Path>) -> SongConversion {
+    let mut out = SongConversion::default();
+    let Some(files) = song.files().as_obj() else {
+        return out;
     };
-    Ok(Converted { audio, wav, kind })
-}
-
-/// Interleaved samples with `channels` channels at `rate` → 48 kHz left and right.
-pub fn from_interleaved(x: &[f32], channels: usize, rate: u32) -> Result<Audio, String> {
-    if channels == 0 {
-        return Err("no channels".into());
-    }
-    if rate == 0 {
-        return Err("no sample rate".into());
-    }
-    let frames = x.len() / channels;
-    let mut left = Vec::with_capacity(frames);
-    let mut right = Vec::with_capacity(frames);
-    for f in x.chunks_exact(channels) {
-        left.push(f[0]);
-        right.push(if channels > 1 { f[1] } else { f[0] });
-    }
-    if rate != RATE {
-        let mono = left == right;
-        left = resample(&left, rate, RATE);
-        right = if mono {
-            left.clone()
-        } else {
-            resample(&right, rate, RATE)
+    let mut ids: Vec<String> = files.keys().cloned().collect();
+    ids.sort_unstable();
+    let mut sets: Vec<(String, Vec<u8>)> = Vec::new();
+    for id in ids {
+        let Some(f) = files.get(&id) else { continue };
+        let mime = f
+            .get("mime")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(data) = f.get("data").and_then(Value::as_str) else {
+            continue;
         };
+        // A WAV (most of a song's files) is told by its first bytes, without decoding it all.
+        let head = data.get(..data.len().min(64)).unwrap_or("");
+        if ripple_bridge::media::base64(head).is_some_and(|h| sniff(&h, &mime) == Some(Kind::Wav)) {
+            continue;
+        }
+        let Some(bytes) = ripple_bridge::media::base64(data) else {
+            continue;
+        };
+        let kind = match sniff(&bytes, &mime) {
+            // WAV plays as it is (the engine converts its rate as the page's decoder does);
+            // a wavetable's WAV must keep its cycles as written.
+            Some(Kind::Wav) => continue,
+            Some(k) => k,
+            None => {
+                if mime.starts_with("audio/") || mime.starts_with("video/") {
+                    let why = ripple_bridge::decode::decode(&bytes, &mime)
+                        .err()
+                        .unwrap_or_default();
+                    out.failed.push((id, why));
+                }
+                continue;
+            }
+        };
+        if let Some(w) = project.and_then(|d| kept_wav(d, &id)) {
+            sets.push((id, w));
+            out.reused += 1;
+            out.converted.push(kind);
+            continue;
+        }
+        match ripple_bridge::decode::decode_kind(&bytes, kind) {
+            Ok(a) if a.frames() > 0 => {
+                let wav = wav_of(&a);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(d) = project {
+                    keep_wav(d, &id, &wav);
+                }
+                sets.push((id, wav));
+                out.converted.push(kind);
+            }
+            Ok(_) => out
+                .failed
+                .push((id, format!("the {} file has no audio in it", kind.name()))),
+            Err(e) => out.failed.push((id, e)),
+        }
     }
-    Ok(Audio { left, right })
+    if sets.is_empty() {
+        return out;
+    }
+    let cmds: Vec<Value> = sets
+        .into_iter()
+        .map(|(id, wav)| {
+            let mut file = Obj::new();
+            file.insert("mime", Value::from("audio/wav"));
+            file.insert("data", Value::from(crate::devices::plugin::base64(&wav)));
+            let mut c = Obj::new();
+            c.insert("cmd", Value::from("setFile"));
+            c.insert("media", Value::from(id.as_str()));
+            c.insert("file", Value::Obj(file));
+            Value::Obj(c)
+        })
+        .collect();
+    for c in &cmds {
+        if let Err(e) = song.apply_quiet(c) {
+            out.failed.push(("a file".into(), e.to_string()));
+        }
+    }
+    out
 }
 
-// ---- AIFF ----
-
-fn be_u16(b: &[u8], i: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?))
-}
-fn be_u32(b: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?))
-}
-
-/// An 80-bit IEEE extended float (AIFF's sample rate).
-pub fn extended(b: &[u8]) -> f64 {
-    if b.len() < 10 {
-        return 0.0;
-    }
-    let sign = if b[0] & 0x80 != 0 { -1.0 } else { 1.0 };
-    let exp = (((b[0] & 0x7f) as i32) << 8) | b[1] as i32;
-    let mant = u64::from_be_bytes(b[2..10].try_into().unwrap_or([0; 8]));
-    if exp == 0 && mant == 0 {
-        return 0.0;
-    }
-    sign * (mant as f64) * 2f64.powi(exp - 16383 - 63)
-}
-
-/// Reads one sample's bytes as a float.
-type Sample = Box<dyn Fn(&[u8]) -> f32>;
-
-/// An AIFF or AIFF-C file (uncompressed PCM, little-endian `sowt`, float `fl32`/`fl64`).
-pub fn decode_aiff(b: &[u8]) -> Result<Audio, String> {
-    if b.len() < 12 || &b[0..4] != b"FORM" {
-        return Err("not an AIFF file".into());
-    }
-    let aifc = &b[8..12] == b"AIFC";
-    let (mut comm, mut ssnd) = (None, None);
+/// Whether a WAV is the project's kind already: 48 kHz, 32-bit float.
+// (The browser keeps no project folder.)
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn is_project_wav(b: &[u8]) -> bool {
     let mut at = 12;
     while at + 8 <= b.len() {
-        let id = &b[at..at + 4];
-        let size = be_u32(b, at + 4).ok_or("a broken chunk")? as usize;
-        let body = at + 8;
-        let end = (body + size).min(b.len());
-        match id {
-            b"COMM" => comm = Some(&b[body..end]),
-            b"SSND" => ssnd = Some(&b[body..end]),
-            _ => {}
-        }
-        at = body + size + (size & 1);
-    }
-    let comm = comm.ok_or("no COMM chunk")?;
-    let ssnd = ssnd.ok_or("no sound data")?;
-    let channels = be_u16(comm, 0).ok_or("a short COMM chunk")? as usize;
-    let frames = be_u32(comm, 2).ok_or("a short COMM chunk")? as usize;
-    let bits = be_u16(comm, 6).ok_or("a short COMM chunk")? as usize;
-    let rate = extended(comm.get(8..18).ok_or("a short COMM chunk")?);
-    let codec: [u8; 4] = if aifc {
-        comm.get(18..22)
-            .and_then(|c| c.try_into().ok())
-            .unwrap_or(*b"NONE")
-    } else {
-        *b"NONE"
-    };
-    let offset = be_u32(ssnd, 0).ok_or("a short SSND chunk")? as usize;
-    let data = ssnd.get(8 + offset..).ok_or("a short SSND chunk")?;
-    if channels == 0 || !(1.0..=1_000_000.0).contains(&rate) {
-        return Err("a file with no channels or no rate".into());
-    }
-    let (width, read): (usize, Sample) = match &codec {
-        b"NONE" | b"twos" | b"in24" | b"in32" => {
-            let w = bits.div_ceil(8);
-            if !(1..=4).contains(&w) {
-                return Err(format!("{bits}-bit AIFF isn't read"));
+        let size = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap_or([0; 4])) as usize;
+        if &b[at..at + 4] == b"fmt " && at + 24 <= b.len() {
+            let f = &b[at + 8..];
+            let mut code = u16::from_le_bytes([f[0], f[1]]);
+            if code == 0xfffe && f.len() >= 26 {
+                code = u16::from_le_bytes([f[24], f[25]]);
             }
-            let scale = 1.0 / (1u64 << (w * 8 - 1)) as f64;
-            (
-                w,
-                Box::new(move |s: &[u8]| {
-                    let mut v: i64 = 0;
-                    for &x in s {
-                        v = (v << 8) | x as i64;
-                    }
-                    // Sign-extend from the sample's width.
-                    let shift = 64 - 8 * s.len();
-                    (((v << shift) >> shift) as f64 * scale) as f32
-                }),
-            )
+            let rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+            let depth = u16::from_le_bytes([f[14], f[15]]);
+            return code == 3 && depth == 32 && rate == RATE;
         }
-        b"sowt" => {
-            let w = bits.div_ceil(8);
-            if !(1..=4).contains(&w) {
-                return Err(format!("{bits}-bit AIFF isn't read"));
-            }
-            let scale = 1.0 / (1u64 << (w * 8 - 1)) as f64;
-            (
-                w,
-                Box::new(move |s: &[u8]| {
-                    let mut v: i64 = 0;
-                    for &x in s.iter().rev() {
-                        v = (v << 8) | x as i64;
-                    }
-                    let shift = 64 - 8 * s.len();
-                    (((v << shift) >> shift) as f64 * scale) as f32
-                }),
-            )
-        }
-        b"fl32" | b"FL32" => (
-            4,
-            Box::new(|s: &[u8]| f32::from_be_bytes([s[0], s[1], s[2], s[3]])),
-        ),
-        b"fl64" | b"FL64" => (
-            8,
-            Box::new(|s: &[u8]| {
-                f64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32
-            }),
-        ),
-        other => {
-            return Err(format!(
-                "compressed AIFF-C ({}) isn't read",
-                String::from_utf8_lossy(other)
-            ))
-        }
-    };
-    let frame = width * channels;
-    let frames = frames.min(data.len() / frame);
-    let mut x = Vec::with_capacity(frames * channels);
-    for f in data[..frames * frame].chunks_exact(width) {
-        x.push(read(f));
+        at += 8 + size + (size & 1);
     }
-    from_interleaved(&x, channels, rate.round() as u32)
+    false
 }
 
-// ---- FLAC ----
-
-pub fn decode_flac(b: &[u8]) -> Result<Audio, String> {
-    let mut r = claxon::FlacReader::new(std::io::Cursor::new(b)).map_err(|e| e.to_string())?;
-    let info = r.streaminfo();
-    let channels = info.channels as usize;
-    let bits = info.bits_per_sample;
-    let scale = 1.0 / (1u64 << (bits - 1)) as f32;
-    let mut x = Vec::with_capacity(info.samples.unwrap_or(0) as usize * channels);
-    for s in r.samples() {
-        x.push(s.map_err(|e| e.to_string())? as f32 * scale);
+/// The converted WAV kept for `id` in the project's `Media/` folder, if it is one.
+fn kept_wav(dir: &std::path::Path, id: &str) -> Option<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = dir
+            .join(ripple_native::project::MEDIA)
+            .join(ripple_native::project::media_name(id, "audio/wav"));
+        let b = std::fs::read(p).ok()?;
+        is_project_wav(&b).then_some(b)
     }
-    from_interleaved(&x, channels, info.sample_rate)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (dir, id);
+        None
+    }
 }
 
-// ---- MP3 ----
-
-pub fn decode_mp3(b: &[u8]) -> Result<Audio, String> {
-    let d = nanomp3::decode_all::<f32>(b);
-    let channels = match d.channels {
-        Some(c) => c.num() as usize,
-        None if d.samples.is_empty() => return Err("no MP3 frames found".into()),
-        None => 2,
-    };
-    from_interleaved(&d.samples, channels, d.sample_rate)
+/// Keeps a converted WAV in the project's `Media/` folder (written beside and moved over, so
+/// it is never half there). A failure only means it's converted again next time.
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_wav(dir: &std::path::Path, id: &str, wav: &[u8]) {
+    let media = dir.join(ripple_native::project::MEDIA);
+    let path = media.join(ripple_native::project::media_name(id, "audio/wav"));
+    let tmp = path.with_extension("wav.part");
+    let _ = std::fs::create_dir_all(&media)
+        .and_then(|_| std::fs::write(&tmp, wav))
+        .and_then(|_| std::fs::rename(&tmp, &path));
 }
 
 #[cfg(test)]
@@ -375,7 +312,7 @@ mod tests {
         assert_eq!(sniff(b"ID3\x03\0\0\0\0\0\0", "x"), Some(Kind::Mp3));
         assert_eq!(sniff(&[0xff, 0xfb, 0x90, 0x00], "a.mp3"), Some(Kind::Mp3));
         assert_eq!(sniff(b"OggS\0\0", "a.ogg"), Some(Kind::Ogg));
-        assert_eq!(sniff(b"\0\0\0\x20ftypM4A ", "a.m4a"), None);
+        assert_eq!(sniff(b"\0\0\0\x20ftypM4A ", "a.m4a"), Some(Kind::Mp4));
         assert!(!readable(b"hello", "a.txt"));
     }
 
