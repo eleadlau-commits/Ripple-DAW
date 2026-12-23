@@ -357,6 +357,21 @@ impl EngineBridge for NullBridge {
         let o = origin.map_or(String::new(), |o| format!(" from {o}"));
         self.session.push(format!("launch {lane} {scene} {at}{o}"));
     }
+    fn launch_slot_as(
+        &mut self,
+        _: &Song,
+        lane: usize,
+        scene: usize,
+        at: u64,
+        origin: Option<u64>,
+        gain: f64,
+        take: Option<&str>,
+    ) {
+        let o = origin.map_or(String::new(), |o| format!(" from {o}"));
+        let t = take.map_or(String::new(), |t| format!(" take {t}"));
+        self.session
+            .push(format!("launch {lane} {scene} {at}{o} x{gain:.3}{t}"));
+    }
     fn stop_slot(&mut self, lane: usize, at: u64) {
         self.session.push(format!("stop {lane} {at}"));
     }

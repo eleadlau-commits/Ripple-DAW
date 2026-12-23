@@ -196,9 +196,15 @@ MIDI clip, or the piano roll's Env button, opens them in the roll's place: the e
 `•` marks those with points), Linked or Unlinked (its own length in beats, typed; its loop
 ends and repeats drawn greyed, points clicked past it go into it), Clear, Close; click to add a
 point, drag one, double-click one to delete it, Delete clears, Esc closes. Each edit is
-`setClipEnvelope` or `setClipEnvLoop`, one step. `tests/n7c_automation.rs` drives each. Not
-yet: a Session slot's envelopes in this editor; the x axis is the clip's beats (the page's is
-its seconds, the same unless the tempo changes inside the clip).
+`setClipEnvelope` or `setClipEnvLoop`, one step. `tests/n7c_automation.rs` drives each.
+A Session slot's envelopes open in the same editor (N7f; clip ids `slot:<lane>:<scene>`): a MIDI
+slot's (Alt+E with the slot focused, or its properties' Envelopes) list the track's devices,
+volume, pan and sends; an audio slot's (its properties' Envelopes, or a double-click: the
+audio slot's own editor) the clip's volume and pan and the track's devices over a faint
+waveform, in the recording's seconds; a return's envelope clip its devices and the return's
+volume and pan. Each edit is `setSlotEnvelope`, Unlinked `updateSlot` with `envLoop`;
+`tests/n7f_session.rs` drives them. Not yet: the x axis is the clip's beats (the page's is its
+seconds, the same unless the tempo changes inside the clip).
 
 ## The device panel (N2, `src/devices/`)
 
@@ -642,8 +648,12 @@ clip's envelopes) and Ctrl+Alt+R work from the arrangement. `tests/clipview.rs` 
 `tests/clipview_bench.rs` is the frame gate with a 10-minute recording warped by 200 markers
 open on the 500-track song. Not yet: Live's clip loop (the song format has no loop on an
 arrangement audio clip), a transposition envelope (the page's clips have volume and pan),
-transients shown to snap to (the page's hit ticks), the groove (the page's Groove menu and
-Commit). Warped clips play in the native app as on the page (ripple-bridge hands the engine
+transients in the browser build (it links no engine: no ticks, and Commit places markers on
+the groove's grid only). N7f: the recording's transients (`ripple_engine::stretch::transients`,
+found once per recording off the UI thread) show as ticks in the marker strip from 120 points
+a second, where a double-click (strip or waveform) puts a warp marker on the nearest within
+6 points; the Groove row picks a groove from the pool (`setClipGroove`) and Commit writes it
+into warp markers at the transients (`commitGroove`). Warped clips play in the native app as on the page (ripple-bridge hands the engine
 each clip's warp, `msg.rs`).
 
 ## The Session View (N4, `src/session/`)
@@ -696,10 +706,20 @@ what plays goes to the engine through `launch_slot`, `launch_slot_from`, `stop_s
 `repeat_slot` and `back_to_arrangement`. `tests/session.rs` drives each action (and plays on
 the simulated interface); `tests/session_bench.rs` is the frame gate: 64 tracks by 64 scenes, a
 clip in three slots of four, 20 playing (`session::bench`).
-Not yet: Fixed Length and the Takes option for slot recording, a recording slot's own glow,
-takes and comping in a slot,
-clip envelopes, the groove menu, an audio slot's editor, clip colours (the format has none: a
-slot takes its track's colour), velocity-sensitive launches, a scene's tempo landing to the
+N7f: the top bar's Record length chip (Free or 1-16 bars, the page's Fixed Length; Prefs
+`session-rec-bars`) and Record takes (`session-rec-takes`): a fixed-length slot recording ends
+itself after its bars, or with Takes on keeps looping and lands each pass as a take (MIDI
+`recordSlot` with `passes`, audio a take per pass with the newest comped). A slot with takes
+shows the Takes panel under its properties (session/takes.rs, takes.js): a lane per take
+(drag across one to comp it, `setSlotComp`, audio rendered equal-power as the page does;
+click to comp from there to the end), the Comp row, Audition (the take launched as a clip of
+its own, `launch_slot_as`), Consolidate comp (`consolidateComp`) and Comp to Arrangement
+(`compToArrangement`). Launches are velocity-sensitive: a controller's note or pad launches at
+the slot's velocity amount (`launch_gain`, Live's), MIDI notes and audio gain scaled as the
+clip goes to the engine (`launch_slot_as`). The page passes no velocity (its launches are
+mouse clicks), so this follows Live. `tests/n7f_session.rs` drives each.
+Not yet: a recording slot's own glow, a slot's groove menu, clip colours (the format has none: a
+slot takes its track's colour), a scene's tempo landing to the
 sample (the UI applies it on the frame it reaches the launch), a queued launch requantised on a
 seek, a session mixer under the grid (Live's; the page has none: its mixer, Q, covers the grid
 as it covers the arrangement, and so does this one). Grid controllers and MIDI mapping: see N6.

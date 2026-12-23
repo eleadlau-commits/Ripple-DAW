@@ -528,6 +528,24 @@ pub trait EngineBridge {
         let _ = origin;
         self.launch_slot(lane, scene, at);
     }
+    /// Session view (N7f): as [`EngineBridge::launch_slot_from`], the slot's clip played as one
+    /// of its own: its level scaled by `gain` (a launch's velocity on the slot's Velocity
+    /// amount, session.js clipFor), or its take `take` in its place (auditioning a take).
+    /// Default: the slot as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_slot_as(
+        &mut self,
+        song: &Song,
+        lane: usize,
+        scene: usize,
+        at: u64,
+        origin: Option<u64>,
+        gain: f64,
+        take: Option<&str>,
+    ) {
+        let _ = (song, gain, take);
+        self.launch_slot_from(lane, scene, at, origin);
+    }
     /// Session view: Repeat held on row `scene` of the track on `lane` (none: let go): the
     /// engine launches it again on each line of `quant` ([kind: 0 a sixteenth, 1 bars, 2
     /// beats; value], session.js repeatQuant).

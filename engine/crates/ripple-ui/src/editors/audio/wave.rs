@@ -80,6 +80,11 @@ fn whole(c: &ClipInfo, map: Vec<[f64; 2]>) -> AudioClip {
     a
 }
 
+/// Transients show from this zoom (points a second; app.js HIT_PPS).
+pub const HIT_PPS: f64 = 120.0;
+/// How near a transient a new warp marker snaps to it (points).
+const HIT_SNAP_PX: f32 = 6.0;
+
 /// Draws the waveform in `r` and reads the pointer on it.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
@@ -169,6 +174,40 @@ pub fn show(
         }
     };
     let now = ui.input(|i| i.time);
+    // N7f: the recording's transients (found once, off the UI thread): ticks in the strip
+    // once zoomed in (app.js HIT_PPS), where a new warp marker snaps to.
+    let hits = cv.hits_for(c, mirror);
+    let ticks = cv.pps >= HIT_PPS;
+    let near_hit = |x: f32| -> Option<f64> {
+        let hs = hits.as_ref()?;
+        let mut best = None;
+        let mut bd = HIT_SNAP_PX;
+        for &h in hs.iter() {
+            let d = (x_of_s(h) - x).abs();
+            if d < bd {
+                bd = d;
+                best = Some(h);
+            }
+        }
+        best
+    };
+    // A double-click on a tick in the strip: a warp marker on the transient.
+    if enabled && ticks && (c.warp_on || !c.markers.is_empty() || hits.is_some()) {
+        let sr = ui.interact(a.strip, Id::unique("clip-view-strip"), Sense::click());
+        sr.widget_info(|| WidgetInfo::labeled(Role::Canvas, enabled, "Transients"));
+        if sr.double_clicked() {
+            if let Some(s) = sr.interact_pointer_pos().and_then(|p| near_hit(p.x)) {
+                if s > 0.0 && s < c.raw {
+                    out.push(clip_cmd(
+                        c,
+                        "addWarpMarker",
+                        "Add warp marker",
+                        vec![("s", Value::Num((s * 1e5).round() / 1e5))],
+                    ));
+                }
+            }
+        }
+    }
     if enabled {
         if let Some(key) = env_key {
             let pts = c.envelope(key).to_vec();
@@ -226,9 +265,10 @@ pub fn show(
                 cv.sel_marker = None;
             }
         } else if body_resp.double_clicked() {
-            // A warp marker where the waveform was double-clicked.
+            // A warp marker where the waveform was double-clicked (on a transient there,
+            // N7f).
             if let Some(p) = body_resp.interact_pointer_pos() {
-                let s = c.s_of_u(tx.t(p.x));
+                let s = near_hit(p.x).unwrap_or_else(|| c.s_of_u(tx.t(p.x)));
                 if s > 0.0 && s < c.raw {
                     out.push(clip_cmd(
                         c,
@@ -484,6 +524,22 @@ pub fn show(
             ]
         };
         p.add(Shape::convex_polygon(tri, t::CLIP_MARK, Stroke::NONE));
+    }
+    // The transients' ticks (N7f; timeline.js drawWarp's hits).
+    if ticks {
+        if let Some(hs) = hits.as_ref() {
+            for &h in hs.iter() {
+                let x = x_of_s(h).round() + 0.5;
+                if x < r.min.x || x > r.max.x {
+                    continue;
+                }
+                p.vline(
+                    x,
+                    (a.strip.min.y + 3.0)..=(a.strip.max.y - 3.0),
+                    Stroke::new(1.0, st::WARP_LINE.gamma_multiply(0.6)),
+                );
+            }
+        }
     }
     // Warp markers.
     if c.warp_on || !c.markers.is_empty() {

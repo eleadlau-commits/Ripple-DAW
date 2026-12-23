@@ -1099,6 +1099,11 @@ impl Workspace {
             .on
             .then(|| ((lp.start * RATE).round(), (lp.end * RATE).round()));
         let at = crate::session::clock::launch_at(tr.position, tr.playing, &m.quant, &m.meter, lp);
+        // N7f: a record length ends it there, or (Takes) goes round it, a take per pass.
+        self.session.rec.load(&self.prefs);
+        let rec = self.session.rec;
+        let len = crate::session::reclen::record_length(at, rec.bars, &m.meter);
+        let passes = len.filter(|_| rec.takes);
         let mut any = false;
         for &(lane, row) in list {
             let ok = self.view.arrange.armed.contains(&lane)
@@ -1116,8 +1121,9 @@ impl Workspace {
                 scene: sc.id.clone(),
                 row,
                 at,
-                end: None,
+                end: len.filter(|_| passes.is_none()).map(|l| at + l),
                 midi: rows.get(lane).is_some_and(|r| r.instrument),
+                pass: passes,
             });
             // The track leaves the arrangement (or its clip) as recording starts.
             self.bridge.launch_slot(lane, row, at);
@@ -1236,10 +1242,56 @@ impl Workspace {
         let beat_of = |f: u64| tm.beat_at(f as f64 / RATE);
         let count = self.slot_count();
         let mut cmds = Vec::new();
-        for (i, r) in due.iter().enumerate() {
-            let end = r.end.unwrap_or(r.at);
+        let mut most = 0usize;
+        let mut due = due.to_vec();
+        for (i, r) in due.iter_mut().enumerate() {
+            let mut end = r.end.unwrap_or(r.at);
             if end <= r.at {
                 continue;
+            }
+            let name = format!("Recording {}", count + i + 1);
+            // Loop recording: two passes or more are the slot's takes; one is a plain recording.
+            let passes = r
+                .pass
+                .map(|len| takes::slot_passes(r.at, end, len, takes::SHORTEST))
+                .unwrap_or_default();
+            if passes.len() > 1 {
+                most = most.max(passes.len());
+                if r.midi {
+                    let from = r.at as f64 / RATE;
+                    let notes = notes::notes_from(events, from, end as f64 / RATE);
+                    let xs = mpe::attach_expression(&notes, &self.record.exprs, from);
+                    let list: Vec<Value> = passes
+                        .iter()
+                        .map(|p| obj(&[("from", num(p.from as f64)), ("to", num(p.to as f64))]))
+                        .collect();
+                    cmds.push(obj(&[
+                        ("cmd", "recordSlot".into()),
+                        ("lane", num(r.lane as f64)),
+                        ("scene", r.scene.as_str().into()),
+                        ("at", num(r.at as f64)),
+                        ("end", num(end as f64)),
+                        ("rate", num(RATE)),
+                        ("notes", notes_with(&notes, &xs)),
+                        ("name", name.as_str().into()),
+                        ("passes", Value::Arr(list)),
+                        ("pass", num(r.pass.unwrap_or(0) as f64)),
+                        ("take", num(takes::played_pass(&passes) as f64)),
+                    ]));
+                } else {
+                    let slot = self.passes_slot(r, end, &passes, kept, &name, &mut cmds);
+                    cmds.push(obj(&[
+                        ("cmd", "setSlot".into()),
+                        ("lane", num(r.lane as f64)),
+                        ("scene", r.scene.as_str().into()),
+                        ("slot", slot),
+                    ]));
+                }
+                continue;
+            }
+            if passes.len() == 1 && passes[0].full {
+                end = passes[0].to;
+                r.end = Some(end);
             }
             if r.midi {
                 let from = r.at as f64 / RATE;
@@ -1253,7 +1305,7 @@ impl Workspace {
                     ("end", num(end as f64)),
                     ("rate", num(RATE)),
                     ("notes", notes_with(&notes, &xs)),
-                    ("name", format!("Recording {}", count + i + 1).into()),
+                    ("name", name.as_str().into()),
                 ]));
             } else {
                 let (left, right) = takes::cut_takes(kept, r.lane, r.at, end);
@@ -1269,7 +1321,7 @@ impl Workspace {
                         obj(&[
                             ("kind", "audio".into()),
                             ("media", media.as_str().into()),
-                            ("name", format!("Recording {}", count + i + 1).into()),
+                            ("name", name.as_str().into()),
                             ("seconds", num(seconds)),
                             ("offset", num(0.0)),
                             ("len", num(seconds)),
@@ -1283,7 +1335,9 @@ impl Workspace {
         if cmds.is_empty() {
             return;
         }
-        let label = if due.len() > 1 {
+        let label = if most > 0 {
+            "Loop record into slot"
+        } else if due.len() > 1 {
             "Record into slots"
         } else {
             "Record into slot"
@@ -1298,7 +1352,9 @@ impl Workspace {
             return;
         }
         self.files_seen = self.files_count();
-        self.status = if due.len() > 1 {
+        self.status = if most > 0 {
+            format!("Recorded {most} takes: the clip properties show them as lanes. Drag across a take to comp it")
+        } else if due.len() > 1 {
             format!("Recorded into {} slots", due.len())
         } else {
             "Recorded into the slot".into()
@@ -1307,12 +1363,75 @@ impl Workspace {
             return;
         }
         // Each plays from where the recording ended, its loop counted from where it began.
-        for r in due {
+        for r in &due {
             let (Some(end), at) = (r.end, r.at) else {
                 continue;
             };
             self.bridge.launch_slot_from(r.lane, r.row, end, Some(at));
         }
+    }
+
+    /// session.js passesSlot: an audio slot recording's passes as a slot with a take each,
+    /// playing the last full pass (what was played after it was stopped left out).
+    fn passes_slot(
+        &mut self,
+        r: &SlotRec,
+        end: u64,
+        passes: &[takes::Pass],
+        kept: &[Take],
+        name: &str,
+        cmds: &mut Vec<Value>,
+    ) -> Value {
+        let tm = self.tempo_map();
+        let len = r.pass.unwrap_or(0);
+        let lp = tm.beat_at((r.at + len) as f64 / RATE) - tm.beat_at(r.at as f64 / RATE);
+        let bpm =
+            ms(60.0 / (tm.time_at(tm.beat_at(r.at as f64 / RATE) + 1.0) - r.at as f64 / RATE));
+        let k = takes::played_pass(passes);
+        let mut list = Vec::new();
+        for (j, ps) in passes.iter().enumerate() {
+            let (mut left, mut right) = takes::cut_takes(kept, r.lane, ps.from, ps.to.min(end));
+            left.resize(len as usize, 0.0);
+            right.resize(len as usize, 0.0);
+            let (media, seconds) = self.keep_audio(left, right, cmds);
+            list.push((
+                format!("t{}", j + 1),
+                format!("Take {}", j + 1),
+                media,
+                seconds,
+            ));
+        }
+        let (id, _, media, seconds) = list[k].clone();
+        let takes_v: Vec<Value> = list
+            .iter()
+            .map(|(id, n, m, s)| {
+                obj(&[
+                    ("id", id.as_str().into()),
+                    ("name", n.as_str().into()),
+                    ("media", m.as_str().into()),
+                    ("seconds", num(*s)),
+                ])
+            })
+            .collect();
+        obj(&[
+            ("kind", "audio".into()),
+            ("media", media.as_str().into()),
+            ("name", name.into()),
+            ("seconds", num(seconds)),
+            ("offset", num(0.0)),
+            ("len", num(seconds)),
+            ("loop", num(lp)),
+            ("warp", obj(&[("on", Value::Bool(true)), ("bpm", num(bpm))])),
+            ("takes", Value::Arr(takes_v)),
+            (
+                "comp",
+                Value::Arr(vec![obj(&[
+                    ("from", num(0.0)),
+                    ("to", num(seconds)),
+                    ("take", id.as_str().into()),
+                ])]),
+            ),
+        ])
     }
 
     /// How many slots the song's session holds (a recording is named after the next).

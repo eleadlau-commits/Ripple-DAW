@@ -34,7 +34,9 @@ pub mod clock;
 mod grid;
 pub mod model;
 mod props;
+pub mod reclen;
 pub mod state;
+pub mod takes;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -103,6 +105,9 @@ struct Req {
     quant: Option<String>,
     /// A frame chosen already (a scene's follow action).
     at: Option<u64>,
+    /// The launch's velocity (0..1; a controller's note or pad, N7f): the slot's Velocity
+    /// amount turns its level down by it.
+    vel: f64,
 }
 
 impl Req {
@@ -112,6 +117,7 @@ impl Req {
             scene,
             quant: None,
             at: None,
+            vel: 1.0,
         }
     }
 }
@@ -145,6 +151,8 @@ enum Target {
     Scene(usize),
     /// The global launch quantisation.
     Quant,
+    /// The record length (N7f).
+    RecLen,
     /// A menu of the properties (its field's key).
     Field(&'static str),
 }
@@ -188,6 +196,12 @@ pub struct Session {
     geo: Option<grid::Geo>,
     /// A browser row is being dragged (the slot under the pointer lights up).
     pub browser_drag: bool,
+    /// Slot recording's length and Takes switch (N7f).
+    pub rec: reclen::RecLen,
+    /// Where the selected slot's take lanes go, last drawn (N7f: the Workspace draws them).
+    pub takes_rect: Option<egui::Rect>,
+    /// The take lanes' own state (N7f).
+    pub slot_takes: takes::SlotTakes,
 }
 
 impl Default for Session {
@@ -217,6 +231,9 @@ impl Default for Session {
             rect: egui::Rect::NOTHING,
             geo: None,
             browser_drag: false,
+            rec: reclen::RecLen::default(),
+            takes_rect: None,
+            slot_takes: takes::SlotTakes::default(),
         }
     }
 }
@@ -262,9 +279,11 @@ impl Session {
     pub fn forget(&mut self) {
         let open = self.open;
         let full = self.full;
+        let rec = self.rec;
         *self = Session::default();
         self.open = open;
         self.full = full;
+        self.rec = rec;
     }
 
     /// The grid's model of the song (read again when the mirror moved on).
@@ -377,10 +396,26 @@ impl Session {
     /// Launches the slot of track `lane` in the scene with id `scene` (an empty one stops its
     /// track), as a click on it does (a mapped controller, a grid controller's pad).
     pub fn launch_cell_of(&mut self, cx: &mut Cx<'_>, lane: usize, scene: &str) {
+        self.launch_cell_vel(cx, lane, scene, 1.0);
+    }
+
+    /// As [`Session::launch_cell_of`], at velocity `vel` (0..1: a controller's note or pad;
+    /// session.js launchSlot's `vel`). A group's slot launches its tracks' at it.
+    pub fn launch_cell_vel(&mut self, cx: &mut Cx<'_>, lane: usize, scene: &str, vel: f64) {
         let m = self.model(cx.mirror);
-        if m.scene_index(scene).is_some() {
-            self.launch(cx, &m, vec![Req::new(lane, Some(scene.to_string()))]);
+        if m.scene_index(scene).is_none() {
+            return;
         }
+        let reqs = m
+            .lanes_of(lane)
+            .into_iter()
+            .map(|l| {
+                let mut r = Req::new(l, Some(scene.to_string()));
+                r.vel = vel.clamp(0.0, 1.0);
+                r
+            })
+            .collect();
+        self.launch(cx, &m, reqs);
     }
 
     /// session.js launch: launches (or stops) a set of lanes together.
@@ -419,8 +454,23 @@ impl Session {
                         .flatten()
                         .filter(|p| p.base < at as f64)
                         .map(|p| p.base);
-                    cx.bridge
-                        .launch_slot_from(lane, row, at, base.map(|b| b as u64));
+                    // session.js clipFor: a launch's velocity scales the level by the slot's
+                    // Velocity amount (a clip of its own then; else the engine's table).
+                    let k = launch_gain(s.velocity, r.vel);
+                    if (k - 1.0).abs() > 1e-9 {
+                        cx.bridge.launch_slot_as(
+                            cx.mirror.song(),
+                            lane,
+                            row,
+                            at,
+                            base.map(|b| b as u64),
+                            k,
+                            None,
+                        );
+                    } else {
+                        cx.bridge
+                            .launch_slot_from(lane, row, at, base.map(|b| b as u64));
+                    }
                     self.play.sent(lane);
                     let len = loop_frames(m, s.beats, at as f64);
                     self.play.request(
@@ -466,6 +516,59 @@ impl Session {
         if !playing {
             let changes = self.play.tick(pos);
             self.changed(cx, m, changes);
+        }
+    }
+
+    /// session.js playInSlot: slot (lane, scene id) plays from the next line of the global
+    /// quantisation as it is, or its take `take` in its place (an audition); a slot already
+    /// playing there carries on from where its loop has got to (its takes are as long as each
+    /// other), so switching takes keeps the place.
+    pub fn play_in_slot(&mut self, cx: &mut Cx<'_>, lane: usize, scene: &str, take: Option<&str>) {
+        let m = self.model(cx.mirror);
+        let Some(row) = m.scene_index(scene) else {
+            return;
+        };
+        let Some(slot) = m.slot(lane, row) else {
+            return;
+        };
+        let playing = cx.tr.playing;
+        let at = clock::launch_at(
+            cx.tr.position,
+            playing,
+            &m.quant,
+            &m.meter,
+            cx.loop_frames(),
+        );
+        let base = self
+            .play
+            .get(lane)
+            .and_then(|x| x.playing.as_ref())
+            .filter(|p| playing && p.scene == scene && p.base < at as f64)
+            .map(|p| p.base);
+        let origin = base.map(|b| b as u64);
+        match take {
+            Some(t) => {
+                cx.bridge
+                    .launch_slot_as(cx.mirror.song(), lane, row, at, origin, 1.0, Some(t))
+            }
+            None => cx.bridge.launch_slot_from(lane, row, at, origin),
+        }
+        self.play.sent(lane);
+        let len = loop_frames(&m, slot.beats, at as f64);
+        self.play.request(
+            lane,
+            Queued {
+                scene: Some(scene.to_string()),
+                at: at as f64,
+                len,
+                base,
+                auto: false,
+            },
+        );
+        if !playing {
+            cx.bridge.play();
+            let changes = self.play.tick(cx.tr.position);
+            self.changed(cx, &m, changes);
         }
     }
 
@@ -1015,9 +1118,9 @@ impl Session {
                 ("kind", kind.into()),
             ]),
         );
-        if kind == "midi" {
-            cx.out.push(Action::OpenClip(slot_clip_id(lane, &id)));
-        }
+        // A MIDI clip opens in the piano roll, an envelope clip's envelopes (session.js
+        // newMidi, newEnv).
+        cx.out.push(Action::OpenClip(slot_clip_id(lane, &id)));
     }
 
     /// Opens a slot's clip in its editor (a MIDI clip: the piano roll).
@@ -1025,13 +1128,10 @@ impl Session {
         let (Some(slot), Some(id)) = (m.slot(lane, scene), Self::scene_id(m, scene)) else {
             return;
         };
-        match slot.kind {
-            model::Kind::Midi => cx.out.push(Action::OpenClip(slot_clip_id(lane, &id))),
-            model::Kind::Env => cx.status("Envelope clips' editor isn't in this build yet"),
-            model::Kind::Audio => {
-                cx.status("The audio clip view of a slot isn't in this build yet")
-            }
-        }
+        // A MIDI clip opens in the piano roll; an audio clip or a return's envelope clip in
+        // the clip envelope editor (the page's openEnv), an audio slot's over its waveform.
+        let _ = slot;
+        cx.out.push(Action::OpenClip(slot_clip_id(lane, &id)));
     }
 
     /// Copies an arrangement clip into a slot (dropped there from the timeline).
@@ -1318,14 +1418,22 @@ impl Session {
     }
 
     /// Draws the Session View in `ui`'s whole space.
-    pub fn show(&mut self, ui: &mut egui::Ui, cx: &mut Cx<'_>, enabled: bool) {
+    pub fn show(&mut self, ui: &mut egui::Ui, cx: &mut Cx<'_>, enabled: bool, prefs: &mut Prefs) {
+        self.rec.load(prefs);
         grid::show(self, ui, cx, enabled);
+        self.rec.keep(prefs);
     }
 
     /// The grid's rect last drawn.
     pub fn rect(&self) -> egui::Rect {
         self.rect
     }
+}
+
+/// session.js clipFor: how much a launch at velocity `vel` (0..1) leaves of a slot's level,
+/// with its Velocity amount `amount` (0: none; 1: all of it).
+pub fn launch_gain(amount: f64, vel: f64) -> f64 {
+    1.0 - amount.clamp(0.0, 1.0) * (1.0 - vel.clamp(0.0, 1.0))
 }
 
 /// A slot's clip as the piano roll names it: `slot:<lane>:<scene id>` (session.js editMidi).

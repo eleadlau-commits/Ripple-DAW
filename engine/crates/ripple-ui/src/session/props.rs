@@ -287,6 +287,30 @@ pub(super) fn show(s: &mut Session, ui: &mut Ui, r: Rect, cx: &mut Cx<'_>, m: &M
             _ => cx.status("A loop length is bars.beats.sixteenths: 2, 1.2 or 0.3.2"),
         }
     }
+    // The clip's envelopes (session.js renderProps' Envelopes button, Alt+E).
+    let envs = slot
+        .value
+        .get("envelopes")
+        .and_then(Value::as_obj)
+        .map_or(0, |o| o.len());
+    let text = if envs == 0 {
+        "Envelopes".to_string()
+    } else if num(slot.value.get("envLoop"), 0.0) > 0.0 {
+        format!("Envelopes · {envs} unlinked")
+    } else {
+        format!("Envelopes · {envs}")
+    };
+    if widgets::button(ui, "Clip envelopes", &text, true)
+        .on_hover_text("Clip envelopes that loop with the clip (Alt+E)")
+        .clicked()
+    {
+        cx.out.push(if slot.kind == Kind::Midi {
+            // A MIDI slot opens in the roll: its envelopes are Alt+E's on the selected slot.
+            crate::arrange::Action::Run("clip-envelopes".into())
+        } else {
+            crate::arrange::Action::OpenClip(super::slot_clip_id(lane, &id))
+        });
+    }
     if slot.kind == Kind::Audio {
         let g = num(slot.value.get("gain"), 1.0);
         let db = format!("{:.1}", 20.0 * g.max(1e-4).log10());

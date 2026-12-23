@@ -351,6 +351,20 @@ impl<P: Port> EngineBridge for WebBridge<P> {
         self.send(SongSync::repeat_slot(lane, scene, quant));
         self.link.flush();
     }
+    fn launch_slot_as(
+        &mut self,
+        song: &Song,
+        lane: usize,
+        scene: usize,
+        at: u64,
+        origin: Option<u64>,
+        gain: f64,
+        take: Option<&str>,
+    ) {
+        self.sync
+            .launch_slot_as(song, &mut self.link, lane, scene, at, origin, gain, take);
+        self.link.flush();
+    }
     fn slot_state(&self, lane: usize) -> Option<crate::SlotState> {
         let r = crate::sync::RETURN_LANE;
         if lane >= r {

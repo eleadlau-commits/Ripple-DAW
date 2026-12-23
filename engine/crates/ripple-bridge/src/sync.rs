@@ -1564,6 +1564,81 @@ impl SongSync {
         )
     }
 
+    /// Session view (N7f; session.js clipFor with a launch's velocity, auditionTake): row
+    /// `row` of the track on `lane` launched from frame `at` as a clip of its own, its level
+    /// scaled by `gain` (the launch's velocity on the slot's Velocity amount: MIDI notes'
+    /// velocities, an audio clip's gain), or take `take` of it playing in its place; its loop
+    /// counted from `origin`. Sent to `sink`; false when the slot holds nothing to play.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_slot_as(
+        &mut self,
+        song: &Song,
+        sink: &mut dyn Sink,
+        lane: usize,
+        row: usize,
+        at: u64,
+        origin: Option<u64>,
+        gain: f64,
+        take: Option<&str>,
+    ) -> bool {
+        let empty = Obj::new();
+        let room = song.room().as_obj().unwrap_or(&empty);
+        let Some(id) = Self::scene_rows(song).get(row).cloned() else {
+            return false;
+        };
+        let Some(mut x) =
+            ripple_song::session::session_slot(room, &Value::Num(lane as f64), &id.as_str().into())
+        else {
+            return false;
+        };
+        let audio = x.get("kind").and_then(Value::as_str) == Some("audio");
+        if let Some(t) = take.and_then(|t| {
+            x.get("takes")
+                .and_then(Value::as_arr)
+                .and_then(|ts| {
+                    ts.iter()
+                        .find(|y| y.get("id").and_then(Value::as_str) == Some(t))
+                })
+                .cloned()
+        }) {
+            if audio {
+                let secs = t.get("seconds").cloned().unwrap_or(Value::Num(0.0));
+                x.insert("media", t.get("media").cloned().unwrap_or_default());
+                x.insert("seconds", secs.clone());
+                x.insert("offset", 0.0);
+                x.insert("len", secs);
+            } else {
+                x.insert(
+                    "notes",
+                    t.get("notes").cloned().unwrap_or(Value::Arr(vec![])),
+                );
+            }
+        }
+        let tempo = ripple_song::time::tempo_of(room.get("tempo"));
+        let bpm = (num(tempo.get("bpm"), 120.0) * 1000.0).round() / 1000.0;
+        let beat = 60.0 / bpm;
+        let Ok(mut clip) = self.slot_clip(song, sink, &x, bpm, beat, Some(lane)) else {
+            return false;
+        };
+        if (gain - 1.0).abs() > 1e-9 {
+            scale_clip(&mut clip, gain);
+        }
+        if let (Some(o), Some(c)) = (origin, clip.as_object_mut()) {
+            c.insert("origin".into(), o.into());
+        }
+        let samples = clip
+            .get("audio")
+            .and_then(|a| a.get("sample"))
+            .and_then(serde_json::Value::as_u64)
+            .map(|s| vec![s as SampleId])
+            .unwrap_or_default();
+        sink.send(EngineMsg::json(
+            serde_json::json!({ "type": "launch", "track": lane, "at": at, "clip": clip }),
+            samples,
+        ));
+        true
+    }
+
     /// Session view: the track on `lane` stops at frame `at` (a stop button).
     pub fn stop_slot(lane: usize, at: u64) -> EngineMsg {
         EngineMsg::json(
@@ -4141,6 +4216,25 @@ fn items_only(song: &Song, ops: &[Op]) -> Option<HashSet<String>> {
         .collect()
 }
 
+/// A launch's velocity on a slot's clip (session.js clipFor): MIDI notes' velocities and an
+/// audio clip's gain scaled by `k`.
+pub fn scale_clip(clip: &mut serde_json::Value, k: f64) {
+    if let Some(notes) = clip
+        .get_mut("midi")
+        .and_then(|m| m.get_mut("notes"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for n in notes {
+            if let Some(v) = n.get_mut(3) {
+                *v = (v.as_f64().unwrap_or(0.0) * k).into();
+            }
+        }
+    }
+    if let Some(g) = clip.get_mut("audio").and_then(|a| a.get_mut("gain")) {
+        *g = (g.as_f64().unwrap_or(1.0) * k).into();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4176,6 +4270,50 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The last `launch` message a sync sent.
+    fn last_launch(c: &Collect) -> Option<serde_json::Value> {
+        c.0.iter().rev().find_map(|m| match m {
+            EngineMsg::Json { msg, .. } if msg["type"] == "launch" => Some(msg.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_slot_launched_at_a_velocity_or_as_a_take_plays_as_a_clip_of_its_own() {
+        crate::registry::install();
+        let mut song = Song::new_song("Velocity", 1.0, 2);
+        song.apply(&parse(r#"{"cmd":"setInstrument","lane":0,"kind":"analog"}"#).unwrap())
+            .unwrap();
+        let scene = SongSync::scene_rows(&song)[0].clone();
+        let slot = format!(
+            r#"{{"cmd":"setSlot","lane":0,"scene":"{scene}","slot":{{"kind":"midi","name":"Loop","loop":4,
+                "notes":[{{"t":0,"d":1,"p":60,"v":100}}],
+                "takes":[{{"id":"t1","name":"Take 1","notes":[{{"t":1,"d":1,"p":64,"v":127}}]}},{{"id":"t2","name":"Take 2","notes":[{{"t":0,"d":1,"p":60,"v":100}}]}}],
+                "comp":[{{"from":0,"to":4,"take":"t2"}}]}}}}"#
+        );
+        song.apply(&parse(&slot).unwrap()).unwrap();
+        let mut sync = SongSync::default();
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert!(sync.launch_slot_as(&song, &mut c, 0, 0, 96_000, Some(48_000), 0.5, None));
+        let m = last_launch(&c).expect("a launch");
+        assert_eq!(m["track"], 0);
+        assert_eq!(m["at"], 96_000);
+        assert_eq!(m["clip"]["origin"], 48_000);
+        let v = m["clip"]["midi"]["notes"][0][3].as_f64().unwrap();
+        assert!((v - 0.5 * 100.0 / 127.0).abs() < 1e-9, "{v}");
+        // Take 1 auditioned: its notes in the slot's place, at full level.
+        assert!(sync.launch_slot_as(&song, &mut c, 0, 0, 0, None, 1.0, Some("t1")));
+        let m = last_launch(&c).unwrap();
+        assert_eq!(m["clip"]["midi"]["notes"][0][2].as_f64(), Some(64.0));
+        assert!(m["clip"].get("origin").is_none());
+        // An empty slot launches nothing.
+        assert!(!sync.launch_slot_as(&song, &mut c, 0, 1, 0, None, 1.0, None));
+        let mut a = serde_json::json!({ "audio": { "gain": 0.8 } });
+        scale_clip(&mut a, 0.5);
+        assert_eq!(a["audio"]["gain"].as_f64(), Some(0.4));
     }
 
     #[test]

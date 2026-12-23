@@ -160,7 +160,19 @@ pub(super) fn show(s: &mut Session, ui: &mut Ui, cx: &mut Cx<'_>, enabled: bool)
         s.sel.lane = m.cols.first().map_or(0, |c| c.lane);
     }
     let top = Rect::from_min_size(rect.min, vec2(rect.width(), t::SES_TOP_H));
-    let props_r = Rect::from_min_max(pos2(rect.min.x, rect.max.y - t::SES_PROPS_H), rect.max);
+    // N7f: a slot with takes shows their lanes under its properties.
+    let takes_h = if s.sel.scene_col {
+        0.0
+    } else {
+        super::takes::height(m.slot(s.sel.lane, s.sel.scene).map_or(0, |x| x.takes))
+    };
+    let takes_h = takes_h.min((rect.height() - t::SES_PROPS_H - t::SES_TOP_H - 80.0).max(0.0));
+    let props_r = Rect::from_min_max(
+        pos2(rect.min.x, rect.max.y - t::SES_PROPS_H - takes_h),
+        rect.max,
+    );
+    s.takes_rect = (takes_h > 0.0)
+        .then(|| Rect::from_min_max(pos2(rect.min.x, props_r.min.y + t::SES_PROPS_H), rect.max));
     let grid_r = Rect::from_min_max(pos2(rect.min.x, top.max.y), pos2(rect.max.x, props_r.min.y));
     top_bar(s, ui, top, cx, &m, enabled);
     grid(s, ui, grid_r, cx, &m, enabled);
@@ -252,6 +264,11 @@ fn top_bar(s: &mut Session, ui: &mut Ui, r: Rect, cx: &mut Cx<'_>, m: &Model, en
             chip.rect.left_bottom(),
             Target::Quant,
         );
+    }
+    // N7f: the record length (Fixed Length) and Takes.
+    if let Some(at) = s.rec.ui(ui) {
+        let items = s.rec.items();
+        open_menu(s, "Record length menu", items, at, Target::RecLen);
     }
     ui.label(
         egui::RichText::new("Drag a clip from the arrangement onto a slot · Enter launches · 0 stops · Tab: arrangement")
@@ -1033,6 +1050,7 @@ fn edit_field(s: &mut Session, ui: &mut Ui, r: Rect, cx: &mut Cx<'_>, m: &Model)
 /// Runs a menu's picked item.
 fn picked(s: &mut Session, cx: &mut Cx<'_>, m: &Model, target: Target, id: &'static str) {
     match target {
+        Target::RecLen => s.rec.picked(id),
         Target::Quant => {
             cx.apply(
                 "Global quantisation",

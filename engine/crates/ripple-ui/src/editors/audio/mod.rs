@@ -112,6 +112,10 @@ pub struct ClipView {
     pub(crate) lines: Vec<crate::arrange::grid::Line>,
     /// A double-click's first click added an envelope point: the second doesn't delete it.
     pub(crate) added_at: f64,
+    /// The recording's transients (seconds), by its media (N7f), once found.
+    pub hits: Option<(String, Arc<Vec<f64>>)>,
+    /// The Groove menu is open (its items' groove ids, in order; N7f).
+    pub(crate) groove_menu: Option<Vec<String>>,
 }
 
 impl Default for ClipView {
@@ -137,6 +141,8 @@ impl Default for ClipView {
             whole: None,
             lines: Vec::new(),
             added_at: f64::NEG_INFINITY,
+            hits: None,
+            groove_menu: None,
         }
     }
 }
@@ -259,12 +265,38 @@ impl ClipView {
                 out.push(Action::Status(why));
                 false
             }
+            Some(Done::Hits(media, hits)) => {
+                self.hits = Some((media, Arc::new(hits)));
+                false
+            }
             None => true,
         });
     }
 
+    /// The open clip's recording's transients, if found; asks for them once (off the UI
+    /// thread) when not yet.
+    pub(crate) fn hits_for(&mut self, c: &ClipInfo, mirror: &Mirror) -> Option<Arc<Vec<f64>>> {
+        match &self.hits {
+            Some((m, h)) if *m == c.media => return Some(h.clone()),
+            _ => {}
+        }
+        if !self
+            .jobs
+            .iter()
+            .any(|j| j.kind == Kind::Hits && j.clip == c.id)
+        {
+            if let Some(src) = jobs::source(mirror.song(), self.folder.as_deref(), &c.media) {
+                self.jobs.push(Job::start(Kind::Hits, c, src, 4));
+            } else {
+                // Nothing to read: no ticks (asked once).
+                self.hits = Some((c.media.clone(), Arc::new(Vec::new())));
+            }
+        }
+        None
+    }
+
     /// Starts `kind` on clip `c`, reading its recording.
-    fn start(&mut self, kind: Kind, c: &ClipInfo, mirror: &Mirror) -> Action {
+    pub(crate) fn start(&mut self, kind: Kind, c: &ClipInfo, mirror: &Mirror) -> Action {
         if self.jobs.iter().any(|j| j.kind == kind && j.clip == c.id) {
             return Action::Status(kind.busy_text().into());
         }
@@ -592,11 +624,30 @@ pub fn show(
         });
     if let Some(m) = cv.menu.as_mut() {
         match menus::show(root.ctx(), m) {
-            menus::Answer::Picked(mode) => {
+            menus::Answer::Picked(pick) => {
                 cv.menu = None;
-                out.push(set_warp(&c, "Warp mode", vec![("mode", mode.into())]));
+                match cv.groove_menu.take() {
+                    // N7f: the Groove menu (devices.js clipGroove's select).
+                    Some(ids) => {
+                        let g = crate::devices::IDX
+                            .iter()
+                            .position(|x| *x == pick)
+                            .and_then(|i| ids.get(i).cloned())
+                            .unwrap_or_default();
+                        out.push(clip_cmd(
+                            &c,
+                            "setClipGroove",
+                            if g.is_empty() { "No groove" } else { "Groove" },
+                            vec![("groove", g.as_str().into())],
+                        ));
+                    }
+                    None => out.push(set_warp(&c, "Warp mode", vec![("mode", pick.into())])),
+                }
             }
-            menus::Answer::Closed => cv.menu = None,
+            menus::Answer::Closed => {
+                cv.menu = None;
+                cv.groove_menu = None;
+            }
             menus::Answer::Open => {}
         }
     }

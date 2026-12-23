@@ -65,6 +65,8 @@ pub struct SlotRec {
     /// To this frame, once asked to end.
     pub end: Option<u64>,
     pub midi: bool,
+    /// Loop recording (a record length with Takes on): each pass this many frames is a take.
+    pub pass: Option<u64>,
 }
 
 /// A note the computer keyboard holds: its key, pitch and the tracks it went to.
