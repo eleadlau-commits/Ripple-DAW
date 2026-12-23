@@ -292,7 +292,7 @@ pub fn show(ui: &mut Ui, cv: &mut ClipView, c: &ClipInfo, mirror: &Mirror, out: 
         }
         ui.vertical(|ui| {
             ui.add_space(6.0);
-            let busy = cv.jobs.iter().any(|j| j.clip == c.id);
+            let busy = cv.jobs.iter().any(|j| j.clip == c.id && j.kind != Kind::Hits);
             if widgets::button(ui, "Reverse", "Reverse", !busy)
                 .on_hover_text("Play the recording backwards: a reversed copy kept with the song (Ctrl+Alt+R)")
                 .clicked()
@@ -323,6 +323,73 @@ pub fn show(ui: &mut Ui, cv: &mut ClipView, c: &ClipInfo, mirror: &Mirror, out: 
                 out.push(cv.start(Kind::AutoWarp, c, mirror));
             }
         });
+    });
+    // ---- Groove (N7f; devices.js clipGroove): from the pool while warp is on, Commit ----
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Groove").font(t::small()).color(t::MUTED));
+        let pool = ripple_song::cmd::groove::list(mirror.song().room().get("groove"));
+        let list: Vec<(String, String)> = pool
+            .get("grooves")
+            .and_then(Value::as_arr)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| {
+                        Some((
+                            g.get("id")?.as_str()?.to_string(),
+                            g.get("name")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cur = c.groove.clone().unwrap_or_default();
+        let shown = list
+            .iter()
+            .find(|g| g.0 == cur)
+            .map_or("No groove".to_string(), |g| g.1.clone());
+        let (rect, _) = ui.allocate_exact_size(vec2(150.0, 18.0), egui::Sense::hover());
+        let chip = widgets::menu_chip(ui, rect, id("groove"), "Clip groove", &shown, true)
+            .on_hover_text(if c.warp_on {
+                "Groove: from the groove pool, moving this clip's transients as it plays"
+            } else {
+                "Groove: applies while warp is on"
+            });
+        if chip.clicked() {
+            let mut ids = vec![String::new()];
+            let mut items = vec![Item::toggle(
+                crate::devices::IDX[0],
+                "No groove",
+                cur.is_empty(),
+            )];
+            for (i, (gid, name)) in list.iter().take(crate::devices::IDX.len() - 1).enumerate() {
+                ids.push(gid.clone());
+                items.push(Item::toggle(crate::devices::IDX[i + 1], name, *gid == cur));
+            }
+            cv.groove_menu = Some(ids);
+            cv.menu = Some(Menu {
+                kind: MenuKind::Named("Groove menu"),
+                items,
+                pos: rect.left_bottom(),
+                fresh: true,
+            });
+        }
+        let busy = cv
+            .jobs
+            .iter()
+            .any(|j| j.clip == c.id && j.kind == Kind::Commit);
+        if widgets::button(
+            ui,
+            "Commit groove",
+            "Commit",
+            !cur.is_empty() && c.warp_on && !busy,
+        )
+        .on_hover_text(
+            "Write the groove into warp markers at the transients and take it off the clip",
+        )
+        .clicked()
+        {
+            out.push(cv.start(Kind::Commit, c, mirror));
+        }
     });
     // ---- Envelopes ----
     ui.horizontal(|ui| {
@@ -429,7 +496,11 @@ pub fn show(ui: &mut Ui, cv: &mut ClipView, c: &ClipInfo, mirror: &Mirror, out: 
         } else {
             format!(" · {} warp markers", c.markers.len())
         },
-        match cv.jobs.iter().find(|j| j.clip == c.id) {
+        match cv
+            .jobs
+            .iter()
+            .find(|j| j.clip == c.id && j.kind != Kind::Hits)
+        {
             Some(j) => format!(" · {}", j.kind.busy_text()),
             None => String::new(),
         }

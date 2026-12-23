@@ -78,6 +78,9 @@ pub enum Done {
     Apply(Value, String),
     /// Nothing to do, and why.
     Nothing(String),
+    /// A recording's transients (its seconds; N7f: the ticks the clip view shows and snaps
+    /// warp markers to).
+    Hits(String, Vec<f64>),
 }
 
 /// What a job is.
@@ -86,6 +89,11 @@ pub enum Kind {
     Reverse,
     Detect,
     AutoWarp,
+    /// The recording's transients (N7f).
+    Hits,
+    /// Commit the groove: warp markers where it plays the transients (N7f; devices.js
+    /// clipGroove's Commit).
+    Commit,
 }
 
 impl Kind {
@@ -94,6 +102,8 @@ impl Kind {
             Kind::Reverse => "Reversing…",
             Kind::Detect => "Finding the tempo…",
             Kind::AutoWarp => "Warping…",
+            Kind::Hits => "Finding the transients…",
+            Kind::Commit => "Committing the groove…",
         }
     }
 }
@@ -184,6 +194,36 @@ fn run(kind: Kind, c: &ClipInfo, src: &Source, beats_per_bar: usize) -> Done {
         Kind::Reverse => reverse(c, a),
         Kind::Detect => detect(c, &a),
         Kind::AutoWarp => auto_warp(c, &a, beats_per_bar),
+        Kind::Hits => Done::Hits(c.media.clone(), hits_of(&a)),
+        Kind::Commit => Done::Apply(
+            obj(vec![
+                ("cmd", "commitGroove".into()),
+                ("id", c.id_value.clone()),
+                (
+                    "hits",
+                    Value::Arr(hits_of(&a).into_iter().map(Value::Num).collect()),
+                ),
+                ("label", "Commit groove".into()),
+            ]),
+            format!("{}: the groove is in its warp markers", c.name),
+        ),
+    }
+}
+
+/// A recording's transients in seconds (song.js hitsNow: `ripple_engine::stretch::transients`;
+/// the browser build links no engine: none there).
+fn hits_of(a: &Audio) -> Vec<f64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ripple_engine::stretch::transients(&a.left, &a.right)
+            .into_iter()
+            .map(|f| (f as f64 / ripple_bridge::RATE * 1e5).round() / 1e5)
+            .collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = a;
+        Vec::new()
     }
 }
 

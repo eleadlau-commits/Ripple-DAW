@@ -585,3 +585,67 @@ fn the_view_zooms_and_scrolls_round_the_pointer() {
     assert!((under - 2.0).abs() < 0.01, "{under}");
     assert!(cv.u0 > u0);
 }
+
+#[test]
+fn the_groove_menu_sets_and_commits_a_clip_groove() {
+    let mut h = opened();
+    // Off while warp is off: Commit is not offered.
+    click(&mut h, "Warp");
+    assert!(info(&h, KICK).warp_on);
+    click(&mut h, "Clip groove");
+    assert!(h.query_by_label("Groove menu").is_some() || h.query_by_label("No groove").is_some());
+    click(&mut h, "Swing 16ths 58%");
+    assert_eq!(info(&h, KICK).groove.as_deref(), Some("swing16-58"));
+    assert_eq!(last_label(&h).as_deref(), Some("Groove"));
+    let markers = info(&h, KICK).markers.len();
+    // Commit: warp markers where the groove plays the transients, the groove taken off.
+    click(&mut h, "Commit groove");
+    until(&mut h, 60, |ws| {
+        ClipInfo::read(ws.song(), KICK).is_some_and(|c| c.groove.is_none())
+    });
+    assert_eq!(last_label(&h).as_deref(), Some("Commit groove"));
+    assert!(
+        info(&h, KICK).markers.len() > markers,
+        "markers at the hits"
+    );
+    // Back to none from the menu.
+    undo(&mut h);
+    assert!(info(&h, KICK).groove.is_some());
+    click(&mut h, "Clip groove");
+    click(&mut h, "No groove");
+    assert!(info(&h, KICK).groove.is_none());
+    assert_eq!(last_label(&h).as_deref(), Some("No groove"));
+}
+
+#[test]
+fn a_new_warp_marker_snaps_to_a_transient_once_zoomed_in() {
+    let mut h = opened();
+    click(&mut h, "Warp");
+    // The recording's transients, found off the UI thread.
+    until(&mut h, 60, |ws| ws.clip_view.hits.is_some());
+    let media = info(&h, KICK).media.clone();
+    // A transient of our own at 1.3 s, so the test doesn't hang on the detector.
+    h.state_mut().clip_view.hits = Some((media, std::sync::Arc::new(vec![0.5, 1.3, 2.5])));
+    h.state_mut().clip_view.pps = 200.0;
+    h.state_mut().clip_view.u0 = 1.0;
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("Transients").is_some(),
+        "ticks once zoomed in"
+    );
+    // A double-click 4 points off the transient: the marker lands on it.
+    let p = wave_at(&h, 1.3, 60.0) + egui::vec2(4.0, 0.0);
+    double_click(&mut h, p);
+    let c = info(&h, KICK);
+    assert!(
+        c.markers.iter().any(|m| (m.0 - 1.3).abs() < 1e-4),
+        "{:?}",
+        c.markers.iter().map(|m| m.0).collect::<Vec<_>>()
+    );
+    assert_eq!(last_label(&h).as_deref(), Some("Add warp marker"));
+    // Far from any: where it was double-clicked.
+    let p = wave_at(&h, 1.8, 60.0);
+    double_click(&mut h, p);
+    let c = info(&h, KICK);
+    assert!(c.markers.iter().any(|m| (m.0 - 1.8).abs() < 0.02));
+}
