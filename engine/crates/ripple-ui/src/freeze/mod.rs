@@ -757,7 +757,8 @@ impl Workspace {
             })
             .collect();
         let frozen_now = fz::frozen_lanes_of(self.song.room()).remove(&lane);
-        let (cmds, layout): (Vec<Value>, Option<(f64, f64, Vec<Segment>)>) = match frozen_now {
+        type Layout = Option<(f64, f64, Vec<Segment>)>;
+        let (cmds, layout): (Vec<Value>, Layout) = match frozen_now {
             // A frozen track is flattened as it is (its recording is the bounce).
             Some(f) => {
                 let at = f.get("at").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1227,9 +1228,7 @@ mod tests {
             left: vec![0.0; n],
             right: vec![0.0; n],
         };
-        for i in 48_000..72_000 {
-            r.left[i] = 0.5;
-        }
+        r.left[48_000..72_000].fill(0.5);
         let s = layout_segments(&[span(1.0, 0.2, "x")], 0.0, &r);
         assert_eq!(s.len(), 1);
         assert!((s[0].at - 1.0).abs() < 1e-9, "{}", s[0].at);

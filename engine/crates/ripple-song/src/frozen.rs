@@ -169,7 +169,7 @@ pub fn frozen_clip_of(lane: usize, f: &Obj, room: &Obj) -> Option<FrozenClip> {
     let Some(fw) = f.get("warp").and_then(Value::as_obj) else {
         return Some(plain);
     };
-    if !(len > 0.0) {
+    if len.is_nan() || len <= 0.0 {
         return Some(plain);
     }
     let mut w = obj![

@@ -224,6 +224,15 @@ fn the_palette_lists_commands_this_build_cant_run_disabled() {
     h.run_steps(2);
     assert!(!h.state().bridge().transport().playing);
     assert_eq!(h.state().view.arrange.time.pps, 60.0);
+    // Switching tracks off runs in this build (N7b).
     let hit = h.get_by_label_contains("Switch the selected tracks off or on");
+    assert!(!hit.accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    h.run_steps(2);
+    search(&h, "convert melody");
+    h.run_steps(2);
+    let hit = h.get_by_label_contains("Convert melody to a new MIDI track");
     assert!(hit.accesskit_node().is_disabled());
 }
