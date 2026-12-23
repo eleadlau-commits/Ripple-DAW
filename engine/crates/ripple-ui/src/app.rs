@@ -229,6 +229,11 @@ impl Workspace {
         self.mixer = crate::mixer::Mixer::from_prefs(&self.prefs);
         self.browser = crate::browser::Browser::from_prefs(&self.prefs);
         self.roll.use_prefs(&self.prefs);
+        // N7c: the keyboard shortcuts chosen on this computer.
+        crate::settings::keymap::apply(
+            &mut self.commands,
+            &crate::settings::keymap::load(&self.prefs),
+        );
     }
 
     /// The demo song on `bridge`.
