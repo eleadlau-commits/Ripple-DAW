@@ -445,23 +445,33 @@ fn drum_pads_fit_the_panel_and_keep_their_names() {
 }
 
 #[test]
-fn a_narrow_window_keeps_the_title_and_puts_the_views_and_files_in_a_menu() {
+fn a_narrow_window_keeps_the_title_views_and_files_and_folds_the_rest_into_a_menu() {
     let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 1000.0))
+        .with_size(egui::vec2(1280.0, 1000.0))
         .with_context_setup(tokens::apply)
         .build_ui_state(
             |ui, ws: &mut Workspace| ws.ui(ui),
             Workspace::demo_on(Box::new(NullBridge::default())),
         );
-    h.run_steps(3);
-    assert!(h.state().transport.narrow);
+    h.run_steps(4);
+    assert!(h.state().transport.fold.menu());
     assert!(h.query_by_label("Demo song").is_some());
-    assert!(h.query_by_label("Show Browser").is_none());
+    for name in [
+        "Show Browser",
+        "Show Session",
+        "Show Mixer",
+        "Open a song",
+        "Show Help",
+    ] {
+        h.get_by_label(name);
+    }
+    // Count-in gave way: it is in the ⋯ menu.
+    assert!(!h.state().transport.fold.shows("countin"));
     h.get_by_label("More controls").click();
     h.run_steps(2);
-    h.get_by_label("Mixer").click();
+    h.get_by_label("Count-in: off").click();
     h.run_steps(2);
-    assert!(h.state().mixer.open);
+    assert!(h.state().record.count_in > 0);
 }
 
 #[test]

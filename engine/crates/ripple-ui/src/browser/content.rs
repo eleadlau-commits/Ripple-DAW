@@ -519,10 +519,14 @@ pub fn song_key(song: &Song) -> String {
 /// The song's recordings not on the time scale: (item id, name, media).
 fn binned(song: &Song) -> Vec<(String, String, String)> {
     let room = song.room_id();
+    // N7d: the Bin's recordings (lite.js binOf: memos with no place, not thrown away).
+    let bin: Vec<Value> = crate::recbin::bin_of(song)
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
     let mut out = Vec::new();
     for item in song.items() {
-        let binned = matches!(item.get("binned"), Some(Value::Bool(true)));
-        if item.get("room") != Some(&room) || !binned {
+        if item.get("room") != Some(&room) || !item.get("id").is_some_and(|i| bin.contains(i)) {
             continue;
         }
         let Some(take) = active_take(item) else {

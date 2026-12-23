@@ -18,7 +18,7 @@ use ripple_ui::{tokens, Workspace};
 
 fn harness_of(ws: Workspace) -> Harness<'static, Workspace> {
     let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 1000.0))
+        .with_size(egui::vec2(1920.0, 1000.0))
         .with_max_steps(32)
         .with_context_setup(tokens::apply)
         .build_ui_state(|ui, ws: &mut Workspace| ws.ui(ui), ws);

@@ -152,13 +152,146 @@ pub struct TransportBar {
     /// between them is cut short to fit).
     pub right_w: f32,
     views_w: f32,
-    /// The window is too narrow for every button: the views and files are in the ⋯ menu.
-    pub narrow: bool,
+    /// N7d: which controls gave way to the ⋯ menu (layout.js), and their widths.
+    pub fold: Fold,
+    /// N7d: the logo's textures.
+    pub logo: crate::brand::Logo,
+    /// The title's width as last drawn.
+    title_w: f32,
 }
 
-/// The bar's width under which the view and file buttons (and the automation write mode) go
-/// into the ⋯ menu.
-pub const FULL_BAR_W: f32 = 1770.0;
+// ---- N7d: the bar that fits (layout.js) ----
+
+/// The bar's controls, the first to give way first (layout.js GIVE_WAY, in this bar's names);
+/// anything not named here always stays: the transport, the position and tempo, the loop, the
+/// title, Browser, Session, Mixer, Open, Save, Export, Help and Ctrl+K. The logo gives way
+/// first, to its mark.
+pub const GIVE_WAY: [&str; 14] = [
+    "logo",
+    "reenable",
+    "overdub",
+    "auto-mode",
+    "link",
+    "midimap",
+    "rec-quant",
+    "countin",
+    "auto-arm",
+    "capture",
+    "cpu",
+    "tap",
+    "undo",
+    "meter",
+];
+
+/// The title's least width before the bar folds more.
+pub const TITLE_MIN: f32 = 80.0;
+/// What the ⋯ button takes, with its gap.
+pub const MORE_W: f32 = 34.0;
+/// layout.js SPARE: what a control brought back must leave, so a rounding never makes it flap.
+pub const SPARE: f32 = 2.0;
+
+/// A control's part in [`plan`]: the width it frees (0 when it isn't shown at all), whether
+/// it is hidden now, and whether it goes into the menu (the logo shrinks in place).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldItem {
+    pub id: &'static str,
+    pub save: f32,
+    pub hidden: bool,
+    pub menu: bool,
+}
+
+/// layout.js plan: gives way in order until the bar's `need` fits `room` (less `reserve` for
+/// the ⋯ button once anything is in its menu), then brings back, the last to go first, what
+/// fits again with [`SPARE`]. What is hidden is always a prefix of the order.
+pub fn plan(items: &[FoldItem], need: f32, room: f32, reserve: f32) -> Vec<&'static str> {
+    let mut hidden: Vec<&'static str> = items.iter().filter(|i| i.hidden).map(|i| i.id).collect();
+    let in_menu = |h: &Vec<&'static str>| items.iter().any(|i| i.menu && h.contains(&i.id));
+    let fits = |n: f32, h: &Vec<&'static str>| n <= room - if in_menu(h) { reserve } else { 0.0 };
+    let mut n = need;
+    for it in items {
+        if fits(n, &hidden) {
+            break;
+        }
+        if hidden.contains(&it.id) || it.save <= 0.0 {
+            continue;
+        }
+        hidden.push(it.id);
+        n -= it.save;
+    }
+    for it in items.iter().rev() {
+        let Some(at) = hidden.iter().position(|h| *h == it.id) else {
+            continue;
+        };
+        hidden.remove(at);
+        if !fits(n + it.save + SPARE, &hidden) {
+            hidden.push(it.id);
+            break;
+        }
+        n += it.save;
+    }
+    hidden
+}
+
+/// The bar's fold: what is hidden, each control's width as last drawn, and the width the bar
+/// needed then.
+#[derive(Clone, Debug, Default)]
+pub struct Fold {
+    pub hidden: Vec<&'static str>,
+    widths: Vec<(&'static str, f32)>,
+    /// The bar's width last frame with the title at [`TITLE_MIN`], without the ⋯ button.
+    pub need: f32,
+    /// The room it had.
+    pub room: f32,
+}
+
+impl Fold {
+    /// Whether control `id` is on the bar (not in the ⋯ menu).
+    pub fn shows(&self, id: &str) -> bool {
+        !self.hidden.contains(&id)
+    }
+
+    /// The width control `id` took when last drawn (with its gap).
+    pub fn width(&self, id: &str) -> f32 {
+        self.widths.iter().find(|w| w.0 == id).map_or(0.0, |w| w.1)
+    }
+
+    fn measured(&mut self, id: &'static str, w: f32) {
+        match self.widths.iter_mut().find(|x| x.0 == id) {
+            Some(x) => x.1 = w,
+            None => self.widths.push((id, w)),
+        }
+    }
+
+    /// Anything in the ⋯ menu.
+    pub fn menu(&self) -> bool {
+        self.hidden.iter().any(|h| *h != "logo")
+    }
+
+    /// The fold for a bar `room` wide (from what was measured last frame).
+    pub fn fit(&mut self, room: f32) {
+        self.room = room;
+        if self.need <= 0.0 {
+            return;
+        }
+        let items: Vec<FoldItem> = GIVE_WAY
+            .iter()
+            .map(|&id| {
+                let w = self.width(id);
+                FoldItem {
+                    id,
+                    save: if id == "logo" {
+                        (w - crate::brand::MARK_W - 4.0).max(0.0)
+                    } else {
+                        w
+                    },
+                    hidden: !self.shows(id),
+                    menu: id != "logo",
+                }
+            })
+            .collect();
+        self.hidden = plan(&items, self.need, room, MORE_W);
+    }
+}
 
 impl TransportBar {
     /// Whether a field is being typed into (the Workspace's keys wait).
@@ -317,7 +450,7 @@ impl Workspace {
             );
         }
         self.tempo_field(ui);
-        self.tap_button(ui);
+        self.fold_item(ui, "tap", |w, ui| w.tap_button(ui));
         self.sig_field(ui, &meter, secs);
     }
 
@@ -569,67 +702,194 @@ impl Workspace {
             ui.available_width() - self.transport.right_w - self.transport.views_w - 2.0 * t::GAP;
         if room > 24.0 {
             let title = self.title_text();
+            let x0 = ui.cursor().min.x;
             ui.allocate_ui(Vec2::new(room.min(320.0), 30.0), |ui| {
                 ui.add(
                     egui::Label::new(egui::RichText::new(title).strong().color(t::TEXT)).truncate(),
                 );
             });
             ui.add_space(t::GAP);
-        }
-        if self.transport.narrow {
-            self.transport.views_w = 0.0;
-            return;
+            self.transport.title_w = ui.cursor().min.x - x0;
+        } else {
+            self.transport.title_w = 0.0;
         }
         let x0 = ui.cursor().min.x;
         self.view_buttons(ui);
         self.transport.views_w = ui.cursor().min.x - x0;
     }
 
-    /// The ⋯ menu of the controls a narrow window has no room for (the page's More controls).
+    /// Draws control `id` with `draw` when it is on the bar, and measures it (N7d: the fold).
+    pub(crate) fn fold_item(
+        &mut self,
+        ui: &mut Ui,
+        id: &'static str,
+        draw: impl FnOnce(&mut Self, &mut Ui),
+    ) {
+        if !self.transport.fold.shows(id) {
+            return;
+        }
+        let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+        let x0 = if rtl {
+            ui.cursor().max.x
+        } else {
+            ui.cursor().min.x
+        };
+        draw(self, ui);
+        let w = if rtl {
+            x0 - ui.cursor().max.x
+        } else {
+            ui.cursor().min.x - x0
+        };
+        self.transport.fold.measured(id, w.max(0.0));
+    }
+
+    /// The logo: the wordmark, or its mark when the bar is short of room; it opens Settings.
+    pub(crate) fn logo_item(&mut self, ui: &mut Ui) {
+        let tight = !self.transport.fold.shows("logo");
+        let x0 = ui.cursor().min.x;
+        let r = self.transport.logo.show(ui, tight, t::TEXT);
+        let r = r.on_hover_text("Settings: audio, MIDI, keyboard shortcuts and sync");
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Ripple Workspace: Settings"));
+        if r.clicked() {
+            self.run("settings");
+        }
+        if !tight {
+            self.transport.fold.measured("logo", ui.cursor().min.x - x0);
+        }
+    }
+
+    /// The bar's width as it stands, for the next frame's fold: the left part (with the title
+    /// at its least) and the right part, without the ⋯ button.
+    pub(crate) fn fold_measure(&mut self, left: f32, right: f32) {
+        let more = if self.transport.fold.menu() {
+            MORE_W
+        } else {
+            0.0
+        };
+        self.transport.fold.need =
+            left - self.transport.title_w + TITLE_MIN + t::GAP + (right - more).max(0.0);
+    }
+
+    /// The ⋯ menu of the controls the bar has no room for (layout.js: the page's More
+    /// controls), in the bar's order.
     pub(crate) fn more_menu(&mut self, ui: &mut Ui) {
-        let mut run = None;
+        if !self.transport.fold.menu() {
+            return;
+        }
+        let mut run: Option<String> = None;
+        let shows = |id: &str| self.transport.fold.shows(id);
+        let rows: Vec<(String, String, bool)> = {
+            let mut v = Vec::new();
+            let mut row = |id: &str, text: String, cmd: &str, on: bool| {
+                if !shows(id) {
+                    v.push((text, cmd.to_string(), on));
+                }
+            };
+            row(
+                "countin",
+                if self.record.count_in == 0 {
+                    "Count-in: off".to_string()
+                } else {
+                    format!("Count-in: {}", self.record.count_in_label())
+                },
+                "countin",
+                true,
+            );
+            row(
+                "overdub",
+                format!(
+                    "MIDI overdub: {}",
+                    if self.record.overdub { "on" } else { "off" }
+                ),
+                "midi-overdub",
+                true,
+            );
+            let q = crate::record::notes::REC_QUANTS
+                .get(self.record.rec_quant)
+                .map_or("none", |q| q.0);
+            row(
+                "rec-quant",
+                format!("Record quantise: {}", if q == "none" { "off" } else { q }),
+                "rec-quant",
+                true,
+            );
+            row("capture", "Capture MIDI".into(), "capture-midi", true);
+            row("tap", "Tap tempo".into(), "tap", true);
+            row("link", "Ableton Link".into(), "link", self.usable("link"));
+            row(
+                "auto-arm",
+                format!(
+                    "Automation arm: {}",
+                    if self.view.arrange.auto.armed {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                "automation-arm",
+                true,
+            );
+            let latch = self.view.arrange.auto.latch;
+            row(
+                "auto-mode",
+                if latch {
+                    "Automation: Latch (click for Touch)".into()
+                } else {
+                    "Automation: Touch (click for Latch)".into()
+                },
+                if latch { "auto-touch" } else { "auto-latch" },
+                true,
+            );
+            row(
+                "reenable",
+                "Re-enable automation".into(),
+                "reenable-automation",
+                !self.view.arrange.auto.overrides.is_empty(),
+            );
+            row("undo", "Undo".into(), "undo", self.song.can_undo());
+            row("undo", "Redo".into(), "redo", self.song.can_redo());
+            let cpu = self.bridge.cpu().map_or(0.0, |c| c.load as f64);
+            row("cpu", format!("CPU: {}", cpu_text(cpu)), "", false);
+            row(
+                "midimap",
+                "MIDI map".into(),
+                "midi-map",
+                self.usable("midi-map"),
+            );
+            v
+        };
         let r = ui.menu_button(
             egui::RichText::new("\u{2022}\u{2022}\u{2022}").color(t::MUTED),
             |ui| {
-                for (text, id) in [
-                    ("Browser", "browser"),
-                    ("Session View", "session"),
-                    ("Mixer", "mixer"),
-                    ("Open\u{2026}", "open"),
-                    ("Save", "save"),
-                    ("Export\u{2026}", "export"),
-                    ("Help", "help"),
-                ] {
-                    if ui
-                        .add_enabled(self.usable(id), egui::Button::new(text))
-                        .clicked()
-                    {
-                        run = Some(id);
+                for (text, id, on) in &rows {
+                    if ui.add_enabled(*on, egui::Button::new(text)).clicked() {
+                        run = Some(id.clone());
                         ui.close();
                     }
-                }
-                // N7c: the automation write mode (the bar's switch when it has room).
-                let latch = self.view.arrange.auto.latch;
-                let text = if latch {
-                    "Automation: Latch (click for Touch)"
-                } else {
-                    "Automation: Touch (click for Latch)"
-                };
-                if ui.button(text).clicked() {
-                    run = Some(if latch { "auto-touch" } else { "auto-latch" });
-                    ui.close();
                 }
             },
         );
         r.response
             .widget_info(|| WidgetInfo::labeled(Role::Button, true, "More controls"));
-        match run {
+        let r = r
+            .response
+            .on_hover_text("More controls: the ones the window has no room for");
+        let _ = r;
+        match run.as_deref() {
             Some("auto-latch") => self.set_latch(true),
             Some("auto-touch") => self.set_latch(false),
+            Some("tap") => {
+                let now = ui.input(|i| i.time);
+                self.tap(now);
+            }
+            Some("rec-quant") => {
+                self.record.rec_quant =
+                    (self.record.rec_quant + 1) % crate::record::notes::REC_QUANTS.len();
+            }
+            Some("") | None => {}
             Some(id) => {
                 self.run(id);
             }
-            None => {}
         }
     }
 
@@ -673,10 +933,6 @@ impl Workspace {
     /// Open, Save, Export and Help (the page's file buttons, drawn as its icons, and its
     /// Help), laid right to left.
     pub(crate) fn file_buttons(&mut self, ui: &mut Ui) {
-        if self.transport.narrow {
-            self.more_menu(ui);
-            return;
-        }
         let files = [
             (
                 FileIcon::Open,

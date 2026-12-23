@@ -173,6 +173,8 @@ pub struct Workspace {
     pub tools: crate::tools::Tools,
     /// N7c: the lesson under way (Help → Lessons).
     pub lessons: crate::help::lessons::Lessons,
+    /// N7d: the Bin (Flowstate's recordings not yet placed).
+    pub recbin: crate::recbin::Bin,
 }
 
 impl Workspace {
@@ -221,6 +223,7 @@ impl Workspace {
             transport: Default::default(),
             tools: Default::default(),
             lessons: Default::default(),
+            recbin: Default::default(),
         };
         w.files_seen = w.files_count();
         // ripple-song asks the device registry when it reads returns and devices.
@@ -403,6 +406,11 @@ impl Workspace {
             || crate::freeze::comp::USABLE.contains(&id)
             || crate::tools::USABLE.contains(&id)
             || crate::help::lessons::USABLE.contains(&id)
+            // N7d: MIDI files (export: desktop only), the Bin, track toggles and returns.
+            || (crate::midifile::USABLE.contains(&id)
+                && !(cfg!(target_arch = "wasm32") && id.starts_with("export-midi")))
+            || crate::recbin::USABLE.contains(&id)
+            || crate::trackfx::USABLE.contains(&id)
             || (crate::settings::shell::USABLE.contains(&id)
                 && !(cfg!(target_arch = "wasm32")
                     && crate::settings::shell::DESKTOP_ONLY.contains(&id)))
@@ -524,6 +532,15 @@ impl Workspace {
             return true;
         }
         if self.shell_run(id).is_some() {
+            return true;
+        }
+        // N7d: MIDI files, the Bin, track toggles, returns and the master chain.
+        if self
+            .midifile_run(id)
+            .or_else(|| self.bin_run(id))
+            .or_else(|| self.trackfx_run(id))
+            .is_some()
+        {
             return true;
         }
         // N7c: Separate to Stems, Convert to MIDI.
@@ -1239,10 +1256,12 @@ impl Workspace {
                 let Some(c) = device
                     .or_else(|| {
                         // Two commands on one key (the list has Ctrl+Alt+Shift+M twice):
-                        // the one this build runs.
+                        // the one this build runs. The mixer's window keeps the key; the
+                        // song's MIDI export runs from the palette.
                         self.commands.list.iter().find(|c| {
                             Workspace::active(c.place)
                                 && self.usable(&c.id)
+                                && !(c.id == "export-midi-song" && self.usable("window-mixer"))
                                 && c.chords.iter().any(|ch| ch.matches(*key, *modifiers))
                         })
                     })
@@ -1469,6 +1488,8 @@ impl Workspace {
                 self.hot_swap(h);
             }
         }
+        // N7d: the Bin at the arrangement's right.
+        self.bin_ui(ui);
         let central = egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(t::BG))
             .show(ui, |ui| {
@@ -1633,6 +1654,11 @@ impl Workspace {
         if !files.is_empty() && self.browser_dropped(&files, at) {
             return;
         }
+        // N7d: MIDI files dropped are imported (on the track under them).
+        #[cfg(not(target_arch = "wasm32"))]
+        if !files.is_empty() && self.midi_dropped(&files, at) {
+            return;
+        }
         // N7a: audio dropped on a track's lane is added there (converted to the project's WAV).
         #[cfg(not(target_arch = "wasm32"))]
         if !files.is_empty() && self.arrange_dropped(&files, at) {
@@ -1678,15 +1704,15 @@ impl Workspace {
 
     fn transport_bar(&mut self, ui: &mut Ui) {
         let tr = self.bridge.transport();
-        // A narrow window puts the view and file buttons in the ⋯ menu (N7a).
-        self.transport.narrow = ui.available_width() < crate::transport::FULL_BAR_W;
+        // N7d: the controls that don't fit give way to the ⋯ menu, the least used first
+        // (layout.js); the transport, views and files always stay.
+        self.transport.fold.fit(ui.available_width());
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            // The logo opens Settings (E's ask, #181).
-            if crate::settings::logo(ui).clicked() {
-                self.run("settings");
-            }
-            ui.add_space(8.0);
+            let left0 = ui.cursor().min.x;
+            // The logo opens Settings (E's ask, #181); tight, only its mark.
+            self.logo_item(ui);
+            ui.add_space(4.0);
             if icon_button(ui, Icon::Home, "Back to the start", false, true).clicked() {
                 self.run("home");
             }
@@ -1706,10 +1732,10 @@ impl Workspace {
                 }
             }
             self.record_buttons(ui);
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             // N7a: bars.beats.sixteenths and the time, the tempo field, Tap, the signature.
             self.transport_readouts(ui);
-            self.link_button(ui);
+            self.fold_item(ui, "link", |w, ui| w.link_button(ui));
             let r = icon_button(ui, Icon::Metronome, "Metronome", self.metronome, true);
             crate::help::lessons::spot(ui, "metronome", r.rect);
             crate::midimap::mark_resp(ui, &r, || "transport:metronome".into());
@@ -1722,40 +1748,49 @@ impl Workspace {
             // Automation Arm and Re-enable Automation (the page's #auto-arm, #reenable).
             let auto = &self.view.arrange.auto;
             let (armed, overridden) = (auto.armed, !auto.overrides.is_empty());
-            if icon_button(ui, Icon::AutoArm, "Automation Arm", armed, true).clicked() {
-                self.run("automation-arm");
-            }
-            // N7c: Touch or Latch (in the ⋯ menu when the bar is narrow).
-            if !self.transport.narrow {
-                self.write_mode_button(ui);
-            }
-            if icon_button(
-                ui,
-                Icon::Reenable,
-                "Re-enable Automation",
-                false,
-                overridden,
-            )
-            .clicked()
-            {
-                self.run("reenable-automation");
-            }
-            ui.add_space(8.0);
-            meter::stereo_meter(ui, "Master level", &self.master, Vec2::new(72.0, 8.0));
-            ui.add_space(8.0);
+            self.fold_item(ui, "auto-arm", |w, ui| {
+                if icon_button(ui, Icon::AutoArm, "Automation Arm", armed, true).clicked() {
+                    w.run("automation-arm");
+                }
+            });
+            // N7c: Touch or Latch.
+            self.fold_item(ui, "auto-mode", |w, ui| w.write_mode_button(ui));
+            self.fold_item(ui, "reenable", |w, ui| {
+                if icon_button(
+                    ui,
+                    Icon::Reenable,
+                    "Re-enable Automation",
+                    false,
+                    overridden,
+                )
+                .clicked()
+                {
+                    w.run("reenable-automation");
+                }
+            });
+            ui.add_space(6.0);
+            self.fold_item(ui, "meter", |w, ui| {
+                meter::stereo_meter(ui, "Master level", &w.master, Vec2::new(72.0, 8.0));
+                ui.add_space(6.0);
+            });
             let can_undo = self.song.can_undo();
             let can_redo = self.song.can_redo();
-            if icon_button(ui, Icon::Undo, "Undo", false, can_undo).clicked() {
-                self.run("undo");
-            }
-            if icon_button(ui, Icon::Redo, "Redo", false, can_redo).clicked() {
-                self.run("redo");
-            }
-            ui.add_space(8.0);
+            self.fold_item(ui, "undo", |w, ui| {
+                if icon_button(ui, Icon::Undo, "Undo", false, can_undo).clicked() {
+                    w.run("undo");
+                }
+                if icon_button(ui, Icon::Redo, "Redo", false, can_redo).clicked() {
+                    w.run("redo");
+                }
+                ui.add_space(6.0);
+            });
             // The song's title (`•` before it while unsaved, cut short where the bar has no
             // room), then Browser, Session and Mixer (N7a).
             self.title_and_views(ui);
+            let left = ui.cursor().min.x - left0;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The ⋯ menu, last, when anything gave way.
+                self.more_menu(ui);
                 let keys = self
                     .commands
                     .get("palette")
@@ -1773,13 +1808,15 @@ impl Workspace {
                 if b.clicked() {
                     self.run("palette");
                 }
-                self.midimap_button(ui);
-                self.cpu_meter(ui);
+                self.fold_item(ui, "midimap", |w, ui| w.midimap_button(ui));
+                self.fold_item(ui, "cpu", |w, ui| w.cpu_meter(ui));
                 // Right to left: Help, Export, Save, Open read left to right.
                 ui.add_space(4.0);
                 self.file_buttons(ui);
                 self.transport.right_w = ui.min_rect().width();
             });
+            let right = self.transport.right_w;
+            self.fold_measure(left, right);
         });
     }
 
@@ -2330,7 +2367,7 @@ mod tests {
         assert!(!w.song().can_undo());
         w.run("redo");
         assert_eq!(w.tracks().len(), n + 1);
-        assert!(!w.run("import-midi"));
+        assert!(!w.run("show-similar"));
         assert!(w.status().contains("isn't in this build yet"));
     }
 }

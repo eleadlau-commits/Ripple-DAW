@@ -94,6 +94,8 @@ pub const SCROLLBAR: f32 = 10.0;
 pub const BAR_H: f32 = 52.0;
 /// `--head-w`: the track heads' width.
 pub const HEAD_W: f32 = 208.0;
+/// `--bin-w`: the Bin's width (N7d).
+pub const BIN_W: f32 = 220.0;
 /// `--track-h`: a track's height.
 pub const TRACK_H: f32 = 72.0;
 /// The smallest a track is drawn (folded rows, zoomed out).

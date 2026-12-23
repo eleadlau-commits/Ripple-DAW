@@ -899,6 +899,27 @@ Pitch on the page's stand-in networks). Not yet: a Ripple Kit button on the Drum
 (the Beat from Empty lesson's Show me loads it), the stems and conversions in the browser build,
 the real Demucs and Basic Pitch run in CI (they need the ONNX Runtime library).
 
+## MIDI files, the Bin, track toggles and the bar's fold (N7d, `src/midifile/`, `src/recbin.rs`, `src/trackfx.rs`, `src/brand.rs`)
+
+- **MIDI files.** `src/midifile/smf.rs` is smf.js in Rust (read: type 0/1, running status,
+  SMPTE, RMID, cp1252 names; write: PPQ 960, tempo and meter map, controllers). `import-midi`
+  asks for a file (Windows dialog) or takes a `.mid` dropped on a track: one undo step of
+  `importMidi` plus a synth on lanes without an instrument. `export-midi-clip`, `-track` and
+  `-song` write to the exports folder (not on the web build). `tests/n7d_smf.rs` checks the
+  bytes against `tests/fixtures/smf_oracle.json`, generated from smf.js by `smf_oracle.mjs`.
+  Ctrl+Alt+Shift+M stays the mixer window's key (the list has it twice); the song's MIDI export
+  runs from the palette.
+- **The Bin** (`show-bin`, pref `bin`): lite.js binOf, recordings Flowstate handed over that are
+  not on the timeline; shown when the song came from Flowstate or there is something in it, unless
+  hidden. A row drags onto a track (`moveClip`, one undo step).
+- **Track toggles and returns.** `eq` and `comp` (`setTrackPart`), `add-return`,
+  `add-return-delay` (at most 8), the arrangement's "+ Return track" row, `master` (Ctrl+M) selects
+  the master track.
+- **The bar folds** like layout.js: controls give way in `transport::GIVE_WAY` order (the logo
+  becomes the mark first) into the "More controls" (⋯) menu; the title, the views, the files,
+  Help and Commands never fold. The Ripple logo opens Settings. `tests/n7d.rs` checks 1536 px
+  (1080p at 125 %) and widths 1280 to 1920.
+
 ## Run, test, bench
 
 ```sh
