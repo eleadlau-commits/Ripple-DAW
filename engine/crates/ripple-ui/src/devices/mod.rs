@@ -848,25 +848,24 @@ fn body(
         t::TEXT,
     );
     let note = if chain.frozen {
-        "Frozen: its devices rest until it is unfrozen"
+        "Frozen: its devices rest until it is unfrozen".to_string()
     } else if chain.group {
-        "Group: its devices play its tracks' sum"
+        "Group: its devices play its tracks' sum".to_string()
     } else if chain.lane == MASTER_LANE {
-        "Master: its devices play the mix"
+        "Master: its devices play the mix".to_string()
     } else if chain.ret {
-        "Return: its devices play what the sends feed it"
+        // devices.js: `Return A: what the tracks send it, then to the master`.
+        let letter = (b'A' + (chain.lane - RETURN_LANE).min(25) as u8) as char;
+        format!("Return {letter}: what the tracks send it, then to the master")
     } else if chain.instrument {
-        "Instrument track"
+        "Instrument track".to_string()
     } else {
-        "Audio track"
+        "Audio track".to_string()
     };
-    painter.text(
-        tb.min + vec2(10.0, 28.0),
-        Align2::LEFT_CENTER,
-        note,
-        t::small(),
-        t::MUTED,
-    );
+    // N7f: wrapped in the box (the page's `.dev-note`), never cut.
+    let note_g = painter.layout(note, t::small(), t::MUTED, TRACK_W - 14.0);
+    let note_h = note_g.size().y;
+    painter.galley(tb.min + vec2(10.0, 22.0), note_g, t::MUTED);
     let name = chain.name.clone();
     let r = ui
         .interact(tb, Id::unique("devices-track"), Sense::hover())
@@ -875,7 +874,7 @@ fn body(
     // What the track plays (N7b): the instrument picker under its name.
     if !chain.ret && !chain.group && tb.height() > 70.0 {
         let pr = Rect::from_min_max(
-            pos2(tb.min.x + 4.0, tb.min.y + 42.0),
+            pos2(tb.min.x + 4.0, tb.min.y + (28.0 + note_h).max(42.0)),
             pos2(tb.max.x - 4.0, tb.max.y - 2.0),
         );
         if let Some((cmd, open)) = picker::show(ui, pr, chain, cx.enabled) {

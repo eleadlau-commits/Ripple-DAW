@@ -8,6 +8,8 @@
 //! `--version` prints the build (the installer's check that the exe starts where it is installed).
 //! `--plughost` and `--pdhost` are the app run as a plug-in sandbox or an isolated Pd patch
 //! (ripple-native starts its own exe for them, as the WebView2 app's main does).
+//! `--selftest-isolation <plug-in folder> [--out report.json]` plays a sandboxed plug-in and an
+//! isolated Pd patch through those, headless (src/selftest.rs; CI runs it on Windows).
 
 // The release build opens no console window behind the app (run from the Start menu); its
 // output still reaches a parent that redirects it (the installer test, the CI bench).
@@ -44,6 +46,19 @@ fn main() -> Result<(), String> {
             Ok(())
         }
     };
+    // N7f: crash isolation end to end through this exe (no window, no audio interface).
+    if let Some(i) = args.iter().position(|a| a == "--selftest-isolation") {
+        let folder = args
+            .get(i + 1)
+            .ok_or("--selftest-isolation needs the folder that holds the plug-in")?;
+        let (report, ok) = ripple_ui::selftest::isolation(std::path::Path::new(folder));
+        write(&report)?;
+        return if ok {
+            Ok(())
+        } else {
+            Err(format!("isolation self-test failed: {report}"))
+        };
+    }
     if flag("--bench-headless") {
         let report = bench::run_headless(!flag("--no-render"))?;
         return write(&report.to_json());

@@ -414,7 +414,12 @@ impl Workspace {
             .and_then(Value::as_arr)
             .is_some_and(|p| !p.is_empty());
         if (was - bpm).abs() < 0.005 && !points {
+            self.record.tempo_held = None;
             return true;
+        }
+        // N7f: held while audio records, applied once it stops (song.js followHeld).
+        if self.hold_tempo(bpm, label) {
+            return false;
         }
         if self.link.following.is_none() {
             self.link.following = Some((was, label.to_string()));

@@ -14,9 +14,13 @@ use super::{obj, Action, Arrange, Drag};
 use crate::automation::{self, env::Band, LanePaint, MASTER_LANE, RETURN_LANE};
 use crate::tokens as t;
 
-/// A row's height, and in automation mode (its lane under the head's first line).
-pub const ROW_H: f32 = 28.0;
-pub const AUTO_ROW_H: f32 = 64.0;
+/// A row's height (lite.css `.ret-row`: the name, mute and solo on the first line, volume
+/// and pan under them), and in automation mode (`--track-h`: the lane's picker a third line).
+pub const ROW_H: f32 = 50.0;
+pub const AUTO_ROW_H: f32 = 72.0;
+/// The lines' middles below a row's top.
+const LINE1: f32 = 14.0;
+const LINE2: f32 = 35.0;
 /// The foot that shows hidden returns again.
 pub const FOOT_H: f32 = 22.0;
 /// N7d: the strip between the returns and the master: "+ Return track", a hint, "Hide
@@ -34,6 +38,36 @@ pub struct RetRow {
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
+    /// What its lane says (mixer.js createReturnRows): its devices in order ("Reverb",
+    /// "EQ › Compressor › Limiter": the page's arrows in a glyph the UI's font has; a plug-in
+    /// by its name), or "No devices".
+    pub chain: String,
+}
+
+/// A chain's devices by name, in order (mixer.js: `deviceName`, a plug-in by the name its
+/// slot holds), or "No devices".
+pub fn chain_text(devices: &[Value], plugins: &[Value]) -> String {
+    let names: Vec<String> = devices
+        .iter()
+        .filter_map(|d| {
+            if ripple_song::devices::kind_of(d) == "plugin" {
+                let slot = d.get("slot").and_then(Value::as_f64);
+                plugins
+                    .iter()
+                    .find(|p| p.get("slot").and_then(Value::as_f64) == slot)
+                    .and_then(|p| p.get("name").and_then(Value::as_str))
+                    .filter(|n| !n.is_empty())
+                    .map(String::from)
+            } else {
+                Some(crate::automation::device_name(d))
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        "No devices".into()
+    } else {
+        names.join(" › ")
+    }
 }
 
 /// The rows of a song: its returns (ripple-song `song_returns`, as lite.js returnsOf) and the
@@ -64,10 +98,14 @@ pub fn rows_of(song: &ripple_song::Song) -> Vec<RetRow> {
                 pan: n("pan", 0.0),
                 mute: b("mute"),
                 solo: b("solo"),
+                chain: chain_text(&r.owner.devices, &r.owner.plugins),
             }
         })
         .collect();
     let master = song.room().get("master");
+    let master_chain = ripple_song::devices::song_master(song)
+        .map(|m| chain_text(&m.owner.devices, &[]))
+        .unwrap_or_else(|_| "No devices".into());
     out.push(RetRow {
         lane: MASTER_LANE,
         letter: String::new(),
@@ -80,6 +118,7 @@ pub fn rows_of(song: &ripple_song::Song) -> Vec<RetRow> {
         pan: 0.0,
         mute: false,
         solo: false,
+        chain: master_chain,
     });
     out
 }
@@ -203,21 +242,34 @@ pub fn show(
             CornerRadius::ZERO,
             r.color,
         );
-        let y = top + 14.0;
+        let y = top + LINE1;
         let label = if r.letter.is_empty() {
             r.name.clone()
         } else {
             format!("{} {}", r.letter, r.name)
         };
-        p.with_clip_rect(Rect::from_min_max(row.min, pos2(head_r - 160.0, row.max.y)))
-            .text(
-                pos2(row.min.x + t::STRIP_W + 8.0, y),
-                Align2::LEFT_CENTER,
-                &label,
-                t::body(),
-                t::TEXT,
-            );
-        // Volume and pan, then mute and solo (a return's), at the right of the head.
+        // The first line: the name (cut with an ellipsis only when it can't fit, as the page's
+        // `.name`), mute and solo at the right (a return's).
+        let name_x = row.min.x + t::STRIP_W + 8.0;
+        let buttons_w = if r.lane == MASTER_LANE {
+            0.0
+        } else {
+            24.0 * 2.0
+        };
+        let name_w = (head_r - 8.0 - buttons_w - 4.0 - name_x).max(0.0);
+        let galley = elided_body(ui, &label, name_w);
+        // The name as shown, for the screen reader (and the tests: never cut at the default
+        // head width).
+        let nr = Rect::from_min_size(pos2(name_x, y - 8.0), vec2(galley.size().x.max(1.0), 16.0));
+        let text = shown(&galley);
+        ui.interact(
+            nr.intersect(clip),
+            Id::unique(("ret-name", r.lane)),
+            Sense::hover(),
+        )
+        .widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+        p.with_clip_rect(clip)
+            .galley(pos2(name_x, y - galley.size().y / 2.0), galley, t::TEXT);
         let mut x = head_r - 8.0;
         if r.lane != MASTER_LANE {
             for (name, on, col, glyph, key) in [
@@ -265,38 +317,53 @@ pub fn show(
                 }
                 x -= 24.0;
             }
-            head::mixer_knob(
-                ui,
-                a,
-                r.lane,
-                Which::Pan,
-                r.pan,
-                pos2(x - t::HEAD_PAN_W / 2.0, y),
-                clip,
-                ctx,
-                out,
-            );
-            x -= t::HEAD_PAN_W + 6.0;
         }
+        // The second line: volume, then pan (a return's), under the name (`.ret-head .knobs`).
+        let y2 = top + LINE2;
+        let vx = name_x + t::HEAD_VOL_W / 2.0;
         head::mixer_knob(
             ui,
             a,
             r.lane,
             Which::Volume,
             r.gain,
-            pos2(x - t::HEAD_VOL_W / 2.0, y),
+            pos2(vx, y2),
             clip,
             ctx,
             out,
         );
+        if r.lane != MASTER_LANE {
+            head::mixer_knob(
+                ui,
+                a,
+                r.lane,
+                Which::Pan,
+                r.pan,
+                pos2(vx + (t::HEAD_VOL_W + t::HEAD_PAN_W) / 2.0 + 6.0, y2),
+                clip,
+                ctx,
+                out,
+            );
+        }
+        // Out of automation mode the lane names the chain (`.ret-lane`): the colour fading
+        // out over its first part, the devices in order.
+        if !a.auto.on {
+            lane_chain(&ui.painter_at(lane_rect.intersect(area)), lane_rect, r);
+            ui.interact(
+                lane_rect.intersect(area),
+                Id::unique(("ret-chain", r.lane)),
+                Sense::hover(),
+            )
+            .widget_info(|| WidgetInfo::labeled(Role::Label, true, &r.chain));
+        }
         if !a.auto.on {
             continue;
         }
         // Automation mode: the picker under the name, the lane to the right.
         let saved = a.auto.saved(ctx.song, ctx.version, r.lane);
         let pr = Rect::from_min_max(
-            pos2(row.min.x + t::STRIP_W + 8.0, top + 32.0),
-            pos2(head_r - 8.0, top + 48.0),
+            pos2(row.min.x + t::STRIP_W + 8.0, top + 50.0),
+            pos2(head_r - 8.0, top + 66.0),
         );
         head::picker_button(ui, a, r.lane, saved, pr, clip, ctx.enabled);
         let key = a.auto.key(r.lane).to_string();
@@ -469,4 +536,46 @@ fn add_strip(ui: &mut Ui, r: Rect, returns: usize, enabled: bool, out: &mut Vec<
     if enabled && hide.clicked() {
         out.push(Action::Run("returns-shown".into()));
     }
+}
+
+/// One line of the head's body text cut to `width` with an ellipsis (the page's
+/// `text-overflow: ellipsis`).
+fn elided_body(ui: &Ui, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), t::body(), t::TEXT);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+/// A return's or the master's lane out of automation mode (lite.css `.ret-lane`): its colour
+/// at 10% fading out by 40% of the way, and its chain in muted 11 px text.
+fn lane_chain(p: &egui::Painter, r: Rect, row: &RetRow) {
+    if r.width() <= 0.0 {
+        return;
+    }
+    let c = row.color;
+    let from = egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 26);
+    let mid = pos2(r.min.x + r.width() * 0.4, r.max.y);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.left_top(), from);
+    mesh.colored_vertex(pos2(mid.x, r.min.y), egui::Color32::TRANSPARENT);
+    mesh.colored_vertex(mid, egui::Color32::TRANSPARENT);
+    mesh.colored_vertex(r.left_bottom(), from);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(mesh);
+    p.with_clip_rect(r.intersect(p.clip_rect())).text(
+        pos2(r.min.x + 12.0, r.center().y),
+        Align2::LEFT_CENTER,
+        &row.chain,
+        t::small(),
+        t::MUTED,
+    );
+}
+
+/// The text a galley shows (cut, it ends in the ellipsis).
+fn shown(g: &egui::Galley) -> String {
+    g.rows
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+        .collect()
 }
