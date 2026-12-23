@@ -321,6 +321,15 @@ impl Workspace {
         self.browser.song_loaded();
         self.bridge.stop();
         self.bridge.locate(0);
+        // ARA (desktop): the song's archives from its project, ahead of its plug-ins.
+        #[cfg(not(target_arch = "wasm32"))]
+        let ara_missing = match project {
+            Some(d) => {
+                let bridge = &mut self.bridge;
+                crate::ara::load(&self.song, d, |f, a, b| bridge.load_ara(f, a, b))
+            }
+            None => Vec::new(),
+        };
         self.bridge.open_song(&self.song);
         self.master = Stereo::default();
         self.view = View::default();
@@ -334,6 +343,13 @@ impl Workspace {
         self.clip_view = Default::default();
         self.files_seen = self.files_count();
         self.status = format!("Opened {}", self.mirror.title());
+        #[cfg(not(target_arch = "wasm32"))]
+        if !ara_missing.is_empty() {
+            self.status.push_str(&format!(
+                ". The ARA edits of {} aren't in its ARA folder",
+                ara_missing.join(", ")
+            ));
+        }
         self.note_skipped();
         self.note_converted(&converted);
         self.mark_saved();

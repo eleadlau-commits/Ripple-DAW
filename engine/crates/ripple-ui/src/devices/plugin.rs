@@ -171,6 +171,17 @@ fn slot_row(ui: &mut Ui, cx: &mut Cx<'_>, slot: i32) {
                     .font(t::small())
                     .color(if warn { t::RECORD } else { t::MUTED }),
             );
+            // N7e: an ARA plug-in (Melodyne...) that plays the track's clips itself (ara.js).
+            if cx.bridge.ara_lanes(cx.song).contains(&(lane, slot)) {
+                ui.label(
+                    egui::RichText::new("ARA: plays this track's clips")
+                        .font(t::small())
+                        .color(t::ACCENT),
+                )
+                .on_hover_text(
+                    "The plug-in reads the track's recordings and plays its clips itself; its edits are kept in the project's ARA folder when the song is saved",
+                );
+            }
             // N7a: a crashed plug-in loaded again (its settings as the song last kept them).
             if st.crashed
                 && widgets::button(ui, &format!("Restart {name}"), "Restart", true)

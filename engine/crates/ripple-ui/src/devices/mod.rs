@@ -36,6 +36,7 @@ pub mod add;
 pub mod cards;
 pub mod drum;
 pub mod faces;
+pub mod ir;
 pub mod macros;
 pub mod model;
 pub mod picker;
@@ -1298,6 +1299,24 @@ fn card(
         && enabled
     {
         save_preset(p, c, cx, out);
+    }
+    // A Hybrid Reverb's own impulse response (devices4.js withUserIr): lit while it plays one.
+    if c.kind == "hybrid"
+        && button(
+            ui,
+            &mut right,
+            ir::tooltip(&c.device),
+            "IR",
+            ir::of(&c.device).is_some(),
+            "device-ir",
+        )
+        && enabled
+    {
+        match ir::pick(lane, &c.id) {
+            Some(Ok(cmd)) => out.push(Action::Apply(cmd)),
+            Some(Err(e)) => out.push(Action::Status(e)),
+            None => {}
+        }
     }
     let body_h = rect.height() - HEAD - 4.0;
     // EQ Eight shows the selected band's knobs (its face's tabs pick it).

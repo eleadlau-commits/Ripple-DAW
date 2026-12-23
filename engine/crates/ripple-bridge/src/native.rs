@@ -45,9 +45,13 @@ struct Handler<'a> {
 
 impl Sink for Handler<'_> {
     fn send(&mut self, m: EngineMsg) {
+        let _ = self.ask(m);
+    }
+    fn ask(&mut self, m: EngineMsg) -> Option<serde_json::Value> {
+        let mut answer = None;
         if let Some(msg) = m.to_native() {
-            let answer = self.backend.handle(msg);
-            if let Some(a) = answer.filter(|a| a["type"] == "plugin") {
+            answer = self.backend.handle(msg);
+            if let Some(a) = answer.as_ref().filter(|a| a["type"] == "plugin") {
                 if let (Some(t), Some(sl)) = (a["track"].as_u64(), a["slot"].as_i64()) {
                     let key = (t as usize, sl as i32);
                     match a["error"].as_str() {
@@ -68,6 +72,7 @@ impl Sink for Handler<'_> {
                 self.backend.collect();
             }
         }
+        answer
     }
     fn add_sample(&mut self, audio: Audio) -> SampleId {
         self.backend.add_sample(audio.left, audio.right)
@@ -377,6 +382,31 @@ impl EngineBridge for NativeBridge {
     }
     fn skipped(&self) -> Vec<String> {
         self.sync.skipped.clone()
+    }
+    fn load_ara(&mut self, factory: &str, archive: &str, bytes: &[u8]) {
+        self.sync.load_ara(factory, archive, bytes);
+    }
+    fn ara_archives(&mut self) -> Vec<crate::ara::AraArchive> {
+        let Some(a) = self.backend.handle(Msg::Araarchive) else {
+            return Vec::new();
+        };
+        a["list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                let s = |k: &str| x[k].as_str().unwrap_or("").to_string();
+                Some(crate::ara::AraArchive {
+                    factory: s("factory"),
+                    name: s("name"),
+                    archive: s("archive"),
+                    bytes: crate::media::base64(x["data"].as_str()?)?,
+                })
+            })
+            .collect()
+    }
+    fn ara_lanes(&self, song: &Song) -> Vec<(usize, i32)> {
+        self.sync.ara_lanes(song)
     }
 
     fn play(&mut self) {

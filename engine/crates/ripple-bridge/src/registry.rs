@@ -211,6 +211,32 @@ pub fn settings_with(defaults: &Value, value: Option<&Value>) -> Value {
     out
 }
 
+/// lite.js hybridOf: a Hybrid Reverb keeps its own impulse response (`ir`, a media id, and
+/// `irName`, at most 80 characters), which no default has.
+fn keep_ir(out: &mut Value, value: Option<&Value>) {
+    let (Value::Obj(o), Some(v)) = (out, value) else {
+        return;
+    };
+    let Some(ir) = v
+        .get("ir")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        return;
+    };
+    let name: String = match v.get("irName") {
+        Some(Value::Str(n)) => n.chars().take(80).collect(),
+        _ => String::new(),
+    };
+    // In hybridOf's order: on, space, ir, irName, the rest.
+    let at = o
+        .keys()
+        .position(|k| k == "space")
+        .map_or(o.len(), |i| i + 1);
+    o.insert_at(at, "ir".into(), ir.into());
+    o.insert_at(at + 1, "irName".into(), name.into());
+}
+
 /// The page's registry for ripple-song: deviceSchema's data, and its settings makers as
 /// [`merged`] defaults.
 pub struct PageRegistry;
@@ -229,7 +255,11 @@ impl Registry for PageRegistry {
             "settings" => match d.kind(kind) {
                 Some(k) => {
                     let base = if wet { k.wet.as_ref() } else { None }.unwrap_or(&k.defaults);
-                    settings_with(base, value)
+                    let mut out = settings_with(base, value);
+                    if kind == "hybrid" {
+                        keep_ir(&mut out, value);
+                    }
+                    out
                 }
                 None => Value::Null,
             },
@@ -273,5 +303,23 @@ mod tests {
             m.to_json(),
             r#"{"a":5,"b":{"c":2,"d":"x"},"e":[{"f":3,"g":2},{"f":0,"g":0}],"h":[1,2]}"#
         );
+    }
+
+    #[test]
+    fn a_hybrid_reverb_keeps_its_own_impulse_response() {
+        let ask = |v: &str| {
+            PageRegistry
+                .ask(
+                    &parse(&format!(
+                        r#"{{"what":"settings","kind":"hybrid","value":{v}}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let x = ask(r#"{"space":"user","ir":"m-1","irName":"Hall"}"#);
+        assert_eq!(x.get("ir").and_then(Value::as_str), Some("m-1"));
+        assert_eq!(x.get("irName").and_then(Value::as_str), Some("Hall"));
+        assert!(ask(r#"{"space":"user"}"#).get("ir").is_none());
     }
 }

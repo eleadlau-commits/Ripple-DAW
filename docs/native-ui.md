@@ -278,6 +278,16 @@ device last clicked is picked: Ctrl+D duplicates it, Delete removes it (`device-
   then a click). A macro's right-click renames it; while Map is on each mapping shows Min and
   Max knobs (`setMacroMap`).
 
+- `devices/ir.rs` (N7e) "IR" on a Hybrid Reverb's head (devices4.js withUserIr; lit while it
+  plays one, its hover names it) loads an impulse response of the person's own (Windows' Open
+  window; any audio file, converted to the project's WAV): `setFile` and `setDevice { space:
+  "user", ir, irName }` as one step. ripple-bridge plays it (`deviceir`).
+- `src/ara.rs` (N7e, desktop) an ARA plug-in's edits with the project: opening hands the
+  bridge each archive the song names from the project's `ARA` folder (`load_ara`, before the
+  song's plug-ins load; one that isn't there is named in the status line); saving writes each
+  document's archive there and names them in the song (`setAraArchives`, quiet). A plug-in row
+  of an ARA plug-in that plays its track's clips says so ("ARA: plays this track's clips").
+
 N7e: the Tuner's face (devices4.js tuner): a needle for how many cents off (green within 3),
 and "A3 +4c · 441.0 Hz" under it, from its probe (`EngineBridge::device_pitch`).
 `tests/faces.rs` drives each; `tests/devices_bench.rs`'s chain is twelve devices with faces

@@ -257,7 +257,7 @@ impl DeviceSlots {
 
 /// The probes in use across every owner (sound4.js probeUsed).
 #[derive(Default)]
-pub struct Probes(HashSet<u32>);
+pub struct Probes(HashSet<u32>, pub crate::external::Board);
 
 fn keep_probes(slots: &mut DeviceSlots, used: &mut Probes, ids: &[&str]) {
     let live: HashSet<&str> = ids.iter().copied().collect();
@@ -498,16 +498,17 @@ fn points_floats(d: &Value) -> (usize, Vec<f64>) {
     (pts.len(), out)
 }
 
-/// Kinds whose numbers the bridge doesn't work out as the page does yet (a CV board slot, an
-/// External device's id): sent from their layout, listed as skipped. (The patch devices'
-/// numbers are: [`crate::pd`].)
-pub fn kind_skipped(kind: &str) -> bool {
-    kind.starts_with("cv") || kind.starts_with("external") || kind == "midiMonitor"
+/// Kinds whose numbers the bridge doesn't work out as the page does yet: none now (the CV
+/// devices' board slots and the External devices' keys are [`crate::external`]'s, the patch
+/// devices' [`crate::pd`]'s).
+pub fn kind_skipped(_kind: &str) -> bool {
+    false
 }
 
 /// deviceFloats: a device's settings as the numbers the engine reads. `key`: 1 + its place in
-/// sidechainsOf (0 none); `probe`: a meter's probe.
-pub fn device_floats(d: &Value, ctx: &DevCtx, key: usize, probe: u32) -> Vec<f64> {
+/// sidechainsOf (0 none); `probe`: a meter's probe; `board`: a CV device's or MIDI Monitor's
+/// board slot (cv-card.js boardSlot).
+pub fn device_floats(d: &Value, ctx: &DevCtx, key: usize, probe: u32, board: u32) -> Vec<f64> {
     let kind = kind_of(d);
     let Some(k) = data().kind(kind) else {
         return Vec::new();
@@ -529,6 +530,22 @@ pub fn device_floats(d: &Value, ctx: &DevCtx, key: usize, probe: u32) -> Vec<f64
             }
         }
         "spectrum" | "tuner" => v = vec![on, probe as f64],
+        "externalFx" => v = crate::external::external_fx_floats(d, &v),
+        // The holder's numbers are the instrument's, with the key of the device's id.
+        "externalInstrument" => {
+            v = crate::external::external_instrument_floats(d, Some(crate::external::device_key(d)))
+        }
+        "cvShaper" => {
+            let (n, pts) = points_floats(d);
+            let rest: Vec<f64> = v.get(8..).map(<[f64]>::to_vec).unwrap_or_default();
+            v.truncate(6);
+            v.push(n as f64);
+            v.push(num(d.get("smooth"), 0.0));
+            v.extend(pts);
+            v.extend(rest);
+            v.push(board as f64);
+        }
+        k if crate::external::reads_board(k) => v.push(board as f64),
         // The patch's number (pd-patch.js hashFloats) in place of its four fields: after `on`
         // for the effects, first for the Patch Instrument's holder.
         "pdEffect" | "pdMidi" | "pdInstrument" => {
@@ -728,9 +745,20 @@ pub fn devices_message(
                 .position(|k| *k == id_of(d))
                 .map_or(0, |i| i + 1);
             let probe = slots.probes.get(id_of(d)).copied().unwrap_or(0);
+            // cv-card.js: a reading's board slot taken as its numbers are made; CV
+            // Instrument's saved one held for it.
+            let kind = kind_of(d);
+            let board = if crate::external::reads_board(kind) {
+                probes.1.slot(crate::external::device_key(d))
+            } else {
+                if kind == "cvInstrument" {
+                    probes.1.reserve(num(d.get("slot"), 0.0));
+                }
+                0
+            };
             Some(
                 json!({ "slot": slot, "code": code(d), "on": truthy(d.get("on")),
-                "floats": device_floats(d, ctx, key, probe) }),
+                "floats": device_floats(d, ctx, key, probe, board) }),
             )
         })
         .collect();

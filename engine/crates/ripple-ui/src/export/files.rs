@@ -300,6 +300,16 @@ impl Workspace {
         copy_from: Option<&Path>,
     ) -> Result<(), String> {
         self.keep_plugin_states();
+        // ARA (song.js keepAraArchives): each plug-in's edits into the project's ARA folder.
+        let list = self.bridge.ara_archives();
+        match crate::ara::keep(&self.song, &list, &song.dir) {
+            Ok(Some(c)) => {
+                let _ = self.song.apply_quiet(&c);
+                self.follow();
+            }
+            Ok(None) => {}
+            Err(e) => self.shell.log_note(e),
+        }
         let text = self.song.save(crate::open::now_ms());
         let r = ripple_native::project::save(song, &text, copy_from);
         match r {

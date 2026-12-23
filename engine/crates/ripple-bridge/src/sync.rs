@@ -50,6 +50,13 @@ pub trait Sink {
     fn relane(&mut self, to: &[u32]) -> bool;
     /// Whether the engine is the desktop's (plug-ins, Ext. Out).
     fn native(&self) -> bool;
+    /// One message to the engine, and its answer where the engine gives one at once (the
+    /// desktop's: a plug-in loaded says whether it joined an ARA document). None: no answer
+    /// here (an export's recorder, the browser's engine).
+    fn ask(&mut self, m: EngineMsg) -> Option<serde_json::Value> {
+        self.send(m);
+        None
+    }
 }
 
 /// What changed in the song since the last sync: the ops `Song::take_log` gave (undo and redo
@@ -290,7 +297,18 @@ pub struct SongSync {
     env_clips: HashMap<usize, Vec<EnvClip>>,
     /// The patches sent (by number: native.js pdSent).
     pd_sent: HashSet<u64>,
+    /// Each owner's Hybrid Reverbs' own impulse responses as sent, device slot to sample
+    /// (engine.js deviceIrs' `irs`).
+    irs_sent: HashMap<usize, HashMap<usize, SampleId>>,
     plugins_placed: HashMap<(usize, i32), String>,
+    /// ARA (desktop): the factory of each loaded plug-in that joined an ARA document, by
+    /// (lane, slot) (song.js pluginAra); the `ara` message as last sent (araKey); the song's
+    /// archives waiting to go before its plug-ins load (factory, archive ID, base64; loadAra);
+    /// a sync running again because the ARA lanes changed.
+    plugin_ara: HashMap<(usize, i32), String>,
+    ara_key: Option<String>,
+    ara_pending: Vec<(String, String, String)>,
+    ara_again: bool,
     /// The plug-ins marked stable that run in the app (sandbox mode "stable"), by class id or
     /// path; None: only a plug-in's own "In app" does.
     pub stable_in_app: Option<HashSet<String>>,
@@ -301,8 +319,9 @@ pub struct SongSync {
     /// Mixer envelopes overridden by hand, (lane, engine param): not played until re-enabled
     /// (Live's override; the page's autorec.js silence).
     overridden: HashSet<(usize, usize)>,
-    /// Plug-in parameters' envelopes overridden by hand or being written over, (lane,
-    /// `plug:<slot>:<id>`): taken off until re-enabled (song.js autoMuted).
+    /// Plug-in and device parameters' envelopes overridden by hand or being written over,
+    /// (lane, `plug:<slot>:<id>` or `dev:<id>:<field>`): taken off until re-enabled (song.js
+    /// autoMuted).
     plug_overridden: HashSet<(usize, String)>,
     timing: Option<Timing>,
     timing_room: Option<Value>,
@@ -387,11 +406,12 @@ const MIXER_PARAMS: [(&str, usize); 10] = [
 ];
 
 impl SongSync {
-    /// A mixer envelope (`gain`, `pan`, `sendA`..`sendH`) of a track, return or the master
-    /// overridden by hand (`on`) or played again: whether that changed anything (the next
-    /// [`SongSync::sync_all`] sends it).
+    /// A mixer envelope (`gain`, `pan`, `sendA`..`sendH`), a device parameter's
+    /// (`dev:<id>:<field>`) or a plug-in parameter's (`plug:<slot>:<id>`) of a track, return
+    /// or the master overridden by hand (`on`) or played again: whether that changed anything
+    /// (the next [`SongSync::sync_all`] sends it). The page's autoMuted takes any key off.
     pub fn set_overridden(&mut self, lane: usize, key: &str, on: bool) -> bool {
-        if plug_of(key).is_some() {
+        if plug_of(key).is_some() || dev::dev_of_key(key).is_some() {
             let k = (lane, key.to_string());
             return if on {
                 self.plug_overridden.insert(k)
@@ -733,6 +753,10 @@ struct AudioClip {
     map: Vec<[f64; 2]>,
     /// A warped clip's warp (lite.js clipOf's warp, beat0, raw and groove).
     warp: Option<WarpOf>,
+    /// Its name and what of its recording it plays (lite.js clipOf's `name`, `src`: an ARA
+    /// plug-in's view of it).
+    name: String,
+    src: Option<[f64; 2]>,
 }
 
 /// What song.js warpOf reads of a warped clip.
@@ -1252,9 +1276,10 @@ impl SongSync {
     /// Session view (session.js syncSlots): each track's table in the engine brought in line
     /// with the song's slots, made at the song's tempo (at its start, under a tempo map), so
     /// the engine launches them, runs their follow actions and Repeat on its own clock. Audio
-    /// slots play unwarped or warped at the song's own tempo; MIDI slots their notes and
-    /// controllers (with their notes' expression). A slot the bridge can't make yet (a warp that
-    /// stretches, clip envelopes, a return's envelope clip) is listed as skipped and left empty.
+    /// slots play unwarped, or stretched to the song's tempo (warped to another); MIDI slots
+    /// their notes and controllers (with their notes' expression); every slot its clip
+    /// envelopes, a return's envelope clips only those. A slot whose recording can't be read is
+    /// listed as skipped and left empty.
     fn sync_slots(&mut self, song: &Song, tracks: &[TrackView], sink: &mut dyn Sink) {
         let empty = Obj::new();
         let room = song.room().as_obj().unwrap_or(&empty);
@@ -1304,14 +1329,16 @@ impl SongSync {
                 };
                 // A frozen track plays its slots' frozen recordings in their place (song.js
                 // sessionClip, lite.js frozenSlotOf).
-                let slot = match (slot, frozen.get(&lane)) {
-                    (Some(x), Some(f)) => {
-                        Some(ripple_song::cmd::freeze::frozen_slot_of(f, &x).unwrap_or(x))
-                    }
-                    (x, _) => x,
+                // (Its envelopes then move no device: song.js sessionClip without its lane.)
+                let (slot, env_lane) = match (slot, frozen.get(&lane)) {
+                    (Some(x), Some(f)) => match ripple_song::cmd::freeze::frozen_slot_of(f, &x) {
+                        Some(y) => (Some(y), None),
+                        None => (Some(x), Some(lane)),
+                    },
+                    (x, _) => (x, Some(lane)),
                 };
                 let made = match (&slot, fits) {
-                    (Some(x), true) => match self.slot_clip(song, sink, x, bpm, beat) {
+                    (Some(x), true) => match self.slot_clip(song, sink, x, bpm, beat, env_lane) {
                         Ok(c) => Some((c, slot_info(x, &scenes))),
                         Err(why) => {
                             self.skipped.push(why);
@@ -1358,7 +1385,8 @@ impl SongSync {
         }
     }
 
-    /// What the engine plays for a slot (song.js sessionClip), at `bpm`.
+    /// What the engine plays for a slot (song.js sessionClip), at `bpm`, on `lane` (whose
+    /// devices its envelopes move).
     fn slot_clip(
         &mut self,
         song: &Song,
@@ -1366,18 +1394,68 @@ impl SongSync {
         x: &Obj,
         bpm: f64,
         beat: f64,
+        lane: Option<usize>,
     ) -> Result<serde_json::Value, String> {
-        let name = x
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if x.has("envelopes") {
-            return Err(format!("the clip envelopes of the slot {name}"));
-        }
-
         let lp = num(x.get("loop"), 4.0);
         let len = (lp * beat * RATE).round().max(1.0);
+        let mut c = self.slot_clip_body(song, sink, x, bpm, beat, len)?;
+        if let (Some(env), Some(o)) = (self.slot_envelopes(x, bpm, lane), c.as_object_mut()) {
+            o.insert("env".into(), env);
+        }
+        Ok(c)
+    }
+
+    /// song.js slotEnvelopes: a slot's clip envelopes as the engine's slot takes them, `{ loop
+    /// (frames, 0: with the clip's), params: [[param, points]] }` (track parameters by engine
+    /// number, an audio slot's clip volume and pan as `clipGain` and `clipPan`, the devices of
+    /// the owner on `lane` by their engine slots, a key saved under a device's old name on the
+    /// first device of its kind), or None.
+    fn slot_envelopes(&self, x: &Obj, bpm: f64, lane: Option<usize>) -> Option<serde_json::Value> {
+        let env = x.get("envelopes")?.as_obj()?;
+        let kind = x.get("kind").and_then(Value::as_str).unwrap_or("");
+        let devices = lane.map(|l| self.devices_in.get(&l).map_or(&[][..], |(d, _)| &d[..]));
+        let mut params = Vec::new();
+        for (key, points) in env_frames(x, env, bpm) {
+            if kind == "audio" && (key == "gain" || key == "pan") {
+                let p = if key == "gain" { "clipGain" } else { "clipPan" };
+                params.push(serde_json::json!([p, points]));
+                continue;
+            }
+            let k = devices.map_or_else(|| key.clone(), |d| resolve_key(d, &key));
+            if let Some((id, field)) = dev::dev_of_key(&k) {
+                let slot = lane
+                    .and_then(|l| self.slots.get(&l))
+                    .and_then(|s| s.slot(&id));
+                if let Some(p) = devices.and(dev::unit_param(slot, dev::kind_of_id(&id), &field)) {
+                    params.push(serde_json::json!([p, points]));
+                }
+                continue;
+            }
+            if let Some((_, p)) = MIXER_PARAMS.iter().find(|(m, _)| *m == k) {
+                params.push(serde_json::json!([p, points]));
+            }
+        }
+        let lp = num(x.get("envLoop"), 0.0);
+        let beat = 60.0 / bpm;
+        let lp = if lp > 0.0 {
+            round(lp * beat * RATE)
+        } else {
+            0.0
+        };
+        (!params.is_empty()).then(|| serde_json::json!({ "loop": lp, "params": params }))
+    }
+
+    /// What a slot plays (song.js sessionClip without its envelopes).
+    fn slot_clip_body(
+        &mut self,
+        song: &Song,
+        sink: &mut dyn Sink,
+        x: &Obj,
+        bpm: f64,
+        beat: f64,
+        len: f64,
+    ) -> Result<serde_json::Value, String> {
+        let lp = num(x.get("loop"), 4.0);
         match x.get("kind").and_then(Value::as_str) {
             Some("midi") => {
                 let mut notes: Vec<Value> = x
@@ -1423,18 +1501,57 @@ impl SongSync {
                 } else {
                     1.0
                 };
-                if (f - 1.0).abs() >= 1e-4 {
-                    return Err(format!("the slot {name}, warped to another tempo"));
-                }
                 let media = x.get("media").and_then(Value::as_str).unwrap_or("");
-                let sample = self.media(song, sink, media)?;
+                let sample = if (f - 1.0).abs() >= 1e-4 {
+                    self.stretched(song, sink, media, f)?
+                } else {
+                    self.media(song, sink, media)?
+                };
                 let fr = |k: &str| (num(x.get(k), 0.0) * f * RATE).round();
                 Ok(serde_json::json!({ "len": len, "audio": {
                     "sample": sample, "offset": fr("offset"), "len": fr("len"),
                     "gain": num(x.get("gain"), 1.0), "fadeIn": fr("fadeIn"), "fadeOut": fr("fadeOut") } }))
             }
-            _ => Err(format!("the envelope clip {name}")),
+            // A return's envelope clip: its loop and its envelopes, nothing to play.
+            _ => Ok(serde_json::json!({ "len": len })),
         }
+    }
+
+    /// song.js stretched: an audio slot's recording stretched by `f` (the engine's offline
+    /// stretch, as the page's warp worker runs it), made once per recording and factor.
+    fn stretched(
+        &mut self,
+        song: &Song,
+        sink: &mut dyn Sink,
+        id: &str,
+        f: f64,
+    ) -> Result<SampleId, String> {
+        let key = format!("{id}@{f:.4}");
+        if !self.used_media.contains(&key) {
+            self.used_media.insert(key.clone());
+        }
+        if let Some(m) = self.media.get(&key) {
+            return m.clone();
+        }
+        // Its recording is read as for any clip (a file that isn't read says why).
+        self.media(song, sink, id)?;
+        let got = self
+            .decoded(song, id)
+            .map(|a| {
+                let (left, right) = ripple_engine::stretch::stretch(&a.left, &a.right, f);
+                sink.add_sample(Audio { left, right })
+            })
+            .ok_or_else(|| format!("the recording {id} isn't in the song's files"));
+        self.media.insert(key, got.clone());
+        got
+    }
+
+    /// A recording of the song's files decoded (48 kHz stereo), or None.
+    fn decoded(&self, song: &Song, id: &str) -> Option<Audio> {
+        let f = song.files().get(id)?;
+        let mime = f.get("mime").and_then(Value::as_str).unwrap_or("");
+        let b = media::base64(f.get("data")?.as_str()?)?;
+        media::decode(&b, mime).ok()
     }
 
     /// Session view: plays row `scene` of the track on `lane` (its table's, as the song's
@@ -1556,6 +1673,30 @@ impl SongSync {
     /// sync). The engine keeps its lanes' settings; only what differs is sent.
     pub fn open(&mut self, song: &Song, sink: &mut dyn Sink) {
         sink.send(EngineMsg::Clear);
+        if sink.native() {
+            // song.js openRoom: the plug-ins let go of (the new song's load afresh), and the
+            // ARA documents go with them.
+            let mut placed: Vec<(usize, i32)> = self.plugins_placed.keys().copied().collect();
+            placed.sort_unstable();
+            for (track, slot) in placed {
+                sink.send(EngineMsg::Plugin {
+                    track,
+                    slot,
+                    path: None,
+                    cid: None,
+                    state: None,
+                    in_app: false,
+                });
+            }
+            self.plugins_placed.clear();
+            self.plug_auto_placed.clear();
+            self.plugin_ara.clear();
+            self.ara_key = None;
+            sink.send(EngineMsg::json(
+                serde_json::json!({ "type": "araclear" }),
+                vec![],
+            ));
+        }
         self.placed.clear();
         self.midi_placed.clear();
         self.numbers.clear();
@@ -1592,7 +1733,8 @@ impl SongSync {
                     && !moved
                     && self.freezing.is_none()
                     && ripple_song::frozen::frozen_lanes_of(song.room()).is_empty()
-                    && track_count(song) == self.lanes_synced =>
+                    && track_count(song) == self.lanes_synced
+                    && self.ara_now(song, sink.native()).is_empty() =>
             {
                 self.sync_clips(song, &ids, sink)
             }
@@ -1677,10 +1819,27 @@ impl SongSync {
                         .then(|| ripple_song::js::to_string(gid)),
                 }
             });
-            let media = ripple_song::cmd::clips::active_take(it)
+            let take = ripple_song::cmd::clips::active_take(it);
+            let media = take
                 .and_then(|t| t.get("media"))
                 .map(|m| ripple_song::js::to_string(Some(m)))
                 .unwrap_or_default();
+            // lite.js clipOf: `String(item.text || take.name || 'Recording').slice(0, 80)`.
+            let name = [it.get("text"), take.and_then(|t| t.get("name"))]
+                .into_iter()
+                .flatten()
+                .find(|v| truthy(Some(v)))
+                .map_or_else(
+                    || "Recording".to_string(),
+                    |v| ripple_song::js::to_string(Some(v)),
+                )
+                .chars()
+                .take(80)
+                .collect();
+            let trim = it.get("trim");
+            let tg = |k: &str| trim.and_then(|t| t.get(k));
+            let src_from = clamp(num(tg("start"), 0.0), 0.0, c.raw);
+            let src = [src_from, clamp(num(tg("end"), c.raw), src_from, c.raw)];
             out.push(AudioClip {
                 id,
                 lane: c.lane as usize,
@@ -1697,6 +1856,8 @@ impl SongSync {
                 env_loop: lite::env_loop(it.get("envLoop")).unwrap_or(0.0),
                 map: c.map,
                 warp,
+                name,
+                src: Some(src),
             });
         }
         if only.is_none() {
@@ -1728,6 +1889,8 @@ impl SongSync {
                         raw: w.raw,
                         groove: None,
                     }),
+                    name: String::new(),
+                    src: None,
                 }));
             }
         }
@@ -2319,8 +2482,11 @@ impl SongSync {
         ctx: &DevCtx,
     ) {
         let slots = self.slots.get(&lane);
+        let muted = &self.plug_overridden;
         let list: Vec<(usize, Vec<[f64; 3]>)> = auto
             .iter()
+            // Overridden by hand or being written over: taken off (song.js autoMuted).
+            .filter(|(k, _)| !muted.contains(&(lane, k.clone())))
             .filter_map(|(k, pts)| {
                 let (id, field) = dev::dev_of_key(k)?;
                 let slot = slots.and_then(|s| s.slot(&id));
@@ -2381,6 +2547,57 @@ impl SongSync {
                 serde_json::json!({ "type": "pluginauto", "track": lane, "slot": slot, "id": id, "points": points }),
                 vec![],
             ));
+        }
+    }
+
+    /// song.js syncIrs: each Hybrid Reverb of an owner that plays an impulse response of the
+    /// song's own (`space` "user", its `ir` a recording of the song) given it by its engine
+    /// slot (engine.js deviceIrs: sent when it changed).
+    fn sync_irs(&mut self, song: &Song, sink: &mut dyn Sink, lane: usize, devices: &[Value]) {
+        let mut irs = HashMap::new();
+        for d in dev::flat_devices(devices) {
+            if d.get("kind").and_then(Value::as_str) != Some("hybrid")
+                || d.get("space").and_then(Value::as_str) != Some("user")
+            {
+                continue;
+            }
+            let Some(ir) = d
+                .get("ir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let id = d.get("id").and_then(Value::as_str).unwrap_or("");
+            let Some(slot) = self.slots.get(&lane).and_then(|s| s.slot(id)) else {
+                continue;
+            };
+            match self.media(song, sink, ir) {
+                Ok(sample) => {
+                    irs.insert(slot, sample);
+                }
+                Err(why) => self
+                    .skipped
+                    .push(format!("a Hybrid Reverb's impulse response: {why}")),
+            }
+        }
+        let was = self.irs_sent.get(&lane);
+        let mut list: Vec<(usize, SampleId)> = irs
+            .iter()
+            .filter(|(k, v)| was.and_then(|w| w.get(k)) != Some(v))
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        list.sort_unstable();
+        for (slot, sample) in list {
+            sink.send(EngineMsg::json(
+                serde_json::json!({ "type": "deviceir", "track": lane, "slot": slot, "sample": sample }),
+                vec![sample],
+            ));
+        }
+        if irs.is_empty() {
+            self.irs_sent.remove(&lane);
+        } else {
+            self.irs_sent.insert(lane, irs);
         }
     }
 
@@ -2606,6 +2823,13 @@ impl SongSync {
                 if !i.synth3 {
                     return;
                 }
+                // External Instrument's numbers: its MIDI output's and channels' (its holder
+                // device adds its key, devices.rs).
+                if k == "externalInstrument" {
+                    let f = crate::external::external_instrument_floats(s, None);
+                    out.extend(one(self.inst.synth3(lane, k, i.code, f), vec![]));
+                    return;
+                }
                 if i.custom {
                     self.skipped.push(format!("the {k} instrument"));
                 }
@@ -2713,8 +2937,12 @@ impl SongSync {
         let room = song.room();
         // The tempo first: a keep-beat change moves the playhead before anything else.
         self.send_timing(song, sink);
-        // Audio clips.
-        let clips = self.audio_clips(song, None);
+        // Audio clips (those of the tracks an ARA plug-in plays go to it instead: syncNow).
+        let ara_before = self.ara_now(song, sink.native());
+        let mut clips = self.audio_clips(song, None);
+        if !ara_before.is_empty() {
+            clips.retain(|c| !ara_before.contains_key(&c.lane));
+        }
         let mut seen = HashSet::new();
         self.place_clips(song, &clips, &mut seen, sink);
         let gone: Vec<String> = self
@@ -2885,6 +3113,7 @@ impl SongSync {
             self.send_track(sink, t.lane, &sent);
             self.send_sends(sink, t.lane, &t.sends, &t.sends_pre);
             self.send_devices(sink, t.lane, &t.devices, &t.ctx);
+            self.sync_irs(song, sink, t.lane, &t.devices);
             self.sync_instruments(song, sink, t);
             self.send_unit_automation(sink, t.lane, &t.dev_automation, &t.devices, &t.ctx);
             if native {
@@ -2906,8 +3135,10 @@ impl SongSync {
             self.slot_table.retain(|l, _| !gone(l));
             self.auto_placed.retain(|(l, _), _| !gone(l));
             self.plug_auto_placed.retain(|(l, _), _| !gone(l));
+            self.irs_sent.retain(|l, _| !gone(l));
         }
         if native {
+            self.send_ara_archives(sink);
             self.sync_plugins(&tracks, sink);
         } else if tracks
             .iter()
@@ -2928,6 +3159,11 @@ impl SongSync {
         }
         if let Some(o) = &owners {
             self.sync_master_fx(o, sink);
+            // The returns' and the master's Hybrid Reverbs' impulse responses (song.js syncRest).
+            for (i, r) in o.returns.iter().enumerate().take(self.return_sent.len()) {
+                self.sync_irs(song, sink, RETURN_LANE + i, &r.devices);
+            }
+            self.sync_irs(song, sink, MASTER_TRACK, &o.master.devices);
         }
         // (+ 0.0: a -0 is the 0 a fresh sync remembers.)
         let xf = clamp(num(m.and_then(|m| m.get("crossfader")), 0.0), -1.0, 1.0) as f32 + 0.0;
@@ -2970,9 +3206,136 @@ impl SongSync {
             self.punch_sent = Some(punch);
         }
         self.sync_slots(song, &tracks, sink);
+        // ARA (desktop): the clips of the tracks its plug-ins play, to them; when those tracks
+        // changed, the clips go again (song.js syncAra's sync).
+        let ara_moved = native && self.sync_ara(song, sink, &ara_before);
         self.free_unused(sink);
         self.skipped.sort();
         self.skipped.dedup();
+        if ara_moved && !self.ara_again {
+            self.ara_again = true;
+            self.sync_all(song, sink);
+            self.ara_again = false;
+        }
+    }
+
+    /// The tracks whose clips an ARA plug-in plays now (ara.js araLanes; none off the desktop).
+    fn ara_now(
+        &self,
+        song: &Song,
+        native: bool,
+    ) -> std::collections::BTreeMap<usize, (i32, String)> {
+        if !native || self.plugin_ara.is_empty() {
+            return Default::default();
+        }
+        let room = song.room();
+        let saved = lite::saved_tracks(room);
+        let tracks: Vec<(usize, bool, Vec<i32>)> = (0..track_count(song))
+            .map(|lane| {
+                let s = saved.get(&lane).copied();
+                let slots = plugins_of(s).iter().map(|p| p.slot).collect();
+                (lane, ripple_song::frozen::is_frozen(s), slots)
+            })
+            .collect();
+        crate::ara::ara_lanes(&tracks, &self.plugin_ara)
+    }
+
+    /// The song's ARA archives (room.ara, read from its project's ARA folder by the client:
+    /// [`SongSync::load_ara`]) to the engine, before its plug-ins load (song.js loadAra).
+    fn send_ara_archives(&mut self, sink: &mut dyn Sink) {
+        for (factory, archive, data) in std::mem::take(&mut self.ara_pending) {
+            sink.send(EngineMsg::json(
+                serde_json::json!({ "type": "araload", "factory": factory, "archive": archive, "data": data }),
+                vec![],
+            ));
+        }
+    }
+
+    /// An archive of the song's for factory `factory`'s ARA document, restored when its
+    /// plug-in's clips are there: sent before the plug-ins at the next sync (desktop).
+    pub fn load_ara(&mut self, factory: &str, archive: &str, bytes: &[u8]) {
+        self.ara_pending.push((
+            factory.to_string(),
+            archive.to_string(),
+            crate::ara::base64(bytes),
+        ));
+    }
+
+    /// The tracks an ARA plug-in plays and the plug-in in each (lane → slot): a UI marks them.
+    pub fn ara_lanes(&self, song: &Song) -> Vec<(usize, i32)> {
+        self.ara_now(song, true)
+            .into_iter()
+            .map(|(l, (s, _))| (l, s))
+            .collect()
+    }
+
+    /// song.js syncAra: the `ara` message (the ARA lanes' clips, each with its recording's
+    /// audio, and the tempo) when it changed. Whether the ARA lanes differ from `before`.
+    fn sync_ara(
+        &mut self,
+        song: &Song,
+        sink: &mut dyn Sink,
+        before: &std::collections::BTreeMap<usize, (i32, String)>,
+    ) -> bool {
+        let lanes = self.ara_now(song, true);
+        let clips: Vec<AudioClip> = if lanes.is_empty() {
+            Vec::new()
+        } else {
+            self.audio_clips(song, None)
+                .into_iter()
+                .filter(|c| lanes.contains_key(&c.lane))
+                .collect()
+        };
+        let mut samples = HashMap::new();
+        let mut names = HashMap::new();
+        for c in &clips {
+            if samples.contains_key(&c.media) {
+                continue;
+            }
+            if let Ok(s) = self.media(song, sink, &c.media) {
+                samples.insert(c.media.clone(), s);
+            }
+            names.insert(c.media.clone(), c.name.clone());
+        }
+        let list: Vec<crate::ara::AraClip> = clips
+            .iter()
+            .map(|c| crate::ara::AraClip {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                media: c.media.clone(),
+                lane: c.lane,
+                at: c.at,
+                len: c.len,
+                src: c.src.unwrap_or([c.offset, c.offset + c.len]),
+            })
+            .collect();
+        let saved = lite::saved_tracks(song.room());
+        let tracks: Vec<(usize, String, String)> = lanes
+            .keys()
+            .map(|&l| {
+                let s = saved.get(&l).copied();
+                let text = |k: &str| match field_of(s, l, k) {
+                    Value::Str(x) => x,
+                    _ => String::new(),
+                };
+                (l, text("name"), text("color"))
+            })
+            .collect();
+        let tempo = ripple_song::time::tempo_of(song.room().get("tempo"));
+        let m = serde_json::json!({
+            "type": "ara",
+            "tracks": crate::ara::ara_tracks(&tracks, &list, &lanes, &samples, &names),
+            "bpm": num(tempo.get("bpm"), 120.0),
+            "beats": num(tempo.get("beats"), 4.0).max(1.0) as u32,
+            "unit": crate::ara::meter_unit(num(tempo.get("unit"), 4.0)) as u32,
+        });
+        let key = m.to_string();
+        if self.ara_key.as_ref() != Some(&key) {
+            self.ara_key = Some(key);
+            let used: Vec<SampleId> = samples.values().copied().collect();
+            sink.send(EngineMsg::json(m, used));
+        }
+        lanes.keys().ne(before.keys())
     }
 
     /// engine.js returns: each return that changed sent as the track it is (lane
@@ -3107,7 +3470,7 @@ impl SongSync {
                 continue;
             }
             self.plugins_placed.insert(key, id);
-            sink.send(EngineMsg::Plugin {
+            let answer = sink.ask(EngineMsg::Plugin {
                 track: key.0,
                 slot: key.1,
                 path: Some(p.path.clone()),
@@ -3115,6 +3478,18 @@ impl SongSync {
                 state: p.state.clone(),
                 in_app,
             });
+            // Whether it joined an ARA document (an export's recorder answers nothing: it
+            // keeps the live engine's).
+            if let Some(a) = answer {
+                match a.get("ara").and_then(serde_json::Value::as_str) {
+                    Some(f) => {
+                        self.plugin_ara.insert(key, f.to_string());
+                    }
+                    None => {
+                        self.plugin_ara.remove(&key);
+                    }
+                }
+            }
         }
         let gone: Vec<_> = self
             .plugins_placed
@@ -3124,6 +3499,9 @@ impl SongSync {
             .collect();
         for k in gone {
             self.plugins_placed.remove(&k);
+            if sink.native() {
+                self.plugin_ara.remove(&k);
+            }
             sink.send(EngineMsg::Plugin {
                 track: k.0,
                 slot: k.1,
@@ -3211,6 +3589,8 @@ impl SongSync {
     /// copy sharing them): not decoded or sent again.
     pub fn share_media(&mut self, other: &SongSync) {
         self.media = other.media.clone();
+        // (An export's recorder hears no answers: it keeps the live engine's ARA tracks.)
+        self.plugin_ara = other.plugin_ara.clone();
         // (Not this sync's to let go of.)
         self.client_media = self.media.keys().cloned().collect();
     }
@@ -3483,6 +3863,40 @@ fn device_automation(auto: &Obj) -> Vec<(String, Vec<[f64; 3]>)> {
                 })
                 .collect();
             (!pts.is_empty()).then(|| (k.clone(), pts))
+        })
+        .collect()
+}
+
+/// arrange.js slotEnvelopeFrames: a slot's envelopes as (key, points [frame from the loop's
+/// start, value, curve]), for a slot made at `bpm`. An audio slot's points are at seconds of
+/// its recording (through its warp, from its trim start), a MIDI or envelope slot's at beats.
+fn env_frames(x: &Obj, env: &Obj, bpm: f64) -> Vec<(String, Vec<[f64; 3]>)> {
+    let beat = 60.0 / bpm;
+    let audio = x.get("kind").and_then(Value::as_str) == Some("audio");
+    let w = x.get("warp");
+    let f = if audio && w.is_some_and(|w| truthy(w.get("on"))) {
+        num(w.and_then(|w| w.get("bpm")), bpm) / bpm
+    } else {
+        1.0
+    };
+    let offset = num(x.get("offset"), 0.0);
+    let sec = |t: f64| if audio { (t - offset) * f } else { t * beat };
+    env.iter()
+        .filter_map(|(k, ps)| {
+            let ps = ps.as_arr().filter(|a| !a.is_empty())?;
+            let pts = ps
+                .iter()
+                .filter_map(|p| {
+                    let a = p.as_arr()?;
+                    let c = a.get(2).map(|c| to_number(Some(c))).unwrap_or(0.0);
+                    Some([
+                        round(sec(to_number(a.first())) * RATE).max(0.0),
+                        to_number(a.get(1)),
+                        if c.is_finite() && c != 0.0 { c } else { 0.0 },
+                    ])
+                })
+                .collect();
+            Some((k.clone(), pts))
         })
         .collect()
 }
@@ -3790,6 +4204,49 @@ mod tests {
         let mut c = Collect::default();
         sync.sync_all(&song, &mut c);
         assert_eq!(gain_sent(&c), vec![2], "played again");
+    }
+
+    #[test]
+    fn an_overridden_device_envelope_is_taken_off_until_re_enabled() {
+        crate::registry::install();
+        let mut song = Song::new_song("Override", 1.0, 1);
+        for c in [
+            r#"{"cmd":"insertDevice","lane":0,"kind":"saturator"}"#,
+            r#"{"cmd":"setAutomation","lane":0,"key":"dev:saturator:drive","points":[[0,0],[2,20]]}"#,
+        ] {
+            song.apply(&parse(c).unwrap()).unwrap();
+        }
+        let units = |c: &Collect| -> Vec<usize> {
+            c.0.iter()
+                .filter_map(|m| match m {
+                    EngineMsg::Automation {
+                        track: 0,
+                        param,
+                        points,
+                    } if *param >= dev::UNIT_PARAMS_AT => Some(points.len()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut sync = SongSync::default();
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(units(&c), vec![2]);
+        assert!(sync.set_overridden(0, "dev:saturator:drive", true));
+        assert!(
+            !sync.set_overridden(0, "dev:saturator:drive", true),
+            "already"
+        );
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(units(&c), vec![0], "taken off");
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert!(units(&c).is_empty(), "and left off");
+        assert!(sync.clear_overridden());
+        let mut c = Collect::default();
+        sync.sync_all(&song, &mut c);
+        assert_eq!(units(&c), vec![2], "played again");
     }
 
     /// A sink that is the desktop's (plug-ins play).

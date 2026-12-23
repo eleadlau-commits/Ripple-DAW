@@ -86,6 +86,39 @@ fn map_samples(v: &mut J, ids: &HashMap<u64, u32>) {
     }
 }
 
+/// The lanes whose first scene holds a slot, for the songs whose slots are launched (`slots*`:
+/// each at frame 0, on both engines).
+fn launched(dir: &Path) -> Vec<usize> {
+    let name = dir.file_name().unwrap().to_string_lossy().to_string();
+    if !name.starts_with("slots") {
+        return Vec::new();
+    }
+    let text = std::fs::read_to_string(dir.join("song.ripple")).unwrap();
+    let song = ripple_song::Song::open(&text, 1_765_000_000_000.0, 7).expect("it opens");
+    let room = song.room().as_obj().cloned().unwrap_or_default();
+    let ses = ripple_song::session::session_of(&room);
+    let first = ses
+        .get("scenes")
+        .and_then(|s| s.as_arr())
+        .and_then(|s| s.first())
+        .and_then(|s| s.get("id"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut lanes: Vec<usize> = ses
+        .get("slots")
+        .and_then(|s| s.as_obj())
+        .map(|o| {
+            o.iter()
+                .filter(|(_, v)| v.get(&first).is_some())
+                .filter_map(|(k, _)| k.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    lanes.sort_unstable();
+    lanes
+}
+
 /// The page's messages played from bar one on a fresh engine.
 fn page_render(dir: &Path, frames: usize) -> (Vec<f32>, Vec<f32>, Vec<String>) {
     let (mut backend, mut engine) = Backend::new(config());
@@ -145,6 +178,9 @@ fn bridge_render(dir: &Path, frames: usize) -> (Vec<f32>, Vec<f32>, Vec<String>)
     }
     let mut b = NativeBridge::manual_with(config());
     b.open_song(&song);
+    for lane in launched(dir) {
+        b.launch_slot(lane, 0, 0);
+    }
     b.play();
     let out = b.process(frames);
     (out.left, out.right, b.skipped())
@@ -176,6 +212,22 @@ fn the_bridge_plays_songs_as_the_page_does() {
                 "{name}: the page sent no warped clip"
             );
         }
+        if name.starts_with("slots") {
+            // Slots with envelopes (a return's envelope clip among them), warped ones stretched.
+            let text = std::fs::read_to_string(d.join("messages.json")).unwrap();
+            assert!(
+                text.contains("\"env\":{"),
+                "{name}: the page sent no slot envelopes"
+            );
+            assert!(!launched(d).is_empty(), "{name}: no slot to launch");
+        }
+        if name == "hybrid-ir" {
+            let text = std::fs::read_to_string(d.join("messages.json")).unwrap();
+            assert!(
+                text.contains("\"deviceir\""),
+                "{name}: the page gave no reverb its impulse response"
+            );
+        }
         if name == "frozen-tempo" {
             // A frozen recording under another tempo plays warped (Complex) on its hits.
             let text = std::fs::read_to_string(d.join("messages.json")).unwrap();
@@ -198,7 +250,11 @@ fn the_bridge_plays_songs_as_the_page_does() {
             rms(&bl),
             if same { "the same".to_string() } else { format!("differ from frame {first:?}") },
         );
-        if !same || (name.starts_with("frozen") && !skipped.is_empty()) {
+        // The songs of what the bridge once listed as skipped play it all now.
+        let whole = ["frozen", "slots", "cv-external", "hybrid-ir"]
+            .iter()
+            .any(|p| name.starts_with(p));
+        if !same || (whole && !skipped.is_empty()) {
             failed.push(name);
         }
     }

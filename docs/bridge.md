@@ -239,8 +239,9 @@ Ported from the page (`sync.rs`, `devices.rs`, `instruments.rs` name each functi
   crossfader.
 - The tempo, its map and time signatures (`timingMessage`; a beat-moving change keeps the
   playhead on its beat), the loop, punch-in and punch-out.
-- Session view: each track's slot table (`putSlot`, `slotInfo`): MIDI slots (with their
-  grooves) and audio slots at the song's tempo, follow actions, legato.
+- Session view: each track's and return's slot table (`putSlot`, `slotInfo`): MIDI slots (with
+  their grooves), audio slots (stretched when warped to another tempo), returns' envelope
+  clips, their clip envelopes, follow actions, legato.
 - Renumbering (`relaneTable`, `relaneNow`), and undoing and redoing one (`relaneInverse`): what
   the sync remembers per lane moves with the engine's tracks.
 - Media no longer played is let go of (engine.js `free`) at the end of a full sync: the engine
@@ -278,10 +279,37 @@ Ported from the page (`sync.rs`, `devices.rs`, `instruments.rs` name each functi
   - The oracle's `clipenv-unlinked`, `midi-envelopes`, `mpe` (each also under a tempo change),
     `pd` and `chain-plugin` songs play bit-identical with the page.
 
-Not yet (listed by `skipped()` when a song has them, so a UI can say so): ARA; the CV devices,
-External Audio Effect and Instrument, MIDI Monitor; Hybrid Reverb impulse responses; slots with
-clip envelopes, an audio slot warped to another tempo than the song's, returns' envelope clips.
-The browser bridge renders through the page's export worker.
+- N7e (`ara.rs`, `external.rs`):
+  - Session slots' clip envelopes (`slotEnvelopes`, `slotEnvelopeFrames`): an audio slot's clip
+    volume and pan (`clipGain`, `clipPan`), the track's mixer and its devices' parameters (by
+    their engine slots; a key saved under a device's old name resolved), linked or unlinked
+    (`envLoop`); returns' envelope clips (their loop and envelopes, nothing to play).
+  - Audio slots warped to another tempo than the song's: stretched once per recording and factor
+    (`stretched`: `ripple_engine::stretch::stretch`, as the page's warp worker runs it). Its Hann
+    window is worked out with `dsp::portable_cos` so the browser's wasm and the desktop give the
+    same bits.
+  - Hybrid Reverb's own impulse responses (`syncIrs`, `deviceir`) on tracks, in racks, on returns
+    and on the master; the bridge's registry keeps a Hybrid's `ir` and `irName` (lite.js
+    hybridOf), which no default has.
+  - The CV devices and MIDI Monitor (their board slots, cv-card.js `boardSlot`, `reserveSlot`),
+    External Audio Effect and External Instrument (their channels and keys, `channelFloats`,
+    `keyOf`), as devices and as a track's instrument.
+  - ARA (desktop): a plug-in's load answer says whether it joined an ARA document (`Sink::ask`);
+    the first such effect slot of a track takes its clips (`araLanes`): they leave the engine
+    and go to it in the `ara` message (`araTracks`), a change of those tracks syncs again, and an
+    edit then compares everything. `EngineBridge::load_ara` queues the song's archives (sent
+    before its plug-ins load, `loadAra`), `ara_archives` reads every document's for saving
+    (`keepAraArchives`), `ara_lanes` says which tracks a plug-in plays. Opening a song lets go of
+    the plug-ins and the documents (`openRoom`, `araclear`).
+  - A device's (`dev:<id>:<field>`) envelope overridden by hand is taken off as a mixer's and a
+    plug-in's are (song.js autoMuted).
+  - The oracle's `slots`, `slots-warped`, `slots-midi` (each lane's first scene launched at frame
+    0 on both sides), `cv-external` and `hybrid-ir` songs play bit-identical with the page, with
+    nothing skipped; `tests/ara.rs` plays an ARA plug-in (ripple-testara) through the bridge.
+
+Nothing of the page's sync is left out now; `skipped()` still lists what a song has that can't
+be read (a recording that isn't in its files or can't be decoded) and, in the browser, VST3
+plug-ins and Pd patches. The browser bridge renders through the page's export worker.
 
 The audio interface: a device whose inputs won't open (another program holds them, a rate it
 can't do) opens for playback only and says so: `set_audio` answers `Ok(Some(sentence))` (the

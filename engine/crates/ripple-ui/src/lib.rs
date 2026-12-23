@@ -7,6 +7,8 @@
 //! (`tests/ui.rs`, egui_kittest) find controls the way a screen reader does.
 
 pub mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ara;
 pub mod arrange;
 pub mod audio_prefs;
 pub mod audio_setup;

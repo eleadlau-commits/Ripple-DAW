@@ -30,11 +30,13 @@
 //! bridge.song_changed(&song, &change);
 //! ```
 
+pub mod ara;
 pub mod clipenv;
 pub mod control;
 pub mod decode;
 pub mod devices;
 pub mod encode;
+pub mod external;
 pub mod instruments;
 pub mod media;
 #[cfg(not(target_arch = "wasm32"))]
@@ -431,6 +433,22 @@ pub trait EngineBridge {
     /// What the song has that the bridge doesn't play yet, as of the last sync.
     fn skipped(&self) -> Vec<String>;
 
+    // ---- ARA (the desktop: ripple-vst3's ARA hosting) ----
+
+    /// An archive of the song's (room.ara: a file of its project's ARA folder) for factory
+    /// `factory`'s document, restored when its plug-in's clips are there. Call before
+    /// [`EngineBridge::open_song`]: it goes ahead of the song's plug-ins (song.js loadAra).
+    fn load_ara(&mut self, _factory: &str, _archive: &str, _bytes: &[u8]) {}
+    /// Every ARA document's archive now (the plug-ins' edits), to keep with the song when it
+    /// is saved (song.js keepAraArchives). Default: none.
+    fn ara_archives(&mut self) -> Vec<ara::AraArchive> {
+        Vec::new()
+    }
+    /// The tracks whose clips an ARA plug-in plays, and its slot (lane, slot). Default: none.
+    fn ara_lanes(&self, _song: &Song) -> Vec<(usize, i32)> {
+        Vec::new()
+    }
+
     // ---- Transport ----
 
     fn play(&mut self);
@@ -487,7 +505,8 @@ pub trait EngineBridge {
     /// The drag ended: `target` goes back to what the song says (if the drag committed a
     /// command, call after `song_changed`).
     fn end_live(&mut self, song: &Song, target: &LiveTarget);
-    /// A mixer (`gain`, `pan`, `sendA`..) or plug-in (`plug:<slot>:<id>`) envelope of `lane`
+    /// A mixer (`gain`, `pan`, `sendA`..), device (`dev:<id>:<field>`) or plug-in
+    /// (`plug:<slot>:<id>`) envelope of `lane`
     /// overridden by hand or being written over (`on`: the
     /// engine stops playing it, Live's override) or played again; `key` None: every one played
     /// again (Re-enable Automation).
