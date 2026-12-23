@@ -938,6 +938,106 @@ fn comp_notes(slot: &Obj, comp: Option<&Value>) -> Vec<Value> {
     out.into_iter().map(Value::Obj).collect()
 }
 
+/// lite.js slotTakeLength: how long a slot's takes are (their unit: beats for MIDI, seconds of
+/// the recording for audio); 0 without takes.
+pub fn slot_take_length(slot: &Obj) -> f64 {
+    let kind = slot.get("kind").and_then(Value::as_str).unwrap_or("");
+    let takes = slot
+        .get("takes")
+        .and_then(Value::as_arr)
+        .map_or(&[][..], |v| v);
+    take_length(kind, takes, num(slot.get("loop"), 4.0))
+}
+
+/// lite.js compSpans: a slot's comp with `from`..`to` (the takes' unit) played by take
+/// `take`; None when nothing would change (or the take isn't the slot's, or the range is too
+/// short).
+pub fn comp_spans(slot: &Obj, take: &str, from: f64, to: f64) -> Option<Vec<Value>> {
+    let takes = slot.get("takes").and_then(Value::as_arr)?;
+    if !takes
+        .iter()
+        .any(|t| t.get("id").and_then(Value::as_str) == Some(take))
+    {
+        return None;
+    }
+    let midi = slot.get("kind").and_then(Value::as_str) == Some("midi");
+    let length = slot_take_length(slot);
+    let a = clamp(from.min(to), 0.0, length);
+    let b = clamp(from.max(to), 0.0, length);
+    if b - a < if midi { 1.0 / 64.0 } else { 0.005 } {
+        return None;
+    }
+    let now = comp_of(slot.get("comp"), takes, length);
+    let mut next = Vec::new();
+    for c in &now {
+        let (cf, ct) = (to_number(c.get("from")), to_number(c.get("to")));
+        if ct <= a + SLOT_EPS || cf >= b - SLOT_EPS {
+            next.push(c.clone());
+            continue;
+        }
+        let k = c.get("take").cloned().unwrap_or_default();
+        if cf < a - SLOT_EPS {
+            next.push(Value::Obj(obj![
+                ("from", cf),
+                ("to", a),
+                ("take", k.clone())
+            ]));
+        }
+        if ct > b + SLOT_EPS {
+            next.push(Value::Obj(obj![("from", b), ("to", ct), ("take", k)]));
+        }
+    }
+    next.push(Value::Obj(obj![("from", a), ("to", b), ("take", take)]));
+    let out = comp_of(Some(&Value::Arr(next)), takes, length);
+    (out != now).then_some(out)
+}
+
+/// lite.js compTakeOf: the take that plays at `t` (the takes' unit) of a slot's comp.
+pub fn comp_take_of(slot: &Obj, t: f64) -> Option<String> {
+    slot.get("comp")?.as_arr()?.iter().find_map(|c| {
+        let (f, e) = (to_number(c.get("from")), to_number(c.get("to")));
+        (t >= f - SLOT_EPS && t < e)
+            .then(|| c.get("take").and_then(Value::as_str).map(String::from))
+            .flatten()
+    })
+}
+
+/// lite.js compNotesIn: a MIDI slot's notes with those starting in `from`..`to` taken from
+/// take `take` (the rest kept as they are).
+pub fn comp_notes_in(slot: &Obj, take: &str, from: f64, to: f64) -> Vec<Value> {
+    let own: Vec<Value> = slot
+        .get("notes")
+        .and_then(Value::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let src = slot.get("takes").and_then(Value::as_arr).and_then(|ts| {
+        ts.iter()
+            .find(|t| t.get("id").and_then(Value::as_str) == Some(take))
+    });
+    let Some(src) = src else {
+        return own;
+    };
+    let inside = |n: &Value| {
+        let t = to_number(n.get("t"));
+        t >= from - SLOT_EPS && t < to - SLOT_EPS
+    };
+    let mut out: Vec<Obj> = own
+        .iter()
+        .filter(|n| !inside(n))
+        .filter_map(|n| n.as_obj().cloned())
+        .collect();
+    if let Some(Value::Arr(notes)) = src.get("notes") {
+        out.extend(
+            notes
+                .iter()
+                .filter(|n| inside(n))
+                .filter_map(|n| n.as_obj().cloned()),
+        );
+    }
+    out.sort_by(note_order);
+    out.into_iter().map(Value::Obj).collect()
+}
+
 /// lite.js setSlotComp: a slot's comp and what plays it ({ comp, media?, seconds? } audio,
 /// { comp, notes? } MIDI).
 pub fn set_slot_comp(

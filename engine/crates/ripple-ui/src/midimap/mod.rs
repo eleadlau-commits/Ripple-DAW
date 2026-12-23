@@ -331,7 +331,8 @@ impl Workspace {
         if !rules::continuous(&m.target) {
             if kind == ControlKind::Note {
                 if value > 0.0 {
-                    self.map_press(&m.target);
+                    // N7f: a note launches a slot at its velocity (the slot's Velocity amount).
+                    self.map_press_vel(&m.target, value);
                 }
                 return;
             }
@@ -474,6 +475,11 @@ impl Workspace {
 
     /// Presses a button target (midimap.js control.press).
     pub fn map_press(&mut self, target: &str) {
+        self.map_press_vel(target, 1.0);
+    }
+
+    /// Presses a button target at velocity `vel` (0..1: a note's; a slot launches at it).
+    pub fn map_press_vel(&mut self, target: &str, vel: f64) {
         let Some(t) = Target::parse(target) else {
             return;
         };
@@ -502,7 +508,7 @@ impl Workspace {
                 self.with_session(|s, cx, _| s.launch_scene_of(cx, &id));
             }
             Target::Slot { lane, scene } => {
-                self.with_session(|s, cx, _| s.launch_cell_of(cx, lane, &scene));
+                self.with_session(|s, cx, _| s.launch_cell_vel(cx, lane, &scene, vel));
             }
             Target::Track { lane, key } if key == "arm" => {
                 if lane < ripple_song::lite::RETURN_LANE as usize {

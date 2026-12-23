@@ -143,9 +143,23 @@ impl Play {
                 .filter(|w| w.start == p.start as f64)
                 .map(|w| &w.scene)
         };
+        // A slot launched as a clip of its own (a launch's velocity, a take auditioned: N7f)
+        // plays with no row in the engine: it is the one asked for.
+        let asked = |p: &ripple_bridge::SlotPlaying| {
+            same(p).or_else(|| {
+                if p.scene.is_some() {
+                    return None;
+                }
+                was.queued
+                    .as_ref()
+                    .filter(|q| (q.at - p.start as f64).abs() <= crate::bridge::RATE)
+                    .and_then(|q| q.scene.as_ref())
+                    .or_else(|| was.playing.as_ref().map(|w| &w.scene))
+            })
+        };
         let playing = v.playing.as_ref().and_then(|p| {
             Some(Playing {
-                scene: id(p.scene, same(p))?,
+                scene: id(p.scene, asked(p))?,
                 base: p.base as f64,
                 start: p.start as f64,
                 len: p.loop_len as f64,

@@ -425,7 +425,9 @@ impl Workspace {
             let lane = cols.get(self.surface.boxed.0 + col).copied();
             let scene = scenes.get(self.surface.boxed.1 + row).cloned();
             if let (Some(lane), Some(scene)) = (lane, scene) {
-                self.with_session(|s, cx, _| s.launch_cell_of(cx, lane, &scene));
+                // N7f: a pad launches at its velocity (the slot's Velocity amount).
+                let vel = m.value;
+                self.with_session(|s, cx, _| s.launch_cell_vel(cx, lane, &scene, vel));
             }
             return;
         }

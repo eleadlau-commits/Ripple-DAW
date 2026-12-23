@@ -493,7 +493,25 @@ impl Workspace {
             self.session.focused = false;
             self.clip_view.open(id, folder);
             self.view.arrange.sel.only(id);
+        } else if editors::clipenv::EnvClip::read(&self.mirror, id).is_some() {
+            // N7f: a slot's audio clip or a return's envelope clip opens in the clip
+            // envelope editor (the page's openEnv('slot:<lane>:<scene>')).
+            self.roll.close();
+            self.clip_view.close();
+            self.session.focused = false;
+            self.clip_env.folder = self.song_folder();
+            self.clip_env.open(id, &self.mirror);
         }
+    }
+
+    /// The Session View's selected slot as a clip id, while the grid has the keys (Alt+E
+    /// opens its envelopes).
+    fn session_slot_clip(&self) -> Option<String> {
+        if !self.session.focused {
+            return None;
+        }
+        let (lane, scene) = self.session.selected_slot()?;
+        Some(session::slot_clip_id(lane, &scene))
     }
 
     /// The places whose keys work now (only the arrangement's, until the editors come).
@@ -625,12 +643,15 @@ impl Workspace {
         }
         // N7c: a MIDI clip's envelopes (Alt+E) in the roll's place.
         let roll_clip = self.roll.clip.as_ref().map(|c| c.id.clone());
+        let slot_clip = self.session_slot_clip();
+        self.clip_env.folder = self.song_folder();
         if let Some(acts) = editors::clipenv::run(
             id,
             &mut self.clip_env,
             &self.view,
             &self.mirror,
             roll_clip.as_deref(),
+            slot_clip.as_deref(),
         ) {
             if self.clip_env.showing() {
                 self.roll.close();
@@ -1352,6 +1373,7 @@ impl Workspace {
                         &self.view,
                         &self.mirror,
                         roll_clip.as_deref(),
+                        None,
                     ) {
                         self.act(acts);
                     }
@@ -1547,7 +1569,9 @@ impl Workspace {
                     crate::help::lessons::spot(ui, "session", grid);
                     let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
                     g.set_clip_rect(grid.intersect(ui.clip_rect()));
-                    self.with_session(|s, cx, _| s.show(&mut g, cx, enabled));
+                    self.with_session(|s, cx, prefs| s.show(&mut g, cx, enabled, prefs));
+                    // N7f: the selected slot's take lanes under its properties.
+                    self.slot_takes_ui(&mut g, enabled);
                     if self.session.full {
                         return;
                     }

@@ -14,7 +14,14 @@
 //!
 //! Every edit is one ripple-song command, one undo step: `setClipEnvelope` (the points, in
 //! the clip's beats; none: removed) and `setClipEnvLoop` (0: linked). Audio clips keep their
-//! own envelopes in the audio clip view (`editors::audio`); a Session slot's are not here yet.
+//! own envelopes in the audio clip view (`editors::audio`).
+//!
+//! N7f: a Session slot's clip envelopes too (the page's `slot:<lane>:<scene id>` clips, which
+//! loop with the slot): a MIDI slot's on its beats (its devices, volume, pan and sends), an
+//! audio slot's on its recording's seconds with its waveform under them (its clip volume and
+//! pan, its track's devices: the audio slot's clip editor), a return's envelope clip on beats
+//! (its devices, volume and pan). Each edit is `setSlotEnvelope`, or `updateSlot` with
+//! `envLoop` for Linked and Unlinked.
 
 use egui::{pos2, vec2, Align2, Color32, Id, Rect, Role, Sense, Shape, Stroke, Ui, WidgetInfo};
 use ripple_song::json::Value;
@@ -87,25 +94,65 @@ pub fn wrap(b: f64, lu: f64) -> f64 {
     }
 }
 
-/// The MIDI clip open, as the mirror has it.
+/// What an open clip is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvKind {
+    /// An arrangement MIDI clip.
+    Midi,
+    /// A Session slot's MIDI clip.
+    SlotMidi,
+    /// A Session slot's audio clip.
+    SlotAudio,
+    /// A return's envelope clip.
+    SlotEnv,
+}
+
+/// The clip open, as the mirror has it.
 #[derive(Clone, Debug)]
 pub struct EnvClip {
     pub id: Value,
+    pub kind: EnvKind,
+    /// A slot's (lane, scene id).
+    pub slot: Option<(usize, String)>,
     pub lane: usize,
     pub name: String,
-    /// The clip's beats shown: from `offset`, `beats` long.
+    /// The envelope's units shown (beats; an audio slot's recording seconds): from `offset`,
+    /// `beats` of them.
     pub offset: f64,
     pub beats: f64,
+    /// The clip's length in beats (an unlinked envelope starts at it).
+    pub len_beats: f64,
     /// Notes (beat, length, pitch).
     pub notes: Vec<(f64, f64, f64)>,
     pub envelopes: Value,
     /// Unlinked: its loop in beats (0: linked).
     pub env_loop: f64,
+    /// Unlinked: its loop in the envelope's units (0: linked; clipenv.js envLoopUnits).
+    pub env_units: f64,
+    /// An audio slot's recording and its length (s).
+    pub media: String,
+    pub raw: f64,
+}
+
+/// A slot's envelope loop in its units (clipenv.js envLoopUnits): beats, or an audio slot's
+/// recording seconds (`f` its warp's stretch).
+pub fn loop_units(env_loop: f64, audio: bool, bpm: f64, f: f64) -> f64 {
+    if env_loop <= 0.0 {
+        return 0.0;
+    }
+    if audio {
+        env_loop * 60.0 / bpm / f
+    } else {
+        env_loop
+    }
 }
 
 impl EnvClip {
-    /// MIDI clip `id` of the song, if there is one.
+    /// MIDI clip `id` of the song, or a slot's clip (`slot:<lane>:<scene id>`), if there is one.
     pub fn read(mirror: &Mirror, id: &str) -> Option<EnvClip> {
+        if let Some((lane, scene)) = crate::session::parse_slot_clip_id(id) {
+            return Self::read_slot(mirror, id, lane, scene);
+        }
         let room = mirror.song().room();
         let c = room
             .get("midi")?
@@ -120,20 +167,11 @@ impl EnvClip {
             n("offset", 0.0),
         );
         let beats = (meter.map.beat_at(at + len) - meter.map.beat_at(at)).max(1.0 / 64.0);
-        let notes = c
-            .get("notes")
-            .and_then(Value::as_arr)
-            .map(|l| {
-                l.iter()
-                    .map(|x| {
-                        let m = |k: &str, d: f64| x.get(k).and_then(Value::as_f64).unwrap_or(d);
-                        (m("t", 0.0), m("d", 1.0), m("p", 60.0))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let env_loop = n("envLoop", 0.0).max(0.0);
         Some(EnvClip {
             id: c.get("id").cloned().unwrap_or_default(),
+            kind: EnvKind::Midi,
+            slot: None,
             lane: n("lane", 0.0).max(0.0) as usize,
             name: c
                 .get("name")
@@ -142,9 +180,72 @@ impl EnvClip {
                 .to_string(),
             offset,
             beats,
-            notes,
+            len_beats: beats,
+            notes: notes_of(c.get("notes")),
             envelopes: c.get("envelopes").cloned().unwrap_or(Value::Null),
-            env_loop: n("envLoop", 0.0).max(0.0),
+            env_loop,
+            env_units: env_loop,
+            media: String::new(),
+            raw: 0.0,
+        })
+    }
+
+    /// clipenv.js slotAsClip: a slot's clip, its loop from 0.
+    fn read_slot(mirror: &Mirror, id: &str, lane: usize, scene: &str) -> Option<EnvClip> {
+        let room = mirror.song().room().as_obj()?;
+        let x = ripple_song::session::session_slot(room, &Value::Num(lane as f64), &scene.into())?;
+        let n = |k: &str, d: f64| x.get(k).and_then(Value::as_f64).unwrap_or(d);
+        let kind = match x.get("kind").and_then(Value::as_str)? {
+            "midi" => EnvKind::SlotMidi,
+            "audio" => EnvKind::SlotAudio,
+            "env" => EnvKind::SlotEnv,
+            _ => return None,
+        };
+        let lp = n("loop", 4.0).max(1.0 / 64.0);
+        let bpm = song_bpm(mirror.song().room());
+        let env_loop = n("envLoop", 0.0).max(0.0);
+        let (offset, beats, units) = if kind == EnvKind::SlotAudio {
+            let w = x.get("warp");
+            let f = if w.and_then(|w| w.get("on")) == Some(&Value::Bool(true)) {
+                w.and_then(|w| w.get("bpm"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(bpm)
+                    / bpm
+            } else {
+                1.0
+            };
+            let len = lp * 60.0 / bpm;
+            (
+                n("offset", 0.0),
+                len / f,
+                loop_units(env_loop, true, bpm, f),
+            )
+        } else {
+            (0.0, lp, env_loop)
+        };
+        Some(EnvClip {
+            id: id.into(),
+            kind,
+            slot: Some((lane, scene.to_string())),
+            lane,
+            name: x
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Clip")
+                .to_string(),
+            offset,
+            beats,
+            len_beats: lp,
+            notes: notes_of(x.get("notes")),
+            envelopes: x.get("envelopes").cloned().unwrap_or(Value::Null),
+            env_loop,
+            env_units: units,
+            media: x
+                .get("media")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            raw: n("seconds", 0.0),
         })
     }
 
@@ -159,6 +260,94 @@ impl EnvClip {
                 .any(|(_, v)| v.as_arr().is_some_and(|a| !a.is_empty()))
         })
     }
+
+    /// Where an unlinked envelope's loop starts (clipenv.js: an audio slot's offset).
+    fn origin(&self) -> f64 {
+        if self.kind == EnvKind::SlotAudio {
+            self.offset
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The song's tempo (song.tempo().bpm: its first).
+pub fn song_bpm(room: &Value) -> f64 {
+    ripple_song::time::tempo_of(room.get("tempo"))
+        .get("bpm")
+        .and_then(Value::as_f64)
+        .unwrap_or(120.0)
+        .max(1.0)
+}
+
+/// Notes (beat, length, pitch) of a clip's `notes`.
+fn notes_of(v: Option<&Value>) -> Vec<(f64, f64, f64)> {
+    v.and_then(Value::as_arr)
+        .map(|l| {
+            l.iter()
+                .map(|x| {
+                    let m = |k: &str, d: f64| x.get(k).and_then(Value::as_f64).unwrap_or(d);
+                    (m("t", 0.0), m("d", 1.0), m("p", 60.0))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The owner of `lane` as saved: a track or a return.
+fn owner(room: &Value, lane: usize) -> Option<&Value> {
+    if lane >= ripple_song::lite::RETURN_LANE as usize {
+        return room
+            .get("returns")
+            .and_then(Value::as_arr)
+            .and_then(|r| r.get(lane - ripple_song::lite::RETURN_LANE as usize));
+    }
+    saved_tracks(room).get(&lane).copied()
+}
+
+/// The envelopes a clip offers (clipenv.js envKeys): an arrangement MIDI clip's
+/// ([`env_keys`]); a slot's: an audio clip's volume and pan, then its track's devices; a
+/// return's envelope clip's devices, then the return's volume and pan; a MIDI slot's devices,
+/// the track's volume and pan, and its sends.
+pub fn keys_of(mirror: &Mirror, c: &EnvClip) -> Vec<(String, String)> {
+    if c.kind == EnvKind::Midi {
+        return env_keys(mirror, c.lane);
+    }
+    let room = mirror.song().room();
+    let saved = owner(room, c.lane);
+    let returns = room
+        .get("returns")
+        .and_then(Value::as_arr)
+        .map_or(2, |r| r.len());
+    let dev: Vec<(String, String)> = automation::lane_params(saved, c.lane, returns, "")
+        .into_iter()
+        .filter(|(g, _)| g != "Mixer" && g != "Removed devices" && g != "Plug-ins")
+        .flat_map(|(_, ps)| ps.into_iter().map(|p| (p.key, p.name)))
+        .collect();
+    let mut out = Vec::new();
+    match c.kind {
+        EnvKind::SlotAudio => {
+            out.push(("gain".into(), "Clip volume".into()));
+            out.push(("pan".into(), "Clip pan".into()));
+            out.extend(dev);
+        }
+        EnvKind::SlotEnv => {
+            out.extend(dev);
+            out.push(("gain".into(), "Return volume".into()));
+            out.push(("pan".into(), "Return pan".into()));
+        }
+        _ => {
+            out.extend(dev);
+            out.push(("gain".into(), "Track volume".into()));
+            out.push(("pan".into(), "Track pan".into()));
+            for m in crate::automation::params::MIXER {
+                if m.4 >= 0 && (m.4 as usize) < returns {
+                    out.push((m.0.to_string(), m.1.to_string()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The envelopes a MIDI clip on `lane` offers: (key, name) (clipenv.js envKeys): each device's
@@ -218,6 +407,10 @@ pub struct ClipEnv {
     pub hint: Option<&'static str>,
     /// The canvas last drawn (tests).
     pub canvas: Rect,
+    /// The song's folder (an audio slot's recording may be kept there).
+    pub folder: Option<std::path::PathBuf>,
+    /// An audio slot's waveform painter (made again when the song's files change).
+    painter: Option<(usize, crate::clips::ClipPainter)>,
 }
 
 impl Default for ClipEnv {
@@ -232,6 +425,8 @@ impl Default for ClipEnv {
             loop_text: None,
             hint: None,
             canvas: Rect::NOTHING,
+            folder: None,
+            painter: None,
         }
     }
 }
@@ -246,7 +441,7 @@ impl ClipEnv {
         let Some(c) = EnvClip::read(mirror, id) else {
             return false;
         };
-        let keys = env_keys(mirror, c.lane);
+        let keys = keys_of(mirror, &c);
         let keep = self.open.as_deref() == Some(id) && keys.iter().any(|(k, _)| *k == self.key);
         if !keep {
             self.key = keys
@@ -264,7 +459,47 @@ impl ClipEnv {
     }
 
     pub fn close(&mut self) {
+        let folder = self.folder.take();
         *self = ClipEnv::default();
+        self.folder = folder;
+    }
+
+    /// The waveform's painter (its overviews made from the song's recordings and the folder's).
+    pub fn painter(&mut self, mirror: &Mirror) -> &mut crate::clips::ClipPainter {
+        let files = mirror.song().files().as_obj().map_or(0, |o| o.len());
+        if self.painter.as_ref().map(|(n, _)| *n) != Some(files) {
+            let p = crate::clips::ClipPainter::for_song(mirror.song(), self.folder.as_deref());
+            self.painter = Some((files, p));
+        }
+        &mut self.painter.as_mut().expect("just made").1
+    }
+
+    /// An audio slot's recording under its envelope, faintly (clipenv.js draw's peaks).
+    fn paint_wave(&mut self, ui: &Ui, g: &Geo, c: &EnvClip, mirror: &Mirror) {
+        if c.media.is_empty() || c.raw <= 0.0 || g.beats <= 0.0 {
+            return;
+        }
+        let whole = crate::clips::AudioClip {
+            id: format!("clipenv:{}", c.media),
+            lane: c.lane,
+            at: 0.0,
+            len: c.raw,
+            offset: 0.0,
+            length: c.raw,
+            media: c.media.clone(),
+            raw: c.raw,
+            gain: 1.0,
+            map: vec![[0.0, 0.0], [c.raw, c.raw]],
+            ..Default::default()
+        };
+        let pps = (g.r.width() - 2.0 * PAD) as f64 / g.beats;
+        let tx = crate::clips::TimeX::new(g.r.min.x + PAD, g.offset, pps);
+        let body = g.r.shrink2(vec2(0.0, PAD));
+        let p = ui.painter_at(g.r.shrink2(vec2(PAD, 0.0)));
+        let painter = self.painter(mirror);
+        painter.peaks.repaint_on_arrival(ui.ctx());
+        painter.begin_frame();
+        painter.paint_wave(&p, body, tx, &whole, Color32::from_white_alpha(34));
     }
 
     /// Shows envelope `key` (a menu's pick, the tests).
@@ -290,6 +525,16 @@ fn set_env(c: &EnvClip, key: &str, pts: &[Point], label: &str) -> Action {
     } else {
         env::points_value(pts)
     };
+    if let Some((lane, scene)) = &c.slot {
+        return Action::Apply(obj(&[
+            ("cmd", "setSlotEnvelope".into()),
+            ("lane", Value::Num(*lane as f64)),
+            ("scene", scene.as_str().into()),
+            ("key", key.into()),
+            ("points", points),
+            ("label", label.into()),
+        ]));
+    }
     Action::Apply(obj(&[
         ("cmd", "setClipEnvelope".into()),
         ("id", c.id.clone()),
@@ -300,6 +545,20 @@ fn set_env(c: &EnvClip, key: &str, pts: &[Point], label: &str) -> Action {
 }
 
 fn set_loop(c: &EnvClip, beats: f64) -> Action {
+    let label = if beats > 0.0 {
+        "Unlinked envelopes"
+    } else {
+        "Linked envelopes"
+    };
+    if let Some((lane, scene)) = &c.slot {
+        return Action::Apply(obj(&[
+            ("cmd", "updateSlot".into()),
+            ("lane", Value::Num(*lane as f64)),
+            ("scene", scene.as_str().into()),
+            ("changes", obj(&[("envLoop", Value::Num(beats.max(0.0)))])),
+            ("label", label.into()),
+        ]));
+    }
     Action::Apply(obj(&[
         ("cmd", "setClipEnvLoop".into()),
         ("id", c.id.clone()),
@@ -334,15 +593,22 @@ pub fn run(
     view: &View,
     mirror: &Mirror,
     roll_clip: Option<&str>,
+    slot: Option<&str>,
 ) -> Option<Vec<Action>> {
     let say = |s: &str| Some(vec![Action::Status(s.into())]);
     match id {
         "clip-envelopes" => {
-            let clip = selected_midi(view, mirror).or_else(|| {
-                roll_clip
-                    .filter(|c| EnvClip::read(mirror, c).is_some())
-                    .map(String::from)
-            })?;
+            // The Session View's selected slot (it has the keys), else the arrangement's
+            // selected MIDI clip, else the roll's.
+            let clip = slot
+                .filter(|c| EnvClip::read(mirror, c).is_some())
+                .map(String::from)
+                .or_else(|| selected_midi(view, mirror))
+                .or_else(|| {
+                    roll_clip
+                        .filter(|c| EnvClip::read(mirror, c).is_some())
+                        .map(String::from)
+                })?;
             ce.open(&clip, mirror);
             say("Clip envelopes: click to add a point, drag one, double-click to delete")
         }
@@ -367,13 +633,13 @@ pub fn show(root: &mut Ui, ce: &mut ClipEnv, mirror: &Mirror, enabled: bool) -> 
     let Some(c) = ce.clip(mirror) else {
         return out;
     };
-    let keys = env_keys(mirror, c.lane);
+    let keys = keys_of(mirror, &c);
     if !keys.iter().any(|(k, _)| *k == ce.key) {
         if let Some((k, _)) = keys.first() {
             ce.key = k.clone();
         }
     }
-    let saved = saved_tracks(mirror.song().room()).get(&c.lane).copied();
+    let saved = owner(mirror.song().room(), c.lane);
     let screen = root.ctx().content_rect().height();
     let h = crate::editors::audio::HEIGHT
         .min(screen - t::BAR_H - 140.0)
@@ -395,7 +661,7 @@ pub fn show(root: &mut Ui, ce: &mut ClipEnv, mirror: &Mirror, enabled: bool) -> 
                     ui.add_enabled_ui(enabled, |ui| bar_ui(ui, ce, &c, &keys, &mut out));
                 },
             );
-            canvas_ui(ui, ce, &c, saved, canvas, enabled, &mut out);
+            canvas_ui(ui, ce, &c, saved, canvas, enabled, mirror, &mut out);
         });
     if let Some((list, m)) = ce.menu.as_mut() {
         match menus::show(root.ctx(), m) {
@@ -482,7 +748,7 @@ fn bar_ui(
                 // Unlinked is kept only with an envelope (core/lite.js).
                 ce.hint = Some("Draw an envelope first, then unlink it");
             } else {
-                out.push(set_loop(c, unlinked_length(c.beats)));
+                out.push(set_loop(c, unlinked_length(c.len_beats)));
             }
         }
         if unlinked {
@@ -569,6 +835,7 @@ fn hit(g: &Geo, key: &str, pts: &[Point], p: egui::Pos2) -> Option<usize> {
         .position(|q| (pos2(g.x(q[0]), g.y(key, q[1])) - p).length() <= HIT)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn canvas_ui(
     ui: &mut Ui,
     ce: &mut ClipEnv,
@@ -576,6 +843,7 @@ fn canvas_ui(
     saved: Option<&Value>,
     rect: Rect,
     enabled: bool,
+    mirror: &Mirror,
     out: &mut Vec<Action>,
 ) {
     ce.canvas = rect;
@@ -592,7 +860,7 @@ fn canvas_ui(
         i
     });
     let stored = c.envelope(&key);
-    let lu = c.env_loop;
+    let (lu, o) = (c.env_units, c.origin());
     // The pointer: a press adds or takes hold of a point, a drag moves it, the let-go writes.
     if enabled {
         let (pressed, down, released, pos, time) = ui.input(|i| {
@@ -610,7 +878,7 @@ fn canvas_ui(
                 let i = match hit(&g, &key, &list, p) {
                     Some(i) => i,
                     None => {
-                        let b = wrap(g.b(p.x).max(0.0), lu);
+                        let b = o + wrap(g.b(p.x).max(0.0) - o, lu);
                         let v = g.v(&key, p.y);
                         let (l, i) = env::add_point(&list, b, v);
                         list = l;
@@ -624,7 +892,7 @@ fn canvas_ui(
                 if let Some(d) = ce.drag.as_mut() {
                     let lo = if d.i > 0 { d.points[d.i - 1][0] } else { 0.0 };
                     let hi = d.points.get(d.i + 1).map_or(f64::INFINITY, |q| q[0]);
-                    let b = wrap(g.b(p.x), lu).clamp(lo, hi.max(lo));
+                    let b = (o + wrap(g.b(p.x) - o, lu)).clamp(lo, hi.max(lo));
                     d.points[d.i][0] = b;
                     d.points[d.i][1] = g.v(&key, p.y);
                 }
@@ -653,6 +921,10 @@ fn canvas_ui(
         .drag
         .as_ref()
         .map_or(stored.clone(), |d| d.points.clone());
+    if c.kind == EnvKind::SlotAudio {
+        ui.painter_at(rect).rect_filled(rect, 0.0, t::BG);
+        ce.paint_wave(ui, &g, c, mirror);
+    }
     paint(ui, &g, c, &key, &list, saved, ce.hot);
 }
 
@@ -666,7 +938,9 @@ fn paint(
     hot: Option<usize>,
 ) {
     let p = ui.painter_at(g.r);
-    p.rect_filled(g.r, 0.0, t::BG);
+    if c.kind != EnvKind::SlotAudio {
+        p.rect_filled(g.r, 0.0, t::BG);
+    }
     let (x0, x1) = (g.r.min.x + PAD, g.r.max.x - PAD);
     // The clip's notes, faintly.
     let faint = Color32::from_white_alpha(20);
@@ -701,13 +975,13 @@ fn paint(
         ));
         return;
     }
-    let lu = c.env_loop;
+    let (lu, o) = (c.env_units, c.origin());
     if lu > 0.0 {
         // Unlinked: the loop's ends and its repeats across the clip, greyed.
         let grey = ENV.gamma_multiply(0.35);
-        let inside: Vec<&Point> = list.iter().filter(|q| q[0] < lu).collect();
+        let inside: Vec<&Point> = list.iter().filter(|q| q[0] < o + lu).collect();
         for k in 1..64 {
-            let x = g.x(k as f64 * lu);
+            let x = g.x(o + k as f64 * lu);
             if x > x1 {
                 break;
             }
