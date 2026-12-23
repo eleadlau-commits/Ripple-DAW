@@ -26,8 +26,11 @@ pub mod bench;
 pub mod content;
 pub mod index;
 pub mod kit;
-pub mod save;
 pub mod load;
+pub mod save;
+pub mod similar;
+pub mod sounds;
+pub mod sync;
 pub mod tags;
 pub mod userclips;
 pub mod view;
@@ -80,6 +83,8 @@ pub enum Act {
     Status(String),
     /// Add a folder of this computer to Places (the system's folder picker).
     AddFolder,
+    /// N7d: Show Similar on row `id`.
+    Similar(Id),
 }
 
 /// A drag of a row out of the browser (egui's drag-and-drop payload).
@@ -114,6 +119,22 @@ pub struct Browser {
     pub has_keys: bool,
     pub preview_on: bool,
     pub volume: f32,
+    /// N7d: Sync: a loop previews at the song's tempo, on the next beat while it plays.
+    pub sync: bool,
+    /// A synced preview waiting for its beat: the sound, the playhead frame it starts at, the row.
+    pub(crate) pending: Option<(ripple_bridge::Audio, f64, Id)>,
+    /// The tempo found in each previewed sound (by row), and the last sound synced (row,
+    /// speed, the stretched sound).
+    pub(crate) tempos: std::collections::HashMap<String, Option<f32>>,
+    pub(crate) synced: Option<(String, f64, ripple_bridge::Audio)>,
+    /// N7d Show Similar: what the rows are like (its name) and the rows, best first.
+    pub similar: Option<(String, Vec<Id>)>,
+    /// N7d: the sound type or form the rows are narrowed to (similar.js soundTags).
+    pub sound_filter: Option<String>,
+    /// The sounds heard so far: row → its features and the tags they earn.
+    pub(crate) heard: std::collections::HashMap<String, std::rc::Rc<similar::Features>>,
+    /// The listed sounds want hearing (a sound filter was picked).
+    pub analyse_wanted: bool,
     /// What the preview plays.
     pub previewing: Option<Id>,
     /// Hot-swap: the place Enter loads into, and the bar's text.
@@ -171,6 +192,14 @@ impl Default for Browser {
             has_keys: false,
             preview_on: true,
             volume: 0.7,
+            sync: true,
+            pending: None,
+            tempos: std::collections::HashMap::new(),
+            synced: None,
+            similar: None,
+            sound_filter: None,
+            heard: std::collections::HashMap::new(),
+            analyse_wanted: false,
             previewing: None,
             hot: None,
             collection: None,
@@ -201,6 +230,7 @@ impl Browser {
             open: p.flag("browser.open").unwrap_or(false),
             width: p.num("browser.width").map_or(DEFAULT_W, |w| w as f32),
             preview_on: p.flag("browser.preview").unwrap_or(true),
+            sync: p.flag("browser.sync").unwrap_or(true),
             volume: p
                 .num("browser.volume")
                 .map_or(0.7, |v| v as f32)
@@ -226,6 +256,7 @@ impl Browser {
         p.set("browser.open", Some(Value::Bool(self.open)));
         p.set("browser.width", Some(Value::Num(self.width as f64)));
         p.set("browser.preview", Some(Value::Bool(self.preview_on)));
+        p.set("browser.sync", Some(Value::Bool(self.sync)));
         p.set("browser.volume", Some(Value::Num(self.volume as f64)));
         p.set("browser.marks", Some(tags::to_value(&self.marks)));
         p.set(
@@ -545,14 +576,40 @@ impl Browser {
         if let Some(t) = &self.tag_filter {
             want_tags.push(t.clone());
         }
+        let sound = self.sound_filter.clone();
+        let passes = |heard: &std::collections::HashMap<String, std::rc::Rc<similar::Features>>,
+                      id: &str| {
+            sound.as_deref().is_none_or(|t| {
+                heard
+                    .get(id)
+                    .is_some_and(|f| similar::sound_tags(f).contains(&t))
+            })
+        };
         self.rows = if let Some(c) = &self.hot {
             content::context_rows(&self.tree, c)
+        } else if let Some((_, ids)) = self.similar.as_ref().filter(|_| text.trim().is_empty()) {
+            ids.iter()
+                .filter(|id| self.tree.get(id).is_some() && passes(&self.heard, id))
+                .cloned()
+                .map(Row::hit)
+                .collect()
+        } else if sound.is_some() && text.trim().is_empty() && want_tags.is_empty() {
+            let mut ids: Vec<Id> = self
+                .tree
+                .all(None)
+                .iter()
+                .map(|r| r.id.clone())
+                .filter(|id| passes(&self.heard, id))
+                .collect();
+            ids.sort_by_key(|id| self.tree.get(id).map(|n| n.name.to_lowercase()));
+            ids.into_iter().map(Row::hit).collect()
         } else if !text.trim().is_empty() {
             let ids = self.search(&text);
             ids.into_iter()
                 .filter(|id| {
                     want_tags.is_empty() || tags::matches(self.marks.get(&**id), &want_tags, None)
                 })
+                .filter(|id| passes(&self.heard, id))
                 .map(Row::hit)
                 .collect()
         } else if !want_tags.is_empty() || self.collection.is_some() {

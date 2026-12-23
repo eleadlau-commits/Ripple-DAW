@@ -470,7 +470,9 @@ mod tests {
 
     #[test]
     fn frame_numbers_are_coded_as_utf8_is() {
-        for v in [0u64, 0x7f, 0x80, 0x17f, 0x7ff, 0x800, 0xffff, 0x10000, 0x1f_ffff, 0x20_0000] {
+        for v in [
+            0u64, 0x7f, 0x80, 0x17f, 0x7ff, 0x800, 0xffff, 0x10000, 0x1f_ffff, 0x20_0000,
+        ] {
             let mut w = Bits {
                 buf: Vec::new(),
                 acc: 0,

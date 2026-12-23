@@ -8,7 +8,7 @@ use ripple_song::json::Value;
 use crate::app::Workspace;
 
 /// The commands it runs.
-pub const USABLE: [&str; 2] = ["save-preset", "save-clip"];
+pub const USABLE: [&str; 3] = ["save-preset", "save-clip", "show-similar"];
 
 impl Workspace {
     /// Runs `save-preset` or `save-clip`: Some(the status) when it was one of them.
@@ -16,6 +16,14 @@ impl Workspace {
         match id {
             "save-preset" => Some(self.save_instrument_preset().unwrap_or_else(|e| e)),
             "save-clip" => Some(self.save_clip().unwrap_or_else(|e| e)),
+            // The browser's selected row (its menu's Show Similar names its own).
+            "show-similar" => {
+                let id = self.browser.selected().map(|n| n.id.clone());
+                Some(match id {
+                    Some(id) => self.show_similar(&id),
+                    None => "Select a sample or a clip in the browser".into(),
+                })
+            }
             _ => None,
         }
     }
@@ -36,7 +44,11 @@ impl Workspace {
             .and_then(Value::as_str)
             .unwrap_or("synth")
             .to_string();
-        let field = if kind == "synth" { "instrument" } else { kind.as_str() };
+        let field = if kind == "synth" {
+            "instrument"
+        } else {
+            kind.as_str()
+        };
         // The instrument's own field, or (an instrument that plays a chain) the chain's first
         // device of its kind (presets.js capture).
         let in_chain = || {
@@ -53,7 +65,12 @@ impl Workspace {
             .filter(|v| v.as_obj().is_some())
             .cloned()
             .or_else(in_chain)
-            .ok_or_else(|| format!("This track has no {}.", crate::devices::spec::kind_name(&kind)))?;
+            .ok_or_else(|| {
+                format!(
+                    "This track has no {}.",
+                    crate::devices::spec::kind_name(&kind)
+                )
+            })?;
         let dir = self
             .devices
             .presets_dir
@@ -74,7 +91,10 @@ impl Workspace {
             self.devices.user_presets = presets::list(Some(&dir));
             self.devices.preset_saved = Some(path);
             self.browser.set_open(true);
-            Ok(format!("Saved {name} (the browser lists it under {})", crate::devices::spec::kind_name(&kind)))
+            Ok(format!(
+                "Saved {name} (the browser lists it under {})",
+                crate::devices::spec::kind_name(&kind)
+            ))
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -90,8 +110,8 @@ impl Workspace {
             1 => sel.iter().next().cloned().unwrap_or_default(),
             _ => return Err("Select a clip to save".into()),
         };
-        let x = ripple_song::cmd::rec::clip_as_slot(&self.song, &id)
-            .ok_or("Select a clip to save")?;
+        let x =
+            ripple_song::cmd::rec::clip_as_slot(&self.song, &id).ok_or("Select a clip to save")?;
         let dir = self
             .browser
             .clips_dir
@@ -105,7 +125,10 @@ impl Workspace {
             .unwrap_or("Clip")
             .to_string();
         let (ext, bytes) = if x.get("kind").and_then(Value::as_str) == Some("midi") {
-            ("json", super::userclips::encode_midi(&x).to_json().into_bytes())
+            (
+                "json",
+                super::userclips::encode_midi(&x).to_json().into_bytes(),
+            )
         } else {
             ("wav", self.clip_audio(&x)?)
         };
@@ -137,7 +160,11 @@ impl Workspace {
         let c = crate::import::convert(&data, "clip.wav")?;
         let rate = crate::import::RATE as f64;
         let n = c.audio.left.len();
-        let offset = x.get("offset").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+        let offset = x
+            .get("offset")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0);
         let len = x.get("len").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
         let from = ((offset * rate).floor() as usize).min(n);
         let to = (((offset + len) * rate).ceil() as usize).clamp(from, n);

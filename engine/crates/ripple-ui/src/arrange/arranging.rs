@@ -472,23 +472,20 @@ impl Workspace {
             ("text", Value::from(stem)),
         ];
         if let Some(b) = bpm {
-            add.push((
-                "warp",
-                {
-                    let mut w = vec![
-                        ("on", Value::Bool(true)),
-                        ("bpm", Value::Num((b as f64 * 100.0).round() / 100.0)),
-                    ];
-                    if !markers.is_empty() {
-                        let ms = markers
-                            .iter()
-                            .map(|(s, b)| obj(&[("s", Value::Num(*s)), ("b", Value::Num(*b))]))
-                            .collect();
-                        w.push(("markers", Value::Arr(ms)));
-                    }
-                    obj(&w)
-                },
-            ));
+            add.push(("warp", {
+                let mut w = vec![
+                    ("on", Value::Bool(true)),
+                    ("bpm", Value::Num((b as f64 * 100.0).round() / 100.0)),
+                ];
+                if !markers.is_empty() {
+                    let ms = markers
+                        .iter()
+                        .map(|(s, b)| obj(&[("s", Value::Num(*s)), ("b", Value::Num(*b))]))
+                        .collect();
+                    w.push(("markers", Value::Arr(ms)));
+                }
+                obj(&w)
+            }));
         }
         let file = obj(&[
             ("cmd", "setFile".into()),

@@ -74,7 +74,13 @@ pub fn slot_world(song: &Song, lane: usize, slot: &Obj) -> Option<(Song, f64, f6
     copy.set_logging(false);
     let rid = copy.room_id();
     let _ = copy.edit("Freeze", |tx| {
-        let mut tempo = tx.song().room().get("tempo").and_then(Value::as_obj).cloned().unwrap_or_default();
+        let mut tempo = tx
+            .song()
+            .room()
+            .get("tempo")
+            .and_then(Value::as_obj)
+            .cloned()
+            .unwrap_or_default();
         let bpm = ripple_song::time::tempo_of(tx.song().room().get("tempo"))
             .get("bpm")
             .cloned()
@@ -110,7 +116,7 @@ pub fn slot_world(song: &Song, lane: usize, slot: &Obj) -> Option<(Song, f64, f6
     let bpm = bpm_of(&copy);
     let beats = slot.get("loop").and_then(Value::as_f64).unwrap_or(0.0);
     let looped = beats * 60.0 / bpm;
-    if !(looped > 0.0) {
+    if looped.is_nan() || looped <= 0.0 {
         return None;
     }
     let mut c = Obj::new();

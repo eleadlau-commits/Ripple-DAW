@@ -774,6 +774,16 @@ pub fn zone_bar(ui: &mut Ui, id: Id, name: &str, z: Zone, selector: Option<f64>)
     turn
 }
 
+/// `r.on_hover_text(text())`, the text made only while the pointer is over it (N7d: the
+/// mixer's strips formatted every tooltip every frame).
+pub fn hover_text(r: egui::Response, text: impl FnOnce() -> String) -> egui::Response {
+    if r.contains_pointer() {
+        r.on_hover_text(text())
+    } else {
+        r
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,15 +807,5 @@ mod tests {
         assert_eq!(z.dragged(79.0, 70.0, true).fade_hi, 10.0);
         // An end never passes the other.
         assert_eq!(z.dragged(21.0, 120.0, false).lo, 80.0);
-    }
-}
-
-/// `r.on_hover_text(text())`, the text made only while the pointer is over it (N7d: the
-/// mixer's strips formatted every tooltip every frame).
-pub fn hover_text(r: egui::Response, text: impl FnOnce() -> String) -> egui::Response {
-    if r.contains_pointer() {
-        r.on_hover_text(text())
-    } else {
-        r
     }
 }

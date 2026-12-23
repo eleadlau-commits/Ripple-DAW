@@ -68,7 +68,7 @@ pub fn decode(text: &str, path: &Path) -> Result<UserClip, String> {
         return Err("Not a MIDI clip.".into());
     }
     let looped = x.get("loop").and_then(Value::as_f64).unwrap_or(0.0);
-    if !(looped > 0.0) {
+    if looped.is_nan() || looped <= 0.0 {
         return Err("This clip has no length.".into());
     }
     let name = match x.get("name").and_then(Value::as_str).map(str::trim) {
@@ -95,7 +95,9 @@ pub fn encode_midi(slot: &Obj) -> Value {
     o.insert("kind", "midi");
     o.insert(
         "name",
-        slot.get("name").cloned().unwrap_or(Value::Str("MIDI clip".into())),
+        slot.get("name")
+            .cloned()
+            .unwrap_or(Value::Str("MIDI clip".into())),
     );
     o.insert(
         "notes",
@@ -119,7 +121,11 @@ pub fn file_for(dir: &Path, name: &str, ext: &str) -> PathBuf {
         .collect::<String>()
         .trim()
         .to_string();
-    let stem = if stem.is_empty() { "Clip".to_string() } else { stem };
+    let stem = if stem.is_empty() {
+        "Clip".to_string()
+    } else {
+        stem
+    };
     let mut p = dir.join(format!("{stem}.{ext}"));
     let mut k = 2;
     while p.exists() {

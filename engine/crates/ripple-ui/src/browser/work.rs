@@ -37,6 +37,14 @@ impl Workspace {
                     .show(&crate::browser::content::user_preset_id(&path));
             }
         }
+        self.preview_on_beat(ui.ctx());
+        if std::mem::take(&mut self.browser.analyse_wanted) {
+            let n = self.hear_listed();
+            if n > 0 {
+                self.status = format!("Heard {n} sounds");
+            }
+            self.browser.dirty();
+        }
         // N7d: the person's clips (User Clips).
         if self.browser.needs_user_clips() {
             self.browser.read_user_clips(None);
@@ -117,6 +125,7 @@ impl Workspace {
                 },
                 Act::Preview(id) => self.preview(id),
                 Act::AddFolder => self.add_folder(),
+                Act::Similar(id) => self.status = self.show_similar(&id),
             }
         }
     }
@@ -420,7 +429,7 @@ impl Workspace {
     }
 
     /// A row's audio, decoded (the preview).
-    fn row_audio(&self, item: &Item) -> Option<Audio> {
+    pub(crate) fn row_audio(&self, item: &Item) -> Option<Audio> {
         let decode_media = |media: &str| {
             let f = self.song.files().get(media)?;
             let data = f.get("data").and_then(Value::as_str)?;
@@ -465,12 +474,19 @@ impl Workspace {
         let Some(item) = self.browser.node(&id).map(|n| n.item.clone()) else {
             return;
         };
+        self.browser.pending = None;
         match self.row_audio(&item) {
             Some(a) => {
-                let secs = a.frames() as f64 / RATE;
-                self.bridge.preview(Some(a), self.browser.volume);
+                let (a, delay) = self.synced(&id, a);
+                if delay > 0.0 {
+                    // Heard on the next beat (the playhead's frame it starts at).
+                    self.bridge.preview(None, 0.0);
+                    let at = self.bridge.transport().position + delay * RATE;
+                    self.browser.pending = Some((a, at, id.clone()));
+                } else {
+                    self.bridge.preview(Some(a), self.browser.volume);
+                }
                 self.browser.previewing = Some(id);
-                let _ = secs;
             }
             None => {
                 self.bridge.preview(None, 0.0);
@@ -510,5 +526,77 @@ impl Workspace {
             any = true;
         }
         any
+    }
+}
+
+impl Workspace {
+    /// N7d Sync (preview.js playNative): sound `a` of row `id` at the song's tempo with its
+    /// pitch kept, and the seconds to wait for the next beat while the song plays (0: now).
+    fn synced(&mut self, id: &str, a: Audio) -> (Audio, f64) {
+        use crate::browser::sync;
+        let secs = a.frames() as f64 / RATE;
+        if !self.browser.sync || !(sync::MIN_SECONDS..=sync::MAX_SECONDS).contains(&secs) {
+            return (a, 0.0);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let bpm = *self
+            .browser
+            .tempos
+            .entry(id.to_string())
+            .or_insert_with(|| {
+                ripple_engine::stretch::detect_tempo(&a.left, &a.right, RATE as u32)
+            });
+        #[cfg(target_arch = "wasm32")]
+        let bpm: Option<f32> = None;
+        let Some(bpm) = bpm else {
+            return (a, 0.0);
+        };
+        let tempo = ripple_song::time::tempo_of(self.song.room().get("tempo"));
+        let song_bpm = tempo.get("bpm").and_then(Value::as_f64).unwrap_or(120.0);
+        let offset = tempo
+            .get("startOffset")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let rate = sync::sync_rate(Some(bpm as f64), song_bpm);
+        let tr = self.bridge.transport();
+        let delay = if tr.playing {
+            sync::to_next_beat(tr.position / RATE, song_bpm, offset)
+        } else {
+            0.0
+        };
+        if (rate - 1.0).abs() < 1e-4 {
+            return (a, delay);
+        }
+        if let Some((k, r, s)) = &self.browser.synced {
+            if k == id && (r - rate).abs() < 1e-6 {
+                return (s.clone(), delay);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = {
+            let (left, right) = ripple_engine::stretch::stretch(&a.left, &a.right, 1.0 / rate);
+            Audio { left, right }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let out = a;
+        self.browser.synced = Some((id.to_string(), rate, out.clone()));
+        (out, delay)
+    }
+
+    /// A synced preview starts once the playhead reaches its beat (called each frame).
+    pub(super) fn preview_on_beat(&mut self, ctx: &egui::Context) {
+        let Some((_, at, _)) = &self.browser.pending else {
+            return;
+        };
+        let tr = self.bridge.transport();
+        if !tr.playing || tr.position + 0.5 >= *at {
+            if let Some((a, _, id)) = self.browser.pending.take() {
+                if self.browser.previewing.as_ref() == Some(&id) {
+                    self.bridge.preview(Some(a), self.browser.volume);
+                }
+            }
+        } else {
+            ctx.request_repaint();
+        }
     }
 }

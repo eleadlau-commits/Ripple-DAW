@@ -78,8 +78,10 @@ fn cmd(h: &mut Harness<'static, Workspace>, c: &str) -> Value {
 fn samples(path: &PathBuf) -> Vec<f32> {
     let b = std::fs::read(path).unwrap();
     b[44..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
@@ -103,7 +105,13 @@ fn track(h: &Harness<'static, Workspace>, lane: usize) -> Value {
 }
 
 fn scene_ids(h: &Harness<'static, Workspace>) -> Vec<String> {
-    let room = h.state().song().room().as_obj().cloned().unwrap_or_default();
+    let room = h
+        .state()
+        .song()
+        .room()
+        .as_obj()
+        .cloned()
+        .unwrap_or_default();
     match ripple_song::session::session_of(&room).get("scenes") {
         Some(Value::Arr(a)) => a
             .iter()
@@ -182,7 +190,13 @@ fn the_render_matrix_renders_ranges_by_tracks_and_is_kept_with_the_song() {
         .count();
     assert_eq!(short, 2, "{files:?}");
     // The matrix is kept with the song and opens as it was.
-    let m = h.state().song().room().get("renderMatrix").cloned().unwrap();
+    let m = h
+        .state()
+        .song()
+        .room()
+        .get("renderMatrix")
+        .cloned()
+        .unwrap();
     assert_eq!(m.get("on"), Some(&Value::Bool(true)));
     let ranges = m.get("ranges").and_then(Value::as_arr).unwrap();
     assert!(ranges.iter().any(|r| r.as_str() == Some("loop")));
@@ -208,7 +222,9 @@ fn consolidate_renders_audio_clips_into_one_recording() {
     h.state_mut().view.arrange.sel.clips = kicks.iter().cloned().collect();
     run(&mut h, "consolidate");
     assert!(
-        h.state().status().starts_with("Consolidated 2 clips into 1"),
+        h.state()
+            .status()
+            .starts_with("Consolidated 2 clips into 1"),
         "{}",
         h.state().status()
     );
@@ -321,9 +337,14 @@ fn a_long_import_with_a_beat_gets_warp_markers_on_its_bars() {
     let warp = item.get("warp").cloned().unwrap_or(Value::Null);
     let bpm = warp.get("bpm").and_then(Value::as_f64).unwrap_or(0.0);
     assert!((bpm - 120.0).abs() < 1.0, "{warp:?}");
-    let ms = warp.get("markers").and_then(Value::as_arr).cloned().unwrap_or_default();
+    let ms = warp
+        .get("markers")
+        .and_then(Value::as_arr)
+        .cloned()
+        .unwrap_or_default();
     assert!(ms.len() >= 4, "a marker on each bar: {warp:?}");
-    let b0 = ms[1].get("b").and_then(Value::as_f64).unwrap() - ms[0].get("b").and_then(Value::as_f64).unwrap();
+    let b0 = ms[1].get("b").and_then(Value::as_f64).unwrap()
+        - ms[0].get("b").and_then(Value::as_f64).unwrap();
     assert!((b0 - 4.0).abs() < 1e-9, "{ms:?}");
 }
 
@@ -356,7 +377,11 @@ fn save_clip_keeps_midi_and_audio_clips_in_user_clips_and_they_load_back() {
         .to_string();
     h.state_mut().view.arrange.sel.clips = [midi].into_iter().collect();
     run(&mut h, "save-clip");
-    assert!(h.state().status().starts_with("Saved "), "{}", h.state().status());
+    assert!(
+        h.state().status().starts_with("Saved "),
+        "{}",
+        h.state().status()
+    );
     let json: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
@@ -365,7 +390,10 @@ fn save_clip_keeps_midi_and_audio_clips_in_user_clips_and_they_load_back() {
         .collect();
     assert_eq!(json.len(), 1);
     let row = ripple_ui::browser::userclips::row_id(&json[0]);
-    assert!(h.state().browser.node(&row).is_some(), "listed under User Clips");
+    assert!(
+        h.state().browser.node(&row).is_some(),
+        "listed under User Clips"
+    );
     // The kick: the part of the recording it plays, as a float WAV.
     h.state_mut().view.arrange.sel.clips = ["i-m-kick".to_string()].into_iter().collect();
     run(&mut h, "save-clip");
@@ -390,7 +418,10 @@ fn save_clip_keeps_midi_and_audio_clips_in_user_clips_and_they_load_back() {
     let lane = h.state_mut().tracks().len() - 1;
     h.state_mut().browser_load(
         &row,
-        Some(ripple_ui::browser::Target::Track { lane, at: Some(0.0) }),
+        Some(ripple_ui::browser::Target::Track {
+            lane,
+            at: Some(0.0),
+        }),
     );
     h.run_steps(2);
     let after = h
@@ -408,11 +439,136 @@ fn save_preset_keeps_the_selected_tracks_instrument() {
     let mut h = harness_of(Workspace::demo_on(Box::new(engine())));
     let dir = temp("presets");
     h.state_mut().devices.presets_dir = Some(dir.clone());
-    cmd(&mut h, r#"{"cmd":"setInstrument","lane":0,"kind":"analog"}"#);
+    cmd(
+        &mut h,
+        r#"{"cmd":"setInstrument","lane":0,"kind":"analog"}"#,
+    );
     h.state_mut().view.selected = 0;
     run(&mut h, "save-preset");
-    assert!(h.state().status().starts_with("Saved "), "{}", h.state().status());
+    assert!(
+        h.state().status().starts_with("Saved "),
+        "{}",
+        h.state().status()
+    );
     let list = ripple_ui::devices::presets::list(Some(&dir));
     assert_eq!(list.len(), 1);
     assert!(h.state().browser.open);
+}
+
+fn null<'a>(h: &'a Harness<'static, Workspace>) -> &'a ripple_ui::bridge::NullBridge {
+    h.state()
+        .bridge()
+        .as_any()
+        .downcast_ref::<ripple_ui::bridge::NullBridge>()
+        .unwrap()
+}
+
+/// The beat loop heard: (frames the cue got).
+fn hear_the_beat(h: &mut Harness<'static, Workspace>) -> usize {
+    h.state_mut().browser.set_open(true);
+    h.run_steps(2);
+    h.state_mut().browser.show("smp-beat");
+    h.state_mut().browser.has_keys = true;
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(3);
+    assert_eq!(
+        h.state()
+            .browser
+            .selected()
+            .map(|n| n.id.to_string())
+            .as_deref(),
+        Some("smp-beat")
+    );
+    null(h).previews.last().cloned().flatten().unwrap().0
+}
+
+#[test]
+fn sync_previews_a_loop_at_the_songs_tempo_on_the_next_beat() {
+    let ws = Workspace::demo_on(Box::new(ripple_ui::bridge::NullBridge::default()));
+    let mut h = harness_of(ws);
+    cmd(&mut h, r#"{"cmd":"setTempo","changes":{"bpm":100}}"#);
+    // Sync off: as it is.
+    h.state_mut().browser.sync = false;
+    let plain = hear_the_beat(&mut h);
+    // Sync on (the default): 120 bpm brought to 100, its length 1.2 times (pitch kept).
+    h.get_by_label("Sync").click();
+    h.run_steps(2);
+    assert!(h.state().browser.sync);
+    let synced = hear_the_beat(&mut h);
+    let ratio = synced as f64 / plain as f64;
+    assert!((ratio - 1.2).abs() < 0.02, "{plain} → {synced}");
+    // While the song plays it waits for the next beat (0.6 s a beat: the playhead at 0.1 s).
+    {
+        let b = h
+            .state_mut()
+            .bridge_mut()
+            .as_any_mut()
+            .downcast_mut::<ripple_ui::bridge::NullBridge>()
+            .unwrap();
+        b.transport.playing = true;
+        b.transport.position = 0.1 * 48_000.0;
+    }
+    let n = null(&h).previews.len();
+    h.state_mut().browser.show("smp-beat");
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    let waiting = null(&h).previews[n..]
+        .iter()
+        .filter(|p| p.is_some())
+        .count();
+    assert_eq!(waiting, 0, "not yet: {:?}", &null(&h).previews[n..]);
+    {
+        let b = h
+            .state_mut()
+            .bridge_mut()
+            .as_any_mut()
+            .downcast_mut::<ripple_ui::bridge::NullBridge>()
+            .unwrap();
+        b.transport.position = 0.6 * 48_000.0;
+    }
+    h.run_steps(2);
+    assert!(
+        null(&h).previews.last().cloned().flatten().is_some(),
+        "on the beat"
+    );
+}
+
+#[test]
+fn show_similar_lists_the_nearest_sounds_and_the_type_filter_hears_them() {
+    let ws = Workspace::demo_on(Box::new(ripple_ui::bridge::NullBridge::default()));
+    let mut h = harness_of(ws);
+    h.state_mut().browser.set_open(true);
+    h.run_steps(2);
+    h.state_mut().browser.show("smp-kick");
+    h.run_steps(2);
+    run(&mut h, "show-similar");
+    assert!(
+        h.state().status().contains("like Kick"),
+        "{}",
+        h.state().status()
+    );
+    let (name, rows) = h.state().browser.similar.clone().unwrap();
+    assert_eq!(name, "Kick");
+    assert_eq!(&*rows[0], "smp-kick");
+    assert!(rows.len() >= 3, "{rows:?}");
+    h.get_by_label("End Show Similar");
+    // The Kick type: the kick is one.
+    click(&mut h, "End Show Similar");
+    assert!(h.state().browser.similar.is_none());
+    click(&mut h, "Sound kick");
+    h.run_steps(2);
+    let shown: Vec<String> = h
+        .state()
+        .browser
+        .rows
+        .iter()
+        .map(|r| r.id.to_string())
+        .collect();
+    assert!(shown.contains(&"smp-kick".to_string()), "{shown:?}");
+    assert!(!shown.contains(&"smp-hatClosed".to_string()), "{shown:?}");
 }

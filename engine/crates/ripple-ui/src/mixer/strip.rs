@@ -1327,11 +1327,11 @@ fn xfade(ui: &mut Ui, cx: &mut Cx<'_>, st: &mut State, s: &Strip, r: Rect, clip:
             cx.enabled,
         );
         let b = crate::widgets::hover_text(b, || {
-            String::from(if on {
+            if on {
                 format!("On the crossfader's {side} side (click: neither)")
             } else {
                 format!("Put it on the crossfader's {side} side")
-            })
+            }
         });
         if cx.enabled && b.clicked() {
             let v = if on { Value::Null } else { side.into() };

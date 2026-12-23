@@ -181,6 +181,9 @@ impl Default for ExportDialog {
     }
 }
 
+/// How many files the matrix's ticks make: (whether it can export, the count).
+pub type MatrixCount = Box<dyn Fn(&[String]) -> (bool, usize)>;
+
 /// What the dialog shows of the song: its tracks (lane, name), whether there is a loop and a
 /// time selection.
 pub struct Choices {
@@ -191,7 +194,7 @@ pub struct Choices {
     pub ranges: Vec<(String, String)>,
     pub sources: Vec<(String, String)>,
     /// How many tracks the ticked sources make: (master ticked, stems).
-    pub matrix_count: Box<dyn Fn(&[String]) -> (bool, usize)>,
+    pub matrix_count: MatrixCount,
 }
 
 impl ExportDialog {
