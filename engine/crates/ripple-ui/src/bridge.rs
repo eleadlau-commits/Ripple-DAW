@@ -172,6 +172,8 @@ pub struct NullBridge {
     /// The output's spectrum it reports (N7b faces: tests and the devices' frame gate), and
     /// every Spectrum device's (None: it measures nothing). Moved along with `wobble`.
     pub spectrum: Option<Vec<f32>>,
+    /// N7f: Cue Out as last set (None: never).
+    pub cue_out: Option<u8>,
     reads: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last: Option<std::time::Instant>,
@@ -292,6 +294,9 @@ impl EngineBridge for NullBridge {
     }
     fn set_metronome(&mut self, on: bool) {
         self.metronome = on;
+    }
+    fn set_cue_out(&mut self, pair: u8) {
+        self.cue_out = Some(pair);
     }
     fn set_count_in(&mut self, frames: u64) {
         self.count_in = frames;

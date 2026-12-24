@@ -150,6 +150,8 @@ impl Workspace {
                 Act::Preview(id) => self.preview(id),
                 Act::AddFolder => self.add_folder(),
                 Act::Similar(id) => self.status = self.show_similar(&id),
+                Act::Rename(id, name) => self.rename_own(&id, &name),
+                Act::Delete(id) => self.delete_own(&id),
             }
         }
     }
@@ -443,7 +445,7 @@ impl Workspace {
     }
 
     /// A file's bytes (the desktop reads it from its folder).
-    fn read_src(&self, src: &Src) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn read_src(&self, src: &Src) -> Result<Option<Vec<u8>>, String> {
         match src {
             #[cfg(not(target_arch = "wasm32"))]
             Src::File(p) => std::fs::read(p)

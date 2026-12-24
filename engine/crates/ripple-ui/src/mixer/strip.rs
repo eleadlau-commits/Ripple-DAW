@@ -33,6 +33,8 @@ pub(crate) struct Cx<'a> {
     pub enabled: bool,
     /// The interface's pairs past 1/2.
     pub ext: u32,
+    /// N7f: Cue Out, this computer's (0: 1/2).
+    pub cue: u8,
     /// Link Audio is offered (the desktop engine).
     pub link: bool,
     pub inputs: &'a [Input],
@@ -49,6 +51,12 @@ pub(crate) struct State {
     /// The Track Delay being typed: (lane, text).
     pub delay_edit: Option<(usize, String)>,
     pub route: Option<RouteMenu>,
+    /// N7f: a Cue Out picked from its menu, for the mixer's look to keep.
+    pub cue_pick: Option<u8>,
+    /// N7f: what the Device Slots asked (the Workspace does it), and a slot being dragged:
+    /// (lane, device, the row it would land before).
+    pub slot_acts: Vec<super::slots::SlotAct>,
+    pub slot_drag: Option<(usize, String, Option<usize>)>,
 }
 
 /// A row's height in In/Out and the sends.
@@ -62,6 +70,8 @@ const MIN_TRAVEL: f32 = 60.0;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
     impact: Option<f32>,
+    /// N7f: Device Slots: where, and how many rows.
+    slots: Option<(f32, usize)>,
     io: Option<(f32, usize)>,
     sends: Option<(f32, usize)>,
     pan: f32,
@@ -74,7 +84,8 @@ pub(crate) struct Layout {
 /// How many In/Out rows a strip has.
 fn io_rows(s: &Strip) -> usize {
     match s.kind {
-        Kind::Master => 2,
+        // N7f: Cue Out under Audio To (with an interface of more than two outputs).
+        Kind::Master => 3,
         Kind::Return(_) | Kind::Group => 3,
         Kind::Track if s.instrument => 5,
         Kind::Track => 4 + usize::from(!model::taps(s).is_empty()),
@@ -88,6 +99,12 @@ impl Layout {
             let at = y;
             y += 8.0 + GAP;
             at
+        });
+        let slots = v.shows("slots").then(|| {
+            let rows = super::slots::rows(m);
+            let at = y;
+            y += rows as f32 * super::slots::ROW_H + 4.0 + GAP;
+            (at, rows)
         });
         let io = v.shows("io").then(|| {
             let rows = m
@@ -126,6 +143,7 @@ impl Layout {
         let fader = (y, (foot - y).max(MIN_TRAVEL + fader::THUMB.y));
         Layout {
             impact,
+            slots,
             io,
             sends,
             pan,
@@ -497,6 +515,18 @@ pub(crate) fn strip(
         }
     }
 
+    // N7f: Device Slots.
+    if let Some((at, rows)) = lay.slots {
+        let sec = Rect::from_min_max(
+            pos2(x0, y(at)),
+            pos2(x1, y(at) + rows as f32 * super::slots::ROW_H + 4.0),
+        );
+        cx.sections.push((sec, "slots"));
+        if sec.intersects(clip) {
+            super::slots::show(ui, cx, st, s, sec, clip, rows);
+        }
+    }
+
     // In/Out.
     if let Some((at, rows)) = lay.io {
         let sec = Rect::from_min_max(pos2(x0, y(at)), pos2(x1, y(at) + rows as f32 * ROW));
@@ -773,6 +803,24 @@ fn io(
         );
     } else {
         static_text(ui, value_r(r), clip, &text);
+    }
+    // N7f: the master's Cue Out (mixer.js: where previews and the metronome play; this
+    // computer's setting), with an interface of more than two outputs.
+    if s.kind == Kind::Master && cx.ext > 0 {
+        let r = next();
+        row_label(ui, r, "Cue");
+        let text = model::cue_text(cx.cue);
+        route_chip(
+            ui,
+            cx,
+            st,
+            value_r(r),
+            clip,
+            lane,
+            Route::Cue,
+            "Cue Out",
+            &text,
+        );
     }
     // Live's monitor switch.
     if s.can_monitor() {
@@ -1359,6 +1407,7 @@ pub(crate) fn route_menu(ui: &mut Ui, cx: &mut Cx<'_>, st: &mut State) {
         Route::Tap => model::taps(s),
         Route::Out => model::audio_to(cx.model, s, cx.ext),
         Route::MidiTo => model::midi_to(cx.model, s),
+        Route::Cue => model::cue_choices(cx.ext, cx.cue),
     };
     let mut pick = None;
     // Keyed by what it lists: an Area keeps the size it had, and a longer list in it would
@@ -1423,7 +1472,13 @@ pub(crate) fn route_menu(ui: &mut Ui, cx: &mut Cx<'_>, st: &mut State) {
     if let Some(i) = pick {
         st.route = None;
         let c = &choices[i];
-        if !c.on {
+        if rm.which == Route::Cue {
+            st.cue_pick = c
+                .changes
+                .get("cue")
+                .and_then(|v| v.as_f64())
+                .map(|k| k as u8);
+        } else if !c.on {
             cx.out
                 .push(Action::Apply(set_cmd(s, c.changes.clone(), c.label)));
             if rm.which == Route::In || rm.which == Route::Tap {

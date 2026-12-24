@@ -163,6 +163,20 @@ pub struct Meters {
     pub master_reductions: [f32; 2],
     /// Momentary, short-term, integrated.
     pub loudness: [f32; 3],
+    /// N7f: the true power since the last read (mean squares, linear: a true RMS meter's
+    /// input), where the engine measures it (the native engine); None: the UI makes do with
+    /// the peaks.
+    pub power: Option<Powers>,
+}
+
+/// N7f: mean squares since the last read (linear amplitude squared; the square root is the
+/// RMS level): per track lane (the two channels' mean), per return, the master's left and
+/// right.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Powers {
+    pub tracks: Vec<f32>,
+    pub returns: Vec<f32>,
+    pub master: [f32; 2],
 }
 
 /// The CPU meters (cpumeter.js `status.cpu`): shares of the audio deadline, 1 = all of it.
@@ -466,6 +480,10 @@ pub trait EngineBridge {
     /// output, after the master and its meters, at `gain`; `None` stops it. The desktop plays it
     /// on the engine's cue bus (`Command::SetCue`); an engine without one plays nothing.
     fn preview(&mut self, _audio: Option<Audio>, _gain: f32) {}
+    /// N7f: Cue Out (Live's, on the master): where the browser's previews and the metronome
+    /// play, the interface's output pair `pair` past 1/2 (0: 1/2 with the master). This
+    /// computer's setting, never the song's. Default: an engine with one output pair.
+    fn set_cue_out(&mut self, _pair: u8) {}
     fn set_metronome(&mut self, on: bool);
     /// The count-in before recording or playing, frames (0: none).
     fn set_count_in(&mut self, frames: u64);

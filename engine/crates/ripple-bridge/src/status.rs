@@ -57,6 +57,7 @@ pub fn read(s: &[f64]) -> Option<WorkletStatus> {
             master: [f(1), f(2)],
             master_reductions: [f(7), f(8)],
             loudness: [f(9), f(10), f(11)],
+            power: None,
         },
         session: (0..t)
             .map(|i| {

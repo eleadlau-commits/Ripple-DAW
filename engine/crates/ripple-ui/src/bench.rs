@@ -512,6 +512,7 @@ pub fn devices_workspace() -> Workspace {
         master: [0.8, 0.8],
         master_reductions: [4.0, 2.0],
         loudness: [-14.0; 3],
+        power: None,
     };
     bridge.spectrum = Some(
         (0..ripple_bridge::SPECTRUM_BANDS)

@@ -266,6 +266,41 @@ fn meters_report_and_reset() {
 }
 
 #[test]
+fn power_sums_every_sample_for_a_true_rms() {
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 2,
+        clip: Clip::whole(1, 0, constant(1000, 0.5)),
+    })
+    .unwrap();
+    c.send(Command::SetTrackPan {
+        track: 2,
+        pan: -1.0,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 64);
+    let _ = (
+        c.status().take_power_frames(),
+        c.status().take_track_power(2),
+    );
+    let _ = c.status().take_master_power();
+    run(&mut e, 64);
+    run(&mut e, 64);
+    let frames = c.status().take_power_frames();
+    assert_eq!(frames, 128);
+    // 0.5 on the left only: the two channels' mean square is 0.125 a frame.
+    let t = c.status().take_track_power(2) / frames as f64;
+    assert!((t - 0.125).abs() < 1e-4, "{t}");
+    assert_eq!(c.status().take_track_power(2), 0.0, "reading resets it");
+    assert_eq!(c.status().take_track_power(0), 0.0);
+    let [ml, mr] = c.status().take_master_power();
+    assert!((ml / frames as f64 - 0.25).abs() < 1e-4, "{ml}");
+    assert_eq!(mr, 0.0);
+    assert_eq!(c.status().take_power_frames(), 0);
+}
+
+#[test]
 fn large_requests_are_split_into_blocks() {
     let (mut e, mut c) = small();
     c.send(Command::AddClip {

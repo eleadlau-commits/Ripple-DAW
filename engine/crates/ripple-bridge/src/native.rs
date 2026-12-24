@@ -442,6 +442,9 @@ impl EngineBridge for NativeBridge {
         self.sync.forget_transport();
         self.run(|s, h| s.sync_all(song, h));
     }
+    fn set_cue_out(&mut self, pair: u8) {
+        self.backend.handle(Msg::Cueout { pair });
+    }
     fn set_metronome(&mut self, on: bool) {
         self.send(EngineMsg::Metronome { on });
     }
@@ -461,7 +464,24 @@ impl EngineBridge for NativeBridge {
     fn meters(&mut self) -> Meters {
         let s = &self.status;
         let n = self.sync.lanes().min(self.tracks);
+        // N7f: the true power (frames first: a block landing between counts in the next read).
+        let frames = s.take_power_frames();
+        let mean = |sum: f64| {
+            if frames == 0 {
+                0.0
+            } else {
+                (sum / frames as f64) as f32
+            }
+        };
+        let power = crate::Powers {
+            tracks: (0..n).map(|t| mean(s.take_track_power(t))).collect(),
+            returns: (0..RETURNS)
+                .map(|r| mean(s.take_track_power(ripple_engine::RETURN_LANE + r)))
+                .collect(),
+            master: s.take_master_power().map(mean),
+        };
         Meters {
+            power: (frames > 0).then_some(power),
             tracks: (0..n).map(|t| s.take_track_peak(t)).collect(),
             reductions: (0..n).map(|t| s.take_track_reduction(t)).collect(),
             returns: (0..RETURNS).map(|r| s.take_return_peak(r)).collect(),

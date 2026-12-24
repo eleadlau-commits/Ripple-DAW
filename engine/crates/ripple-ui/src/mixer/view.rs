@@ -9,10 +9,10 @@ use ripple_song::json::Value;
 use super::model::Model;
 use crate::prefs::Prefs;
 
-/// The sections Configure Mixer toggles, in the strip's order (mixview.js MIX_SECTIONS).
-/// Volume, pan and the track buttons always show. (The page's Device Slots aren't drawn here
-/// yet, so they aren't offered.)
-pub const SECTIONS: [(&str, &str); 5] = [
+/// The sections Configure Mixer toggles, in the page's order (mixview.js MIX_SECTIONS).
+/// Volume, pan and the track buttons always show.
+pub const SECTIONS: [(&str, &str); 6] = [
+    ("slots", "Device Slots"),
     ("impact", "Performance Impact"),
     ("io", "In/Out"),
     ("sends", "Sends"),
@@ -30,6 +30,10 @@ const HIDDEN: &str = "mixer.hidden";
 const SLIDERS: &str = "mixer.sendsSliders";
 const WIDTH: &str = "mixer.stripW";
 const SAMPLES: &str = "mixer.delaySamples";
+/// N7f: Cue Out (the page keeps it in localStorage `ripple.cueOut`).
+const CUE: &str = "mixer.cueOut";
+/// The farthest pair Cue Out reaches (lite.js EXT_PAIRS).
+pub const CUE_MAX: u8 = super::model::EXT_PAIRS as u8;
 
 /// The mixer's look.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +44,9 @@ pub struct MixView {
     pub width: f32,
     /// Track Delay shown in samples (else ms).
     pub samples: bool,
+    /// N7f: Cue Out: where previews and the metronome play, the interface's pair past 1/2
+    /// (0: 1/2). This computer's setting.
+    pub cue: u8,
 }
 
 impl Default for MixView {
@@ -49,6 +56,7 @@ impl Default for MixView {
             sliders: false,
             width: STRIP_W,
             samples: false,
+            cue: 0,
         }
     }
 }
@@ -69,6 +77,7 @@ impl MixView {
                 .map_or(STRIP_W, |w| w as f32)
                 .clamp(STRIP_W_MIN, STRIP_W_MAX),
             samples: p.flag(SAMPLES).unwrap_or(false),
+            cue: p.num(CUE).map_or(0, |k| k.clamp(0.0, CUE_MAX as f64) as u8),
         }
     }
 
@@ -85,6 +94,7 @@ impl MixView {
             (self.width != STRIP_W).then_some(Value::Num(self.width.round() as f64)),
         );
         p.set(SAMPLES, self.samples.then_some(Value::Bool(true)));
+        p.set(CUE, (self.cue > 0).then_some(Value::Num(self.cue as f64)));
     }
 
     pub fn shows(&self, id: &str) -> bool {

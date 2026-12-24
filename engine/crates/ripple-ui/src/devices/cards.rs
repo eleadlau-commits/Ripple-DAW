@@ -137,8 +137,12 @@ pub struct DeviceUi {
     /// the marks a card's Stable switch asked for (plug-in id, on), taken by the Workspace.
     pub stable_marks: Option<Vec<String>>,
     pub stable_asked: Vec<(String, bool)>,
+    /// N7f: a kit an empty Drum Rack's card asked for: (lane, its name, `kits::KITS`).
+    pub kit: Option<(usize, &'static str)>,
     /// N7b: a macro being renamed: (lane, rack, macro, the name as typed).
     pub renaming: Option<(usize, String, usize, String)>,
+    /// N7f: a macro dragged by its grip onto another (reordering): (lane, rack, from).
+    pub macro_drag: Option<(usize, String, usize)>,
     /// N7c: automation as the plug-in knobs show it, copied from the arrangement's each frame
     /// ([`DeviceUi::see_auto`]): the playhead (s), the envelopes overridden by hand and the
     /// values passes are writing, by (lane, key).

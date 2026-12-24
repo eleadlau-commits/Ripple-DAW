@@ -173,7 +173,7 @@ pub fn sample_of(
 }
 
 /// `setFile` for a sample the song doesn't keep yet (none when it does).
-fn keep_file(x: &Sample) -> Option<Value> {
+pub(crate) fn keep_file(x: &Sample) -> Option<Value> {
     let wav = x.wav.as_ref()?;
     Some(obj(vec![
         ("cmd", s("setFile")),

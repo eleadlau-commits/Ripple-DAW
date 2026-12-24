@@ -589,6 +589,14 @@ fn list(ui: &mut Ui, b: &mut Browser, r: Rect, out: &mut Vec<Act>, enabled: bool
                 t::QUIET,
             );
         }
+        // N7f: one of your own being renamed, or asked about deleting.
+        let field_r = Rect::from_min_max(pos2(x, y + 1.0), pos2(right, y + ROW_H - 1.0));
+        if b.renaming.as_ref().is_some_and(|(id, _)| *id == row.id) {
+            rename_field(ui, b, field_r, out);
+        }
+        if b.deleting.as_ref().is_some_and(|id| *id == row.id) {
+            delete_ask(ui, b, rect, &name, out);
+        }
         if b.tagging.as_ref().is_some_and(|(id, _)| *id == row.id) {
             tag_field(
                 ui,
@@ -708,6 +716,66 @@ fn tag_field(ui: &mut Ui, b: &mut Browser, rect: Rect) {
     b.tagging = Some((id, text));
 }
 
+/// N7f: the field a row of your own is renamed in, in its place: Enter keeps the name, Esc
+/// leaves it.
+fn rename_field(ui: &mut Ui, b: &mut Browser, rect: Rect, out: &mut Vec<Act>) {
+    let Some((id, mut text)) = b.renaming.clone() else {
+        return;
+    };
+    let r = ui.put(
+        rect,
+        egui::TextEdit::singleline(&mut text)
+            .id(Id::unique("browser-rename"))
+            .font(t::small()),
+    );
+    r.widget_info(|| WidgetInfo::text_edit(true, "", &text, "Name"));
+    if !r.has_focus() && !r.lost_focus() {
+        r.request_focus();
+    }
+    if r.lost_focus() {
+        let keep = !ui.input(|i| i.key_pressed(Key::Escape));
+        b.renaming = None;
+        b.has_keys = true;
+        if keep {
+            out.push(Act::Rename(id, text));
+        }
+        return;
+    }
+    b.renaming = Some((id, text));
+}
+
+/// N7f: "Delete “Name”?" over a row of your own: Delete deletes it, Keep (or Esc) keeps it.
+fn delete_ask(ui: &mut Ui, b: &mut Browser, rect: Rect, name: &str, out: &mut Vec<Act>) {
+    let Some(id) = b.deleting.clone() else { return };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(t::RADIUS_CHIP), t::PANEL_2);
+    let g = crate::widgets::elided(
+        ui,
+        &format!("Delete “{name}”?"),
+        rect.width() - 110.0,
+        t::TEXT,
+    );
+    p.galley(
+        pos2(rect.min.x + 6.0, rect.center().y - g.size().y / 2.0),
+        g,
+        t::TEXT,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                pos2(rect.max.x - 104.0, rect.min.y + 1.0),
+                rect.max,
+            ))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    if crate::widgets::button(&mut child, "Delete it", "Delete", true).clicked() {
+        b.deleting = None;
+        out.push(Act::Delete(id));
+    } else if crate::widgets::button(&mut child, "Keep it", "Keep", true).clicked() {
+        b.deleting = None;
+    }
+}
+
 fn open_row_menu(b: &mut Browser, pos: egui::Pos2) {
     let Some(n) = b.selected() else { return };
     let id = n.id.clone();
@@ -737,6 +805,12 @@ fn open_row_menu(b: &mut Browser, pos: egui::Pos2) {
     if matches!(n.item, Item::Place(Some(_))) && n.parent.is_none() {
         items.push(MenuItem::Sep);
         items.push(MenuItem::new("remove-place", "Remove from Places"));
+    }
+    // N7f: your own: rename or delete it.
+    if super::mine::own(n).is_some() {
+        items.push(MenuItem::Sep);
+        items.push(MenuItem::new("rename", "Rename (F2)"));
+        items.push(MenuItem::new("delete", "Delete"));
     }
     b.menu = Some((
         id,
@@ -770,6 +844,11 @@ fn row_menu(ctx: &egui::Context, b: &mut Browser, out: &mut Vec<Act>) {
                 out.push(Act::Similar(id.clone()));
             } else if p == "tag" {
                 b.tagging = Some((id, String::new()));
+            } else if p == "rename" {
+                let name = b.tree.get(&id).map_or(String::new(), |n| n.name.clone());
+                b.renaming = Some((id, name));
+            } else if p == "delete" {
+                b.deleting = Some(id);
             } else if p == "remove-place" {
                 b.remove_place(&id);
                 out.push(Act::Status(
@@ -891,8 +970,42 @@ fn footer(ui: &mut Ui, b: &mut Browser, r: Rect, now: Option<&str>, out: &mut Ve
 /// uses out of the frame's input.
 pub fn keys(ctx: &egui::Context, b: &mut Browser) -> Vec<Act> {
     let mut out = Vec::new();
-    if !b.open || !b.has_keys || b.tagging.is_some() || b.menu.is_some() || ctx.text_edit_focused()
+    if !b.open
+        || !b.has_keys
+        || b.tagging.is_some()
+        || b.renaming.is_some()
+        || b.menu.is_some()
+        || ctx.text_edit_focused()
     {
+        return out;
+    }
+    // N7f: asked about deleting one of your own: Enter or Delete deletes, Esc keeps it.
+    if let Some(id) = b.deleting.clone() {
+        let (yes, no) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, Key::Delete)
+                    || i.consume_key(egui::Modifiers::NONE, Key::Backspace),
+                i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
+        });
+        if yes {
+            b.deleting = None;
+            out.push(Act::Delete(id));
+        } else if no {
+            b.deleting = None;
+        }
+        return out;
+    }
+    // N7f: F2 or Ctrl+R renames one of your own.
+    let rename = ctx.input_mut(|i| {
+        i.consume_key(egui::Modifiers::NONE, Key::F2)
+            || i.consume_key(egui::Modifiers::COMMAND, Key::R)
+    });
+    if rename {
+        if let Some(n) = b.selected().filter(|n| super::mine::own(n).is_some()) {
+            b.renaming = Some((n.id.clone(), n.name.clone()));
+        }
         return out;
     }
     b.refresh();
@@ -922,6 +1035,7 @@ pub fn keys(ctx: &egui::Context, b: &mut Browser) -> Vec<Act> {
                     | Key::Enter
                     | Key::Escape
                     | Key::Delete
+                    | Key::Backspace
                     | Key::T
                     | Key::Num0
                     | Key::Num1
@@ -964,8 +1078,11 @@ pub fn keys(ctx: &egui::Context, b: &mut Browser) -> Vec<Act> {
                     b.tagging = Some((n.id.clone(), String::new()));
                 }
             }
-            Key::Delete => {
-                if let Some(n) =
+            Key::Delete | Key::Backspace => {
+                if let Some(n) = n.as_ref().filter(|n| super::mine::own(n).is_some()) {
+                    // N7f: one of your own: asked first.
+                    b.deleting = Some(n.id.clone());
+                } else if let Some(n) =
                     n.filter(|n| matches!(n.item, Item::Place(Some(_))) && n.parent.is_none())
                 {
                     b.remove_place(&n.id);

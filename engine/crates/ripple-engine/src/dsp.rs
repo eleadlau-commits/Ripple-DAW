@@ -288,21 +288,6 @@ pub(crate) fn apply_ramp_add(
     peak
 }
 
-/// Scales both channels by a gain ramping from `from` to `to`. Returns the left and right peaks.
-pub(crate) fn ramp_in_place(left: &mut [f32], right: &mut [f32], from: f32, to: f32) -> [f32; 2] {
-    let n = left.len();
-    let step = (to - from) / n as f32;
-    let mut peaks = [0.0f32; 2];
-    for i in 0..n {
-        let g = from + step * (i + 1) as f32;
-        left[i] *= g;
-        right[i] *= g;
-        peaks[0] = peaks[0].max(left[i].abs());
-        peaks[1] = peaks[1].max(right[i].abs());
-    }
-    peaks
-}
-
 /// Scales left and right by their own gains, each ramping from `from` to `to`. Returns the peak.
 pub(crate) fn ramp_pair_in_place(
     left: &mut [f32],
@@ -320,6 +305,75 @@ pub(crate) fn ramp_pair_in_place(
         peak = peak.max(left[i].abs()).max(right[i].abs());
     }
     peak
+}
+
+/// N7f: the sum of the squares of `x` (in eight independent sums, so it vectorises: one running
+/// sum is a chain of dependent adds).
+pub(crate) fn sum_squares(x: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (chunks, rest) = x.as_chunks::<8>();
+    for c in chunks {
+        for j in 0..8 {
+            acc[j] += c[j] * c[j];
+        }
+    }
+    acc.iter().sum::<f32>() + rest.iter().map(|v| v * v).sum::<f32>()
+}
+
+/// N7f: [`apply_ramp_add`], with the block's power: the sum over its frames of the two
+/// channels' mean square of what was added (a true RMS meter's input). The source's squares,
+/// scaled by the square of each side's gain halfway through the ramp (exact while a gain
+/// holds; a ramp lasts one block).
+pub(crate) fn apply_ramp_add_power(
+    src_l: &[f32],
+    src_r: &[f32],
+    from: [f32; 2],
+    to: [f32; 2],
+    dst_l: &mut [f32],
+    dst_r: &mut [f32],
+) -> (f32, f32) {
+    let peak = apply_ramp_add(src_l, src_r, from, to, dst_l, dst_r);
+    let g = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+    let sum = sum_squares(src_l) * g[0] * g[0] + sum_squares(src_r) * g[1] * g[1];
+    (peak, sum * 0.5)
+}
+
+/// N7f: [`ramp_pair_in_place`], with the block's power (the sum over its frames of the two
+/// channels' mean square of what it leaves).
+pub(crate) fn ramp_pair_in_place_power(
+    left: &mut [f32],
+    right: &mut [f32],
+    from: [f32; 2],
+    to: [f32; 2],
+) -> (f32, f32) {
+    let peak = ramp_pair_in_place(left, right, from, to);
+    (peak, (sum_squares(left) + sum_squares(right)) * 0.5)
+}
+
+/// Scales both channels by a gain ramping from `from` to `to`. Returns the left and right peaks.
+pub(crate) fn ramp_in_place(left: &mut [f32], right: &mut [f32], from: f32, to: f32) -> [f32; 2] {
+    let n = left.len();
+    let step = (to - from) / n as f32;
+    let mut peaks = [0.0f32; 2];
+    for i in 0..n {
+        let g = from + step * (i + 1) as f32;
+        left[i] *= g;
+        right[i] *= g;
+        peaks[0] = peaks[0].max(left[i].abs());
+        peaks[1] = peaks[1].max(right[i].abs());
+    }
+    peaks
+}
+
+/// [`ramp_in_place`], with (N7f) each channel's sum of squares.
+pub(crate) fn ramp_in_place_power(
+    left: &mut [f32],
+    right: &mut [f32],
+    from: f32,
+    to: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let peaks = ramp_in_place(left, right, from, to);
+    (peaks, [sum_squares(left), sum_squares(right)])
 }
 
 /// The tempo grid, in frames.
@@ -1546,6 +1600,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_power_variants_sum_the_squares_of_what_they_write() {
+        let (mut l, mut r) = (vec![0.5f32; 4], vec![0.0f32; 4]);
+        let (peak, sum) = ramp_pair_in_place_power(&mut l, &mut r, [1.0; 2], [1.0; 2]);
+        assert_eq!(peak, 0.5);
+        assert!((sum - 4.0 * 0.125).abs() < 1e-6);
+        let (mut dl, mut dr) = (vec![0.0f32; 4], vec![0.0f32; 4]);
+        let (peak, sum) =
+            apply_ramp_add_power(&[1.0; 4], &[1.0; 4], [0.5; 2], [0.5; 2], &mut dl, &mut dr);
+        assert_eq!(peak, 0.5);
+        assert!((sum - 4.0 * 0.25).abs() < 1e-6);
+        assert_eq!(dl, [0.5; 4]);
+        let (mut l, mut r) = (vec![1.0f32; 4], vec![-1.0f32; 4]);
+        let (peaks, sums) = ramp_in_place_power(&mut l, &mut r, 0.5, 0.5);
+        assert_eq!(peaks, [0.5, 0.5]);
+        assert!((sums[0] - 1.0).abs() < 1e-6 && (sums[1] - 1.0).abs() < 1e-6);
+        // Past the eight lanes and their remainder.
+        let x: Vec<f32> = (1..=13).map(|v| v as f32).collect();
+        assert_eq!(
+            sum_squares(&x),
+            (1..=13).map(|v| (v * v) as f32).sum::<f32>()
+        );
+        assert_eq!(sum_squares(&[]), 0.0);
+    }
     use crate::Sample;
     use std::sync::Arc;
 
