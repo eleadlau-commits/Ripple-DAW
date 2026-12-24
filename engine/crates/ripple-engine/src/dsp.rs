@@ -264,6 +264,82 @@ pub(crate) fn compensate(start: u64, offset: u64) -> (u64, usize) {
     }
 }
 
+/// Lanes the gain loops below keep their peaks and sums in: eight independent maxima and sums
+/// vectorise (one running maximum or sum is a chain of dependent operations).
+const LANES: usize = 8;
+
+/// The larger of `p` and `x` (`x` never NaN-poisons it): compiles to one vector max.
+#[inline(always)]
+fn lane_max(p: f32, x: f32) -> f32 {
+    if x > p {
+        x
+    } else {
+        p
+    }
+}
+
+/// The ramp's gain at frame `i` of `n` (`from + step * (i + 1)`), the same in every loop here.
+#[inline(always)]
+fn ramp_at(from: f32, step: f32, i: usize) -> f32 {
+    from + step * (i + 1) as f32
+}
+
+/// The first chunk's `(j + 1) as f32`, lane by lane; each chunk after adds `LANES` (exact below
+/// 2^24 frames, so the same floats as `(i + 1) as f32`: blocks are far shorter).
+const FIRST_FRAMES: [f32; LANES] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+
+/// The core of [`apply_ramp_add`]: adds `src`, scaled by its ramp, into `dst`. Returns the
+/// peak of what was added and, when `POWER`, the sum of its squares (both channels; one fused
+/// pass, perf-rms).
+#[inline(always)]
+fn ramp_add_core<const POWER: bool>(
+    src_l: &[f32],
+    src_r: &[f32],
+    from: [f32; 2],
+    to: [f32; 2],
+    dst_l: &mut [f32],
+    dst_r: &mut [f32],
+) -> (f32, f32) {
+    let n = src_l.len();
+    let (src_r, dst_l, dst_r) = (&src_r[..n], &mut dst_l[..n], &mut dst_r[..n]);
+    let step = [(to[0] - from[0]) / n as f32, (to[1] - from[1]) / n as f32];
+    let mut pk = [0.0f32; LANES];
+    let mut sq = [0.0f32; LANES];
+    let (cl, tl) = src_l.as_chunks::<LANES>();
+    let (cr, tr) = src_r.as_chunks::<LANES>();
+    let (dl, dtl) = dst_l.as_chunks_mut::<LANES>();
+    let (dr, dtr) = dst_r.as_chunks_mut::<LANES>();
+    let mut k = FIRST_FRAMES;
+    for (((sl, sr), dl), dr) in cl.iter().zip(cr).zip(dl).zip(dr) {
+        for j in 0..LANES {
+            let l = sl[j] * (from[0] + step[0] * k[j]);
+            let r = sr[j] * (from[1] + step[1] * k[j]);
+            dl[j] += l;
+            dr[j] += r;
+            pk[j] = lane_max(lane_max(pk[j], l.abs()), r.abs());
+            if POWER {
+                sq[j] += l * l + r * r;
+            }
+        }
+        for kj in &mut k {
+            *kj += LANES as f32;
+        }
+    }
+    let body = n - tl.len();
+    for (t, ((sl, sr), (dl, dr))) in tl.iter().zip(tr).zip(dtl.iter_mut().zip(dtr)).enumerate() {
+        let i = body + t;
+        let l = sl * ramp_at(from[0], step[0], i);
+        let r = sr * ramp_at(from[1], step[1], i);
+        *dl += l;
+        *dr += r;
+        pk[0] = lane_max(lane_max(pk[0], l.abs()), r.abs());
+        if POWER {
+            sq[0] += l * l + r * r;
+        }
+    }
+    (pk.into_iter().fold(0.0, lane_max), sq.iter().sum())
+}
+
 /// Adds `src` into `dst`, scaled by gains ramping linearly from `from` to `to` across the
 /// block (so gain, pan and mute changes never click). Returns the peak of what was added.
 pub(crate) fn apply_ramp_add(
@@ -274,18 +350,68 @@ pub(crate) fn apply_ramp_add(
     dst_l: &mut [f32],
     dst_r: &mut [f32],
 ) -> f32 {
-    let n = src_l.len();
+    ramp_add_core::<false>(src_l, src_r, from, to, dst_l, dst_r).0
+}
+
+/// N7f: [`apply_ramp_add`], with the block's power: the sum over its frames of the two
+/// channels' mean square of what was added (a true RMS meter's input), summed in the same pass.
+pub(crate) fn apply_ramp_add_power(
+    src_l: &[f32],
+    src_r: &[f32],
+    from: [f32; 2],
+    to: [f32; 2],
+    dst_l: &mut [f32],
+    dst_r: &mut [f32],
+) -> (f32, f32) {
+    let (peak, sum) = ramp_add_core::<true>(src_l, src_r, from, to, dst_l, dst_r);
+    (peak, sum * 0.5)
+}
+
+/// The core of [`ramp_pair_in_place`]: its peak and, when `POWER`, the sum of the squares of
+/// what it leaves (both channels; one fused pass).
+#[inline(always)]
+fn ramp_pair_core<const POWER: bool>(
+    left: &mut [f32],
+    right: &mut [f32],
+    from: [f32; 2],
+    to: [f32; 2],
+) -> (f32, f32) {
+    let n = left.len();
+    let right = &mut right[..n];
     let step = [(to[0] - from[0]) / n as f32, (to[1] - from[1]) / n as f32];
-    let mut peak = 0.0f32;
-    for i in 0..n {
-        let k = (i + 1) as f32;
-        let l = src_l[i] * (from[0] + step[0] * k);
-        let r = src_r[i] * (from[1] + step[1] * k);
-        dst_l[i] += l;
-        dst_r[i] += r;
-        peak = peak.max(l.abs()).max(r.abs());
+    let mut pk = [0.0f32; LANES];
+    let mut sq = [0.0f32; LANES];
+    let (cl, tl) = left.as_chunks_mut::<LANES>();
+    let (cr, tr) = right.as_chunks_mut::<LANES>();
+    let mut k = FIRST_FRAMES;
+    for (cl, cr) in cl.iter_mut().zip(cr) {
+        for j in 0..LANES {
+            let l = cl[j] * (from[0] + step[0] * k[j]);
+            let r = cr[j] * (from[1] + step[1] * k[j]);
+            cl[j] = l;
+            cr[j] = r;
+            pk[j] = lane_max(lane_max(pk[j], l.abs()), r.abs());
+            if POWER {
+                sq[j] += l * l + r * r;
+            }
+        }
+        for kj in &mut k {
+            *kj += LANES as f32;
+        }
     }
-    peak
+    let body = n - tl.len();
+    for (t, (xl, xr)) in tl.iter_mut().zip(tr).enumerate() {
+        let i = body + t;
+        let l = *xl * ramp_at(from[0], step[0], i);
+        let r = *xr * ramp_at(from[1], step[1], i);
+        *xl = l;
+        *xr = r;
+        pk[0] = lane_max(lane_max(pk[0], l.abs()), r.abs());
+        if POWER {
+            sq[0] += l * l + r * r;
+        }
+    }
+    (pk.into_iter().fold(0.0, lane_max), sq.iter().sum())
 }
 
 /// Scales left and right by their own gains, each ramping from `from` to `to`. Returns the peak.
@@ -295,85 +421,69 @@ pub(crate) fn ramp_pair_in_place(
     from: [f32; 2],
     to: [f32; 2],
 ) -> f32 {
-    let n = left.len();
-    let step = [(to[0] - from[0]) / n as f32, (to[1] - from[1]) / n as f32];
-    let mut peak = 0.0f32;
-    for i in 0..n {
-        let k = (i + 1) as f32;
-        left[i] *= from[0] + step[0] * k;
-        right[i] *= from[1] + step[1] * k;
-        peak = peak.max(left[i].abs()).max(right[i].abs());
-    }
-    peak
-}
-
-/// N7f: the sum of the squares of `x` (in eight independent sums, so it vectorises: one running
-/// sum is a chain of dependent adds).
-pub(crate) fn sum_squares(x: &[f32]) -> f32 {
-    let mut acc = [0.0f32; 8];
-    let (chunks, rest) = x.as_chunks::<8>();
-    for c in chunks {
-        for j in 0..8 {
-            acc[j] += c[j] * c[j];
-        }
-    }
-    acc.iter().sum::<f32>() + rest.iter().map(|v| v * v).sum::<f32>()
-}
-
-/// N7f: [`apply_ramp_add`], with the block's power: the sum over its frames of the two
-/// channels' mean square of what was added (a true RMS meter's input). The source's squares,
-/// scaled by the square of each side's gain halfway through the ramp (exact while a gain
-/// holds; a ramp lasts one block).
-pub(crate) fn apply_ramp_add_power(
-    src_l: &[f32],
-    src_r: &[f32],
-    from: [f32; 2],
-    to: [f32; 2],
-    dst_l: &mut [f32],
-    dst_r: &mut [f32],
-) -> (f32, f32) {
-    let peak = apply_ramp_add(src_l, src_r, from, to, dst_l, dst_r);
-    let g = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
-    let sum = sum_squares(src_l) * g[0] * g[0] + sum_squares(src_r) * g[1] * g[1];
-    (peak, sum * 0.5)
+    ramp_pair_core::<false>(left, right, from, to).0
 }
 
 /// N7f: [`ramp_pair_in_place`], with the block's power (the sum over its frames of the two
-/// channels' mean square of what it leaves).
+/// channels' mean square of what it leaves), summed in the same pass.
 pub(crate) fn ramp_pair_in_place_power(
     left: &mut [f32],
     right: &mut [f32],
     from: [f32; 2],
     to: [f32; 2],
 ) -> (f32, f32) {
-    let peak = ramp_pair_in_place(left, right, from, to);
-    (peak, (sum_squares(left) + sum_squares(right)) * 0.5)
+    let (peak, sum) = ramp_pair_core::<true>(left, right, from, to);
+    (peak, sum * 0.5)
 }
 
-/// Scales both channels by a gain ramping from `from` to `to`. Returns the left and right peaks.
-pub(crate) fn ramp_in_place(left: &mut [f32], right: &mut [f32], from: f32, to: f32) -> [f32; 2] {
-    let n = left.len();
-    let step = (to - from) / n as f32;
-    let mut peaks = [0.0f32; 2];
-    for i in 0..n {
-        let g = from + step * (i + 1) as f32;
-        left[i] *= g;
-        right[i] *= g;
-        peaks[0] = peaks[0].max(left[i].abs());
-        peaks[1] = peaks[1].max(right[i].abs());
-    }
-    peaks
-}
-
-/// [`ramp_in_place`], with (N7f) each channel's sum of squares.
+/// Scales both channels by a gain ramping from `from` to `to`. Returns the left and right
+/// peaks and (N7f) each channel's sum of squares, in the same pass.
 pub(crate) fn ramp_in_place_power(
     left: &mut [f32],
     right: &mut [f32],
     from: f32,
     to: f32,
 ) -> ([f32; 2], [f32; 2]) {
-    let peaks = ramp_in_place(left, right, from, to);
-    (peaks, [sum_squares(left), sum_squares(right)])
+    let n = left.len();
+    let right = &mut right[..n];
+    let step = (to - from) / n as f32;
+    let mut pk = [[0.0f32; LANES]; 2];
+    let mut sq = [[0.0f32; LANES]; 2];
+    let (cl, tl) = left.as_chunks_mut::<LANES>();
+    let (cr, tr) = right.as_chunks_mut::<LANES>();
+    let mut k = FIRST_FRAMES;
+    for (cl, cr) in cl.iter_mut().zip(cr) {
+        for j in 0..LANES {
+            let g = from + step * k[j];
+            let l = cl[j] * g;
+            let r = cr[j] * g;
+            cl[j] = l;
+            cr[j] = r;
+            pk[0][j] = lane_max(pk[0][j], l.abs());
+            pk[1][j] = lane_max(pk[1][j], r.abs());
+            sq[0][j] += l * l;
+            sq[1][j] += r * r;
+        }
+        for kj in &mut k {
+            *kj += LANES as f32;
+        }
+    }
+    let body = n - tl.len();
+    for (t, (xl, xr)) in tl.iter_mut().zip(tr).enumerate() {
+        let g = ramp_at(from, step, body + t);
+        let l = *xl * g;
+        let r = *xr * g;
+        *xl = l;
+        *xr = r;
+        pk[0][0] = lane_max(pk[0][0], l.abs());
+        pk[1][0] = lane_max(pk[1][0], r.abs());
+        sq[0][0] += l * l;
+        sq[1][0] += r * r;
+    }
+    (
+        [0, 1].map(|c| pk[c].into_iter().fold(0.0, lane_max)),
+        [0, 1].map(|c| sq[c].iter().sum()),
+    )
 }
 
 /// The tempo grid, in frames.
@@ -1617,13 +1727,72 @@ mod tests {
         let (peaks, sums) = ramp_in_place_power(&mut l, &mut r, 0.5, 0.5);
         assert_eq!(peaks, [0.5, 0.5]);
         assert!((sums[0] - 1.0).abs() < 1e-6 && (sums[1] - 1.0).abs() < 1e-6);
-        // Past the eight lanes and their remainder.
-        let x: Vec<f32> = (1..=13).map(|v| v as f32).collect();
-        assert_eq!(
-            sum_squares(&x),
-            (1..=13).map(|v| (v * v) as f32).sum::<f32>()
-        );
-        assert_eq!(sum_squares(&[]), 0.0);
+    }
+
+    /// perf-rms: the fused lane loops write what the plain per-sample loops wrote, bit for bit,
+    /// with the same peaks, and sum the squares of what they wrote, past the eight lanes and in
+    /// their remainder (and on an empty block).
+    #[test]
+    fn the_fused_gain_loops_match_the_plain_ones() {
+        for n in [0usize, 1, 7, 8, 9, 13, 64, 131] {
+            let src = |s: f32| -> Vec<f32> {
+                (0..n)
+                    .map(|i| ((i as f32 * 0.37 + s).sin()) * 1.3)
+                    .collect()
+            };
+            let (sl, sr) = (src(0.0), src(1.0));
+            let (from, to) = ([0.2f32, 0.9], [0.8f32, 0.1]);
+            let step = [(to[0] - from[0]) / n as f32, (to[1] - from[1]) / n as f32];
+            let gain = |c: usize, i: usize| from[c] + step[c] * (i + 1) as f32;
+            // The plain loops, as they were.
+            let (mut el, mut er) = (vec![0.25f32; n], vec![-0.25f32; n]);
+            let (mut epeak, mut esq) = (0.0f32, 0.0f64);
+            for i in 0..n {
+                let (l, r) = (sl[i] * gain(0, i), sr[i] * gain(1, i));
+                el[i] += l;
+                er[i] += r;
+                epeak = epeak.max(l.abs()).max(r.abs());
+                esq += (l * l + r * r) as f64;
+            }
+            let (mut dl, mut dr) = (vec![0.25f32; n], vec![-0.25f32; n]);
+            let (peak, sum) = apply_ramp_add_power(&sl, &sr, from, to, &mut dl, &mut dr);
+            assert_eq!((dl.clone(), dr.clone()), (el, er), "{n}");
+            assert_eq!(peak, epeak, "{n}");
+            assert!((sum as f64 - esq * 0.5).abs() < 1e-4 * (1.0 + esq), "{n}");
+            let (mut dl, mut dr) = (vec![0.25f32; n], vec![-0.25f32; n]);
+            assert_eq!(apply_ramp_add(&sl, &sr, from, to, &mut dl, &mut dr), epeak);
+
+            let (mut l, mut r) = (sl.clone(), sr.clone());
+            let (peak, sum) = ramp_pair_in_place_power(&mut l, &mut r, from, to);
+            for i in 0..n {
+                assert_eq!(l[i], sl[i] * gain(0, i));
+                assert_eq!(r[i], sr[i] * gain(1, i));
+            }
+            assert_eq!(peak, epeak, "{n}");
+            assert!((sum as f64 - esq * 0.5).abs() < 1e-4 * (1.0 + esq), "{n}");
+            let (mut l2, mut r2) = (sl.clone(), sr.clone());
+            assert_eq!(ramp_pair_in_place(&mut l2, &mut r2, from, to), epeak);
+            assert_eq!((l2, r2), (l, r));
+
+            let (mut l, mut r) = (sl.clone(), sr.clone());
+            let (peaks, sums) = ramp_in_place_power(&mut l, &mut r, 0.3, 0.7);
+            let s1 = (0.7 - 0.3) / n as f32;
+            let mut ep = [0.0f32; 2];
+            let mut es = [0.0f64; 2];
+            for i in 0..n {
+                let g = 0.3 + s1 * (i + 1) as f32;
+                assert_eq!(l[i], sl[i] * g);
+                assert_eq!(r[i], sr[i] * g);
+                ep[0] = ep[0].max(l[i].abs());
+                ep[1] = ep[1].max(r[i].abs());
+                es[0] += (l[i] * l[i]) as f64;
+                es[1] += (r[i] * r[i]) as f64;
+            }
+            assert_eq!(peaks, ep, "{n}");
+            for c in 0..2 {
+                assert!((sums[c] as f64 - es[c]).abs() < 1e-4 * (1.0 + es[c]), "{n}");
+            }
+        }
     }
     use crate::Sample;
     use std::sync::Arc;
