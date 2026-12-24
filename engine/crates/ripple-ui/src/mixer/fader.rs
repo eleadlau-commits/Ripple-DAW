@@ -50,8 +50,10 @@ pub fn meter_pos(db: f32) -> f32 {
 pub const AVERAGE_S: f32 = 0.3;
 
 /// One meter channel: the peak's ballistics (`meter::Channel`: rises at once, falls 24 dB a
-/// second, the tick holds 1.5 s) and the average power of the engine's block peaks over
-/// [`AVERAGE_S`] (the body under the peak, as Live draws its RMS).
+/// second, the tick holds 1.5 s) and the average power over [`AVERAGE_S`] (the body under the
+/// peak, Live's RMS): N7f: the true power the engine measured (the mean square of every
+/// sample, ripple-bridge `Meters::power`), or, from an engine that reports peaks only, the
+/// power of its block peaks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Level {
     pub peak: Channel,
@@ -69,11 +71,18 @@ impl Default for Level {
 }
 
 impl Level {
-    pub fn feed(&mut self, peak: f32, dt: f32) {
+    /// The engine's peak since the last frame and, where it measures it, the true mean square
+    /// (None: the peak's square stands in for it).
+    pub fn feed(&mut self, peak: f32, power: Option<f32>, dt: f32) {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.peak.feed(peak, dt);
         let k = (dt / AVERAGE_S).min(1.0);
-        let p = if peak.is_finite() { peak * peak } else { 0.0 };
+        let p = match power {
+            Some(p) if p.is_finite() => p.max(0.0),
+            Some(_) => 0.0,
+            None if peak.is_finite() => peak * peak,
+            None => 0.0,
+        };
         self.power += (p - self.power) * k;
         if self.power < 1e-12 {
             self.power = 0.0;
@@ -504,17 +513,40 @@ mod tests {
     #[test]
     fn the_average_lags_the_peak() {
         let mut l = Level::default();
-        l.feed(1.0, 0.016);
+        l.feed(1.0, None, 0.016);
         assert_eq!(l.peak.level, 0.0);
         assert!(l.average() < -10.0, "{}", l.average());
         for _ in 0..60 {
-            l.feed(1.0, 0.016);
+            l.feed(1.0, None, 0.016);
         }
         assert!(l.average() > -1.0);
         for _ in 0..400 {
-            l.feed(0.0, 0.05);
+            l.feed(0.0, None, 0.05);
         }
         assert!(!l.moving());
+    }
+
+    #[test]
+    fn the_body_shows_the_true_power_where_the_engine_measures_it() {
+        // A sine at full scale peaks at 1 and has an RMS of 1/sqrt 2: -3 dB.
+        let mut l = Level::default();
+        for _ in 0..200 {
+            l.feed(1.0, Some(0.5), 0.016);
+        }
+        assert!((l.average() + 3.01).abs() < 0.05, "{}", l.average());
+        assert!(l.peak.level > -0.5);
+        // Peaks only (the browser's engine): the peak's square stands in.
+        let mut e = Level::default();
+        for _ in 0..200 {
+            e.feed(1.0, None, 0.016);
+        }
+        assert!(e.average() > -0.1, "{}", e.average());
+        // A lane the engine reported no power for is silent, whatever its peak.
+        let mut q = Level::default();
+        for _ in 0..200 {
+            q.feed(0.5, Some(f32::NAN), 0.016);
+        }
+        assert!(q.average() <= meter::FLOOR_DB + 0.1, "{}", q.average());
     }
 
     #[test]

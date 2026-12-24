@@ -92,6 +92,70 @@ pub struct Strip {
     pub monitor: String,
     /// Track Delay, ms.
     pub delay: f64,
+    /// N7f: Device Slots: its chain's devices, a row each (mixslots.js slotEntries).
+    pub slots: Vec<Slot>,
+}
+
+/// N7f: one of a strip's Device Slots (mixslots.js slotEntries).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub on: bool,
+    /// A plug-in's slot (-1: the instrument's place).
+    pub plugin: Option<i32>,
+    /// MIDI effects and the instrument stay where they are (they play first); the audio
+    /// effects, racks and plug-ins move among themselves.
+    pub fixed: bool,
+}
+
+/// The rows a chain shows, in its order (mixslots.js slotEntries).
+pub fn slot_entries(devices: &[Value], plugins: &[Value]) -> Vec<Slot> {
+    devices
+        .iter()
+        .filter_map(|d| {
+            let id = d.get("id").and_then(Value::as_str)?.to_string();
+            let kind = ripple_song::devices::kind_of(d).to_string();
+            let plugin = (kind == "plugin")
+                .then(|| d.get("slot").and_then(Value::as_f64).unwrap_or(0.0) as i32);
+            let name = if plugin.is_some() {
+                crate::devices::plugin::entry_title(plugins, d)
+            } else {
+                crate::automation::device_name(d)
+            };
+            let role = crate::devices::role(&kind);
+            Some(Slot {
+                id,
+                fixed: matches!(role, "midi" | "midiRack" | "instrument" | "instrumentRack")
+                    || kind == "drums"
+                    || plugin == Some(-1),
+                on: !matches!(d.get("on"), Some(Value::Bool(false))),
+                kind,
+                name,
+                plugin,
+            })
+        })
+        .collect()
+}
+
+/// Where a row dragged to before row `to` (0..=rows; rows: the end) lands as `placeDevice`
+/// takes it, or None when it can't go there or doesn't move (mixslots.js slotMove).
+pub fn slot_move(entries: &[Slot], id: &str, to: usize) -> Option<usize> {
+    let from = entries.iter().position(|e| e.id == id)?;
+    if entries[from].fixed {
+        return None;
+    }
+    let first_free = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.fixed)
+        .map(|(i, _)| i + 1)
+        .max()
+        .unwrap_or(0);
+    let at = to.min(entries.len()).max(first_free);
+    let index = if from < at { at - 1 } else { at };
+    (index != from).then_some(index)
 }
 
 impl Strip {
@@ -121,6 +185,7 @@ impl Strip {
             xfade: None,
             monitor: "auto".into(),
             delay: 0.0,
+            slots: Vec::new(),
         }
     }
 
@@ -322,6 +387,17 @@ impl Model {
             .and_then(|m| m.get("crossfader"))
             .map_or(0.0, |x| num(x, 0.0))
             .clamp(-1.0, 1.0);
+        // N7f: the Device Slots, from the owners as ripple-song reads them (one read).
+        let mut returns = returns;
+        if let Ok(o) = ripple_song::devices::song_owners(song) {
+            for (x, ow) in tracks.iter_mut().zip(o.tracks.iter()) {
+                x.slots = slot_entries(&ow.devices, &ow.plugins);
+            }
+            for (x, ow) in returns.iter_mut().zip(o.returns.iter()) {
+                x.slots = slot_entries(&ow.devices, &ow.plugins);
+            }
+            master.slots = slot_entries(&o.master.devices, &o.master.plugins);
+        }
         let soloed = tracks.iter().any(|x| x.solo) || returns.iter().any(|x| x.solo);
         Model {
             tracks,
@@ -405,6 +481,26 @@ pub fn ext_out_name(k: u32) -> String {
     } else {
         format!("Ext. Out {}/{}", 2 * k + 1, 2 * k + 2)
     }
+}
+
+/// N7f: Cue Out as its chip shows it ("1/2", "3/4").
+pub fn cue_text(k: u8) -> String {
+    let k = k as u32;
+    format!("{}/{}", 2 * k + 1, 2 * k + 2)
+}
+
+/// N7f: Cue Out's choices (mixer.js masterStrip `cues`): 1/2, then the interface's other pairs.
+pub fn cue_choices(ext: u32, cue: u8) -> Vec<Choice> {
+    (0..=ext.min(crate::mixer::view::CUE_MAX as u32))
+        .map(|k| {
+            choice(
+                cue_text(k as u8),
+                k == cue as u32,
+                "Cue Out",
+                one("cue", Value::Num(k as f64)),
+            )
+        })
+        .collect()
 }
 
 /// The pairs past 1/2 an interface of `outputs` channels has (lite.js extPairsOf).

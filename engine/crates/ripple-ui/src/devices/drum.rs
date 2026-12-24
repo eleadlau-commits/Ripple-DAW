@@ -118,7 +118,16 @@ pub fn body(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
             });
         });
         widgets::vrule(ui);
-        pad_chain(ui, cx, r, &rack, sel);
+        if list(r, "chains").is_empty() {
+            // The kits above what the picked pad offers ("+ Pad chain").
+            ui.vertical(|ui| {
+                empty_rack(ui, cx);
+                ui.add_space(6.0);
+                pad_chain(ui, cx, r, &rack, sel);
+            });
+        } else {
+            pad_chain(ui, cx, r, &rack, sel);
+        }
         returns(ui, cx, r, &rack);
     });
     macros::menu_ui(ui.ctx(), cx, &rack);
@@ -474,6 +483,28 @@ fn set_chain(
             ("changes", obj(changes)),
         ],
     )
+}
+
+/// N7f: an empty rack (racks-ui.js emptyRack): a kit in one click (each sound on its pad), or
+/// samples dropped on the pads.
+fn empty_rack(ui: &mut Ui, cx: &mut Cx<'_>) {
+    ui.vertical(|ui| {
+        ui.label(
+            egui::RichText::new("Empty rack. Load a kit, or drop samples on the pads.")
+                .font(t::small())
+                .color(t::MUTED),
+        );
+        ui.horizontal(|ui| {
+            for name in super::kits::KITS {
+                if widgets::button(ui, &format!("Load {name}"), name, true)
+                    .on_hover_text(format!("Load {name}: a sound on each pad"))
+                    .clicked()
+                {
+                    cx.state.kit = Some((cx.lane, name));
+                }
+            }
+        });
+    });
 }
 
 /// The selected pad's chain.

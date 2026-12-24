@@ -1422,6 +1422,10 @@ impl Workspace {
         // N7b: the device faces' meters (gain reduction, levels).
         self.devices.faces.feed(&m);
         self.master.feed(m.master, ctx.input(|i| i.stable_dt));
+        // N7f: Cue Out to the engine; Contextual Browsing asked last frame (a header, the
+        // chain's end, a mixer slot).
+        self.cue_frame();
+        self.contextual_frame();
         if self.mixer.open {
             self.mixer.feed(&m, ctx.input(|i| i.stable_dt));
             // Performance Impact, while its section shows.

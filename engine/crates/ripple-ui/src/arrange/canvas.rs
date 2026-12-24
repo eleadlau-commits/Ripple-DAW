@@ -1384,6 +1384,11 @@ fn head_ui(
         };
         a.pick(selected, lane, how);
     }
+    // N7f: right-click: Contextual Browsing (contextual.js wireTrackHeads): its instrument,
+    // or its chain's end.
+    if enabled && resp.secondary_clicked() {
+        a.contextual = Some(lane);
+    }
     if enabled && resp.double_clicked() {
         a.editing = Some(Editing::Track {
             lane,

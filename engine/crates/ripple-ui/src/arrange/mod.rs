@@ -283,6 +283,8 @@ pub struct Arrange {
     pub tempo: tempo::TempoLane,
     /// Take lanes under the tracks and the take range selected (N7b comping, `takes.rs`).
     pub takes: takes::Takes,
+    /// N7f: a track header right-clicked: Contextual Browsing for it (the Workspace opens it).
+    pub contextual: Option<usize>,
 }
 
 /// An input of the audio interface a track can record: each alone and each pair.
@@ -340,6 +342,7 @@ impl Default for Arrange {
             env_press: false,
             tempo: tempo::TempoLane::default(),
             takes: takes::Takes::default(),
+            contextual: None,
         }
     }
 }

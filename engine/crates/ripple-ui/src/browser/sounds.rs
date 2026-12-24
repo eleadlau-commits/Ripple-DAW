@@ -54,6 +54,11 @@ impl Workspace {
         n
     }
 
+    /// One sound heard (None in the browser build, which hears none).
+    pub(crate) fn hear_item(&self, item: &Item) -> Option<similar::Features> {
+        self.hear(item)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn hear(&self, item: &Item) -> Option<similar::Features> {
         let a = self.row_audio(item)?;

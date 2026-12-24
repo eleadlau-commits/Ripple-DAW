@@ -12,6 +12,10 @@
 //!
 //! A macro's right-click: Rename… (a field under the macros; Enter keeps it, `setMacro` with
 //! its name; Escape leaves it).
+//!
+//! N7f: a mapping's curve (Curve: -1..1, a power curve or an S-curve, drawn beside it;
+//! `setMacroMap` with `curve` and `shape`), and a macro dragged by its grip (six dots) onto another
+//! moves it there (`moveMacro`; its Map follows it).
 
 use egui::{Id, Ui};
 use ripple_bridge::LiveTarget;
@@ -107,13 +111,16 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
                 }
             }
         });
-        // Rows of eight knobs, each with its Map.
+        // Rows of eight knobs, each with its Map and its grip.
+        let mut cells: Vec<(usize, egui::Rect)> = Vec::new();
         for row in (0..count).collect::<Vec<_>>().chunks(8) {
             ui.horizontal(|ui| {
                 for &i in row {
                     let m = macros.get(i).cloned().unwrap_or(Value::Null);
-                    ui.vertical(|ui| {
+                    let cell = ui.vertical(|ui| {
                         macro_knob(ui, cx, r, &rack, i, &m);
+                        ui.horizontal(|ui| {
+                        grip(ui, cx, &rack, i, &m);
                         let maps = list(&m, "maps").len();
                         let label = if maps > 0 { format!("Map {maps}") } else { "Map".into() };
                         let name = format!("Map {}", macro_name(&m, i));
@@ -135,10 +142,13 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value) {
                                 })
                             };
                         }
+                        });
                     });
+                    cells.push((i, cell.response.rect));
                 }
             });
         }
+        drop_macro(ui, cx, &rack, &cells);
         if let Some(i) = on {
             map_list(ui, cx, r, &rack, i);
         }
@@ -276,6 +286,132 @@ fn macro_knob(ui: &mut Ui, cx: &mut Cx<'_>, _r: &Value, rack: &str, i: usize, m:
     }
 }
 
+/// lite.js macroCurve: where a macro at `x` (0..1) puts a mapping between its Min and Max.
+/// `amount` -1..1 (0 a straight line) bends it by an exponent 8^amount; an S-curve (`s`)
+/// bends each half, mirrored about the middle.
+pub fn macro_curve(x: f64, amount: f64, s_curve: bool) -> f64 {
+    let v = if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if amount == 0.0 || !amount.is_finite() {
+        return v;
+    }
+    let e = 8f64.powf(amount.clamp(-1.0, 1.0));
+    if !s_curve {
+        return v.powf(e);
+    }
+    if v < 0.5 {
+        0.5 * (2.0 * v).powf(e)
+    } else {
+        1.0 - 0.5 * (2.0 - 2.0 * v).powf(e)
+    }
+}
+
+/// A macro's grip: dragged onto another macro, it moves there.
+fn grip(ui: &mut Ui, cx: &mut Cx<'_>, rack: &str, i: usize, m: &Value) {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::drag());
+    let name = macro_name(m, i);
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Move {name}"))
+    });
+    let resp = resp.on_hover_text(format!("Drag {name} onto another macro to move it there"));
+    let lit = resp.hovered() || resp.dragged();
+    let colour = if lit {
+        crate::tokens::TEXT
+    } else {
+        crate::tokens::MUTED
+    };
+    for row in 0..3 {
+        for col in 0..2 {
+            let p = r.center() + egui::vec2(col as f32 * 4.0 - 2.0, row as f32 * 4.0 - 4.0);
+            ui.painter().circle_filled(p, 1.0, colour);
+        }
+    }
+    if resp.drag_started() {
+        cx.state.macro_drag = Some((cx.lane, rack.to_string(), i));
+    }
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+}
+
+/// A grip let go over another macro of the same rack: `moveMacro` (its Map follows it).
+fn drop_macro(ui: &mut Ui, cx: &mut Cx<'_>, rack: &str, cells: &[(usize, egui::Rect)]) {
+    let Some((l, r, from)) = cx.state.macro_drag.clone() else {
+        return;
+    };
+    if l != cx.lane || r != rack {
+        return;
+    }
+    let (pos, down) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
+    let over = pos.and_then(|p| cells.iter().find(|(_, c)| c.contains(p)).map(|c| c.0));
+    if let Some(to) = over.filter(|t| *t != from) {
+        if let Some((_, c)) = cells.iter().find(|c| c.0 == to) {
+            ui.painter().rect_stroke(
+                c.expand(1.0),
+                egui::CornerRadius::same(crate::tokens::RADIUS_CHIP),
+                egui::Stroke::new(1.5, crate::tokens::ACCENT),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+    if down {
+        return;
+    }
+    cx.state.macro_drag = None;
+    let Some(to) = over.filter(|t| *t != from) else {
+        return;
+    };
+    if let Some(m) = cx.state.mapping.as_mut() {
+        if m.lane == cx.lane && m.rack == rack && m.macro_ == from {
+            m.macro_ = to;
+        }
+    }
+    cx.apply(move_cmd(cx.lane, rack, from, to));
+}
+
+/// The command that moves macro `from` of `rack` to `to`.
+pub fn move_cmd(lane: usize, rack: &str, from: usize, to: usize) -> Value {
+    command(
+        "moveMacro",
+        "Move macro",
+        vec![
+            ("lane", n(lane as f64)),
+            ("rack", s(rack)),
+            ("from", n(from as f64)),
+            ("to", n(to as f64)),
+        ],
+    )
+}
+
+/// A small drawing of a mapping's curve (macro across, the parameter up).
+fn curve_drawing(ui: &mut Ui, amount: f64, s_curve: bool, name: &str) {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 24.0), egui::Sense::hover());
+    resp.widget_info(|| {
+        let mut w = egui::WidgetInfo::labeled(egui::Role::Image, true, format!("{name} curve"));
+        w.value = Some(amount);
+        w
+    });
+    let p = ui.painter();
+    p.rect_filled(r, egui::CornerRadius::same(2), crate::tokens::SUNKEN);
+    let pts: Vec<egui::Pos2> = (0..=20)
+        .map(|i| {
+            let x = i as f64 / 20.0;
+            let y = macro_curve(x, amount, s_curve);
+            egui::pos2(
+                r.min.x + 1.0 + x as f32 * (r.width() - 2.0),
+                r.max.y - 1.0 - y as f32 * (r.height() - 2.0),
+            )
+        })
+        .collect();
+    p.add(egui::Shape::line(
+        pts,
+        egui::Stroke::new(1.5, crate::tokens::ACCENT),
+    ));
+}
+
 /// The mapped parameters of macro `mi`, each with × to unmap it.
 fn map_list(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, mi: usize) {
     let m = list(r, "macros").get(mi).cloned().unwrap_or(Value::Null);
@@ -314,6 +450,54 @@ fn map_list(ui: &mut Ui, cx: &mut Cx<'_>, r: &Value, rack: &str, mi: usize) {
                     cx.apply(set_map(cx.lane, rack, mi, device, field, end, v));
                 }
             }
+            // N7f: its curve, drawn beside it, and its shape.
+            let curve = model::num(p, "curve", 0.0);
+            let s_curve = text(p, "shape") == "s";
+            let mut k = KnobSpec::new("Curve", format!("{what} {field} Curve"), curve, (-1.0, 1.0));
+            k.reset = 0.0;
+            k.text = curve_text(curve);
+            let ct = |v: f64| curve_text(v);
+            k.fmt = Some(&ct);
+            let id = Id::unique(("macro-map-curve", cx.lane, rack, mi, device, field));
+            if let (_, Turn::Done(v)) = widgets::knob_cell(ui, id, &k) {
+                cx.apply(set_map_value(
+                    cx.lane,
+                    rack,
+                    mi,
+                    device,
+                    field,
+                    "Map curve",
+                    "curve",
+                    n((v * 100.0).round() / 100.0),
+                ));
+            }
+            curve_drawing(ui, curve, s_curve, &format!("{what} {field}"));
+            let shape_name = format!("{what} {field} shape");
+            if widgets::toggle(
+                ui,
+                &shape_name,
+                if s_curve { "S" } else { "Pow" },
+                s_curve,
+                crate::tokens::ACCENT,
+            )
+            .on_hover_text(if s_curve {
+                "An S-curve (the bend on both halves): click for a power curve"
+            } else {
+                "A power curve: click for an S-curve"
+            })
+            .clicked()
+            {
+                cx.apply(set_map_value(
+                    cx.lane,
+                    rack,
+                    mi,
+                    device,
+                    field,
+                    "Map shape",
+                    "shape",
+                    if s_curve { Value::Null } else { s("s") },
+                ));
+            }
             if widgets::button(ui, &format!("Unmap {what} {field}"), "×", true).clicked() {
                 cx.apply(unmap(cx.lane, rack, mi, device, field));
             }
@@ -349,6 +533,41 @@ fn fmt_end(v: f64) -> String {
         let t = format!("{v:.2}");
         t.trim_end_matches('0').trim_end_matches('.').to_string()
     }
+}
+
+/// A curve's amount as read out (macros-ui.js: "Linear", "+40%").
+fn curve_text(v: f64) -> String {
+    if v.abs() < 0.005 {
+        "Linear".into()
+    } else {
+        format!("{}{}%", if v > 0.0 { "+" } else { "" }, (v * 100.0).round())
+    }
+}
+
+/// The command that sets one of a mapping's values (`curve`, `shape`).
+#[allow(clippy::too_many_arguments)]
+pub fn set_map_value(
+    lane: usize,
+    rack: &str,
+    mi: usize,
+    device: &str,
+    field: &str,
+    label: &str,
+    key: &str,
+    v: Value,
+) -> Value {
+    command(
+        "setMacroMap",
+        label,
+        vec![
+            ("lane", n(lane as f64)),
+            ("rack", s(rack)),
+            ("macro", n(mi as f64)),
+            ("device", s(device)),
+            ("field", s(field)),
+            ("changes", model::obj(vec![(key, v)])),
+        ],
+    )
 }
 
 /// The command that sets a mapping's `end` ("min" or "max") to `v`.
@@ -492,5 +711,30 @@ pub fn menu_ui(ctx: &egui::Context, cx: &mut Cx<'_>, rack: &str) {
             ));
         }
         None => cx.apply(map(cx.lane, rack, mi, &device, &field)),
+    }
+}
+
+#[cfg(test)]
+mod curve_tests {
+    use super::*;
+
+    #[test]
+    fn the_curve_bends_as_lite_js_does() {
+        assert_eq!(macro_curve(0.5, 0.0, false), 0.5);
+        assert!(
+            (macro_curve(0.5, 1.0 / 3.0, false) - 0.25).abs() < 1e-12,
+            "8^(1/3) = 2"
+        );
+        assert!((macro_curve(0.5, -1.0 / 3.0, false) - 0.5f64.sqrt()).abs() < 1e-12);
+        // An S-curve meets the middle and mirrors about it.
+        assert!((macro_curve(0.5, 0.7, true) - 0.5).abs() < 1e-12);
+        let a = macro_curve(0.25, 0.5, true);
+        let b = macro_curve(0.75, 0.5, true);
+        assert!((a + b - 1.0).abs() < 1e-12);
+        assert_eq!(macro_curve(2.0, 0.3, false), 1.0);
+        assert_eq!(macro_curve(f64::NAN, 0.3, false), 0.0);
+        assert_eq!(curve_text(0.0), "Linear");
+        assert_eq!(curve_text(0.4), "+40%");
+        assert_eq!(curve_text(-0.25), "-25%");
     }
 }

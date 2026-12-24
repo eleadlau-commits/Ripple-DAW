@@ -303,8 +303,18 @@ and "A3 +4c · 441.0 Hz" under it, from its probe (`EngineBridge::device_pitch`)
 `tests/faces.rs` drives each; `tests/devices_bench.rs`'s chain is twelve devices with faces
 whose meters and spectra move every frame.
 
-Not yet: a plug-in's parameters (its window: desktop), Contextual Browsing on a title click,
-renaming or deleting a user preset, a user wavetable's drawing (flat), the
+N7f: a click on a device's title browses for what fits it in its place (Contextual Browsing,
+`browser/contextual.rs`); the "+" right-clicked or Alt-clicked, or a double-click on the panel
+after the chain, browses into the chain's end. A Sampler without zones and a Drum Sampler with a
+sample have ‹ › on their heads: Swap to similar (`browser/swap.rs`, browser.js swapSimilar), the
+sounds most like the one loaded, nearest first, in one undo step each (‹ goes back to where it
+began). An empty Drum Rack offers its kits (`devices/kits.rs`: the Ripple Kit, the Drum Synth
+Kit, one step each). A preset of your own (and your MIDI and audio clips) is renamed (F2,
+Ctrl+R or its menu) and deleted (Delete, after a question) from the browser (`browser/mine.rs`).
+`tests/n7f_rest.rs` drives each.
+
+Not yet: a plug-in's parameters (its window: desktop), Swap to similar on a legacy Drums
+device's pads, a user wavetable's drawing (flat), the
 gain reduction of a return's devices or a track's limiter (the engine reports neither), the
 browser build's spectra (WebBridge reports none).
 
@@ -348,8 +358,11 @@ Knobs are heard live (`LiveTarget::Device` with a path into the rack: `macros.2.
 (`setMacro`, `setRackChain`, `setDrumReturn`, `setDevice`). `tests/racks.rs` drives each card;
 the plug-in cards run on the null engine's simulated plug-ins (`NullBridge::plugins`:
 `SimPlugins`, which counts the windows opened). A chain's VST3 instrument, a crashed plug-in's
-Restart and plug-in parameter automation from the card came in N7c. Not yet: a macro's curve
-knob, reordering macros, Drum Rack kits.
+Restart and plug-in parameter automation from the card came in N7c. N7f: each mapping has a
+Curve knob (-1..1, drawn beside it) and its shape (a power curve or an S-curve:
+`setMacroMap` `curve`, `shape`); a macro is dragged by its grip onto another (`moveMacro`: its
+mappings and Map follow it). Not yet: a macro mapped onto another macro by clicking its knob
+while Map is on.
 
 ### The piano roll (N3, `src/editors/midi/`)
 
@@ -482,10 +495,11 @@ track's instrument, as a card's Save) and `save-clip` (the selected clip into Cl
 a MIDI clip's notes as a small JSON file, an audio clip's part of its recording as a float WAV, in
 the settings folder's Clips folder; `browser/userclips.rs`).
 
-Not yet: Swap to similar, the analysis kept between sessions (it is heard again each session,
+Not yet: the analysis kept between sessions (it is heard again each session,
 up to 400 sounds at a time), Show Similar on presets, Packs and user folders in the User Library, Grooves and Templates (the page's browser has neither), Places and drops
-in the browser build (no folders there; dropped audio is listed on the desktop only),
-Contextual Browsing from a track's header and the mixer's slots. (AIFF, FLAC, MP3 and the other
+in the browser build (no folders there; dropped audio is listed on the desktop only). N7f:
+Contextual Browsing from a track's header (right-click: its instrument, or its chain's end) and
+the mixer's Device Slots. (AIFF, FLAC, MP3 and the other
 formats decode since N7d; the browser has its own window, Ctrl+Alt+Shift+B, since N7e.)
 
 ## The mixer (N4, `src/mixer/`)
@@ -537,9 +551,18 @@ recording it is written (the heads' rules). A route or monitor change has the tr
 its input again. `tests/mixer.rs` drives each action; `tests/mixer_bench.rs` is the frame gate:
 200 strips, every meter moving each frame, scrolled end to end while playing.
 
-Not yet: Device Slots (Live 13's chain list on each strip; not offered in Configure Mixer), Cue Out on the master (a per-computer engine setting the bridge doesn't take
-yet), a plug-in's other outputs in the tap menu, a true RMS meter (the engines report block
-peaks; the body is their average power), resizing the strips' height, renaming from a strip.
+N7f: **Device Slots** (`mixer/slots.rs`, mixslots.js; a section of Configure Mixer): each
+strip's chain, a row a device (click: shown in the device panel; double-click a plug-in: its
+window; right-click or Alt-click: browse for it; drag: move it, `placeDevice`), "No devices"
+browsing into the chain, at most six rows then "+N more". **Cue Out** on the master (with an
+interface of more than two outputs): where previews and the metronome play, this computer's
+setting (`mixer.cueOut`), sent to the engine (`EngineBridge::set_cue_out`). A **true RMS**:
+the native engine sums the squares of every sample it writes for each track, return and the
+master (`Status::take_track_power`, fixed point, lock-free), and the meters' bodies show it
+(`Meters::power`); the browser build's engine reports peaks, whose power stands in.
+
+Not yet: a plug-in's other outputs in the tap menu, resizing the strips' height, renaming from
+a strip, a slot list longer than six rows scrolled in the strip.
 
 ## Settings, first run, help, files and export (N5)
 
@@ -961,8 +984,8 @@ play on the desktop since N7c: the bridge sends them as the page does.)
   and marked in the tab; Next lesson at the end. Help's search finds the lessons' words.
 
 `tests/tools.rs`, `tests/keys.rs` and `tests/lessons.rs` drive each one (the stems and Basic
-Pitch on the page's stand-in networks). Not yet: a Ripple Kit button on the Drum Rack's card
-(the Beat from Empty lesson's Show me loads it), the stems and conversions in the browser build,
+Pitch on the page's stand-in networks). The Ripple Kit button on an empty Drum Rack's card came
+in N7f. Not yet: the stems and conversions in the browser build,
 the real Demucs and Basic Pitch run in CI (they need the ONNX Runtime library).
 
 ## MIDI files, the Bin, track toggles and the bar's fold (N7d, `src/midifile/`, `src/recbin.rs`, `src/trackfx.rs`, `src/brand.rs`)

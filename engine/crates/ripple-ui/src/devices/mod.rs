@@ -37,6 +37,7 @@ pub mod cards;
 pub mod drum;
 pub mod faces;
 pub mod ir;
+pub mod kits;
 pub mod macros;
 pub mod model;
 pub mod picker;
@@ -161,7 +162,7 @@ impl Card {
 }
 
 /// A kind's role in the chain (the registry's: "midi", "instrument", "audio", a rack's).
-fn role(kind: &str) -> &'static str {
+pub(crate) fn role(kind: &str) -> &'static str {
     let data = ripple_bridge::registry::data();
     match data.kinds.get(kind).map(|d| d.role.as_str()) {
         Some("midi") => "midi",
@@ -362,6 +363,11 @@ pub struct Panel {
     pub hot_swap: Option<HotSwap>,
     /// The device the browser is hot-swapping (lane, id): its ⇄ is lit.
     pub hot_on: Option<(usize, String)>,
+    /// N7f: Contextual Browsing into a chain's end was asked (the "+"'s right-click or
+    /// Alt-click, a double-click after the chain): its lane.
+    pub chain_end: Option<usize>,
+    /// N7f: a Sampler's or Drum Sampler's ‹ › (Swap to similar), for the Workspace.
+    pub swap: Option<crate::browser::swap::SwapAsk>,
     /// The devices' faces (N7b): meters, spectra, the samples' overviews, a face dragged.
     pub faces: faces::Faces,
     /// User presets (N7b): the folder Save writes to (None: nowhere, the browser build), the
@@ -402,6 +408,8 @@ impl Default for Panel {
             cards: DeviceUi::default(),
             hot_swap: None,
             hot_on: None,
+            chain_end: None,
+            swap: None,
             faces: faces::Faces::default(),
             presets_dir: presets::default_dir(),
             user_presets: Vec::new(),
@@ -992,6 +1000,17 @@ fn body(
         p.menu = None;
         p.add = None;
     }
+    // N7f: a double-click on the empty space after the chain browses for what fits at its end.
+    let empty_double = ui.input(|i| {
+        i.pointer
+            .button_double_clicked(egui::PointerButton::Primary)
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|o| area.contains(o) && !taken.iter().any(|r| r.contains(o)))
+    });
+    if empty_double && cx.enabled && !chain.group {
+        p.chain_end = Some(chain.lane);
+    }
     // A press on the panel's empty space lets the picked device go.
     let empty_press = ui.input(|i| {
         i.pointer.any_pressed()
@@ -1283,6 +1302,37 @@ fn card(
             inst: top_inst,
         });
     }
+    // N7f: Swap to similar (swap.js): ‹ › on a Sampler (one sample, no zones) or a Drum
+    // Sampler with a sample load the samples most like it.
+    let media = model::text(&c.device, "media").to_string();
+    if (c.kind == "sampler" && model::list(&c.device, "zones").is_empty()
+        || c.kind == "drumSampler")
+        && !media.is_empty()
+    {
+        for (dir, glyph, name) in [
+            (1, "›", "Swap to the next similar sample"),
+            (-1, "‹", "Swap to the previous similar sample"),
+        ] {
+            if button(
+                ui,
+                &mut right,
+                name.to_string(),
+                glyph,
+                false,
+                &format!("device-swap{dir}"),
+            ) && enabled
+            {
+                p.swap = Some(crate::browser::swap::SwapAsk {
+                    lane,
+                    device: c.id.clone(),
+                    kind: c.kind.clone(),
+                    media: media.clone(),
+                    name: model::text(&c.device, "name").to_string(),
+                    dir,
+                });
+            }
+        }
+    }
     // Save these settings as a preset (N7b; devices.js saveButton): in the Presets folder, listed
     // by the browser under the device.
     if c.kind != "plugin"
@@ -1542,12 +1592,26 @@ fn title_drag(ui: &mut Ui, p: &mut Panel, c: &Card, r: Rect, cx: &Ctx<'_>, _out:
     let title = c.title.clone();
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Move {title}")));
     let resp = resp.on_hover_text(if movable {
-        "Drag to move this device along the chain, into a rack's chain or out of it; right-click for more"
+        "Click to browse what fits here (Contextual Browsing); drag to move this device along the chain, into a rack's chain or out of it; right-click for more"
     } else {
-        "The track's instrument; right-click for more"
+        "The track's instrument: click to browse what fits here (Contextual Browsing); right-click for more"
     });
     if !cx.enabled {
         return;
+    }
+    // N7f: a click (no drag) on the title: Contextual Browsing in this device's place (not a
+    // plug-in's, an instrument's inside a rack, a Drum Sampler's).
+    let plain_inst = role(&c.kind) == "instrument";
+    let browsable =
+        c.kind != "plugin" && c.kind != "drumSampler" && !(c.inner.is_some() && plain_inst);
+    if resp.clicked() && browsable {
+        p.hot_swap = Some(HotSwap {
+            lane: cx.lane,
+            id: c.id.clone(),
+            kind: c.kind.clone(),
+            title: c.title.clone(),
+            inst: c.section == Section::Instrument && c.inner.is_none(),
+        });
     }
     if resp.drag_started() && movable {
         p.drag = Some(Drag {
@@ -2075,7 +2139,12 @@ fn add_button(ui: &mut Ui, p: &mut Panel, chain: &Chain, r: Rect, cx: &Ctx<'_>, 
         Stroke::new(1.0, t::LINE),
         StrokeKind::Inside,
     );
-    if resp.clicked() && cx.enabled {
+    // N7f: right-click or Alt-click: Contextual Browsing into the chain's end.
+    let alt = ui.input(|i| i.modifiers.alt);
+    if cx.enabled && (resp.secondary_clicked() || (resp.clicked() && alt)) {
+        p.add = None;
+        p.chain_end = Some(chain.lane);
+    } else if resp.clicked() && cx.enabled {
         if open {
             p.add = None;
         } else {

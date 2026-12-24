@@ -24,12 +24,15 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 pub mod content;
+pub mod contextual;
 pub mod index;
 pub mod kit;
 pub mod load;
+pub mod mine;
 pub mod save;
 pub mod similar;
 pub mod sounds;
+pub mod swap;
 pub mod sync;
 pub mod tags;
 pub mod userclips;
@@ -85,6 +88,10 @@ pub enum Act {
     AddFolder,
     /// N7d: Show Similar on row `id`.
     Similar(Id),
+    /// N7f: rename row `id` (one of your own) to the name typed.
+    Rename(Id, String),
+    /// N7f: delete row `id` (one of your own) from your library (asked first).
+    Delete(Id),
 }
 
 /// A drag of a row out of the browser (egui's drag-and-drop payload).
@@ -134,6 +141,8 @@ pub struct Browser {
     pub sound_filter: Option<String>,
     /// The sounds heard so far: row → its features and the tags they earn.
     pub(crate) heard: std::collections::HashMap<String, std::rc::Rc<similar::Features>>,
+    /// N7f: Swap to similar's swappings, by card.
+    pub(crate) swaps: swap::Swaps,
     /// The listed sounds want hearing (a sound filter was picked).
     pub analyse_wanted: bool,
     /// The sound types' chips are shown.
@@ -163,6 +172,9 @@ pub struct Browser {
     pub menu: Option<(Id, crate::arrange::menus::Menu)>,
     /// A tag being typed for a row.
     pub tagging: Option<(Id, String)>,
+    /// N7f: a row of your own being renamed (its name as typed), or asked about deleting.
+    pub renaming: Option<(Id, String)>,
+    pub deleting: Option<Id>,
     /// A row being dragged out.
     pub dragging: Option<Id>,
     /// Something to remember changed.
@@ -203,6 +215,7 @@ impl Default for Browser {
             sound_filter: None,
             heard: std::collections::HashMap::new(),
             analyse_wanted: false,
+            swaps: Default::default(),
             sounds_open: false,
             previewing: None,
             hot: None,
@@ -219,6 +232,8 @@ impl Default for Browser {
             dropped: 0,
             menu: None,
             tagging: None,
+            renaming: None,
+            deleting: None,
             dragging: None,
             prefs_changed: false,
             rect: egui::Rect::NOTHING,

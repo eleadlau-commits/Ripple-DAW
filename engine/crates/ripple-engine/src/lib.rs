@@ -1499,6 +1499,12 @@ pub struct Status {
     /// Peak level per track since it was last read, as f32 bits.
     track_peaks: Box<[AtomicU32]>,
     master_peak: [AtomicU32; 2],
+    /// N7f: the power of what each track (then each return) sent on since it was last read: the
+    /// sum over its frames of the two channels' mean square, in [`POWER_ONE`]ths (a true RMS
+    /// meter's input); the master's per channel; the frames those sums cover.
+    track_power: Box<[AtomicU64]>,
+    master_power: [AtomicU64; 2],
+    power_frames: AtomicU64,
     /// How many of the track slots are tracks; return r's meters follow at `tracks + r`.
     tracks: usize,
     /// The deepest compressor gain reduction per track since it was last read, dB as f32 bits.
@@ -1578,6 +1584,9 @@ impl Status {
             playing: AtomicBool::new(false),
             track_peaks: (0..all).map(|_| AtomicU32::new(0)).collect(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            track_power: (0..all).map(|_| AtomicU64::new(0)).collect(),
+            master_power: [AtomicU64::new(0), AtomicU64::new(0)],
+            power_frames: AtomicU64::new(0),
             tracks,
             track_reduction: (0..all).map(|_| AtomicU32::new(0)).collect(),
             track_pads: (0..all).map(|_| AtomicU32::new(0)).collect(),
@@ -1766,6 +1775,24 @@ impl Status {
             .get(self.slot(track))
             .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
     }
+    /// N7f: the frames the power sums cover since the last call, and resets them. Read it
+    /// before the sums ([`Status::take_track_power`]): a block that lands between the reads
+    /// is counted in the next read's.
+    pub fn take_power_frames(&self) -> u64 {
+        self.power_frames.swap(0, Ordering::Relaxed)
+    }
+    /// N7f: a track's (a return's at `RETURN_LANE + r`) power since the last call, the sum
+    /// over its frames of its two channels' mean square, and resets it; divided by
+    /// [`Status::take_power_frames`] it is the mean square a true RMS meter shows.
+    pub fn take_track_power(&self, track: usize) -> f64 {
+        self.track_power
+            .get(self.slot(track))
+            .map_or(0.0, |p| p.swap(0, Ordering::Relaxed) as f64 / POWER_ONE)
+    }
+    /// N7f: the master's left and right power since the last call (sums of squares).
+    pub fn take_master_power(&self) -> [f64; 2] {
+        [0, 1].map(|c| self.master_power[c].swap(0, Ordering::Relaxed) as f64 / POWER_ONE)
+    }
     /// The master's left and right peaks since the last call, and resets them.
     pub fn take_master_peak(&self) -> [f32; 2] {
         [0, 1].map(|c| f32::from_bits(self.master_peak[c].swap(0, Ordering::Relaxed)))
@@ -1921,6 +1948,19 @@ fn discard_held(returned: &mut rtrb::Producer<Garbage>, status: &Status, h: sess
         session::Held::Own(c) => give_back(returned, status, Garbage::Session(c)),
         session::Held::Retired(e) => give_back(returned, status, Garbage::Slot(e)),
         session::Held::Slot(_) => {}
+    }
+}
+
+/// The fixed point the power sums are kept in (a sum of squares of 1.0 is `POWER_ONE`).
+pub const POWER_ONE: f64 = 4_294_967_296.0;
+/// The most one block adds to a power sum (a runaway level can't wrap it).
+const POWER_BLOCK_MAX: f64 = 1.0e8;
+
+/// Adds one block's sum of squares to a power sum (fixed point: no float atomics).
+fn add_power(slot: &AtomicU64, sum: f32) {
+    if sum > 0.0 && sum.is_finite() {
+        let v = (sum as f64).min(POWER_BLOCK_MAX) * POWER_ONE;
+        slot.fetch_add(v as u64, Ordering::Relaxed);
     }
 }
 
@@ -3582,10 +3622,15 @@ impl Engine {
             0.0 - self.limiter.reduction,
         );
         let mg = self.master_gain_at(end);
-        let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
+        let (peaks, power) = dsp::ramp_in_place_power(left, right, self.master_current, mg);
         self.master_current = mg;
         raise_peak(&self.status.master_peak[0], peaks[0]);
         raise_peak(&self.status.master_peak[1], peaks[1]);
+        add_power(&self.status.master_power[0], power[0]);
+        add_power(&self.status.master_power[1], power[1]);
+        self.status
+            .power_frames
+            .fetch_add(left.len() as u64, Ordering::Relaxed);
     }
 
     /// The master fader at timeline frame `frame`: its automation's value there, if any.
@@ -3662,10 +3707,15 @@ impl Engine {
             &self.status.master_reduction[1],
             0.0 - units.reduction(true),
         );
-        let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
+        let (peaks, power) = dsp::ramp_in_place_power(left, right, self.master_current, mg);
         self.master_current = mg;
         raise_peak(&self.status.master_peak[0], peaks[0]);
         raise_peak(&self.status.master_peak[1], peaks[1]);
+        add_power(&self.status.master_power[0], power[0]);
+        add_power(&self.status.master_power[1], power[1]);
+        self.status
+            .power_frames
+            .fetch_add(left.len() as u64, Ordering::Relaxed);
     }
 
     /// Runs a finished pre-master render (the song with the master chain off and its fader
@@ -6971,7 +7021,8 @@ fn commit_track(
     track.current = p.target;
     track.fader_current = p.send_fader;
     track.send_current = p.send_target;
-    raise_peak(&cx.status.track_peaks[ti], peak);
+    raise_peak(&cx.status.track_peaks[ti], peak.0);
+    add_power(&cx.status.track_power[ti], peak.1);
 }
 
 /// Commits a block of track `ti` rendered ahead ([`ahead`]): as [`commit_track`], ramping from
@@ -7013,12 +7064,13 @@ fn commit_ahead(
         left,
         right,
     );
-    raise_peak(&cx.status.track_peaks[ti], peak);
+    raise_peak(&cx.status.track_peaks[ti], peak.0);
+    add_power(&cx.status.track_power[ti], peak.1);
 }
 
 /// [`commit_track`]'s sums, ramping from `current` and `fader` (the track's fader where the
 /// block starts, for its sound and for its sends) and `sends` (each send's level, `pre`
-/// before the fader). Its peak. (Inlined into both: a call of fourteen arguments costs every
+/// before the fader). Its peak and power (N7f: the sum of its frames' mean squares). (Inlined into both: a call of fourteen arguments costs every
 /// track every block.)
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -7037,7 +7089,7 @@ fn commit_sound(
     taps: Option<&mut Taps>,
     left: &mut [f32],
     right: &mut [f32],
-) -> f32 {
+) -> (f32, f32) {
     let (n, at, nt) = (cx.n, cx.at, cx.nt);
     let ret = ti.checked_sub(nt);
     let Pending {
@@ -7059,7 +7111,7 @@ fn commit_sound(
         let (pbl, pbr) = (&mut pbl[..n], &mut pbr[..n]);
         let peak = match rt.outputs[ti] {
             Some(g) if from_dry => {
-                let p = dsp::ramp_pair_in_place(sl, sr, current, target);
+                let p = dsp::ramp_pair_in_place_power(sl, sr, current, target);
                 let (bl, br) = rt.feed(g, n);
                 dsp::add(sl, bl);
                 dsp::add(sr, br);
@@ -7067,15 +7119,15 @@ fn commit_sound(
             }
             Some(g) => {
                 let (bl, br) = rt.feed(g, n);
-                dsp::apply_ramp_add(sl, sr, current, target, bl, br)
+                dsp::apply_ramp_add_power(sl, sr, current, target, bl, br)
             }
             None if from_dry => {
-                let p = dsp::ramp_pair_in_place(sl, sr, current, target);
+                let p = dsp::ramp_pair_in_place_power(sl, sr, current, target);
                 dsp::add(sl, left);
                 dsp::add(sr, right);
                 p
             }
-            None => dsp::apply_ramp_add(sl, sr, current, target, left, right),
+            None => dsp::apply_ramp_add_power(sl, sr, current, target, left, right),
         };
         // A stem: what it just sent on, after its fader.
         if let Some((taps, k)) = taps.and_then(|t| t.of(ti).map(|k| (t, k))) {
@@ -7132,7 +7184,7 @@ fn commit_sound(
         }
         peak
     } else {
-        0.0
+        (0.0, 0.0)
     }
 }
 

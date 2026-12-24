@@ -1,0 +1,275 @@
+{
+ "drumSynthKit": {
+  "kind": "drumRack",
+  "name": "Drum Synth Kit",
+  "settings": {
+   "name": "Drum Synth Kit",
+   "chains": [
+    {
+     "id": "pad-0",
+     "name": "808 Kick",
+     "note": 36,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-0",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "kick",
+       "model": 0,
+       "tune": -2,
+       "tone": 0.3,
+       "decay": 0.75,
+       "a": 0.5,
+       "b": 0.2,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-1",
+     "name": "Rimshot",
+     "note": 37,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-1",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "perc",
+       "model": 1,
+       "tune": 0,
+       "tone": 0.6,
+       "decay": 0.2,
+       "a": 0.6,
+       "b": 0.5,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-2",
+     "name": "808 Snare",
+     "note": 38,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-2",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "snare",
+       "model": 0,
+       "tune": 0,
+       "tone": 0.45,
+       "decay": 0.4,
+       "a": 0.65,
+       "b": 0.3,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-3",
+     "name": "808 Clap",
+     "note": 39,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-3",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "clap",
+       "model": 0,
+       "tune": 0,
+       "tone": 0.45,
+       "decay": 0.45,
+       "a": 0.4,
+       "b": 0.5,
+       "c": 0.6,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-4",
+     "name": "Low Tom",
+     "note": 41,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-4",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "tom",
+       "model": 0,
+       "tune": -5,
+       "tone": 0.35,
+       "decay": 0.6,
+       "a": 0.5,
+       "b": 0.2,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-5",
+     "name": "Closed Hat",
+     "note": 42,
+     "choke": 1,
+     "devices": [
+      {
+       "id": "drumSynth-5",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "hihat",
+       "model": 0,
+       "tune": 0,
+       "tone": 0.75,
+       "decay": 0.2,
+       "a": 0.15,
+       "b": 0.5,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-6",
+     "name": "High Tom",
+     "note": 45,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-6",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "tom",
+       "model": 0,
+       "tune": 5,
+       "tone": 0.35,
+       "decay": 0.5,
+       "a": 0.5,
+       "b": 0.2,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-7",
+     "name": "Open Hat",
+     "note": 46,
+     "choke": 1,
+     "devices": [
+      {
+       "id": "drumSynth-7",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "hihat",
+       "model": 0,
+       "tune": 0,
+       "tone": 0.7,
+       "decay": 0.7,
+       "a": 0.2,
+       "b": 0.5,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-8",
+     "name": "Crash",
+     "note": 49,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-8",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "cymbal",
+       "model": 1,
+       "tune": 0,
+       "tone": 0.8,
+       "decay": 0.8,
+       "a": 0.35,
+       "b": 0.5,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-9",
+     "name": "Ride",
+     "note": 51,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-9",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "cymbal",
+       "model": 0,
+       "tune": 5,
+       "tone": 0.85,
+       "decay": 0.75,
+       "a": 0.1,
+       "b": 0.5,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    },
+    {
+     "id": "pad-10",
+     "name": "Cowbell",
+     "note": 56,
+     "choke": 0,
+     "devices": [
+      {
+       "id": "drumSynth-10",
+       "kind": "drumSynth",
+       "on": true,
+       "voice": "perc",
+       "model": 0,
+       "tune": 0,
+       "tone": 0.5,
+       "decay": 0.3,
+       "a": 0.5,
+       "b": 0.4,
+       "c": 0.5,
+       "velocity": 0.7,
+       "key": 0,
+       "gain": -7
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

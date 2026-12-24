@@ -24,6 +24,7 @@
 pub mod bench;
 pub mod fader;
 pub mod model;
+pub mod slots;
 mod strip;
 pub mod view;
 
@@ -62,6 +63,8 @@ pub(crate) enum Route {
     Tap,
     Out,
     MidiTo,
+    /// N7f: the master's Cue Out.
+    Cue,
 }
 
 /// An open route menu.
@@ -97,14 +100,25 @@ impl Bank {
         if self.tracks.len() < m.tracks.len() {
             self.tracks.resize(m.tracks.len(), Level::default());
         }
+        // N7f: the true power where the engine measures it (a lane it didn't report is silent).
+        let pw = m.power.as_ref();
+        let of = |v: Option<&Vec<f32>>, i: usize| v.map(|v| v.get(i).copied().unwrap_or(0.0));
         for (i, l) in self.tracks.iter_mut().enumerate() {
-            l.feed(m.tracks.get(i).copied().unwrap_or(0.0), dt);
+            l.feed(
+                m.tracks.get(i).copied().unwrap_or(0.0),
+                of(pw.map(|p| &p.tracks), i),
+                dt,
+            );
         }
         for (i, l) in self.returns.iter_mut().enumerate() {
-            l.feed(m.returns.get(i).copied().unwrap_or(0.0), dt);
+            l.feed(
+                m.returns.get(i).copied().unwrap_or(0.0),
+                of(pw.map(|p| &p.returns), i),
+                dt,
+            );
         }
-        self.master[0].feed(m.master[0], dt);
-        self.master[1].feed(m.master[1], dt);
+        self.master[0].feed(m.master[0], pw.map(|p| p.master[0]), dt);
+        self.master[1].feed(m.master[1], pw.map(|p| p.master[1]), dt);
     }
 
     pub fn moving(&self) -> bool {
@@ -147,6 +161,8 @@ pub struct Mixer {
     menu_on: Option<&'static str>,
     /// The strips' width when a resize began.
     resize_from: Option<f32>,
+    /// N7f: the Cue Out the engine was told last (None: not yet).
+    pub cue_sent: Option<u8>,
 }
 
 impl Default for Mixer {
@@ -165,6 +181,7 @@ impl Default for Mixer {
             menu_asked: false,
             menu_on: None,
             resize_from: None,
+            cue_sent: None,
         }
     }
 }
@@ -318,6 +335,7 @@ fn section_item(id: &str) -> &'static str {
         "io" => "section:io",
         "sends" => "section:sends",
         "returns" => "section:returns",
+        "slots" => "section:slots",
         _ => "section:xfade",
     }
 }
@@ -384,6 +402,7 @@ pub fn show(
         recording: tr.recording,
         enabled,
         ext,
+        cue: mv.cue,
         link,
         inputs: &inputs,
         out: Vec::new(),
@@ -646,8 +665,13 @@ pub fn show(
             .then(|| i.pointer.interact_pos())
             .flatten()
     });
+    // A right-click on a device slot browses for it instead (mixslots.js).
+    let on_slot = st
+        .slot_acts
+        .iter()
+        .any(|a| matches!(a, slots::SlotAct::Browse(_)));
     if enabled {
-        if let Some(p) = secondary.filter(|p| area.contains(*p)) {
+        if let Some(p) = secondary.filter(|p| area.contains(*p) && !on_slot) {
             let on = cx
                 .sections
                 .iter()
@@ -685,6 +709,10 @@ pub fn show(
 
     // A route menu open: its choices.
     strip::route_menu(ui, &mut cx, st);
+    // N7f: Cue Out picked (this computer's: the Workspace tells the engine).
+    if let Some(k) = st.cue_pick.take() {
+        mv.cue = k;
+    }
 
     // A press on the mixer's empty space lets the clips and time selected go.
     if enabled && whole.clicked() {
@@ -692,4 +720,16 @@ pub fn show(
     }
     let _ = Align2::CENTER_CENTER;
     std::mem::take(&mut cx.out)
+}
+
+impl crate::app::Workspace {
+    /// N7f: the engine plays the previews and the metronome to Cue Out (this computer's, sent
+    /// once it runs and again when it is picked; mixer.js `engine.cueOut`).
+    pub(crate) fn cue_frame(&mut self) {
+        let k = self.mixer.view.cue;
+        if self.mixer.cue_sent != Some(k) {
+            self.bridge.set_cue_out(k);
+            self.mixer.cue_sent = Some(k);
+        }
+    }
 }

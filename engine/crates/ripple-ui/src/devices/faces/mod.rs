@@ -1594,6 +1594,7 @@ mod tests {
             master: [1.0, 0.5],
             master_reductions: [3.0, 2.0],
             loudness: [0.0; 3],
+            power: None,
         };
         f.feed(&m);
         assert_eq!(f.reduction(0, "comp"), 6.0);

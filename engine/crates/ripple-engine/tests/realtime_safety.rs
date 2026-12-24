@@ -2196,6 +2196,12 @@ fn check(workers: usize) {
         ctl.collect(); // freeing happens here, outside the watched call
     }
     assert_eq!(total, 0, "process touched the allocator {total} times");
+    // N7f: the true RMS meters' power sums were kept all along (on the audio thread).
+    assert!(
+        ctl.status().take_power_frames() > 0,
+        "the power sums were kept"
+    );
+    assert!(ctl.status().take_master_power()[0] >= 0.0);
     assert!(ctl.status().refused() > 0, "the refusal path was exercised");
     assert_eq!(ctl.status().leaked(), 0);
     assert_eq!(ctl.status().record_dropped(), 0);
